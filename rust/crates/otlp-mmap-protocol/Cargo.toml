@@ -9,5 +9,4 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-prost.workspace=true
-serde.workspace=true
+prost.workspace = true
