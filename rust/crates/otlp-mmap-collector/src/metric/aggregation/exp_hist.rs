@@ -2,7 +2,6 @@
 //!
 //! This impelmentation is taken from opentelemetry-rust, as we'll be contributing this back there if any changes are made.
 
-use core::f64;
 use std::f64::consts::LOG2_E;
 use std::sync::OnceLock;
 
