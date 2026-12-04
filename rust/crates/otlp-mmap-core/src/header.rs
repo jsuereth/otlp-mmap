@@ -60,13 +60,6 @@ impl MmapHeader {
         // size of file to allocate against the size of the repr(C) struct.
         unsafe { &*(self.data.as_ref().as_ptr() as *const RawMmapHeader) }
     }
-    /// Mutable access to the header.
-    fn raw_mut(&mut self) -> &mut RawMmapHeader {
-        // SAFETY: The `MmapMut` object `self.data` guarantees that the memory region
-        // is valid for the lifetime of `self`.  The `new` method ensures we have enough
-        // size of file to allocate against the size of the repr(C) struct.
-        unsafe { &mut *(self.data.as_ref().as_ptr() as *mut RawMmapHeader) }
-    }
 
     /// Checks whether the version in the header is one we support.
     pub fn check_version(&self) -> Result<(), Error> {
@@ -81,8 +74,6 @@ impl MmapHeader {
 
     /// Initialize this header for writing.
     pub fn initialize(&mut self, config: &OtlpMmapConfig) -> Result<(), Error> {
-        // TODO - version should use an atomic as well.
-        self.raw_mut().version = CURRENT_MMAP_VERSION;
         let start_time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         self.raw()
             .start_time_unix_nano
@@ -106,13 +97,18 @@ impl MmapHeader {
         self.raw()
             .dictionary
             .store(offset as i64, Ordering::Release);
+        // Publish version last with Release ordering so concurrent readers loading version
+        // with Acquire observe all initialized header fields.
+        self.raw()
+            .version
+            .store(CURRENT_MMAP_VERSION, Ordering::Release);
         // Note - This does NOT initialize the ringbuffers or dictionary header, they will need to that on their own.
         Ok(())
     }
 
     /// Version of the OTLP MMAP file.
     pub fn version(&self) -> i64 {
-        self.raw().version
+        self.raw().version.load(Ordering::Acquire)
     }
     /// The start time of the OTLP MMAP file in nanoseconds since epoch.
     /// Note: This uses atomic Ordering::Acquire.
@@ -140,7 +136,7 @@ impl MmapHeader {
 #[repr(C)]
 struct RawMmapHeader {
     /// Version of the file.
-    version: i64,
+    version: AtomicI64,
     /// Location of logs event buffer.
     events: AtomicI64,
     /// Location of spans event buffer.
@@ -204,7 +200,36 @@ mod tests {
         assert_eq!(header.measurements_offset(), 300);
         assert_eq!(header.dictionary_offset(), 400);
         assert_eq!(header.start_time(), 12345);
+        header.check_version()?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_mmap_header_initialize_and_version_check() -> Result<(), Error> {
+        let file = NamedTempFile::new()?;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(file.path())?;
+        let config = OtlpMmapConfig::default();
+        f.set_len(calculate_minimum_file_size(&config))?;
+
+        let mut header = MmapHeader::new(&f)?;
+        // Uninitialized version is 0, which must fail check_version.
+        assert!(matches!(
+            header.check_version(),
+            Err(Error::VersionMismatch(0, _))
+        ));
+
+        header.initialize(&config)?;
+        assert_eq!(header.version(), CURRENT_MMAP_VERSION);
+        header.check_version()?;
+        assert!(header.start_time() > 0);
+        assert_eq!(header.events_offset(), 64);
+        assert!(header.spans_offset() > header.events_offset());
+        assert!(header.measurements_offset() > header.spans_offset());
+        assert!(header.dictionary_offset() > header.measurements_offset());
         Ok(())
     }
 }

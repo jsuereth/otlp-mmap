@@ -68,6 +68,7 @@ impl OtlpMmapExporter {
             time_unix_nano,
             span_context: ctx,
             value: Some(val),
+            ..Default::default()
         };
         self.writer.record_measurement(attributes.py(), m)
     }
@@ -104,6 +105,7 @@ impl OtlpMmapExporter {
             severity_number,
             severity_text: severity_text.to_owned(),
             body: None,
+            ..Default::default()
         };
         self.writer.record_event(attributes.py(), e)
     }
@@ -139,6 +141,7 @@ impl OtlpMmapExporter {
             kind,
             start_time_unix_nano,
             attributes,
+            ..Default::default()
         };
 
         let event = otlp_mmap_protocol::span_event::Event::Start(start_span);
@@ -161,6 +164,7 @@ impl OtlpMmapExporter {
         let end_span = otlp_mmap_protocol::span_event::EndSpan {
             end_time_unix_nano,
             status: None,
+            ..Default::default()
         };
         let event = otlp_mmap_protocol::span_event::Event::End(end_span);
         self.writer.record_span_event(

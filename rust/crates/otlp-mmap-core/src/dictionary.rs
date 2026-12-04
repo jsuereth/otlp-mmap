@@ -244,7 +244,6 @@ impl Dictionary {
         // - We limit the region we read from the dictionary offset to the currently read "end" of the dictionary,
         //   which is in the "readable" part, guaranteed to not be written again.
         let data = unsafe { &mut *self.data.get() };
-        println!("Writing bytes to dictionary. current={current}");
         {
             let mut length_buf = &mut data[start..end_delimiter];
             prost::encoding::encode_varint(bytes.len() as u64, &mut length_buf);
@@ -367,9 +366,9 @@ mod tests {
             .expect("Failed to seek in file");
         let end: i64 = offset as i64 + 200 + encoded_string.len() as i64;
         let num_messages: i64 = 1;
-        f.write(&end.to_le_bytes())
+        f.write_all(&end.to_le_bytes())
             .expect("Failed to write to file");
-        f.write(&num_messages.to_le_bytes())
+        f.write_all(&num_messages.to_le_bytes())
             .expect("Failed to write to file");
         f.seek(std::io::SeekFrom::Start(offset + 100))
             .expect("Failed to seek in file");
@@ -425,6 +424,7 @@ mod tests {
         let resource = otlp_mmap_protocol::Resource {
             attributes: vec![],
             dropped_attributes_count: 42,
+            ..Default::default()
         };
 
         let mut buf = Vec::new();
@@ -436,9 +436,9 @@ mod tests {
             .expect("Failed to seek in file");
         let end: i64 = offset as i64 + 200 + buf.len() as i64;
         let num_messages: i64 = 1;
-        f.write(&end.to_le_bytes())
+        f.write_all(&end.to_le_bytes())
             .expect("Failed to write to file");
-        f.write(&num_messages.to_le_bytes())
+        f.write_all(&num_messages.to_le_bytes())
             .expect("Failed to write to file");
         f.seek(std::io::SeekFrom::Start(offset + 200))
             .expect("Failed to seek in file");
@@ -542,7 +542,7 @@ mod tests {
             100, // varint-encoded length of 100
             1, 2, 3, // Not enough data
         ];
-        f.seek(std::io::SeekFrom::Start(offset as u64))
+        f.seek(std::io::SeekFrom::Start(offset))
             .expect("Failed to seek in file");
         f.write_all(malformed_buf).expect("Failed to write to file");
         f.flush().expect("Failed to flush file");
@@ -623,7 +623,7 @@ mod tests {
             .try_write_string(&test_string)
             .expect("Failed to write string to dictionary");
         let result = dict
-            .try_read_string(idx as i64)
+            .try_read_string(idx)
             .expect("Failed to read string from dictionary");
         assert_eq!(test_string, result);
         Ok(())
@@ -642,6 +642,7 @@ mod tests {
         let msg = otlp_mmap_protocol::Resource {
             attributes: vec![],
             dropped_attributes_count: 42,
+            ..Default::default()
         };
         let dict = Dictionary::try_new(f, offset, None).expect("Failed to create dictionary");
         let idx = dict.try_write(&msg).expect("Failed to write resource");

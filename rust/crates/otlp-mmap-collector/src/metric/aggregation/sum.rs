@@ -94,6 +94,7 @@ mod tests {
             time_unix_nano: 150,
             span_context: None,
             value: Some(Value::AsLong(10)),
+            ..Default::default()
         })
         .expect("Failed to join measurement");
 
@@ -103,6 +104,7 @@ mod tests {
             time_unix_nano: 160,
             span_context: None,
             value: Some(Value::AsLong(20)),
+            ..Default::default()
         })
         .expect("Failed to join measurement");
 
@@ -145,6 +147,7 @@ mod tests {
             time_unix_nano: 150,
             span_context: None,
             value: Some(Value::AsDouble(10.5)),
+            ..Default::default()
         })
         .expect("Failed to join measurement");
 
@@ -154,6 +157,7 @@ mod tests {
             time_unix_nano: 160,
             span_context: None,
             value: Some(Value::AsDouble(20.25)),
+            ..Default::default()
         })
         .expect("Failed to join measurement");
 
@@ -194,6 +198,7 @@ mod tests {
             time_unix_nano: 150,
             span_context: None,
             value: Some(Value::AsLong(10)),
+            ..Default::default()
         })
         .expect("Failed to join measurement");
 
@@ -203,6 +208,7 @@ mod tests {
             time_unix_nano: 160,
             span_context: None,
             value: Some(Value::AsDouble(20.5)),
+            ..Default::default()
         })
         .expect("Failed to join measurement");
 

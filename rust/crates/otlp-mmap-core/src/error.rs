@@ -30,4 +30,12 @@ pub enum Error {
     /// The configuration found for an OTLP-MMAP file (either in its header or given in the constructor) doesn't abide by invariants.
     #[error("Invalid configuration: {0}")]
     InvalidConfiguration(String),
+
+    /// A dictionary `value_ref` chain exceeded the maximum allowed recursion depth (likely a cycle).
+    #[error("Maximum dictionary value reference depth ({0}) exceeded")]
+    MaxReferenceDepthExceeded(usize),
+
+    /// A serialized message exceeded the configured ring buffer slot size.
+    #[error("Message size ({required} bytes) exceeds ring buffer slot capacity ({capacity} bytes)")]
+    MessageTooLarge { required: usize, capacity: usize },
 }
