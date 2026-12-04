@@ -1,8 +1,11 @@
 # --- Test/Development Stage ---
 FROM python:3.14-alpine@sha256:016508ba505da24f7139765bc4bb669df4e88eb2f12eeadd571bf2f88d7533df
 
-# Install Rust toolchain and required system dependencies for compilation
-RUN apk add --no-cache rust cargo build-base python3-dev libffi-dev openssl-dev
+# Install required system dependencies for compilation and copy latest Rust toolchain
+RUN apk add --no-cache build-base python3-dev libffi-dev openssl-dev
+COPY --from=rust:1.100.1-alpine3.23@sha256:b9b9d6f45c5f82e9e4fa064028381e9fda9092f38dd880f90d5471355b4711ee /usr/local/cargo /usr/local/cargo
+COPY --from=rust:1.100.1-alpine3.23@sha256:b9b9d6f45c5f82e9e4fa064028381e9fda9092f38dd880f90d5471355b4711ee /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup PATH="/usr/local/cargo/bin:${PATH}"
 
 # Install build tools and dependencies
 RUN pip install --no-cache-dir maturin patchelf pytest pytest-benchmark requests flask opentelemetry-api opentelemetry-sdk hatchling

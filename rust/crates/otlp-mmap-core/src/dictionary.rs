@@ -168,18 +168,22 @@ impl Dictionary {
     /// handle the issue and retry.
     unsafe fn try_remap(&self) -> Result<bool, Error> {
         let file_size = self.f.metadata()?.len();
-        let current_size = (&*self.data.get()).len() as u64;
-        let new_mmap_size = file_size - self.offset;
-        if new_mmap_size > current_size {
-            let data = MmapOptions::new()
-                .offset(self.offset)
-                .len(new_mmap_size as usize)
-                .map_mut(&self.f)?;
+        // SAFETY: Caller guarantees exclusive/synchronized remap access to `self.data`,
+        // and `self.f` is a valid open file whose length is at least `self.offset + new_mmap_size`.
+        unsafe {
+            let current_size = (&*self.data.get()).len() as u64;
+            let new_mmap_size = file_size - self.offset;
+            if new_mmap_size > current_size {
+                let data = MmapOptions::new()
+                    .offset(self.offset)
+                    .len(new_mmap_size as usize)
+                    .map_mut(&self.f)?;
 
-            *self.data.get() = data;
-            Ok(true)
-        } else {
-            Ok(false)
+                *self.data.get() = data;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
     }
 

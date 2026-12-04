@@ -1,6 +1,6 @@
 
 # The build image
-FROM rust:1.98.1-alpine3.22 AS build
+FROM rust:1.100.1-alpine3.23@sha256:b9b9d6f45c5f82e9e4fa064028381e9fda9092f38dd880f90d5471355b4711ee AS build
 RUN apk add musl-dev
 WORKDIR /build
 
