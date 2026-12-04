@@ -34,3 +34,29 @@ jobs:
         # cannot link in test binaries. The Python bindings are tested separately.
         # Using --lib --bins to skip doctests which have known issues.
         run: RUSTFLAGS="--cap-lints=warn" cargo test --workspace --exclude otlp-mmap-pybindings --all-features --lib --bins
+
+  java-tests:
+    name: Java / Scala Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run sbt testFull in Docker
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/java/otlp-mmap:/src:ro" \
+            sbtscala/scala-sbt:eclipse-temurin-25_36_1.11.7_3.7.3@sha256:4b3c50ee0f31825fae62bdd590c7363affe18be4b902d450b773a7fe5461e8b3 \
+            sh -c 'cp -r /src /build && cd /build && sbt testFull'
+
+  e2e-java-rust:
+    name: E2E Java SDK -> Rust Collector
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Java -> mmap -> Rust collector -> OTel Collector E2E test
+        run: ./tests/e2e/test_java_to_collector.sh
