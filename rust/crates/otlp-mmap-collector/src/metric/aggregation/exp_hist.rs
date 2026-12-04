@@ -5,19 +5,28 @@
 use std::f64::consts::LOG2_E;
 use std::sync::OnceLock;
 
+use opentelemetry_proto::tonic::{common::v1::KeyValue, metrics::v1::Exemplar};
+
+use super::{build_exemplar, is_delta_temporality, normalize_temporality};
+
 pub(crate) const EXPO_MAX_SCALE: i8 = 20;
 pub(crate) const EXPO_MIN_SCALE: i8 = -10;
+pub(crate) const DEFAULT_MAX_BUCKETS: i32 = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BucketConfig {
     pub max_size: i32,
     pub max_scale: i8,
+    pub aggregation_temporality: i32,
+    pub zero_threshold: f64,
+    pub no_min_max: bool,
 }
 
 /// A single data point in an exponential histogram.
 #[derive(Debug, PartialEq)]
 struct ExpoHistogramDataPoint {
     max_size: i32,
+    max_scale: i8,
     count: usize,
     min: f64,
     max: f64,
@@ -26,12 +35,19 @@ struct ExpoHistogramDataPoint {
     pos_buckets: ExpoBuckets,
     neg_buckets: ExpoBuckets,
     zero_count: u64,
+    zero_threshold: f64,
+    no_min_max: bool,
+    is_delta: bool,
+    exemplar: Option<Exemplar>,
+    explicit_start_time: Option<u64>,
+    flags: u32,
 }
 
 impl ExpoHistogramDataPoint {
     fn new(config: &BucketConfig) -> Self {
         ExpoHistogramDataPoint {
             max_size: config.max_size,
+            max_scale: config.max_scale,
             count: 0,
             min: f64::MAX,
             max: f64::MIN,
@@ -40,12 +56,36 @@ impl ExpoHistogramDataPoint {
             pos_buckets: ExpoBuckets::default(),
             neg_buckets: ExpoBuckets::default(),
             zero_count: 0,
+            zero_threshold: config.zero_threshold,
+            no_min_max: config.no_min_max,
+            is_delta: is_delta_temporality(config.aggregation_temporality),
+            exemplar: None,
+            explicit_start_time: None,
+            flags: 0,
         }
     }
+
+    fn reset(&mut self) {
+        self.count = 0;
+        self.min = f64::MAX;
+        self.max = f64::MIN;
+        self.sum = 0.0;
+        self.scale = self.max_scale;
+        self.pos_buckets = ExpoBuckets::default();
+        self.neg_buckets = ExpoBuckets::default();
+        self.zero_count = 0;
+        self.exemplar = None;
+        self.explicit_start_time = None;
+        self.flags = 0;
+    }
+
     /// Adds a new measurement to the histogram.
     ///
     /// It will rescale the buckets if needed.
     fn record(&mut self, v: f64) {
+        if v.is_nan() {
+            return;
+        }
         self.count += 1;
 
         if v < self.min {
@@ -58,7 +98,7 @@ impl ExpoHistogramDataPoint {
 
         let abs_v = v.abs();
 
-        if abs_v == 0.0 {
+        if abs_v <= self.zero_threshold {
             self.zero_count += 1;
             return;
         }
@@ -296,7 +336,7 @@ impl ExpoBuckets {
         offset = (offset + steps) % steps; // to make offset positive
         for i in 1..self.counts.len() {
             let idx = i + offset as usize;
-            if idx % steps as usize == 0 {
+            if idx.is_multiple_of(steps as usize) {
                 self.counts[idx / steps as usize] = self.counts[i];
                 continue;
             }
@@ -319,42 +359,74 @@ impl ExpoBuckets {
 }
 
 impl super::Aggregation for ExpoHistogramDataPoint {
-    fn join(&mut self, m: otlp_mmap_protocol::Measurement) -> Result<(), crate::Error> {
-        if let Some(v) = m.value {
-            match v {
-                otlp_mmap_protocol::measurement::Value::AsLong(lv) => self.record(lv as f64),
-                otlp_mmap_protocol::measurement::Value::AsDouble(dv) => self.record(dv),
-            }
+    fn join(
+        &mut self,
+        m: otlp_mmap_protocol::Measurement,
+        filtered_attributes: Vec<KeyValue>,
+    ) -> Result<(), crate::Error> {
+        let Some(v) = m.value else {
+            return Ok(());
+        };
+        let val = match v {
+            otlp_mmap_protocol::measurement::Value::AsLong(lv) => lv as f64,
+            otlp_mmap_protocol::measurement::Value::AsDouble(dv) => dv,
+        };
+        if val.is_nan() {
+            return Ok(());
+        }
+        if m.start_time_unix_nano != 0 && self.explicit_start_time.is_none() {
+            self.explicit_start_time = Some(m.start_time_unix_nano);
+        }
+        if m.flags != 0 {
+            self.flags |= m.flags;
+        }
+        self.record(val);
+        if let Some(ex) = build_exemplar(&m, filtered_attributes) {
+            self.exemplar = Some(ex);
         }
         Ok(())
     }
 
     fn collect(
-        &self,
+        &mut self,
         id: &crate::metric::timeseries_id::TimeSeriesIdentity,
         ctx: &crate::metric::CollectionContext,
         cell: &mut opentelemetry_proto::tonic::metrics::v1::metric::Data,
     ) {
+        if self.count == 0 {
+            return;
+        }
         if let opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram(h) = cell
         {
+            let exemplars = self.exemplar.take().into_iter().collect();
+            let start_time_unix_nano = self
+                .explicit_start_time
+                .unwrap_or_else(|| ctx.start_unix_nano_for(self.is_delta));
+            let (min, max) = if self.no_min_max {
+                (None, None)
+            } else {
+                (Some(self.min), Some(self.max))
+            };
             let point = opentelemetry_proto::tonic::metrics::v1::ExponentialHistogramDataPoint {
                 attributes: id.to_otlp_attributes(),
-                start_time_unix_nano: ctx.start_unix_nano,
-                time_unix_nano: ctx.current_unix_nano,
+                start_time_unix_nano,
+                time_unix_nano: ctx.current_unix_nano(),
                 count: self.count as u64,
                 sum: Some(self.sum),
                 scale: self.scale as i32,
                 zero_count: self.zero_count,
                 positive: Some(self.pos_buckets.to_otlp()),
                 negative: Some(self.neg_buckets.to_otlp()),
-                flags: 0,
-                // TODO - support exemplars
-                exemplars: vec![],
-                min: Some(self.min),
-                max: Some(self.max),
-                zero_threshold: 0.0,
+                flags: self.flags,
+                exemplars,
+                min,
+                max,
+                zero_threshold: self.zero_threshold,
             };
             h.data_points.push(point);
+            if self.is_delta {
+                self.reset();
+            }
         }
     }
 }
@@ -369,12 +441,14 @@ impl super::AggregationConfig for BucketConfig {
             opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram(
                 opentelemetry_proto::tonic::metrics::v1::ExponentialHistogram {
                     data_points: Vec::new(),
-                    aggregation_temporality:
-                        opentelemetry_proto::tonic::metrics::v1::AggregationTemporality::Cumulative
-                            .into(),
+                    aggregation_temporality: normalize_temporality(self.aggregation_temporality),
                 },
             ),
         )
+    }
+
+    fn is_delta(&self) -> bool {
+        is_delta_temporality(self.aggregation_temporality)
     }
 }
 
@@ -474,6 +548,9 @@ mod tests {
             let mut dp = ExpoHistogramDataPoint::new(&BucketConfig {
                 max_size: test.max_size,
                 max_scale: 20,
+                aggregation_temporality: 2,
+                zero_threshold: 0.0,
+                no_min_max: false,
             });
             for v in test.values {
                 dp.record(v);
@@ -564,6 +641,9 @@ mod tests {
             let mut dp = ExpoHistogramDataPoint::new(&BucketConfig {
                 max_size: test.max_size,
                 max_scale: 20,
+                aggregation_temporality: 2,
+                zero_threshold: 0.0,
+                no_min_max: false,
             });
             for v in test.values {
                 dp.record(v);
@@ -584,6 +664,9 @@ mod tests {
         let cfg = BucketConfig {
             max_size: 4,
             max_scale: 20,
+            aggregation_temporality: 2,
+            zero_threshold: 0.0,
+            no_min_max: false,
         };
         let mut fdp = ExpoHistogramDataPoint::new(&cfg);
         fdp.record(f64::MAX);
@@ -933,6 +1016,7 @@ mod tests {
     fn sub_normal() {
         let want = ExpoHistogramDataPoint {
             max_size: 4,
+            max_scale: 20,
             count: 3,
             min: f64::MIN_POSITIVE,
             max: f64::MIN_POSITIVE,
@@ -948,16 +1032,121 @@ mod tests {
                 counts: vec![],
             },
             zero_count: 0,
+            zero_threshold: 0.0,
+            no_min_max: false,
+            is_delta: false,
+            exemplar: None,
+            explicit_start_time: None,
+            flags: 0,
         };
 
         let mut ehdp = ExpoHistogramDataPoint::new(&BucketConfig {
             max_size: 4,
             max_scale: 20,
+            aggregation_temporality: 2,
+            zero_threshold: 0.0,
+            no_min_max: false,
         });
         ehdp.record(f64::MIN_POSITIVE);
         ehdp.record(f64::MIN_POSITIVE);
         ehdp.record(f64::MIN_POSITIVE);
 
         assert_eq!(want, ehdp);
+    }
+
+    #[test]
+    fn test_exp_hist_delta_zero_threshold_no_min_max_and_exemplars() {
+        use crate::metric::CollectionContext;
+        use crate::metric::aggregation::AggregationConfig;
+        use crate::metric::timeseries_id::TimeSeriesIdentity;
+        use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, exemplar};
+        use otlp_mmap_protocol::{Measurement, SpanContext, measurement::Value};
+
+        let cfg = BucketConfig {
+            max_size: 16,
+            max_scale: 5,
+            aggregation_temporality: AggregationTemporality::Delta as i32,
+            zero_threshold: 0.01,
+            no_min_max: true,
+        };
+        assert!(cfg.is_delta());
+        let mut agg = cfg.new_aggregation();
+        let id = TimeSeriesIdentity::new(vec![]);
+
+        // Values within [-0.01, 0.01] should increment zero_count
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                time_unix_nano: 110,
+                value: Some(Value::AsDouble(0.005)),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .expect("join");
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                time_unix_nano: 120,
+                value: Some(Value::AsDouble(-0.01)),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .expect("join");
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                time_unix_nano: 130,
+                value: Some(Value::AsDouble(4.0)),
+                span_context: Some(SpanContext {
+                    trace_id: vec![7; 16],
+                    span_id: vec![8; 8],
+                    flags: 1,
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .expect("join");
+
+        let mut data1 = cfg.new_collection_data().expect("data");
+        agg.collect(
+            &id,
+            &CollectionContext::with_delta_start(100, 100, 200),
+            &mut data1,
+        );
+        let opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram(eh1) =
+            data1
+        else {
+            panic!("Expected ExponentialHistogram");
+        };
+        assert_eq!(
+            eh1.aggregation_temporality,
+            AggregationTemporality::Delta as i32
+        );
+        assert_eq!(eh1.data_points.len(), 1);
+        let dp = &eh1.data_points[0];
+        assert_eq!(dp.count, 3);
+        assert_eq!(dp.zero_count, 2);
+        assert_eq!(dp.zero_threshold, 0.01);
+        assert_eq!(dp.min, None);
+        assert_eq!(dp.max, None);
+        assert_eq!(dp.exemplars.len(), 1);
+        assert_eq!(dp.exemplars[0].value, Some(exemplar::Value::AsDouble(4.0)));
+
+        // Delta reset: collecting again with no new data emits nothing
+        let mut data2 = cfg.new_collection_data().expect("data");
+        agg.collect(
+            &id,
+            &CollectionContext::with_delta_start(100, 200, 300),
+            &mut data2,
+        );
+        let opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram(eh2) =
+            data2
+        else {
+            panic!("Expected ExponentialHistogram");
+        };
+        assert!(eh2.data_points.is_empty());
     }
 }

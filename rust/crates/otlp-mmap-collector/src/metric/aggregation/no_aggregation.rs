@@ -1,17 +1,17 @@
 //! Aggregation which drops data on the floor.
 
+use opentelemetry_proto::tonic::common::v1::KeyValue;
 use otlp_mmap_protocol::Measurement;
 
 use crate::{
-    metric::{timeseries_id::TimeSeriesIdentity, CollectionContext},
     Error,
+    metric::{CollectionContext, timeseries_id::TimeSeriesIdentity},
 };
 
 /// Aggregation which does not remember any metric.
 pub struct NoAggregationConfig {}
 impl super::AggregationConfig for NoAggregationConfig {
     fn new_aggregation(&self) -> Box<dyn super::Aggregation> {
-        // TODO - don't allocate any new memory.
         Box::new(NoAggregation {})
     }
     fn new_collection_data(&self) -> Option<opentelemetry_proto::tonic::metrics::v1::metric::Data> {
@@ -21,14 +21,14 @@ impl super::AggregationConfig for NoAggregationConfig {
 
 /// Aggregation cell which stores nothing.
 pub struct NoAggregation {}
-// Aggregation which does nothing.
+
 impl super::Aggregation for NoAggregation {
-    fn join(&mut self, _m: Measurement) -> Result<(), Error> {
+    fn join(&mut self, _m: Measurement, _filtered_attributes: Vec<KeyValue>) -> Result<(), Error> {
         Ok(())
     }
 
     fn collect(
-        &self,
+        &mut self,
         _: &TimeSeriesIdentity,
         _: &CollectionContext,
         _: &mut opentelemetry_proto::tonic::metrics::v1::metric::Data,
@@ -40,8 +40,8 @@ impl super::Aggregation for NoAggregation {
 mod tests {
     use super::*;
     use crate::metric::aggregation::AggregationConfig;
-    use otlp_mmap_protocol::measurement::Value;
     use otlp_mmap_protocol::Measurement;
+    use otlp_mmap_protocol::measurement::Value;
 
     #[test]
     fn test_no_aggregation() {
@@ -51,17 +51,17 @@ mod tests {
 
         assert!(data.is_none());
 
-        agg.join(Measurement {
-            metric_ref: 1,
-            attributes: vec![],
-            time_unix_nano: 150,
-            span_context: None,
-            value: Some(Value::AsLong(10)),
-            ..Default::default()
-        })
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                attributes: vec![],
+                time_unix_nano: 150,
+                span_context: None,
+                value: Some(Value::AsLong(10)),
+                ..Default::default()
+            },
+            vec![],
+        )
         .expect("Failed to join measurement");
-
-        // collect is a no-op, but we can't really call it without valid Data,
-        // which new_collection_data doesn't provide.
     }
 }
