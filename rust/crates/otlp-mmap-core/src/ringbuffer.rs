@@ -109,19 +109,62 @@ unsafe impl Send for RingBuffer {}
 unsafe impl Sync for RingBuffer {}
 
 impl RingBuffer {
+    /// Calculates the required byte length for a ring buffer starting at `offset`.
+    fn required_bytes(
+        offset: usize,
+        num_buffers: usize,
+        buffer_size: usize,
+    ) -> Result<usize, Error> {
+        let avail_size = num_buffers.checked_mul(4).ok_or_else(|| {
+            Error::InvalidConfiguration("ring buffer availability array size overflow".to_string())
+        })?;
+        let data_size = num_buffers.checked_mul(buffer_size).ok_or_else(|| {
+            Error::InvalidConfiguration("ring buffer data size overflow".to_string())
+        })?;
+        offset
+            .checked_add(32)
+            .and_then(|v| v.checked_add(avail_size))
+            .and_then(|v| v.checked_add(data_size))
+            .ok_or_else(|| {
+                Error::InvalidConfiguration("ring buffer total size overflow".to_string())
+            })
+    }
+
     /// Constructs a new ring buffer on an mmap at the offset.
     fn new(data: MmapMut, offset: usize) -> Result<RingBuffer, Error> {
-        // SAFETY: The `data` MmapMut guarantees the memory region is valid.
-        // The `offset` is assumed to be within bounds.
-        // The memory region at `offset` MUST contain a valid and initialized `RingBufferHeader` before this dereference.
-        // For example, using `new_for_write` method, or similar (which we expect SDKs to perform).
-        // Failure to uphold this invariant will result in reading uninitialized memory (UB).
-        // This is further protected via the version check on reading MMAP files.
+        let header_end = offset.checked_add(32).ok_or_else(|| {
+            Error::InvalidConfiguration("ring buffer offset overflow".to_string())
+        })?;
+        if header_end > data.len() {
+            return Err(Error::InvalidConfiguration(format!(
+                "mmap size {} is too small for ring buffer header at offset {}",
+                data.len(),
+                offset
+            )));
+        }
+        // SAFETY: We verified `offset + 32 <= data.len()` above.
+        // The memory region at `offset` MUST contain an initialized `RingBufferHeader`
+        // (e.g. via `new_for_write`, guarded by the file header version check).
         let hdr = unsafe { &*(data.as_ref().as_ptr().add(offset) as *const RingBufferHeader) };
         if hdr.num_buffers <= 0 || (hdr.num_buffers & (hdr.num_buffers - 1)) != 0 {
             return Err(Error::InvalidConfiguration(format!(
                 "num_buffers must be a power of two, found {}",
                 hdr.num_buffers
+            )));
+        }
+        if hdr.buffer_size <= 0 {
+            return Err(Error::InvalidConfiguration(format!(
+                "buffer_size must be positive, found {}",
+                hdr.buffer_size
+            )));
+        }
+        let required =
+            Self::required_bytes(offset, hdr.num_buffers as usize, hdr.buffer_size as usize)?;
+        if required > data.len() {
+            return Err(Error::InvalidConfiguration(format!(
+                "mmap size {} is smaller than required ring buffer size {}",
+                data.len(),
+                required
             )));
         }
         Ok(RingBuffer {
@@ -145,29 +188,31 @@ impl RingBuffer {
                 num_buffers
             )));
         }
-        // TODO - Validate memory bounds on MmapMut.
-        // SAFETY: This initializes the RingBufferHeader and the availability array within the mmap.
-        // 1. Memory Bounds: The offsets (e.g., `offset`, `offset + 8`, `av_offset`)
-        //    are calculated based on `RingBufferHeader` size (32 bytes), `i64` (8 bytes),
-        //    `i32` (4 bytes), and `num_buffers`. It is assumed that `data` (MmapMut)
-        //    is large enough to contain the RingBuffer, and that these calculations
-        //    will not result in out-of-bounds accesses. The `TestRingBuffer::new`
-        //    function in tests confirms the `total_size` is calculated correctly.
-        // 2. Alignment: The casts to `*mut i64` and `*mut i32` are safe because the
-        //    memory returned by `MmapMut` is page-aligned, which is sufficient for
-        //    the alignment requirements of `i64` and `i32`.
-        // 3. Exclusive Access: `data` is `mut MmapMut`, guaranteeing exclusive ownership
-        //    at this point, preventing aliasing issues during initialization.
+        if buffer_size == 0 {
+            return Err(Error::InvalidConfiguration(
+                "buffer_size must be greater than 0".to_string(),
+            ));
+        }
+        let required = Self::required_bytes(offset, num_buffers, buffer_size)?;
+        if required > data.len() {
+            return Err(Error::InvalidConfiguration(format!(
+                "mmap size {} is smaller than required ring buffer size {}",
+                data.len(),
+                required
+            )));
+        }
+        // SAFETY: We validated that `offset + 32 + 4 * num_buffers + num_buffers * buffer_size <= data.len()`
+        // above, and `data` is exclusively owned (`mut MmapMut`) during initialization.
         unsafe {
             // Set header for RingBuffer
             let num_buffers_ptr = data.as_mut_ptr().add(offset) as *mut i64;
             *num_buffers_ptr = num_buffers as i64;
             let buffer_size_ptr = data.as_mut_ptr().add(offset + 8) as *mut i64;
             *buffer_size_ptr = buffer_size as i64;
-            let read_posiiton_ptr = data.as_mut_ptr().add(offset + 16) as *mut i64;
-            *read_posiiton_ptr = -1;
-            let write_posiiton_ptr = data.as_mut_ptr().add(offset + 24) as *mut i64;
-            *write_posiiton_ptr = -1;
+            let read_position_ptr = data.as_mut_ptr().add(offset + 16) as *mut i64;
+            *read_position_ptr = -1;
+            let write_position_ptr = data.as_mut_ptr().add(offset + 24) as *mut i64;
+            *write_position_ptr = -1;
             // Set availability array to -1.
             for i in 0..num_buffers {
                 // Offset is overall offset + HEADER + offset into availability array.
@@ -191,8 +236,14 @@ impl RingBuffer {
         }
     }
 
-    /// Attempst to write a protobuf message to the ringbuffer.
+    /// Attempts to write a protobuf message to the ringbuffer.
     fn try_write<T: prost::Message + std::fmt::Debug>(&self, msg: &T) -> Result<bool, Error> {
+        let encoded_len = msg.encoded_len();
+        let required = prost::length_delimiter_len(encoded_len) + encoded_len;
+        let capacity = self.header().buffer_size as usize;
+        if required > capacity {
+            return Err(Error::MessageTooLarge { required, capacity });
+        }
         if let Some(idx) = self.try_obtain_write_idx() {
             msg.encode_length_delimited(&mut self.entry_mut(idx).deref_mut())?;
             self.set_read_available(idx);
@@ -269,9 +320,8 @@ impl RingBuffer {
     #[allow(dead_code)]
     fn byte_size(&self) -> usize {
         // Header + Availability Array + Ring Buffer
-        let size = self.first_buffer_offset()
-            + (self.header().num_buffers * self.header().buffer_size) as usize;
-        size
+        self.first_buffer_offset()
+            + (self.header().num_buffers * self.header().buffer_size) as usize
     }
 
     fn availability_array_offset(&self) -> usize {
@@ -286,19 +336,18 @@ impl RingBuffer {
         (idx & self.mask) as usize
     }
 
-    /// Checks whether a given ring buffer is avialable to read.
+    /// Checks whether a given ring buffer is available to read.
     /// Note: This uses an atomic operation.
     fn is_read_available(&self, idx: i64) -> bool {
-        let flag = ((idx as u32) >> self.shift) as i32;
+        let flag = ((idx as u64) >> self.shift) as i32;
         let ring_index = self.ring_buffer_index(idx);
         self.availability_array()[ring_index].load(Ordering::Acquire) == flag
     }
 
     /// Marks a buffer as available to read.
     fn set_read_available(&self, idx: i64) {
-        let shift = (self.header().num_buffers as i32).ilog2();
         let ring_index = self.ring_buffer_index(idx);
-        let flag = ((idx as u32) >> shift) as i32;
+        let flag = ((idx as u64) >> self.shift) as i32;
         self.availability_array()[ring_index].store(flag, Ordering::Release);
     }
 
@@ -555,59 +604,142 @@ mod test {
         assert_eq!(ring_not_ready.try_obtain_read_idx(), None);
     }
 
-    // TODO - test read then write
-    //  #[tokio::test]
-    // async fn test_read_and_write() -> Result<(), Error> {
-    //     let options = TestRingBufferOptions {
-    //         num_buffers: 8,
-    //         buffer_size: 512,
-    //         ..Default::default()
-    //     };
-    //     let buffer = Arc::new(RwLock::new(TestRingBuffer::new(options.clone())));
-    //     let read_buffer = buffer.clone();
-    //     let publish: JoinHandle<Result<(), Error>> = tokio::spawn(async move {
-    //         for i in 0..1000 {
-    //             let mut done = false;
-    //             while !done {
-    //                 {
-    //                     let mut ring = buffer.write().await;
-    //                     let value = AnyValue {
-    //                         value: Some(Value::StringValue(format!("{i}"))),
-    //                     };
-    //                     done = ring.buffer.try_write(&value)?;
-    //                 }
-    //                 tokio::task::yield_now().await;
-    //             }
-    //         }
-    //         Ok(())
-    //     });
-    //     let consume: JoinHandle<Result<(), Error>> = tokio::spawn(async move {
-    //         for i in 0..1000 {
-    //             let mut done = false;
-    //             while !done {
-    //                 {
-    //                     let ring = read_buffer.read().await;
-    //                     if let Some(value) = ring.buffer.try_read::<AnyValue>()? {
-    //                         if let AnyValue {
-    //                             value: Some(Value::StringValue(sv)),
-    //                         } = value
-    //                         {
-    //                             assert_eq!(sv, format!("{i}"));
-    //                         } else {
-    //                             panic!("Expected string value, found: {value:?}")
-    //                         }
-    //                         done = true
-    //                     }
-    //                 }
-    //                 tokio::task::yield_now().await;
-    //             }
-    //         }
-    //         Ok(())
-    //     });
-    //     // Propogate errors and wait for complete.
-    //     let (r1, r2) = tokio::try_join!(publish, consume)?;
-    //     r1?;
-    //     r2?;
-    //     Ok(())
-    // }
+    #[test]
+    fn test_write_then_read_wraparound() -> Result<(), crate::Error> {
+        use otlp_mmap_protocol::{AnyValue, any_value::Value};
+
+        let test_buffer = TestRingBuffer::new(TestRingBufferOptions {
+            num_buffers: 8,
+            buffer_size: 64,
+            ..Default::default()
+        });
+        let ring = &test_buffer.buffer;
+
+        // Write and read 1000 messages across an 8-slot ring buffer to exercise wraparound.
+        for i in 0..1000 {
+            let msg = AnyValue {
+                value: Some(Value::StringValue(format!("msg-{i}"))),
+            };
+            assert!(ring.try_write(&msg)?);
+            let read_back: AnyValue = ring.try_read()?.expect("expected written message");
+            assert_eq!(read_back, msg);
+        }
+        assert!(ring.try_read::<AnyValue>()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_mpsc_concurrent_writers_and_reader() -> Result<(), crate::Error> {
+        use otlp_mmap_protocol::{AnyValue, any_value::Value};
+        use std::collections::HashSet;
+
+        let test_buffer = TestRingBuffer::new(TestRingBufferOptions {
+            num_buffers: 16,
+            buffer_size: 64,
+            ..Default::default()
+        });
+        let ring = &test_buffer.buffer;
+        let num_producers = 4usize;
+        let per_producer = 250usize;
+        let total = num_producers * per_producer;
+
+        let received = std::thread::scope(|s| {
+            for p in 0..num_producers {
+                s.spawn(move || {
+                    for i in 0..per_producer {
+                        let msg = AnyValue {
+                            value: Some(Value::IntValue((p * per_producer + i) as i64)),
+                        };
+                        while !ring.try_write(&msg).expect("write failed") {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+
+            let consumer = s.spawn(move || {
+                let mut seen = HashSet::with_capacity(total);
+                while seen.len() < total {
+                    if let Some(val) = ring.try_read::<AnyValue>().expect("read failed") {
+                        match val.value {
+                            Some(Value::IntValue(v)) => {
+                                assert!(seen.insert(v), "duplicate value {v}");
+                            }
+                            other => panic!("unexpected value: {other:?}"),
+                        }
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                seen
+            });
+
+            consumer.join().expect("consumer panicked")
+        });
+
+        assert_eq!(received.len(), total);
+        for expected in 0..total as i64 {
+            assert!(received.contains(&expected), "missing {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_oversized_message_does_not_wedge_ringbuffer() -> Result<(), crate::Error> {
+        use otlp_mmap_protocol::{AnyValue, any_value::Value};
+
+        let test_buffer = TestRingBuffer::new(TestRingBufferOptions {
+            num_buffers: 4,
+            buffer_size: 16,
+            ..Default::default()
+        });
+        let ring = &test_buffer.buffer;
+
+        let oversized = AnyValue {
+            value: Some(Value::StringValue("x".repeat(64))),
+        };
+        let err = ring.try_write(&oversized);
+        assert!(matches!(err, Err(crate::Error::MessageTooLarge { .. })));
+
+        // Ring buffer must still accept and read subsequent valid messages cleanly.
+        let small = AnyValue {
+            value: Some(Value::StringValue("ok".to_string())),
+        };
+        assert!(ring.try_write(&small)?);
+        let read_back: AnyValue = ring.try_read()?.expect("expected small message");
+        assert_eq!(read_back, small);
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_configuration_and_bounds() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(file.path())
+            .expect("open");
+        f.set_len(64).expect("set_len");
+
+        // Non-power-of-two num_buffers
+        let mmap = unsafe { MmapOptions::new().map_mut(&f).expect("mmap") };
+        assert!(matches!(
+            RingBuffer::new_for_write(mmap, 0, 16, 3),
+            Err(crate::Error::InvalidConfiguration(_))
+        ));
+
+        // Zero buffer_size
+        let mmap = unsafe { MmapOptions::new().map_mut(&f).expect("mmap") };
+        assert!(matches!(
+            RingBuffer::new_for_write(mmap, 0, 0, 4),
+            Err(crate::Error::InvalidConfiguration(_))
+        ));
+
+        // Mmap too small for requested num_buffers * buffer_size
+        let mmap = unsafe { MmapOptions::new().map_mut(&f).expect("mmap") };
+        assert!(matches!(
+            RingBuffer::new_for_write(mmap, 0, 64, 8),
+            Err(crate::Error::InvalidConfiguration(_))
+        ));
+    }
 }

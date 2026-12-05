@@ -41,6 +41,11 @@ message SpanEvent {
   bytes span_id = 2;
 
   message StartSpan {
+    // trace_state conveys information about request position in multiple distributed tracing graphs.
+    // It is a trace_state in w3c-trace-context format: https://www.w3.org/TR/trace-context/#tracestate-header
+    // See also https://github.com/w3c/distributed-tracing for more details about this field.
+    string trace_state = 3;
+
     // The `span_id` of this span's parent span. If this is a root span, then this
     // field must be empty. The ID is an 8-byte array.
     bytes parent_span_id = 4;
@@ -141,6 +146,9 @@ message SpanEvent {
     // The restrictions take origin from the OpenTelemetry specification:
     // https://github.com/open-telemetry/opentelemetry-specification/blob/v1.47.0/specification/common/README.md#attribute.
     repeated KeyValueRef attributes = 9;
+    // The number of attributes that were discarded at span start. If this value is 0,
+    // then no attributes were dropped.
+    uint32 dropped_attributes_count = 10;
   }
   message EndSpan {
     // The end time of the span. On the client side, this is the time
@@ -150,6 +158,16 @@ message SpanEvent {
     //
     // This field is semantically required and it is expected that end_time >= start_time.
     fixed64 end_time_unix_nano = 8;
+    // The number of attributes that were discarded. Attributes
+    // can be discarded because their keys are too long or because there are too many
+    // attributes. If this value is 0, then no attributes were dropped.
+    uint32 dropped_attributes_count = 10;
+    // The number of dropped events. If the value is 0, then no
+    // events were dropped.
+    uint32 dropped_events_count = 12;
+    // The number of dropped links after the maximum size was
+    // enforced. If this value is 0, then no links were dropped.
+    uint32 dropped_links_count = 14;
     // An optional final status for this span. Semantically when Status isn't set, it means
     // span's status code is unset, i.e. assume STATUS_CODE_UNSET (code = 0).
     Status status = 15;
@@ -190,6 +208,9 @@ message SpanEvent {
     // The restrictions take origin from the OpenTelemetry specification:
     // https://github.com/open-telemetry/opentelemetry-specification/blob/v1.47.0/specification/common/README.md#attribute.
     repeated KeyValueRef attributes = 9;
+    // The number of attributes that were discarded during this attribute update.
+    // If this value is 0, then no attributes were dropped.
+    uint32 dropped_attributes_count = 10;
   }
   message AddLink {
     // A pointer from the current span to another span in the same trace or in a
@@ -250,6 +271,27 @@ message SpanEvent {
     repeated Link links = 13;
 
   }
+  message SetStatus {
+    // Status for this span. Semantically when Status isn't set, it means
+    // span's status code is unset, i.e. assume STATUS_CODE_UNSET (code = 0).
+    Status status = 1;
+  }
+  // AddEvent records a time-stamped annotation of the span, matching OTLP Span.Event,
+  // consisting of a user-supplied name, timestamp, and key-value attributes.
+  message AddEvent {
+    // The time the event occurred.
+    fixed64 time_unix_nano = 1;
+    // The name of the event.
+    // This field is semantically required to be set to non-empty string.
+    string name = 2;
+    // A collection of attribute key/value pairs on the event.
+    // Attribute keys MUST be unique (it is not allowed to have more than one
+    // attribute with the same key).
+    repeated KeyValueRef attributes = 3;
+    // The number of dropped attributes. If the value is 0,
+    // then no attributes were dropped.
+    uint32 dropped_attributes_count = 4;
+  }
   // The actual event data.
   oneof event {
     StartSpan start = 11;
@@ -257,7 +299,28 @@ message SpanEvent {
     ChangeSpanName name = 13;
     UpdateAttributes attributes = 14;
     AddLink link = 15;
+    SetStatus set_status = 16;
+    AddEvent add_event = 17;
   }
+}
+
+// SpanFlags represents constants used to interpret the
+// Span.flags field, which is protobuf 'fixed32' type and is to
+// be used as bit-fields. Each non-zero value defined in this enum is
+// a bit-mask.
+enum SpanFlags {
+  // The zero value for the enum. Should not be used for comparisons.
+  // Instead use bitwise "and" with the appropriate mask.
+  SPAN_FLAGS_DO_NOT_USE = 0;
+
+  // Bits 0-7 are used for trace flags.
+  SPAN_FLAGS_TRACE_FLAGS_MASK = 0x000000FF;
+
+  // Bits 8 and 9 are used to indicate that the parent span or link span is remote.
+  // Bit 8 (`HAS_IS_REMOTE`) indicates whether the value is known.
+  // Bit 9 (`IS_REMOTE`) indicates whether the span or link is remote.
+  SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK = 0x00000100;
+  SPAN_FLAGS_CONTEXT_IS_REMOTE_MASK = 0x00000200;
 }
 
 // The Status type defines a logical error model that is suitable for different
@@ -312,6 +375,29 @@ message Measurement {
     // Note: Unlike SpanEvent, this uses a nested SpanContext message as
     // it is referring to an existing span context rather than defining it.
     SpanContext span_context = 6;
+    // Flags that apply to this specific measurement / data point.
+    // See DataPointFlags for the available flags and their meaning
+    // (e.g. DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK for staleness markers).
+    uint32 flags = 7;
+    // (optional) Explicit start time for this measurement's aggregation window,
+    // in UNIX Epoch nanoseconds since 00:00:00 UTC on 1 January 1970.
+    // A value of 0 indicates that the collector should derive the start time
+    // from the file header or previous collection interval.
+    fixed64 start_time_unix_nano = 8;
+}
+
+// DataPointFlags is defined as a protobuf 'uint32' type and is to be used as a
+// bit-field representing 32 distinct boolean flags. Each flag defined in this
+// enum is a bit-mask.
+enum DataPointFlags {
+  // The zero value for the enum. Should not be used for comparisons.
+  // Instead use bitwise "and" with the appropriate mask.
+  DATA_POINT_FLAGS_DO_NOT_USE = 0;
+
+  // This DataPoint is valid but has no recorded value. This value
+  // SHOULD be used to reflect explicitly missing data in a series, as
+  // for an equivalent to the Prometheus "staleness marker".
+  DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK = 1;
 }
 
 message MetricRef {
@@ -343,6 +429,9 @@ message MetricRef {
     AggregationTemporality aggregation_temporality = 1;
     // Bucket boundaries to use for this histogram.
     repeated double bucket_boundaries = 2;
+    // If true, min and max values are NOT recorded on the resulting HistogramDataPoint.
+    // Defaults to false (min and max are recorded).
+    bool no_min_max = 3;
   }
   message ExponentialHistogram {
     // aggregation_temporality describes if the aggregator reports delta changes
@@ -352,6 +441,23 @@ message MetricRef {
     int64 max_buckets = 2;
     // The maximum scale to allow for this histogram.
     int64 max_scale = 3;
+    // ZeroThreshold may be optionally set to convey the width of the zero
+    // region, defined as the closed interval [-zero_threshold, zero_threshold].
+    // When 0, the zero bucket stores only exact zeros and values that cannot be
+    // expressed using the standard exponential formula.
+    double zero_threshold = 4;
+    // If true, min and max values are NOT recorded on the resulting ExponentialHistogramDataPoint.
+    // Defaults to false (min and max are recorded).
+    bool no_min_max = 5;
+  }
+  // Summary metric aggregation producing cumulative SummaryDataPoint values
+  // (count, sum, and optional quantiles) from recorded measurements.
+  // Note: Summary metrics do not carry an aggregation temporality because
+  // count and sum are always cumulative per the OTLP specification.
+  message Summary {
+    // Quantiles to compute in the interval [0.0, 1.0] (strictly increasing).
+    // If empty, only count and sum are reported.
+    repeated double quantiles = 1;
   }
   // Defines the aggregation to perform on measurements recorded.
   oneof aggregation {
@@ -359,7 +465,18 @@ message MetricRef {
     Sum sum = 6;
     Histogram histogram = 7;
     ExponentialHistogram exp_hist = 8;
+    Summary summary = 11;
   }
+  // Additional metadata attributes that describe the metric. [Optional].
+  // Attributes are non-identifying.
+  // Attribute keys MUST be unique (it is not allowed to have more than one
+  // attribute with the same key).
+  repeated KeyValueRef metadata = 9;
+  // Optional instrument advice attribute key allow-list. Each entry is a
+  // dictionary reference to a UTF-8 attribute key string. When non-empty,
+  // aggregators SHOULD retain only these attribute keys on data points and
+  // preserve filtered-out attributes on exemplars as `filtered_attributes`.
+  repeated int64 allowed_attribute_keys = 10;
 }
 
 message Event {
@@ -399,6 +516,49 @@ message Event {
 
   // Attributes about this event.
   repeated KeyValueRef attributes = 8;
+
+  // Time when the event was observed by the collection system.
+  // Value is UNIX Epoch time in nanoseconds since 00:00:00 UTC on 1 January 1970.
+  // Value of 0 indicates unknown or missing timestamp.
+  fixed64 observed_time_unix_nano = 9;
+
+  // The number of attributes that were discarded. If this value is 0, then
+  // no attributes were dropped.
+  uint32 dropped_attributes_count = 10;
+}
+
+// LogRecordFlags represents constants used to interpret the
+// LogRecord.flags field (stored in Event.span_context.flags), which is protobuf
+// 'fixed32' type and is to be used as bit-fields.
+enum LogRecordFlags {
+  // The zero value for the enum. Should not be used for comparisons.
+  // Instead use bitwise "and" with the appropriate mask.
+  LOG_RECORD_FLAGS_DO_NOT_USE = 0;
+
+  // Bits 0-7 are used for trace flags.
+  LOG_RECORD_FLAGS_TRACE_FLAGS_MASK = 0x000000FF;
+}
+
+// A reference to an Entity.
+// Entity represents an object of interest associated with produced telemetry: e.g spans, metrics, profiles, or logs.
+message EntityRef {
+  // Reference to the Schema URL string in the dictionary, if known.
+  // Offset 0 indicates an empty/unknown schema URL.
+  int64 schema_url_ref = 1;
+
+  // Reference to the entity type string in the dictionary (e.g. "service" or "host").
+  // Required and MUST not be empty for valid entities.
+  int64 type_ref = 2;
+
+  // References to attribute key strings in the dictionary that identify the entity.
+  // MUST not change during the lifetime of the entity. These keys MUST exist
+  // in the containing message's attributes.
+  repeated int64 id_keys = 3;
+
+  // References to descriptive (non-identifying) attribute key strings in the dictionary.
+  // MAY change over the lifetime of the entity. MAY be empty.
+  // These keys MUST exist in the containing message's attributes.
+  repeated int64 description_keys = 4;
 }
 
 // Resource information.
@@ -421,6 +581,15 @@ message Resource {
   // The number of dropped attributes. If the value is 0, then
   // no attributes were dropped.
   uint32 dropped_attributes_count = 2;
+
+  // Set of entities that participate in this Resource.
+  // Note: keys in the references MUST exist in attributes of this message.
+  repeated EntityRef entity_refs = 3;
+
+  // Reference to the Schema URL string in the dictionary for this Resource, if known.
+  // Applies to ResourceSpans.schema_url / ResourceMetrics.schema_url / ResourceLogs.schema_url.
+  // Offset 0 indicates an empty/unknown schema URL.
+  int64 schema_url_ref = 4;
 }
 
 // InstrumentationScope defines a logical unit of code instrumentation. 
@@ -445,6 +614,10 @@ message InstrumentationScope {
   uint32 dropped_attributes_count = 4;
   // Resource in which this instrumentation scope was created.
   int64 resource_ref = 5;
+  // Reference to the Schema URL string in the dictionary for this InstrumentationScope, if known.
+  // Applies to ScopeSpans.schema_url / ScopeMetrics.schema_url / ScopeLogs.schema_url.
+  // Offset 0 indicates an empty/unknown schema URL.
+  int64 schema_url_ref = 6;
 }
 
 // KeyValueRef represents a key-value pair.

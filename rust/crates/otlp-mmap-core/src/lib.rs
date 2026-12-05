@@ -12,7 +12,7 @@ use std::{fs::OpenOptions, path::Path};
 // Exposes the various ringbuffer APIs we need.
 pub use ringbuffer::{RingBufferReader, RingBufferWriter};
 // Exposes the high level dictionary reader we need.
-pub use convert::{OtlpDictionary, PartialScope};
+pub use convert::{OtlpDictionary, PartialResource, PartialScope};
 // Exposes the configuration used for reading/writing.
 pub use config::{DictionaryConfig, OtlpMmapConfig, RingBufferConfig};
 // Exposes the error handling we use.
@@ -247,7 +247,7 @@ impl OtlpMmapReader {
 mod tests {
     use crate::{Error, OtlpMmapReader, OtlpMmapWriter};
     use otlp_mmap_protocol::{
-        any_value::Value, AnyValue, Event, InstrumentationScope, KeyValueRef, Resource,
+        AnyValue, Event, InstrumentationScope, KeyValueRef, Resource, any_value::Value,
     };
     use tempfile::NamedTempFile;
 
@@ -260,6 +260,12 @@ mod tests {
         let scope_name_ref = writer.dictionary.try_write_string("scope")?;
         let scope_version_ref = writer.dictionary.try_write_string("1.0")?;
         let key_ref = writer.dictionary.try_write_string("key")?;
+        let resource_schema_ref = writer
+            .dictionary
+            .try_write_string("https://opentelemetry.io/schemas/1.26.0")?;
+        let scope_schema_ref = writer
+            .dictionary
+            .try_write_string("https://opentelemetry.io/schemas/1.27.0")?;
         let resource_ref = writer.dictionary.try_write(&Resource {
             attributes: vec![KeyValueRef {
                 key_ref,
@@ -268,6 +274,8 @@ mod tests {
                 }),
             }],
             dropped_attributes_count: 0,
+            entity_refs: vec![],
+            schema_url_ref: resource_schema_ref,
         })?;
         let scope_ref = writer.dictionary.try_write(&InstrumentationScope {
             name_ref: scope_name_ref,
@@ -275,32 +283,50 @@ mod tests {
             attributes: vec![],
             dropped_attributes_count: 0,
             resource_ref,
+            schema_url_ref: scope_schema_ref,
         })?;
         writer.events.try_write(&Event {
             event_name_ref,
             scope_ref,
             time_unix_nano: 1,
+            observed_time_unix_nano: 2,
             severity_number: 0,
             severity_text: "SEVERE".to_string(),
             body: None,
             span_context: None,
             attributes: vec![],
+            dropped_attributes_count: 1,
         })?;
         // Now try to read the file.
         let reader = OtlpMmapReader::new(file.path())?;
-        let read_resource = reader.dictionary.try_lookup_resource(resource_ref)?;
-        assert_eq!(read_resource.attributes.len(), 1);
+        let read_resource = reader
+            .dictionary
+            .try_lookup_resource_with_schema(resource_ref)?;
+        assert_eq!(
+            read_resource.schema_url,
+            "https://opentelemetry.io/schemas/1.26.0"
+        );
+        assert_eq!(read_resource.resource.attributes.len(), 1);
         let attr = read_resource
+            .resource
             .attributes
             .first()
             .expect("Failed to return attribute");
         assert_eq!(attr.key, "key");
-        assert_eq!(read_resource.dropped_attributes_count, 0);
+        assert_eq!(read_resource.resource.dropped_attributes_count, 0);
+
+        let read_scope = reader.dictionary.try_lookup_scope(scope_ref)?;
+        assert_eq!(
+            read_scope.schema_url,
+            "https://opentelemetry.io/schemas/1.27.0"
+        );
 
         // Now read an event.
         let event = reader.events.try_read()?.expect("Failed to read an event");
         assert_eq!(event.event_name_ref, event_name_ref);
         assert_eq!(event.time_unix_nano, 1);
+        assert_eq!(event.observed_time_unix_nano, 2);
+        assert_eq!(event.dropped_attributes_count, 1);
 
         Ok(())
     }

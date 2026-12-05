@@ -209,6 +209,7 @@ impl ActiveSpans {
                     return Ok(Some(entry));
                 }
             }
+            Some(Event::SetStatus(_)) | Some(Event::AddEvent(_)) => {}
             // Log the issue vs. crash.
             None => todo!("logic error!"),
         }
@@ -255,6 +256,7 @@ mod test {
                         value: Some(Value::IntValue(1)),
                     }),
                 }],
+                ..Default::default()
             })),
         };
         let result = tracker.try_handle_span_event(start, &lookup)?;
@@ -272,6 +274,7 @@ mod test {
                     message: "Test status".to_owned(),
                     code: 2,
                 }),
+                ..Default::default()
             })),
         };
         let result2 = tracker.try_handle_span_event(end, &lookup)?;
@@ -376,6 +379,7 @@ mod test {
                         }),
                     },
                 ],
+                ..Default::default()
             })),
         };
 
@@ -424,6 +428,7 @@ mod test {
                 start_time_unix_nano: 1,
                 // TODO - test attribute conversion.
                 attributes: vec![],
+                ..Default::default()
             })),
         }
     }
@@ -438,6 +443,7 @@ mod test {
                     message: "Test status".to_owned(),
                     code: 2,
                 }),
+                ..Default::default()
             })),
         }
     }
@@ -492,6 +498,7 @@ mod test {
                 parent_span_id: vec![],
                 flags: 0,
                 attributes: vec![],
+                ..Default::default()
             })),
         };
         tracker.try_handle_span_event(start, &lookup)?;
@@ -529,6 +536,7 @@ mod test {
             event: Some(Event::End(EndSpan {
                 end_time_unix_nano: 200,
                 status: None,
+                ..Default::default()
             })),
         };
         let result = tracker.try_handle_span_event(end, &lookup)?;

@@ -195,37 +195,91 @@ Dictionary entries are serialized Protocol Buffer messages (they MUST begin with
 ### Ringbuffer - Events
 
 The event ringbuffer is composed of events that match the `Event` message in
-`mmap.proto`.
+`mmap.proto`, mapping to the OTLP `LogRecord` data model:
+
+- `scope_ref`: Dictionary offset of the `InstrumentationScope`.
+- `time_unix_nano`: Timestamp when the event occurred (UNIX epoch nanoseconds; `0` if unknown).
+- `observed_time_unix_nano`: Timestamp when the event was observed by the collection system (UNIX epoch nanoseconds; `0` if unknown).
+- `severity_number` / `severity_text`: Severity level per the OTLP Log Data Model.
+- `body`: Optional `AnyValue` log body.
+- `event_name_ref`: Dictionary offset of a UTF-8 string identifying the event category/type (`0` if unset).
+- `span_context`: Optional `SpanContext` carrying `trace_id`, `span_id`, and `flags` (interpreted using `LogRecordFlags`, e.g., `LOG_RECORD_FLAGS_TRACE_FLAGS_MASK`).
+- `attributes`: `KeyValueRef` attributes describing the event.
+- `dropped_attributes_count`: Number of attributes dropped before recording (`0` if none).
 
 ### Ringbuffer - Spans
 
-The span event ring buffer contains `SpanEvent` messages in `mmap.proto`.
+The span event ring buffer contains `SpanEvent` messages in `mmap.proto`. Each `SpanEvent` carries `scope_ref`, `trace_id`, `span_id`, and an `event` oneof representing a lifecycle operation on that span:
+
+- `StartSpan`: Starts a span with `trace_state`, `parent_span_id`, `flags` (bit-field masks defined in `SpanFlags`), `name`, `kind`, `start_time_unix_nano`, initial `attributes`, and `dropped_attributes_count`.
+- `EndSpan`: Ends a span with `end_time_unix_nano`, final `dropped_attributes_count`, `dropped_events_count`, `dropped_links_count`, and optional final `status`.
+- `ChangeSpanName`: Updates the span `name`.
+- `UpdateAttributes`: Appends or updates span `attributes` and optionally records incremental `dropped_attributes_count`.
+- `AddLink`: Attaches one or more `Link` messages (`trace_id`, `span_id`, `trace_state`, `attributes`, `dropped_attributes_count`, `flags`).
+- `SetStatus`: Updates the span's `Status` during its lifetime (matching the OpenTelemetry Trace API `Span::set_status`).
+- `AddEvent`: Appends a time-stamped span event matching OTLP `Span.Event` (`time_unix_nano`, `name`, `attributes`, `dropped_attributes_count`).
 
 ### RingBuffer - Metrics
 
-The core metric ring buffer contains `Measurement` messages from `mmap.proto`.
+The core metric ring buffer contains `Measurement` messages from `mmap.proto`:
+
+- `metric_ref`: Dictionary offset of the `MetricRef` stream definition.
+- `attributes`: `KeyValueRef` attributes identifying the time series (or captured as exemplar `filtered_attributes` when filtered by `MetricRef.allowed_attribute_keys`).
+- `time_unix_nano`: Measurement timestamp (UNIX epoch nanoseconds).
+- `value`: `as_long` (`int64`) or `as_double` (`double`).
+- `span_context`: Optional `SpanContext` for exemplar trace correlation (`trace_id`, `span_id`, `flags`).
+- `flags`: Optional `DataPointFlags` bit-field (e.g., `DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK` for staleness markers).
+- `start_time_unix_nano`: Optional explicit start time for the aggregation window (`0` indicates the collector should derive the start time from the file header or previous collection interval).
+
+All metric aggregations (including `Gauge`, `Sum`, `Histogram`, `ExponentialHistogram`, and `Summary`) consume raw `Measurement` entries from this ring buffer and aggregate them into their corresponding OTLP `Metric.data` points according to the referenced `MetricRef`.
 
 ### Dictionary - Instrumentation Scope
 
 Anywhere a `scope_ref` or `instrumentation_scope_ref` is defined, you
 should expect a dictionary entry at this location which is a
-serialized `InstrumentationScope` message from `mmap.proto`.
+serialized `InstrumentationScope` message from `mmap.proto`:
+
+- `name_ref`, `version_ref`, `schema_url_ref`: Dictionary offsets of UTF-8 strings (`0` indicates empty/unknown). `schema_url_ref` maps to `ScopeSpans.schema_url` / `ScopeMetrics.schema_url` / `ScopeLogs.schema_url`.
+- `attributes` and `dropped_attributes_count`: Scope attributes.
+- `resource_ref`: Dictionary offset of the owning `Resource`.
 
 ### Dictionary - Resource
 
 Anywhere a `resource_ref` is defined, you should expect a dictionary
 entry at this location which is a serialized `Resource` message from
-`mmap.proto`.
+`mmap.proto`:
+
+- `attributes` and `dropped_attributes_count`: Resource attributes.
+- `schema_url_ref`: Dictionary offset of a UTF-8 string (`0` indicates empty/unknown), mapping to `ResourceSpans.schema_url` / `ResourceMetrics.schema_url` / `ResourceLogs.schema_url`.
+- `entity_refs`: Repeated `EntityRef` messages matching OTLP `common.v1.EntityRef`, where `schema_url_ref`, `type_ref`, each entry of `id_keys`, and each entry of `description_keys` are dictionary offsets to UTF-8 strings.
 
 ### Dictionary - Strings
 
 Anywhere a `key_ref` is defined, you should expect a dictionary entry at this location which is a length-delimited, serialized UTF-8 `String`.
 
-This is also used for `name_ref`, `version_ref`, and `event_name_ref`.
+This same UTF-8 string dictionary encoding is used for:
+- `InstrumentationScope`: `name_ref`, `version_ref`, `schema_url_ref`
+- `Resource`: `schema_url_ref`
+- `EntityRef`: `schema_url_ref`, `type_ref`, `id_keys`, `description_keys`
+- `Event`: `event_name_ref`
+- `MetricRef`: `allowed_attribute_keys`
 
-Note: The `ValueRef` field in `AnyValueRef` (and `AnyValue`) allows for dictionary encoding of strings and other complex types. However, this is currently **unused** in all implementations to avoid unpredictable growth of the dictionary. Future versions may employ heuristics to selectively intern **low-cardinality** string values (where many occurrences share few unique values) to optimize file size without dictionary bloat.
+Dictionary offset `0` always resolves to the empty string `""`.
+
+Note: The `value_ref` field in `AnyValue` allows for dictionary encoding of `AnyValue` messages (strings and complex nested types). Offset `0` represents an empty/unset value. Readers MUST enforce a recursion depth limit when resolving `value_ref` chains to guard against cyclic references. Current SDK implementations generally write inline values to avoid unpredictable dictionary growth, though future versions may selectively intern low-cardinality values.
 
 ### Dictionary - MetricDefinitions
 
 Anywhere a `metric_ref` is defined, you should expect a dictionary
-entry at this location which is a `MetricRef` message from `mmap.proto`.
+entry at this location which is a `MetricRef` message from `mmap.proto`:
+
+- `name`, `description`, `unit`: Core metric identity and metadata.
+- `instrumentation_scope_ref`: Dictionary offset of the owning `InstrumentationScope`.
+- `metadata`: Repeated `KeyValueRef` mapping to OTLP `Metric.metadata` (non-identifying metadata attributes).
+- `allowed_attribute_keys`: Optional list of dictionary string offsets representing the instrument advice attribute key allow-list. When non-empty, aggregators retain only matching keys on data points and move filtered-out attributes to exemplar `filtered_attributes`.
+- `aggregation` oneof:
+  - `Gauge`: Last-value scalar aggregation (no temporality).
+  - `Sum`: Scalar sum with `aggregation_temporality` and `is_monotonic`.
+  - `Histogram`: Explicit-bucket histogram with `aggregation_temporality`, `bucket_boundaries`, and `no_min_max` (defaults to `false`, meaning min/max are recorded).
+  - `ExponentialHistogram`: Base-2 exponential histogram with `aggregation_temporality`, `max_buckets`, `max_scale`, `zero_threshold`, and `no_min_max`.
+  - `Summary`: Cumulative quantile summary (`SummaryDataPoint`) with optional target `quantiles` in `[0.0, 1.0]` (if empty, only `count` and `sum` are reported).

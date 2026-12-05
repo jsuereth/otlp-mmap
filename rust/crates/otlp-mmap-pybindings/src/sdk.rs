@@ -69,6 +69,9 @@ pub(crate) enum HashableAggregation {
         max_buckets: i64,
         max_scale: i64,
     },
+    Summary {
+        quantiles: Vec<u64>, // bits of f64
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -156,6 +159,7 @@ impl SdkWriter {
         let resource = otlp_mmap_protocol::Resource {
             attributes,
             dropped_attributes_count: 0,
+            ..Default::default()
         };
         let result = self
             .writer
@@ -203,6 +207,7 @@ impl SdkWriter {
             attributes: kvs,
             dropped_attributes_count: 0,
             resource_ref,
+            ..Default::default()
         };
         let result = self
             .writer
@@ -242,6 +247,11 @@ impl SdkWriter {
                     max_scale: e.max_scale,
                 }
             }
+            otlp_mmap_protocol::metric_ref::Aggregation::Summary(s) => {
+                HashableAggregation::Summary {
+                    quantiles: s.quantiles.iter().map(|f| f.to_bits()).collect(),
+                }
+            }
         };
 
         let key = MetricCacheKey {
@@ -262,6 +272,7 @@ impl SdkWriter {
             unit: unit.to_owned(),
             instrumentation_scope_ref: scope_ref,
             aggregation: Some(agg),
+            ..Default::default()
         };
         let result = self
             .writer
@@ -405,6 +416,7 @@ fn convert_aggregation(
             otlp_mmap_protocol::metric_ref::Histogram {
                 aggregation_temporality: temp,
                 bucket_boundaries: bounds,
+                ..Default::default()
             },
         ))
     } else if let Some(exp_dict) = dict.get_item("exp_histogram")? {
@@ -429,6 +441,7 @@ fn convert_aggregation(
                 aggregation_temporality: temp,
                 max_buckets: buckets,
                 max_scale: scale,
+                ..Default::default()
             },
         ))
     } else {

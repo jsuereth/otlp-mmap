@@ -171,6 +171,7 @@ mod tests {
                     version: "1.0".to_owned(),
                     ..Default::default()
                 },
+                schema_url: String::new(),
             },
         );
 
@@ -195,6 +196,7 @@ mod tests {
                 span_id: vec![2; 8],
                 flags: 1,
             }),
+            ..Default::default()
         }]);
 
         let batch = collector
@@ -278,6 +280,7 @@ mod tests {
                     name: "scope1".to_owned(),
                     ..Default::default()
                 },
+                schema_url: String::new(),
             },
         );
         lookup.scopes.insert(
@@ -288,6 +291,7 @@ mod tests {
                     name: "scope2".to_owned(),
                     ..Default::default()
                 },
+                schema_url: String::new(),
             },
         );
         lookup.scopes.insert(
@@ -298,6 +302,7 @@ mod tests {
                     name: "scope3".to_owned(),
                     ..Default::default()
                 },
+                schema_url: String::new(),
             },
         );
 
