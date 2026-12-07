@@ -4,6 +4,7 @@ members = [
     "crates/otlp-mmap-core",
     "crates/otlp-mmap-collector",
     "crates/otlp-mmap-sdk",
+    "crates/otlp-mmap-pybindings",
 ]
 
 [workspace.package]

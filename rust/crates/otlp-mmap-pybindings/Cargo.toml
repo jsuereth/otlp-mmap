@@ -1,0 +1,18 @@
+[package]
+name = "otlp-mmap-pybindings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PyO3 bindings for OTLP-MMAP v2 shared-memory OpenTelemetry transport"
+
+[lib]
+name = "otlp_mmap_pybindings"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ahash = { workspace = true }
+otlp-mmap-core = { workspace = true }
+otlp-mmap-sdk = { path = "../otlp-mmap-sdk" }
+parking_lot = { workspace = true }
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
