@@ -242,33 +242,59 @@ deploy_manifests() {
   # Clean any prior run namespace if running against an existing cluster
   kubectl delete namespace "${NAMESPACE}" --ignore-not-found --wait=true >/dev/null 2>&1 || true
 
+  # Phase 1: Deploy Namespace + otel-collector first (rendered via Kustomize so labels match)
+  # and wait until Service/otel-collector has a Ready endpoint before launching producer Jobs.
+  log "Applying Namespace and otel-collector from Kustomize (${K8S_DIR})..."
+  kubectl kustomize "${K8S_DIR}" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") != "Job"]
+yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
+' | kubectl apply -f -
+
+  log "Waiting for otel-collector deployment rollout..."
+  kubectl -n "${NAMESPACE}" rollout status deployment/otel-collector --timeout=120s
+
+  log "Waiting for Service/otel-collector Ready endpoint..."
+  local ep_deadline=$((SECONDS + 60))
+  local ep_ip=""
+  while true; do
+    ep_ip="$(kubectl -n "${NAMESPACE}" get endpoints otel-collector \
+      -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null || true)"
+    if [[ -n "${ep_ip}" ]]; then
+      log "Service/otel-collector Ready endpoint: ${ep_ip}"
+      break
+    fi
+    if (( SECONDS >= ep_deadline )); then
+      echo "ERROR: Service/otel-collector did not gain a Ready endpoint within 60s" >&2
+      kubectl -n "${NAMESPACE}" describe svc/otel-collector endpoints/otel-collector >&2 || true
+      return 1
+    fi
+    sleep 1
+  done
+  # Brief pause for kube-proxy/iptables endpoint propagation
+  sleep 1
+
+  # Phase 2: Launch polyglot native-sidecar Jobs now that otel-collector:4317 is ready
   if [[ "${#LANG_ARRAY[@]}" -eq 5 ]]; then
-    log "Applying full Kustomize bundle (${K8S_DIR})..."
+    log "Applying full Kustomize bundle (${K8S_DIR}) to launch all 5 language Jobs..."
     kubectl apply -k "${K8S_DIR}"
   else
-    log "Applying base manifests and filtered language Jobs (${LANGUAGES})..."
-    kubectl apply -f "${K8S_DIR}/namespace.yaml"
-    kubectl apply -f "${K8S_DIR}/otel-collector.yaml"
-    # Render only the requested Jobs from polyglot-sidecar-pods.yaml using Python + PyYAML
-    python3 - "${K8S_DIR}/polyglot-sidecar-pods.yaml" "${LANGUAGES}" <<'PYEOF' | kubectl apply -f -
+    log "Launching filtered language Jobs (${LANGUAGES})..."
+    kubectl kustomize "${K8S_DIR}" | python3 -c '
 import sys, yaml
-manifest_path = sys.argv[1]
-wanted = set(sys.argv[2].split())
-with open(manifest_path, "r", encoding="utf-8") as f:
-    docs = [d for d in yaml.safe_load_all(f) if d]
+wanted = set(sys.argv[1].split())
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
 selected = [
     d for d in docs
-    if d.get("metadata", {}).get("labels", {}).get("otlp-mmap.io/lang") in wanted
+    if d.get("kind") == "Job"
+    and d.get("metadata", {}).get("labels", {}).get("otlp-mmap.io/lang") in wanted
 ]
 yaml.safe_dump_all(selected, sys.stdout, sort_keys=False)
-PYEOF
+' "${LANGUAGES}" | kubectl apply -f -
   fi
 }
 
 wait_and_verify() {
-  log "Waiting for otel-collector deployment rollout..."
-  kubectl -n "${NAMESPACE}" rollout status deployment/otel-collector --timeout=120s
-
   local services_csv=""
   for lang in "${LANG_ARRAY[@]}"; do
     local job="demo-${lang}"
@@ -321,6 +347,7 @@ wait_and_verify() {
         --expected-logs 50 || last_rc=$?
       kubectl -n "${NAMESPACE}" get pods -o wide >&2 || true
       kubectl -n "${NAMESPACE}" logs deploy/otel-collector -c otel-collector --tail=50 >&2 || true
+      kubectl -n "${NAMESPACE}" logs -l otlp-mmap.io/lang -c otlp-mmap-collector --tail=30 >&2 || true
       return "${last_rc}"
     fi
     sleep 1
