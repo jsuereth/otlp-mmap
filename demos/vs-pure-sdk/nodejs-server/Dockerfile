@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage Node.js 24 HTTP Benchmark Server supporting
+# OTEL_MODE=pure (official OTel JS SDK + OTLP/gRPC) vs OTEL_MODE=mmap (OTLP-MMAP v2 C++20 N-API SDK).
+# Build context: repo root `.`
+
+FROM node:24-alpine AS builder
+
+RUN apk add --no-cache g++ linux-headers
+
+# 1. Build local OTLP-MMAP v2 Node.js C++20 N-API SDK
+WORKDIR /build/sdk/nodejs
+COPY sdk/nodejs/package.json sdk/nodejs/tsconfig.json sdk/nodejs/binding.gyp ./
+RUN npm install --no-audit --no-fund
+COPY sdk/nodejs/scripts ./scripts
+COPY sdk/nodejs/native ./native
+COPY sdk/nodejs/src ./src
+RUN npm run build && npm prune --omit=dev
+
+# 2. Install benchmark server dependencies (both official OTel JS SDK and local OTLP-MMAP SDK)
+WORKDIR /build/demos/vs-pure-sdk/nodejs-server
+COPY demos/vs-pure-sdk/nodejs-server/package.json ./
+RUN npm install --no-audit --no-fund --omit=dev
+COPY demos/vs-pure-sdk/nodejs-server/server.mjs ./
+
+FROM node:24-alpine AS runtime
+
+RUN apk add --no-cache libstdc++ libgcc \
+    && addgroup -g 10001 -S appuser \
+    && adduser -u 10001 -S -G appuser -H -D appuser \
+    && mkdir -p /app /otlp/export \
+    && chown -R 10001:10001 /app /otlp/export
+
+WORKDIR /app/demos/vs-pure-sdk/nodejs-server
+
+COPY --from=builder --chown=10001:10001 /build/sdk/nodejs/package.json /app/sdk/nodejs/
+COPY --from=builder --chown=10001:10001 /build/sdk/nodejs/node_modules /app/sdk/nodejs/node_modules
+COPY --from=builder --chown=10001:10001 /build/sdk/nodejs/build /app/sdk/nodejs/build
+COPY --from=builder --chown=10001:10001 /build/sdk/nodejs/dist /app/sdk/nodejs/dist
+
+COPY --from=builder --chown=10001:10001 /build/demos/vs-pure-sdk/nodejs-server/package.json ./
+COPY --from=builder --chown=10001:10001 /build/demos/vs-pure-sdk/nodejs-server/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /build/demos/vs-pure-sdk/nodejs-server/server.mjs ./
+
+USER 10001:10001
+EXPOSE 8080
+
+ENV NODE_ENV=production \
+    OTEL_MODE=mmap \
+    HTTP_PORT=8080 \
+    OTLP_MMAP_FILE=/otlp/export/nodejs.otlp \
+    OTLP_MMAP_PRESET=standard \
+    OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+
+ENTRYPOINT ["node", "/app/demos/vs-pure-sdk/nodejs-server/server.mjs"]

@@ -4,9 +4,9 @@
 #     PeriodicExportingMetricReader/PeriodicMetricReader + BatchLogRecordProcessor)
 #   - OTLP-MMAP v2 SDK + otlp-mmap-collector sidecar
 #
-# Runs BOTH Java 25 and Python 3.14 HTTP servers (/hello + /fib?n=15 emitting
-# Span + Counter + Histogram + Log on every request), one stack at a time so
-# pure and mmap NEVER contend for CPU, under identical container limits.
+# Runs Java 25, Python 3.14, Go, and Node.js 24 HTTP servers (/hello + /fib?n=15
+# emitting Span + Counter + Histogram + Log on every request), one stack at a time
+# so pure and mmap NEVER contend for CPU, under identical container limits.
 #
 # Measures BOTH:
 #   1. saturation : Max-RPS closed-loop concurrency benchmark
@@ -46,7 +46,13 @@ PYTHON_THREADS="${PYTHON_THREADS:-8}"
 PYTHON_CONCURRENCY="${PYTHON_CONCURRENCY:-16}"
 PYTHON_FIXED_RPS="${PYTHON_FIXED_RPS:-350}"
 
-LANGUAGES="${LANGUAGES:-java python}"
+GO_CONCURRENCY="${GO_CONCURRENCY:-32}"
+GO_FIXED_RPS="${GO_FIXED_RPS:-8000}"
+
+NODEJS_CONCURRENCY="${NODEJS_CONCURRENCY:-32}"
+NODEJS_FIXED_RPS="${NODEJS_FIXED_RPS:-2000}"
+
+LANGUAGES="${LANGUAGES:-java python go nodejs}"
 CASES="${CASES:-saturation fixed-rate}"
 JSON_OUT="${JSON_OUT:-}"
 
@@ -85,6 +91,12 @@ build_images() {
         ;;
       python)
         docker build -q -f "${SCRIPT_DIR}/python-server/Dockerfile" -t "otlp-mmap-vs-pure-python:v2" "${REPO_ROOT}" >/dev/null
+        ;;
+      go)
+        docker build -q -f "${SCRIPT_DIR}/go-server/Dockerfile" -t "otlp-mmap-vs-pure-go:v2" "${REPO_ROOT}" >/dev/null
+        ;;
+      nodejs)
+        docker build -q -f "${SCRIPT_DIR}/nodejs-server/Dockerfile" -t "otlp-mmap-vs-pure-nodejs:v2" "${REPO_ROOT}" >/dev/null
         ;;
       *)
         echo "ERROR: unsupported language '${lang}'" >&2
@@ -202,17 +214,36 @@ run_single_trial() {
   local case_name="$3"   # saturation | fixed-rate
 
   local image threads concurrency target_rps
-  if [[ "${lang}" == "java" ]]; then
-    image="otlp-mmap-vs-pure-java:v2"
-    threads="${JAVA_THREADS}"
-    concurrency="${JAVA_CONCURRENCY}"
-    target_rps="${JAVA_FIXED_RPS}"
-  else
-    image="otlp-mmap-vs-pure-python:v2"
-    threads="${PYTHON_THREADS}"
-    concurrency="${PYTHON_CONCURRENCY}"
-    target_rps="${PYTHON_FIXED_RPS}"
-  fi
+  case "${lang}" in
+    java)
+      image="otlp-mmap-vs-pure-java:v2"
+      threads="${JAVA_THREADS}"
+      concurrency="${JAVA_CONCURRENCY}"
+      target_rps="${JAVA_FIXED_RPS}"
+      ;;
+    python)
+      image="otlp-mmap-vs-pure-python:v2"
+      threads="${PYTHON_THREADS}"
+      concurrency="${PYTHON_CONCURRENCY}"
+      target_rps="${PYTHON_FIXED_RPS}"
+      ;;
+    go)
+      image="otlp-mmap-vs-pure-go:v2"
+      threads="0"
+      concurrency="${GO_CONCURRENCY}"
+      target_rps="${GO_FIXED_RPS}"
+      ;;
+    nodejs)
+      image="otlp-mmap-vs-pure-nodejs:v2"
+      threads="0"
+      concurrency="${NODEJS_CONCURRENCY}"
+      target_rps="${NODEJS_FIXED_RPS}"
+      ;;
+    *)
+      echo "ERROR: unsupported language '${lang}'" >&2
+      exit 1
+      ;;
+  esac
 
   local net="${RUN_ID}-net"
   local vol="${RUN_ID}-mmap"
@@ -551,7 +582,8 @@ for case_name in cases:
     print("")
     print("### Exact % Change: OTLP-MMAP v2 vs Traditional OTel SDK (`(mmap - pure) / pure`)")
     print("")
-    print("| Metric | " + " | ".join(f"{l.capitalize()} % Change" for l in langs) + " | Overall Avg % Change |")
+    lang_labels = {"java": "Java", "python": "Python", "go": "Go", "nodejs": "Node.js"}
+    print("| Metric | " + " | ".join(f"{lang_labels.get(l, l.capitalize())} % Change" for l in langs) + " | Overall Avg % Change |")
     print("|---|" + "---:|" * (len(langs) + 1))
 
     metrics_spec = [

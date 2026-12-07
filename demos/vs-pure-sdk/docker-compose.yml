@@ -1,10 +1,14 @@
 # Interactive Head-to-Head Demo: Traditional OTel SDK (OTLP/gRPC) vs OTLP-MMAP v2
 #
-# Runs both Java 25 and Python 3.14 HTTP servers in BOTH modes side-by-side:
+# Runs Java 25, Python 3.14, Go, and Node.js 24 HTTP servers in BOTH modes side-by-side:
 #   - java-pure   (http://localhost:8081) : Traditional OpenTelemetry Java SDK -> OTLP/gRPC
 #   - java-mmap   (http://localhost:8082) : OTLP-MMAP v2 Java FFM SDK -> tmpfs -> otlp-mmap-collector
 #   - python-pure (http://localhost:8083) : Traditional OpenTelemetry Python SDK -> OTLP/gRPC
 #   - python-mmap (http://localhost:8084) : OTLP-MMAP v2 Python PyO3 SDK -> tmpfs -> otlp-mmap-collector
+#   - go-pure     (http://localhost:8085) : Traditional OpenTelemetry Go SDK -> OTLP/gRPC
+#   - go-mmap     (http://localhost:8086) : OTLP-MMAP v2 Pure Go SDK -> tmpfs -> otlp-mmap-collector
+#   - nodejs-pure (http://localhost:8087) : Traditional OpenTelemetry JS SDK -> OTLP/gRPC
+#   - nodejs-mmap (http://localhost:8088) : OTLP-MMAP v2 C++20 N-API SDK -> tmpfs -> otlp-mmap-collector
 #
 # Usage (interactive exploration):
 #   docker compose -f demos/vs-pure-sdk/docker-compose.yml up --build
@@ -12,6 +16,10 @@
 #   curl http://localhost:8082/fib?n=15
 #   curl http://localhost:8083/hello
 #   curl http://localhost:8084/fib?n=15
+#   curl http://localhost:8085/hello
+#   curl http://localhost:8086/fib?n=15
+#   curl http://localhost:8087/hello
+#   curl http://localhost:8088/fib?n=15
 #   curl -s http://localhost:8888/metrics | grep otelcol_receiver_accepted
 #
 # For rigorous, CPU-isolated sequential head-to-head benchmarks, run:
@@ -127,6 +135,84 @@ services:
       HTTP_THREADS: "8"
     ports:
       - "8084:8080"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - vs-net
+
+  go-pure:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/go-server/Dockerfile
+    image: otlp-mmap-vs-pure-go:v2
+    user: "10001:10001"
+    depends_on:
+      - otel-collector
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-go-pure
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      HTTP_PORT: "8080"
+    ports:
+      - "8085:8080"
+    networks:
+      - vs-net
+
+  go-mmap:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/go-server/Dockerfile
+    image: otlp-mmap-vs-pure-go:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-go-mmap
+      OTLP_MMAP_FILE: /otlp/export/go.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+    ports:
+      - "8086:8080"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - vs-net
+
+  nodejs-pure:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/nodejs-server/Dockerfile
+    image: otlp-mmap-vs-pure-nodejs:v2
+    user: "10001:10001"
+    depends_on:
+      - otel-collector
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-nodejs-pure
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      HTTP_PORT: "8080"
+    ports:
+      - "8087:8080"
+    networks:
+      - vs-net
+
+  nodejs-mmap:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/nodejs-server/Dockerfile
+    image: otlp-mmap-vs-pure-nodejs:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-nodejs-mmap
+      OTLP_MMAP_FILE: /otlp/export/nodejs.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+    ports:
+      - "8088:8080"
     volumes:
       - mmap-shared:/otlp/export
     networks:
