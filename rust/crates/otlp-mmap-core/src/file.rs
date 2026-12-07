@@ -513,6 +513,13 @@ pub struct MmapReader {
     consumers: [LaneConsumer; NUM_LANES],
     dict: Arc<DictionaryReader>,
     wakeup: ConsumerWakeup,
+    /// True if a prior collector instance had already attached to this file (restart/re-attach).
+    is_reattached: bool,
+    /// Previous `collector_heartbeat_ns` observed before this collector overwrote it.
+    prev_collector_heartbeat_ns: u64,
+    /// True only when `header.producer_pid` was verified alive in our own PID namespace at open
+    /// time (and is not PID 1 or our own PID), preventing cross-container PID-NS false positives.
+    producer_pid_trackable: bool,
 }
 
 impl MmapReader {
@@ -610,6 +617,21 @@ impl MmapReader {
                 .try_into()
                 .map_err(|_| ProtocolError::InvalidLayout("expected 3 lane consumers"))?;
 
+            // Detect re-attach (prior collector instance) BEFORE overwriting collector PID & heartbeat
+            let prev_collector_pid = shm
+                .atomic_u32(HDR_COLLECTOR_PID_OFF)
+                .load(Ordering::Acquire);
+            let prev_collector_heartbeat_ns = shm
+                .atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)
+                .load(Ordering::Acquire);
+            let is_reattached = prev_collector_pid != 0 || prev_collector_heartbeat_ns != 0;
+
+            // Track producer PID via `kill(pid, 0)` only if it is observable in our PID namespace
+            // at open time (avoids cross-container PID-namespace collisions/false-ESRCH).
+            let producer_pid_trackable = header.producer_pid > 1
+                && header.producer_pid != std::process::id()
+                && is_pid_alive(header.producer_pid);
+
             // Record collector PID & heartbeat
             shm.atomic_u32(HDR_COLLECTOR_PID_OFF)
                 .store(std::process::id(), Ordering::Relaxed);
@@ -628,6 +650,9 @@ impl MmapReader {
                 consumers,
                 dict,
                 wakeup,
+                is_reattached,
+                prev_collector_heartbeat_ns,
+                producer_pid_trackable,
             });
         }
     }
@@ -666,12 +691,34 @@ impl MmapReader {
         ProducerState::from_u32(raw)
     }
 
-    /// Returns true if the producer has cleanly closed OR its OS PID no longer exists.
+    /// Returns `true` if a prior collector instance had already attached to this file
+    /// (e.g., after a collector crash or restart).
+    #[inline]
+    pub fn is_reattached(&self) -> bool {
+        self.is_reattached
+    }
+
+    /// Returns the `collector_heartbeat_ns` recorded by a prior collector before this open (`0` if first attach).
+    #[inline]
+    pub fn prev_collector_heartbeat_ns(&self) -> u64 {
+        self.prev_collector_heartbeat_ns
+    }
+
+    /// Reads the latest `producer_heartbeat_ns` from the File Header.
+    #[inline]
+    pub fn producer_heartbeat_ns(&self) -> u64 {
+        self.shm
+            .atomic_u64(HDR_PRODUCER_HEARTBEAT_OFF)
+            .load(Ordering::Relaxed)
+    }
+
+    /// Returns true if the producer has cleanly closed OR (when running in the same PID namespace)
+    /// its tracked OS PID has exited.
     pub fn is_producer_dead_or_closed(&self) -> bool {
         if self.producer_state() == Some(ProducerState::Closed) {
             return true;
         }
-        !is_pid_alive(self.header.producer_pid)
+        self.producer_pid_trackable && !is_pid_alive(self.header.producer_pid)
     }
 
     pub fn update_collector_heartbeat(&self) {
@@ -709,7 +756,9 @@ impl MmapReader {
             return Ok(0);
         };
         let producer_closed = self.producer_state() == Some(ProducerState::Closed);
-        let producer_pid = self.header.producer_pid;
+        let dead_check_pid = self
+            .producer_pid_trackable
+            .then_some(self.header.producer_pid);
         let consumer = &mut self.consumers[lane_idx];
         let mut total = 0usize;
 
@@ -723,7 +772,7 @@ impl MmapReader {
         if total < max_frames {
             let n = consumer.mpsc.drain(
                 &self.shm,
-                producer_pid,
+                dead_check_pid,
                 producer_closed,
                 max_frames - total,
                 batch_bytes,

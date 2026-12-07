@@ -589,10 +589,14 @@ impl MpscConsumer {
     /// Drains up to `max_frames` frames (or `batch_bytes`) from this MPSC shard,
     /// skipping stalled/dead negative-length reservations and performing mandatory
     /// L1-hot batch zeroing BEFORE advancing `head` with `Release`.
+    ///
+    /// `dead_check_pid` should be `Some(pid)` only when `pid` was observed alive in the
+    /// same PID namespace at file open time (preventing false-positive `ESRCH` skips across
+    /// isolated container PID namespaces).
     pub fn drain<F>(
         &mut self,
         shm: &ShmMapping,
-        producer_pid: u32,
+        dead_check_pid: Option<u32>,
         producer_closed: bool,
         max_frames: usize,
         batch_bytes: usize,
@@ -680,7 +684,8 @@ impl MpscConsumer {
                     }
                 };
 
-                let dead = producer_closed || !is_pid_alive(producer_pid) || timed_out;
+                let pid_dead = dead_check_pid.is_some_and(|pid| !is_pid_alive(pid));
+                let dead = producer_closed || pid_dead || timed_out;
                 if dead {
                     self.stalled_at = None;
                     self.tombstones_skipped += 1;

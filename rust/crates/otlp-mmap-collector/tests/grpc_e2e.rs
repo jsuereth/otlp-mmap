@@ -562,3 +562,224 @@ fn metric_storage_all_5_aggregations_and_allowed_key_filtering() {
     assert_eq!(evicted, 3);
     assert_eq!(spans.inflight_len(), 2);
 }
+
+#[tokio::test]
+async fn collector_restart_resets_cumulative_start_time_epoch() {
+    use std::collections::HashMap;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock = MockOtlpCollector::default();
+    let sm = mock.clone();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(sm.clone()))
+            .add_service(TraceServiceServer::new(sm.clone()))
+            .add_service(LogsServiceServer::new(sm))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("restart.otlp");
+    let writer =
+        MmapWriter::create(&path, FileConfig::from_preset(SizingPreset::Edge2MiB)).unwrap();
+    let d = writer.dict();
+    let k_svc = d.intern_string("service.name").unwrap();
+    let scope_name = d.intern_string("restart.scope").unwrap();
+    let sum_name = d.intern_string("demo.requests").unwrap();
+    let hist_name = d.intern_string("demo.latency_ms").unwrap();
+    let res_ref = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![OwnedTlvAttr {
+                key_ref: k_svc as u64,
+                value: OwnedAnyValue::String("demo-rust".into()),
+            }],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope_ref = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res_ref,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+    let sum_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: sum_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::Sum { is_monotonic: true },
+            allowed_attr_key_refs: vec![],
+            metadata_attrs: vec![],
+        })
+        .unwrap();
+    let hist_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: hist_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![10.0, 50.0],
+            },
+            allowed_attr_key_refs: vec![],
+            metadata_attrs: vec![],
+        })
+        .unwrap();
+
+    let emit_batch = |start_idx: u64, count: u64| {
+        let mut buf = [0u8; 256];
+        let base_ts = otlp_mmap_core::shm::now_unix_nanos();
+        for i in start_idx..start_idx + count {
+            let n = encode_measurement(
+                &mut buf,
+                &MeasurementWrite {
+                    metric_ref: sum_ref,
+                    time_unix_nano: base_ts + i,
+                    value: MetricValue::Int(1),
+                    no_recorded_value: false,
+                    attr_set_ref: None,
+                    span_context: None,
+                    attrs: &[],
+                },
+            )
+            .unwrap();
+            writer
+                .write_mpsc(SignalKind::Metrics, CodecId::CompactBinary, &buf[..n])
+                .unwrap();
+
+            let n2 = encode_measurement(
+                &mut buf,
+                &MeasurementWrite {
+                    metric_ref: hist_ref,
+                    time_unix_nano: base_ts + i,
+                    value: MetricValue::Double(1.0 + (i % 50) as f64),
+                    no_recorded_value: false,
+                    attr_set_ref: None,
+                    span_context: None,
+                    attrs: &[],
+                },
+            )
+            .unwrap();
+            writer
+                .write_mpsc(SignalKind::Metrics, CodecId::CompactBinary, &buf[..n2])
+                .unwrap();
+        }
+    };
+
+    // Phase 1: Collector #1 runs while producer emits 200 measurements
+    let cfg = CollectorConfig {
+        mmap_file: Some(path.clone()),
+        mmap_dir: None,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(50),
+        metric_interval: Duration::from_millis(50),
+        ..CollectorConfig::default()
+    };
+    let sd1 = Arc::new(AtomicBool::new(false));
+    let c1 = tokio::spawn({
+        let cfg = cfg.clone();
+        let sd1 = Arc::clone(&sd1);
+        async move { run_collector(cfg, sd1).await.unwrap() }
+    });
+
+    emit_batch(0, 200);
+    for _ in 0..40 {
+        if !mock.metrics.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    sd1.store(true, Ordering::Release);
+    c1.await.unwrap();
+
+    // Phase 2: Collector is stopped; producer emits 300 more measurements into the same file
+    emit_batch(200, 300);
+    writer.close();
+
+    // Phase 3: Collector #2 re-attaches and drains the remaining 300 measurements
+    let sd2 = Arc::new(AtomicBool::new(false));
+    let c2 = tokio::spawn({
+        let cfg = cfg.clone();
+        let sd2 = Arc::clone(&sd2);
+        async move { run_collector(cfg, sd2).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sd2.store(true, Ordering::Release);
+    c2.await.unwrap();
+    server.abort();
+
+    // Verify per-start_time_unix_nano Cumulative epoch aggregation (matching OTel & verify_otlp_output.py)
+    let mut sum_by_epoch: HashMap<u64, i64> = HashMap::new();
+    let mut hist_by_epoch: HashMap<u64, u64> = HashMap::new();
+    for req in mock.metrics.lock().iter() {
+        for rm in &req.resource_metrics {
+            for sm in &rm.scope_metrics {
+                for m in &sm.metrics {
+                    match (&m.name[..], &m.data) {
+                        (
+                            "demo.requests",
+                            Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(s)),
+                        ) => {
+                            for dp in &s.data_points {
+                                assert!(
+                                    dp.start_time_unix_nano <= dp.time_unix_nano,
+                                    "start_time ({}) must be <= time ({})",
+                                    dp.start_time_unix_nano,
+                                    dp.time_unix_nano
+                                );
+                                if let Some(
+                                    opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(v),
+                                ) = dp.value
+                                {
+                                    let e = sum_by_epoch.entry(dp.start_time_unix_nano).or_insert(0);
+                                    *e = (*e).max(v);
+                                }
+                            }
+                        }
+                        (
+                            "demo.latency_ms",
+                            Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram(
+                                h,
+                            )),
+                        ) => {
+                            for dp in &h.data_points {
+                                assert!(dp.start_time_unix_nano <= dp.time_unix_nano);
+                                let e = hist_by_epoch.entry(dp.start_time_unix_nano).or_insert(0);
+                                *e = (*e).max(dp.count);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        sum_by_epoch.len(),
+        2,
+        "expected 2 distinct Cumulative start_time epochs across restart, got {sum_by_epoch:?}"
+    );
+    assert_eq!(
+        hist_by_epoch.len(),
+        2,
+        "expected 2 distinct Histogram start_time epochs across restart, got {hist_by_epoch:?}"
+    );
+    assert_eq!(sum_by_epoch.values().sum::<i64>(), 500);
+    assert_eq!(hist_by_epoch.values().sum::<u64>(), 500);
+}

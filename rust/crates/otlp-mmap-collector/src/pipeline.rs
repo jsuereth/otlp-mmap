@@ -83,10 +83,23 @@ impl FileProcessor {
             Some(cfg.flush_interval.as_millis().clamp(20, 250) as u32),
         )?;
         let start_ns = reader.header().start_time_unix_nano;
+        let metrics = if reader.is_reattached() {
+            let floor = start_ns.max(reader.prev_collector_heartbeat_ns());
+            let reset_epoch = now_unix_nanos().max(floor.saturating_add(1));
+            tracing::info!(
+                path = %path.display(),
+                generation = reader.file_generation(),
+                reset_epoch,
+                "re-attached to existing OTLP-MMAP v2 file; starting fresh Cumulative reset epoch"
+            );
+            MetricStorage::new_reattached(start_ns, reset_epoch)
+        } else {
+            MetricStorage::new(start_ns)
+        };
         let now = Instant::now();
         Ok(Self {
             reader,
-            metrics: MetricStorage::new(start_ns),
+            metrics,
             traces: ActiveSpans::new(cfg.max_inflight_spans, cfg.span_stale_timeout),
             logs: EventCollector::new(cfg.max_log_batch_size),
             last_trace_log_flush: now,
@@ -174,6 +187,10 @@ impl FileProcessor {
             self.reader.update_collector_heartbeat();
             self.last_heartbeat = now;
         }
+    }
+
+    pub fn is_producer_closed(&self) -> bool {
+        self.reader.producer_state() == Some(otlp_mmap_core::layout::ProducerState::Closed)
     }
 
     pub fn is_producer_dead_or_closed(&self) -> bool {
@@ -392,7 +409,10 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                 proc.flush_exports(&w_tx, false);
 
                                 if drained == 0 {
-                                    // Check for file rotation on disk
+                                    // Check for file deletion or rotation on disk
+                                    if !w_path.exists() {
+                                        break;
+                                    }
                                     if let Some(disk_gen) = peek_file_generation(&w_path)
                                         && disk_gen != proc.file_generation()
                                     {
@@ -400,6 +420,8 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                     }
                                     if proc.is_producer_dead_or_closed() {
                                         proc.salvage_if_dead();
+                                    }
+                                    if proc.is_producer_closed() {
                                         idle_after_dead += 1;
                                         if idle_after_dead >= 2 && !proc.has_any_data() {
                                             break;

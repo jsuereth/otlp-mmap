@@ -722,6 +722,10 @@ impl MetricTable {
 pub struct MetricStorage {
     tables: AHashMap<u32, MetricTable>,
     file_start_time_ns: u64,
+    /// When the collector restarts and re-attaches to an existing mmap file, this records
+    /// the fresh Cumulative reset epoch so downstream OTel backends treat post-restart
+    /// series as a distinct reset epoch rather than overwriting pre-restart cumulative values.
+    reattached_start_time_ns: Option<u64>,
 }
 
 impl MetricStorage {
@@ -729,6 +733,18 @@ impl MetricStorage {
         Self {
             tables: AHashMap::with_capacity(64),
             file_start_time_ns,
+            reattached_start_time_ns: None,
+        }
+    }
+
+    /// Creates a `MetricStorage` for a restarted collector re-attaching to an existing file,
+    /// starting a fresh Cumulative epoch at `reset_start_time_ns` (guaranteed `> file_start_time_ns`).
+    pub fn new_reattached(file_start_time_ns: u64, reset_start_time_ns: u64) -> Self {
+        let epoch = reset_start_time_ns.max(file_start_time_ns.saturating_add(1));
+        Self {
+            tables: AHashMap::with_capacity(64),
+            file_start_time_ns,
+            reattached_start_time_ns: Some(epoch),
         }
     }
 
@@ -803,10 +819,14 @@ impl MetricStorage {
             let Ok(meta) = dict.get_metric_ref(metric_ref) else {
                 return;
             };
-            let start = if meta.start_time_unix_nano != 0 {
+            let base_start = if meta.start_time_unix_nano != 0 {
                 meta.start_time_unix_nano
             } else {
                 self.file_start_time_ns
+            };
+            let start = match self.reattached_start_time_ns {
+                Some(epoch) => epoch.max(base_start.saturating_add(1)),
+                None => base_start,
             };
             self.tables
                 .insert(metric_ref, MetricTable::new(meta, start));
@@ -934,11 +954,18 @@ impl MetricStorage {
             };
             let start_ts = if is_delta {
                 table.last_export_ns
-            } else if meta.start_time_unix_nano != 0 {
-                meta.start_time_unix_nano
             } else {
-                self.file_start_time_ns
+                let base_start = if meta.start_time_unix_nano != 0 {
+                    meta.start_time_unix_nano
+                } else {
+                    self.file_start_time_ns
+                };
+                match self.reattached_start_time_ns {
+                    Some(epoch) => epoch.max(base_start.saturating_add(1)),
+                    None => base_start,
+                }
             };
+            let effective_export_ns = export_time_ns.max(start_ts);
 
             let data = match &meta.aggregation {
                 AggregationConfig::Gauge => {
@@ -959,7 +986,7 @@ impl MetricStorage {
                             dps.push(NumberDataPoint {
                                 attributes: attrs,
                                 start_time_unix_nano: start_ts,
-                                time_unix_nano: (*time_unix_nano).max(export_time_ns),
+                                time_unix_nano: (*time_unix_nano).max(effective_export_ns),
                                 exemplars: exemplar.map(|e| e.to_proto()).into_iter().collect(),
                                 flags: 0,
                                 value: Some(val),
@@ -996,7 +1023,7 @@ impl MetricStorage {
                             dps.push(NumberDataPoint {
                                 attributes: attrs,
                                 start_time_unix_nano: start_ts,
-                                time_unix_nano: (*last_time_unix_nano).max(export_time_ns),
+                                time_unix_nano: (*last_time_unix_nano).max(effective_export_ns),
                                 exemplars: exemplar.map(|e| e.to_proto()).into_iter().collect(),
                                 flags: 0,
                                 value: Some(val),
@@ -1039,7 +1066,7 @@ impl MetricStorage {
                             dps.push(HistogramDataPoint {
                                 attributes: attrs,
                                 start_time_unix_nano: start_ts,
-                                time_unix_nano: (*last_time_unix_nano).max(export_time_ns),
+                                time_unix_nano: (*last_time_unix_nano).max(effective_export_ns),
                                 count: *count,
                                 sum: Some(*sum),
                                 bucket_counts: counts.clone(),
@@ -1088,7 +1115,7 @@ impl MetricStorage {
                             dps.push(ExponentialHistogramDataPoint {
                                 attributes: attrs,
                                 start_time_unix_nano: start_ts,
-                                time_unix_nano: (*last_time_unix_nano).max(export_time_ns),
+                                time_unix_nano: (*last_time_unix_nano).max(effective_export_ns),
                                 count: *count,
                                 sum: Some(*sum),
                                 scale: *scale,
@@ -1152,7 +1179,7 @@ impl MetricStorage {
                             dps.push(SummaryDataPoint {
                                 attributes: attrs,
                                 start_time_unix_nano: start_ts,
-                                time_unix_nano: (*last_time_unix_nano).max(export_time_ns),
+                                time_unix_nano: (*last_time_unix_nano).max(effective_export_ns),
                                 count: *count,
                                 sum: *sum,
                                 quantile_values: qvals,
