@@ -189,6 +189,24 @@ public final class MmapFile implements AutoCloseable {
     }
 
     /**
+     * Zero-GC fast path for recording a steady-state measurement (no inline attributes, no exemplar)
+     * into the Codec {@code 0x02} thread-local columnar batcher (if enabled) or Codec {@code 0x01} directly.
+     */
+    public boolean recordMeasurementFast(
+            int metricRef,
+            long timeUnixNano,
+            boolean isDouble,
+            long valueBits,
+            boolean noRecordedValue,
+            int attrSetRef) {
+        if (metricsBatcher != null) {
+            return metricsBatcher.recordFast(metricRef, timeUnixNano, isDouble, valueBits, noRecordedValue, attrSetRef);
+        }
+        return metricsLane.writeMeasurement01Fast(
+                metricRef, timeUnixNano, isDouble, valueBits, noRecordedValue, attrSetRef, null);
+    }
+
+    /**
      * Zero-GC fast path for writing a steady-state Codec {@code 0x01} Measurement with {@code attr_set_ref}.
      */
     public boolean writeMeasurement01Fast(

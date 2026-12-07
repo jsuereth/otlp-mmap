@@ -21,6 +21,8 @@ public final class WireBuffer {
             ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     public static final ValueLayout.OfLong LE_LONG_UNALIGNED =
             ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    public static final ValueLayout.OfLong BE_LONG_UNALIGNED =
+            ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
     public static final ValueLayout.OfDouble LE_DOUBLE_UNALIGNED =
             ValueLayout.JAVA_DOUBLE_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
@@ -63,6 +65,10 @@ public final class WireBuffer {
         seg.set(LE_LONG_UNALIGNED, off, v);
     }
 
+    public static void putBeI64(MemorySegment seg, long off, long v) {
+        seg.set(BE_LONG_UNALIGNED, off, v);
+    }
+
     public static void putF64(MemorySegment seg, long off, double v) {
         seg.set(LE_DOUBLE_UNALIGNED, off, v);
     }
@@ -74,9 +80,16 @@ public final class WireBuffer {
     }
 
     public static void putZeroes(MemorySegment seg, long off, long len) {
-        if (len > 0) {
-            seg.asSlice(off, len).fill((byte) 0);
+        if (len <= 0) {
+            return;
         }
+        if (len <= 8) {
+            for (long i = 0; i < len; i++) {
+                seg.set(ValueLayout.JAVA_BYTE, off + i, (byte) 0);
+            }
+            return;
+        }
+        seg.asSlice(off, len).fill((byte) 0);
     }
 
     public static int getU8(MemorySegment seg, long off) {
@@ -166,6 +179,41 @@ public final class WireBuffer {
             }
         }
         return bytes;
+    }
+
+    /**
+     * Writes UTF-8 bytes of {@code s} directly into {@code seg} at {@code off} when the caller has
+     * already verified {@code byteLen == utf8Length(s)} and {@code off + byteLen <= limit}.
+     */
+    public static void writeUtf8Unchecked(MemorySegment seg, long off, String s, int byteLen) {
+        int strLen = s.length();
+        if (byteLen == strLen) {
+            for (int i = 0; i < strLen; i++) {
+                seg.set(ValueLayout.JAVA_BYTE, off + i, (byte) s.charAt(i));
+            }
+            return;
+        }
+        long pos = off;
+        for (int i = 0; i < strLen; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) c);
+            } else if (c < 0x800) {
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0xC0 | (c >> 6)));
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0x80 | (c & 0x3F)));
+            } else if (Character.isHighSurrogate(c) && i + 1 < strLen && Character.isLowSurrogate(s.charAt(i + 1))) {
+                int cp = Character.toCodePoint(c, s.charAt(++i));
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0xF0 | (cp >> 18)));
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0x80 | ((cp >> 12) & 0x3F)));
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0x80 | ((cp >> 6) & 0x3F)));
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0x80 | (cp & 0x3F)));
+            } else {
+                int cp = Character.isSurrogate(c) ? 0xFFFD : c;
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0xE0 | (cp >> 12)));
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0x80 | ((cp >> 6) & 0x3F)));
+                seg.set(ValueLayout.JAVA_BYTE, pos++, (byte) (0x80 | (cp & 0x3F)));
+            }
+        }
     }
 
     /**

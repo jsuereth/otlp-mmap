@@ -759,6 +759,367 @@ public final class Codec01 {
         WireBuffer.putI64(seg, start + 32, timestampNs);
     }
 
+    private static void writeSpanCommonHeaderFast(
+            MemorySegment seg,
+            long start,
+            long limit,
+            int eventKind,
+            int presenceMask,
+            int itemCount,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            long timestampNs) {
+        WireBuffer.checkWritable(start, 40, limit, "SpanEvent.header");
+        WireBuffer.putI32(seg, start, (eventKind & 0xFF) | ((presenceMask & 0xFF) << 8) | ((itemCount & 0xFFFF) << 16));
+        WireBuffer.putI32(seg, start + 4, scopeRef);
+        WireBuffer.putBeI64(seg, start + 8, traceIdHi);
+        WireBuffer.putBeI64(seg, start + 16, traceIdLo);
+        WireBuffer.putBeI64(seg, start + 24, spanId);
+        WireBuffer.putI64(seg, start + 32, timestampNs);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code StartSpan} with zero attributes.
+     */
+    public static int encodeStartSpanNoAttrsFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            long startTimeUnixNano,
+            int spanKind,
+            int flags,
+            boolean hasParentSpanId,
+            long parentSpanId,
+            String name,
+            String traceState) {
+        int mask = 0;
+        if (hasParentSpanId) mask |= START_SPAN_HAS_PARENT_SPAN_ID;
+        if (traceState != null && !traceState.isEmpty()) mask |= START_SPAN_HAS_TRACE_STATE;
+        writeSpanCommonHeaderFast(
+                seg, payloadStart, limit, SPAN_EVENT_START, mask, 0,
+                scopeRef, traceIdHi, traceIdLo, spanId, startTimeUnixNano);
+        long p = payloadStart + 40;
+        WireBuffer.checkWritable(p, 8, limit, "StartSpan.fixed");
+        WireBuffer.putI32(seg, p, spanKind & 0xFF);
+        WireBuffer.putI32(seg, p + 4, flags);
+        p += 8;
+        if (hasParentSpanId) {
+            WireBuffer.checkWritable(p, 8, limit, "StartSpan.parent_span_id");
+            WireBuffer.putBeI64(seg, p, parentSpanId);
+            p += 8;
+        }
+        p = TlvCodec.writeLpStr(seg, p, limit, name);
+        if ((mask & START_SPAN_HAS_TRACE_STATE) != 0) {
+            p = TlvCodec.writeLpStr(seg, p, limit, traceState);
+        }
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code StartSpan} with 0..4 inline primitive/string attributes.
+     */
+    public static int encodeStartSpanInlineFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            long startTimeUnixNano,
+            int spanKind,
+            int flags,
+            boolean hasParentSpanId,
+            long parentSpanId,
+            String name,
+            String traceState,
+            int attrCount,
+            int k0, byte t0, String o0, long v0,
+            int k1, byte t1, String o1, long v1,
+            int k2, byte t2, String o2, long v2,
+            int k3, byte t3, String o3, long v3) {
+        int mask = 0;
+        if (hasParentSpanId) mask |= START_SPAN_HAS_PARENT_SPAN_ID;
+        if (traceState != null && !traceState.isEmpty()) mask |= START_SPAN_HAS_TRACE_STATE;
+        writeSpanCommonHeaderFast(
+                seg, payloadStart, limit, SPAN_EVENT_START, mask, attrCount,
+                scopeRef, traceIdHi, traceIdLo, spanId, startTimeUnixNano);
+        long p = payloadStart + 40;
+        WireBuffer.checkWritable(p, 8, limit, "StartSpan.fixed");
+        WireBuffer.putI32(seg, p, spanKind & 0xFF);
+        WireBuffer.putI32(seg, p + 4, flags);
+        p += 8;
+        if (hasParentSpanId) {
+            WireBuffer.checkWritable(p, 8, limit, "StartSpan.parent_span_id");
+            WireBuffer.putBeI64(seg, p, parentSpanId);
+            p += 8;
+        }
+        p = TlvCodec.writeLpStr(seg, p, limit, name);
+        if ((mask & START_SPAN_HAS_TRACE_STATE) != 0) {
+            p = TlvCodec.writeLpStr(seg, p, limit, traceState);
+        }
+        if (attrCount > 0) {
+            p = TlvCodec.writeInlineAttr(seg, p, limit, k0, t0, o0, v0);
+            if (attrCount > 1) {
+                p = TlvCodec.writeInlineAttr(seg, p, limit, k1, t1, o1, v1);
+                if (attrCount > 2) {
+                    p = TlvCodec.writeInlineAttr(seg, p, limit, k2, t2, o2, v2);
+                    if (attrCount > 3) {
+                        p = TlvCodec.writeInlineAttr(seg, p, limit, k3, t3, o3, v3);
+                    }
+                }
+            }
+        }
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code EndSpan} (without dropped counts).
+     */
+    public static int encodeEndSpanFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            long endTimeUnixNano,
+            int statusCode,
+            String statusMessage) {
+        int mask = (statusMessage != null && !statusMessage.isEmpty()) ? END_SPAN_HAS_STATUS_MSG : 0;
+        writeSpanCommonHeaderFast(
+                seg, payloadStart, limit, SPAN_EVENT_END, mask, 0,
+                scopeRef, traceIdHi, traceIdLo, spanId, endTimeUnixNano);
+        long p = payloadStart + 40;
+        WireBuffer.checkWritable(p, 4, limit, "EndSpan.fixed");
+        WireBuffer.putI32(seg, p, statusCode & 0xFF);
+        p += 4;
+        if (mask != 0) {
+            p = TlvCodec.writeLpStr(seg, p, limit, statusMessage);
+        }
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code SetStatus}.
+     */
+    public static int encodeSetStatusFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            int statusCode,
+            String statusMessage) {
+        int mask = (statusMessage != null && !statusMessage.isEmpty()) ? SPAN_HAS_STATUS_MSG : 0;
+        writeSpanCommonHeaderFast(
+                seg, payloadStart, limit, SPAN_EVENT_SET_STATUS, mask, 0,
+                scopeRef, traceIdHi, traceIdLo, spanId, 0L);
+        long p = payloadStart + 40;
+        WireBuffer.checkWritable(p, 4, limit, "SetStatus.fixed");
+        WireBuffer.putI32(seg, p, statusCode & 0xFF);
+        p += 4;
+        if (mask != 0) {
+            p = TlvCodec.writeLpStr(seg, p, limit, statusMessage);
+        }
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code AddEvent} with zero attributes.
+     */
+    public static int encodeAddEventEmptyFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            long timeUnixNano,
+            String name) {
+        writeSpanCommonHeaderFast(
+                seg, payloadStart, limit, SPAN_EVENT_ADD_EVENT, 0, 0,
+                scopeRef, traceIdHi, traceIdLo, spanId, timeUnixNano);
+        long p = TlvCodec.writeLpStr(seg, payloadStart + 40, limit, name);
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code UpdateAttributes} with a single inline primitive/string attribute.
+     */
+    public static int encodeUpdateSingleAttrFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            int keyRef,
+            byte attrType,
+            String strVal,
+            long longVal) {
+        writeSpanCommonHeaderFast(
+                seg, payloadStart, limit, SPAN_EVENT_UPDATE_ATTRS, 0, 1,
+                scopeRef, traceIdHi, traceIdLo, spanId, 0L);
+        long p = TlvCodec.writeInlineAttr(seg, payloadStart + 40, limit, keyRef, attrType, strVal, longVal);
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code ChangeSpanName}.
+     */
+    public static int encodeChangeSpanNameFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            String name) {
+        writeSpanCommonHeaderFast(
+                seg, payloadStart, limit, SPAN_EVENT_CHANGE_NAME, 0, 0,
+                scopeRef, traceIdHi, traceIdLo, spanId, 0L);
+        long p = TlvCodec.writeLpStr(seg, payloadStart + 40, limit, name);
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code LogEvent} with optional String body and zero attributes.
+     */
+    public static int encodeLogEventNoAttrsFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long timeUnixNano,
+            int severityNumber,
+            long observedTimeUnixNano,
+            int eventNameRef,
+            boolean hasSpanCtx,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            int spanFlags,
+            String severityText,
+            String bodyString) {
+        int mask = LOG_HAS_OBSERVED_TS;
+        if (eventNameRef != 0) mask |= LOG_HAS_EVENT_NAME;
+        if (severityText != null && !severityText.isEmpty()) mask |= LOG_HAS_SEVERITY_TEXT;
+        if (hasSpanCtx) mask |= LOG_HAS_SPAN_CTX;
+        if (bodyString != null) mask |= LOG_HAS_BODY;
+
+        WireBuffer.checkWritable(payloadStart, 24, limit, "LogEvent.header");
+        WireBuffer.putI32(seg, payloadStart, (mask & 0xFF) | ((severityNumber & 0xFF) << 8));
+        WireBuffer.putI32(seg, payloadStart + 4, scopeRef);
+        WireBuffer.putI64(seg, payloadStart + 8, timeUnixNano);
+        WireBuffer.putI64(seg, payloadStart + 16, observedTimeUnixNano);
+        long p = payloadStart + 24;
+
+        if (eventNameRef != 0) {
+            WireBuffer.checkWritable(p, 4, limit, "LogEvent.event_name_ref");
+            WireBuffer.putI32(seg, p, eventNameRef);
+            p += 4;
+        }
+        if (hasSpanCtx) {
+            WireBuffer.checkWritable(p, SpanContextData.WIRE_SIZE, limit, "LogEvent.span_context");
+            WireBuffer.putBeI64(seg, p, traceIdHi);
+            WireBuffer.putBeI64(seg, p + 8, traceIdLo);
+            WireBuffer.putBeI64(seg, p + 16, spanId);
+            WireBuffer.putI32(seg, p + 24, spanFlags);
+            p += SpanContextData.WIRE_SIZE;
+        }
+        if ((mask & LOG_HAS_SEVERITY_TEXT) != 0) {
+            p = TlvCodec.writeLpStr(seg, p, limit, severityText);
+        }
+        if (bodyString != null) {
+            p = TlvCodec.writeAnyValueString(seg, p, limit, bodyString);
+        }
+        return (int) (p - payloadStart);
+    }
+
+    /**
+     * Zero-allocation fast path for {@code LogEvent} with optional String body and 0..4 inline primitive/string attributes.
+     */
+    public static int encodeLogEventInlineFast(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int scopeRef,
+            long timeUnixNano,
+            int severityNumber,
+            long observedTimeUnixNano,
+            int eventNameRef,
+            boolean hasSpanCtx,
+            long traceIdHi,
+            long traceIdLo,
+            long spanId,
+            int spanFlags,
+            String severityText,
+            String bodyString,
+            int attrCount,
+            int k0, byte t0, String o0, long v0,
+            int k1, byte t1, String o1, long v1,
+            int k2, byte t2, String o2, long v2,
+            int k3, byte t3, String o3, long v3) {
+        int mask = LOG_HAS_OBSERVED_TS;
+        if (eventNameRef != 0) mask |= LOG_HAS_EVENT_NAME;
+        if (severityText != null && !severityText.isEmpty()) mask |= LOG_HAS_SEVERITY_TEXT;
+        if (hasSpanCtx) mask |= LOG_HAS_SPAN_CTX;
+        if (bodyString != null) mask |= LOG_HAS_BODY;
+
+        WireBuffer.checkWritable(payloadStart, 24, limit, "LogEvent.header");
+        WireBuffer.putI32(seg, payloadStart, (mask & 0xFF) | ((severityNumber & 0xFF) << 8) | ((attrCount & 0xFFFF) << 16));
+        WireBuffer.putI32(seg, payloadStart + 4, scopeRef);
+        WireBuffer.putI64(seg, payloadStart + 8, timeUnixNano);
+        WireBuffer.putI64(seg, payloadStart + 16, observedTimeUnixNano);
+        long p = payloadStart + 24;
+
+        if (eventNameRef != 0) {
+            WireBuffer.checkWritable(p, 4, limit, "LogEvent.event_name_ref");
+            WireBuffer.putI32(seg, p, eventNameRef);
+            p += 4;
+        }
+        if (hasSpanCtx) {
+            WireBuffer.checkWritable(p, SpanContextData.WIRE_SIZE, limit, "LogEvent.span_context");
+            WireBuffer.putBeI64(seg, p, traceIdHi);
+            WireBuffer.putBeI64(seg, p + 8, traceIdLo);
+            WireBuffer.putBeI64(seg, p + 16, spanId);
+            WireBuffer.putI32(seg, p + 24, spanFlags);
+            p += SpanContextData.WIRE_SIZE;
+        }
+        if ((mask & LOG_HAS_SEVERITY_TEXT) != 0) {
+            p = TlvCodec.writeLpStr(seg, p, limit, severityText);
+        }
+        if (bodyString != null) {
+            p = TlvCodec.writeAnyValueString(seg, p, limit, bodyString);
+        }
+        if (attrCount > 0) {
+            p = TlvCodec.writeInlineAttr(seg, p, limit, k0, t0, o0, v0);
+            if (attrCount > 1) {
+                p = TlvCodec.writeInlineAttr(seg, p, limit, k1, t1, o1, v1);
+                if (attrCount > 2) {
+                    p = TlvCodec.writeInlineAttr(seg, p, limit, k2, t2, o2, v2);
+                    if (attrCount > 3) {
+                        p = TlvCodec.writeInlineAttr(seg, p, limit, k3, t3, o3, v3);
+                    }
+                }
+            }
+        }
+        return (int) (p - payloadStart);
+    }
+
     public static int encodeSpanEventPayload(MemorySegment seg, long payloadStart, long limit, SpanEvent event) {
         long p = payloadStart + 40;
         switch (event) {

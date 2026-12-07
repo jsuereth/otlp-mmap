@@ -137,15 +137,18 @@ public final class MmapConfig {
                 .build();
     }
 
-    /** Standard preset (Default): 8 MiB total rings, S = 4 SPSC shards/lane, 32 MiB max dict. */
+    /**
+     * Standard preset (Default): 8 MiB total rings, S = 16 SPSC shards/lane
+     * (16x64 KiB + 1 MiB Metrics, 16x128 KiB + 2 MiB Traces, 16x64 KiB + 1 MiB Logs), 32 MiB max dict.
+     */
     public static MmapConfig standard8MiB() {
         return builder()
-                .numSpscShards(4)
-                .metricsSpscCap(256 * 1024L)
+                .numSpscShards(16)
+                .metricsSpscCap(64 * 1024L)
                 .metricsMpscCap(1024 * 1024L)
-                .tracesSpscCap(512 * 1024L)
+                .tracesSpscCap(128 * 1024L)
                 .tracesMpscCap(2 * 1024 * 1024L)
-                .logsSpscCap(256 * 1024L)
+                .logsSpscCap(64 * 1024L)
                 .logsMpscCap(1024 * 1024L)
                 .metricsMaxFrameSize(8192)
                 .tracesMaxFrameSize(4096)
@@ -244,12 +247,12 @@ public final class MmapConfig {
     }
 
     public static final class Builder {
-        private int numSpscShards = 4;
-        private long metricsSpscCap = 256 * 1024L;
+        private int numSpscShards = 16;
+        private long metricsSpscCap = 64 * 1024L;
         private long metricsMpscCap = 1024 * 1024L;
-        private long tracesSpscCap = 512 * 1024L;
+        private long tracesSpscCap = 128 * 1024L;
         private long tracesMpscCap = 2 * 1024 * 1024L;
-        private long logsSpscCap = 256 * 1024L;
+        private long logsSpscCap = 64 * 1024L;
         private long logsMpscCap = 1024 * 1024L;
         private int metricsMaxFrameSize = 8192;
         private int tracesMaxFrameSize = 4096;

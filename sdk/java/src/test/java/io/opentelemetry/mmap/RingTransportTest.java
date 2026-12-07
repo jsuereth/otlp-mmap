@@ -426,4 +426,78 @@ class RingTransportTest {
             assertEquals(19L, decodedRows.get(19).longValue());
         }
     }
+
+    @Test
+    void multiThreadedColumnarMetricsBatcher16Threads(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("mt_soa16.otlp");
+        MmapConfig cfg = MmapConfig.standard8MiB();
+        int numThreads = 16;
+        int perThread = 500;
+        int expectedTotal = numThreads * perThread;
+
+        try (MmapFile mf = MmapFile.create(file, cfg)) {
+            int kMethod = mf.dictionary().internString("http.method");
+            int attrSetRef = mf.dictionary().internAttributeSet(
+                    List.of(new AnyValue.TlvAttr(kMethod, AnyValue.ofString("GET"))));
+
+            var desc = mf.layout().metricsLane();
+            SpscShard.Reader[] spscReaders = new SpscShard.Reader[desc.numSpscShards()];
+            long stride = SPSC_HEADER_SIZE + desc.spscShardCapacity();
+            for (int i = 0; i < spscReaders.length; i++) {
+                spscReaders[i] = new SpscShard.Reader(
+                        mf.segment(), desc.spscBaseOffset() + i * stride, desc.spscShardCapacity(), desc.maxFrameSize());
+            }
+            var mpscReader = new MpscShard.Reader(
+                    mf.segment(), desc.mpscOffset(), desc.mpscCapacity(), desc.maxFrameSize(), 50);
+
+            AtomicInteger decodedRows = new AtomicInteger(0);
+            AtomicBoolean stop = new AtomicBoolean(false);
+            SpscShard.FrameHandler handler = (codec, sig, payload) -> {
+                assertEquals(CODEC_COLUMNAR_SOA, codec);
+                assertEquals(SIGNAL_METRICS, sig);
+                decodedRows.addAndGet(Codec02.decodeMetricsPayload(payload, 0L, payload.byteSize()).size());
+            };
+            Thread consumer = Thread.ofPlatform().daemon().start(() -> {
+                while (!stop.get()) {
+                    int n = 0;
+                    for (var r : spscReaders) {
+                        n += r.drain(handler, 64 * 1024L);
+                    }
+                    n += mpscReader.drain(handler, 64 * 1024L);
+                    if (n == 0) Thread.onSpinWait();
+                }
+            });
+
+            CountDownLatch latch = new CountDownLatch(numThreads);
+            for (int t = 0; t < numThreads; t++) {
+                int tid = t;
+                Thread.ofPlatform().daemon().start(() -> {
+                    try {
+                        long t0 = 1_700_000_000_000_000_000L;
+                        for (int i = 0; i < perThread; i++) {
+                            assertTrue(mf.recordMeasurementFast(288, t0 + i * 100L, false, tid * 10_000L + i, false, attrSetRef));
+                        }
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+            }
+            latch.await();
+            mf.flush();
+
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            while (decodedRows.get() < expectedTotal && System.nanoTime() < deadline) {
+                Thread.sleep(5L);
+            }
+            stop.set(true);
+            consumer.join(2000L);
+            for (var r : spscReaders) {
+                r.drain(handler, 128 * 1024L);
+            }
+            mpscReader.drain(handler, 128 * 1024L);
+
+            assertEquals(0L, mf.totalDroppedFrames());
+            assertEquals(expectedTotal, decodedRows.get());
+        }
+    }
 }

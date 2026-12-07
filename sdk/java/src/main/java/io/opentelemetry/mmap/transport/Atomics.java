@@ -65,6 +65,10 @@ public final class Atomics {
         return LONG_LE.compareAndSet(seg, offset, expected, update);
     }
 
+    public static long caeLong(MemorySegment seg, long offset, long expected, long update) {
+        return (long) LONG_LE.compareAndExchange(seg, offset, expected, update);
+    }
+
     public static long addLong(MemorySegment seg, long offset, long delta) {
         return (long) LONG_LE.getAndAdd(seg, offset, delta);
     }

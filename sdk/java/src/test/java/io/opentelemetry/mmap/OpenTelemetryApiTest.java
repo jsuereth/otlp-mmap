@@ -125,21 +125,26 @@ class OpenTelemetryApiTest {
             List<Codec02.MetricRow> metricRows = drainMetricRows(mf);
             List<Codec01.LogEvent> logEvents = drainLogEvents(mf);
 
-            // Traces: parent(Start, SetStatus, End) + child(Start, AddLink, ChangeName, AddEvent, SetStatus, End) = 9
-            assertEquals(9, spanEvents.size());
+            // Traces: parent(Start, End[OK]) + child(Start, AddLink, ChangeName, AddEvent, End[OK]) = 7
+            // (StatusCode.OK is coalesced into EndSpan; StatusCode.ERROR emits SetStatus immediately)
+            assertEquals(7, spanEvents.size());
             assertTrue(spanEvents.stream().anyMatch(e -> e instanceof Codec01.StartSpan s && s.name().equals("http.server")));
             assertTrue(spanEvents.stream().anyMatch(e -> e instanceof Codec01.StartSpan s && s.parentSpanId() != null));
             assertTrue(spanEvents.stream().anyMatch(e -> e instanceof Codec01.AddLink));
             assertTrue(spanEvents.stream().anyMatch(e -> e instanceof Codec01.ChangeSpanName c && c.name().equals("db.query.users")));
             assertTrue(spanEvents.stream().anyMatch(e -> e instanceof Codec01.AddEvent ev && ev.name().equals("rows.fetched")));
+            assertEquals(2L, spanEvents.stream().filter(e -> e instanceof Codec01.EndSpan es && es.statusCode() == 1).count());
+            assertEquals(0L, spanEvents.stream().filter(e -> e instanceof Codec01.SetStatus).count());
 
             // Metrics: 2 counter + 1 upDown + 1 hist + 1 gauge + >=1 async gauge
             assertTrue(metricRows.size() >= 6, "Expected >= 6 metric rows, got " + metricRows.size());
-            // Verify AttributeSet interning worked (attrSetRef != 0) and active span exemplar captured!
-            Codec02.MetricRow firstCounter = metricRows.get(0);
-            assertNotEquals(0, firstCounter.attrSetRef(), "Expected interned AttributeSet ref");
-            assertNotNull(firstCounter.exemplar(), "Expected active span exemplar");
-            assertTrue(mf.dictionary().readEntry(firstCounter.attrSetRef()) instanceof DictionaryCodec.AttributeSetEntry);
+            // Verify AttributeSet interning worked (attrSetRef != 0) and active span exemplar captured on all 5 sync metrics!
+            List<Codec02.MetricRow> exemplarRows = metricRows.stream().filter(r -> r.exemplar() != null).toList();
+            assertEquals(5, exemplarRows.size(), "Expected active span exemplar on all 5 sync metric rows");
+            for (Codec02.MetricRow row : exemplarRows) {
+                assertNotEquals(0, row.attrSetRef(), "Expected interned AttributeSet ref");
+                assertTrue(mf.dictionary().readEntry(row.attrSetRef()) instanceof DictionaryCodec.AttributeSetEntry);
+            }
 
             // Logs: 1 structured KVLIST log correlated with parent span and event_name="demo.log"
             assertEquals(1, logEvents.size());
@@ -190,6 +195,55 @@ class OpenTelemetryApiTest {
             assertEquals(1, endCount);
             assertEquals(15, totalAttrs, "All 15 attributes must arrive via split frames without drops");
             assertEquals(0L, otel.mmapFile().totalDroppedFrames());
+        }
+    }
+
+    @Test
+    void errorStatusEmitsSetStatusImmediatelyForCrashDurability(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("error_status.otlp");
+        MmapConfig cfg = MmapConfig.standard8MiB();
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("err-test").config(cfg).build()) {
+            Tracer tracer = otel.getTracer("err");
+            Span span = tracer.spanBuilder("failing.op")
+                    .setAttribute("http.method", "POST")
+                    .setAttribute("http.status", 500L)
+                    .startSpan();
+            span.setStatus(StatusCode.ERROR, "db timeout");
+            // Even before span.end(), SetStatus must already be committed in the ring!
+            List<Codec01.SpanEvent> beforeEnd = drainSpanEvents(otel.mmapFile());
+            assertEquals(2, beforeEnd.size());
+            assertTrue(beforeEnd.get(0) instanceof Codec01.StartSpan);
+            assertTrue(beforeEnd.get(1) instanceof Codec01.SetStatus st
+                    && st.statusCode() == 2 && "db timeout".equals(st.statusMessage()));
+            span.end();
+        }
+    }
+
+    @Test
+    void interleavedSpanAndLogBuildersDoNotClobberState(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("interleaved.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("interleaved").build()) {
+            Tracer tracer = otel.getTracer("t");
+            var b1 = tracer.spanBuilder("span-one").setAttribute("k", "v1");
+            var b2 = tracer.spanBuilder("span-two").setAttribute("k", "v2");
+            Span s1 = b1.startSpan();
+            Span s2 = b2.startSpan();
+            s1.end();
+            s2.end();
+
+            var logger = otel.getLogsBridge().get("l");
+            var lb1 = logger.logRecordBuilder().setSeverity(Severity.INFO).setBody("log-one");
+            var lb2 = logger.logRecordBuilder().setSeverity(Severity.WARN).setBody("log-two");
+            lb1.emit();
+            lb2.emit();
+
+            List<Codec01.SpanEvent> spans = drainSpanEvents(otel.mmapFile());
+            List<Codec01.LogEvent> logs = drainLogEvents(otel.mmapFile());
+            assertTrue(spans.stream().anyMatch(e -> e instanceof Codec01.StartSpan s && s.name().equals("span-one")));
+            assertTrue(spans.stream().anyMatch(e -> e instanceof Codec01.StartSpan s && s.name().equals("span-two")));
+            assertEquals(2, logs.size());
+            assertEquals(AnyValue.ofString("log-one"), logs.get(0).body());
+            assertEquals(AnyValue.ofString("log-two"), logs.get(1).body());
         }
     }
 

@@ -96,17 +96,17 @@ public final class SpscShard {
         }
 
         if (padBytes > 0) {
-            WireBuffer.putI32(data, off, (int) padBytes);
-            WireBuffer.putU8(data, off + 4, CODEC_PADDING);
-            WireBuffer.putU8(data, off + 5, SIGNAL_PADDING);
-            WireBuffer.putU16(data, off + 6, 0);
+            long padEnv = Integer.toUnsignedLong((int) padBytes)
+                    | ((long) (CODEC_PADDING & 0xFF) << 32)
+                    | ((long) (SIGNAL_PADDING & 0xFF) << 40);
+            WireBuffer.putI64(data, off, padEnv);
         }
 
         // Write frame envelope, payload, and 0..7 B zero padding
-        WireBuffer.putI32(data, writeOff, frameLen);
-        WireBuffer.putU8(data, writeOff + 4, codecId);
-        WireBuffer.putU8(data, writeOff + 5, signalKind);
-        WireBuffer.putU16(data, writeOff + 6, 0);
+        long frameEnv = Integer.toUnsignedLong(frameLen)
+                | ((long) (codecId & 0xFF) << 32)
+                | ((long) (signalKind & 0xFF) << 40);
+        WireBuffer.putI64(data, writeOff, frameEnv);
         if (payloadLen > 0) {
             MemorySegment.copy(payloadSrc, payloadOffset, data, writeOff + FRAME_ENVELOPE_SIZE, payloadLen);
         }

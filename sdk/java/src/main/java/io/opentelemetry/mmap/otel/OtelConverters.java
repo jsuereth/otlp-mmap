@@ -25,6 +25,7 @@ final class OtelConverters {
     private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
     private static final int SPAN_FLAG_HAS_IS_REMOTE = 0x100;
     private static final int SPAN_FLAG_IS_REMOTE = 0x200;
+    static final int SPAN_FLAG_SAMPLED_LOCAL = 0x01 | SPAN_FLAG_HAS_IS_REMOTE;
 
     private OtelConverters() {}
 
@@ -52,7 +53,7 @@ final class OtelConverters {
         return out;
     }
 
-    private static void putBigEndianLong(byte[] dst, int off, long v) {
+    static void putBigEndianLong(byte[] dst, int off, long v) {
         dst[off] = (byte) (v >>> 56);
         dst[off + 1] = (byte) (v >>> 48);
         dst[off + 2] = (byte) (v >>> 40);
@@ -61,6 +62,37 @@ final class OtelConverters {
         dst[off + 5] = (byte) (v >>> 16);
         dst[off + 6] = (byte) (v >>> 8);
         dst[off + 7] = (byte) v;
+    }
+
+    static long getBigEndianLong(byte[] src, int off) {
+        return ((long) (src[off] & 0xFF) << 56)
+                | ((long) (src[off + 1] & 0xFF) << 48)
+                | ((long) (src[off + 2] & 0xFF) << 40)
+                | ((long) (src[off + 3] & 0xFF) << 32)
+                | ((long) (src[off + 4] & 0xFF) << 24)
+                | ((long) (src[off + 5] & 0xFF) << 16)
+                | ((long) (src[off + 6] & 0xFF) << 8)
+                | (long) (src[off + 7] & 0xFF);
+    }
+
+    static String traceIdToHex(long hi, long lo) {
+        char[] chars = new char[32];
+        writeLongHex(chars, 0, hi);
+        writeLongHex(chars, 16, lo);
+        return new String(chars);
+    }
+
+    static String spanIdToHex(long id) {
+        char[] chars = new char[16];
+        writeLongHex(chars, 0, id);
+        return new String(chars);
+    }
+
+    private static void writeLongHex(char[] dst, int off, long v) {
+        for (int i = 15; i >= 0; i--) {
+            dst[off + i] = HEX_LOWER[(int) (v & 0xFL)];
+            v >>>= 4;
+        }
     }
 
     static String toHex(byte[] bytes) {

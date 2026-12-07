@@ -47,6 +47,7 @@ public final class MmapBenchmark {
             benchOtelSpanLifecycle(dir.resolve("otel-span.otlp"), iterations / 5);
             benchOtelLogEmit(dir.resolve("otel-log.otlp"), iterations / 5);
             benchVirtualThreadsMpsc(dir.resolve("vthreads.otlp"), 16, iterations / 16);
+            benchPlatformThreads16Counter02(dir.resolve("mt16-counter02.otlp"), 16, iterations / 4);
         } finally {
             try (var s = Files.list(dir)) {
                 s.forEach(p -> { try { Files.deleteIfExists(p); } catch (Exception ignored) {} });
@@ -243,6 +244,44 @@ public final class MmapBenchmark {
                 latch.await();
                 long elapsed = System.nanoTime() - t0;
                 report("Virtual Threads (" + threads + " VT -> MPSC 0x01)", threads * perThread, elapsed, -1L);
+            } finally {
+                stop.set(true);
+                drainer.join(2000L);
+            }
+        }
+    }
+
+    private static void benchPlatformThreads16Counter02(Path path, int threads, int perThread) throws Exception {
+        MmapConfig cfg = MmapConfig.standard8MiB();
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(path).serviceName("bench").config(cfg).build()) {
+            LongCounter counter = otel.getMeter("bench").counterBuilder("bench.req").build();
+            Attributes attrs = Attributes.of(AttributeKey.stringKey("http.method"), "GET");
+            AtomicBoolean stop = new AtomicBoolean(false);
+            Thread drainer = startMetricsDrainer(otel.mmapFile(), stop);
+            try {
+                for (int i = 0; i < 50_000; i++) counter.add(1L, attrs);
+                CountDownLatch start = new CountDownLatch(1);
+                CountDownLatch done = new CountDownLatch(threads);
+                for (int t = 0; t < threads; t++) {
+                    Thread.ofPlatform().daemon().start(() -> {
+                        try {
+                            start.await();
+                            for (int i = 0; i < perThread; i++) {
+                                counter.add(1L, attrs);
+                            }
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                }
+                long t0 = System.nanoTime();
+                start.countDown();
+                done.await();
+                otel.flush();
+                long elapsed = System.nanoTime() - t0;
+                report("16 Platform Threads Counter.add (Codec 0x02)", threads * perThread, elapsed, -1L);
             } finally {
                 stop.set(true);
                 drainer.join(2000L);

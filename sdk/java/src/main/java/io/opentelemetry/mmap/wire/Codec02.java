@@ -70,6 +70,117 @@ public final class Codec02 {
     }
 
     /**
+     * Zero-allocation fast path for encoding a columnar Metrics SoA batch from primitive staging arrays
+     * (no inline attributes and no exemplars).
+     *
+     * @return exact payload byte length (excluding the 8-byte frame envelope)
+     */
+    public static int encodePrimitiveMetricsPayload(
+            MemorySegment seg,
+            long payloadStart,
+            long limit,
+            int[] metricRefs,
+            long[] timestamps,
+            long[] valueBits,
+            int[] attrSetRefs,
+            byte[] rowFlags,
+            int rowCount,
+            int maxFrameSize) {
+        if (rowCount < 1 || rowCount > MAX_SOA_ROWS) {
+            throw new WireException(WireException.Code.INVALID_FRAME, "SoA row_count out of range: " + rowCount);
+        }
+        int effectiveMax = Math.min(maxFrameSize, MAX_SOA_FRAME_SIZE);
+        long maxPayload = effectiveMax - FRAME_ENVELOPE_SIZE;
+        long effectiveLimit = Math.min(limit, payloadStart + maxPayload);
+
+        int firstMetricRef = metricRefs[0];
+        boolean uniformRef = true;
+        long minTs = timestamps[0];
+        long maxTs = minTs;
+        boolean hasAttrSets = attrSetRefs[0] != 0;
+
+        for (int i = 1; i < rowCount; i++) {
+            if (metricRefs[i] != firstMetricRef) {
+                uniformRef = false;
+            }
+            long ts = timestamps[i];
+            if (Long.compareUnsigned(ts, minTs) < 0) minTs = ts;
+            if (Long.compareUnsigned(ts, maxTs) > 0) maxTs = ts;
+            if (attrSetRefs[i] != 0) hasAttrSets = true;
+        }
+
+        boolean deltaTs = Long.compareUnsigned(maxTs - minTs, 0xFFFF_FFFFL) <= 0;
+        long baseTs = deltaTs ? minTs : 0L;
+
+        int batchFlags = 0;
+        if (deltaTs) batchFlags |= SOA_FLAG_DELTA_TS_U32;
+        if (uniformRef) batchFlags |= SOA_FLAG_UNIFORM_REF;
+        if (hasAttrSets) batchFlags |= SOA_FLAG_HAS_ATTR_SETS;
+
+        WireBuffer.checkWritable(payloadStart, SOA_BATCH_HEADER_SIZE, effectiveLimit, "SoA.header");
+        // Write 32-byte Columnar Batch Header
+        WireBuffer.putU16(seg, payloadStart, rowCount);
+        WireBuffer.putU16(seg, payloadStart + 2, batchFlags);
+        WireBuffer.putI32(seg, payloadStart + 4, uniformRef ? firstMetricRef : 0);
+        WireBuffer.putI64(seg, payloadStart + 8, baseTs);
+        WireBuffer.putI64(seg, payloadStart + 16, 0L); // totalAttrs=0, wideValCount=0, stringArenaBytes=0, bytesArenaBytes=0
+        WireBuffer.putI64(seg, payloadStart + 24, 0L); // auxSectionOffset=0, reserved=0
+
+        int rel = SOA_BATCH_HEADER_SIZE; // 32 is already 8-byte aligned
+
+        // 1. values[rowCount]: u64[] (bulk vectorized copy)
+        long valBytes = 8L * rowCount;
+        WireBuffer.checkWritable(payloadStart + rel, valBytes, effectiveLimit, "SoA.values");
+        MemorySegment.copy(valueBits, 0, seg, WireBuffer.LE_LONG_UNALIGNED, payloadStart + rel, rowCount);
+        rel += (int) valBytes;
+
+        // 2. timestamps[rowCount]: u32[] if DELTA_TS_U32 else u64[] (rel is 8-byte aligned)
+        if (deltaTs) {
+            long tsBytes = 4L * rowCount;
+            WireBuffer.checkWritable(payloadStart + rel, tsBytes, effectiveLimit, "SoA.timestamps32");
+            long p = payloadStart + rel;
+            for (int i = 0; i < rowCount; i++) {
+                WireBuffer.putI32(seg, p, (int) (timestamps[i] - baseTs));
+                p += 4;
+            }
+            rel += (int) tsBytes;
+        } else {
+            long tsBytes = 8L * rowCount;
+            WireBuffer.checkWritable(payloadStart + rel, tsBytes, effectiveLimit, "SoA.timestamps64");
+            MemorySegment.copy(timestamps, 0, seg, WireBuffer.LE_LONG_UNALIGNED, payloadStart + rel, rowCount);
+            rel += (int) tsBytes;
+        }
+
+        // 3. metric_refs[rowCount]: u32[] (omitted if UNIFORM_REF; rel is already 4-byte aligned)
+        if (!uniformRef) {
+            long mrBytes = 4L * rowCount;
+            WireBuffer.checkWritable(payloadStart + rel, mrBytes, effectiveLimit, "SoA.metric_refs");
+            MemorySegment.copy(metricRefs, 0, seg, WireBuffer.LE_INT_UNALIGNED, payloadStart + rel, rowCount);
+            rel += (int) mrBytes;
+        }
+
+        // 4. attr_set_refs[rowCount]: u32[] (omitted if !HAS_ATTR_SETS; rel is already 4-byte aligned)
+        if (hasAttrSets) {
+            long asBytes = 4L * rowCount;
+            WireBuffer.checkWritable(payloadStart + rel, asBytes, effectiveLimit, "SoA.attr_set_refs");
+            MemorySegment.copy(attrSetRefs, 0, seg, WireBuffer.LE_INT_UNALIGNED, payloadStart + rel, rowCount);
+            rel += (int) asBytes;
+        }
+
+        // 5. row_flags[rowCount]: u8[] (align 1)
+        WireBuffer.checkWritable(payloadStart + rel, rowCount, effectiveLimit, "SoA.row_flags");
+        MemorySegment.copy(rowFlags, 0, seg, ValueLayout.JAVA_BYTE, payloadStart + rel, rowCount);
+        rel += rowCount;
+
+        int alignedFrameLen = alignUp(FRAME_ENVELOPE_SIZE + rel, 8);
+        if (alignedFrameLen > effectiveMax) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE,
+                    "SoA frame aligned size " + alignedFrameLen + " exceeds max " + effectiveMax);
+        }
+        return rel;
+    }
+
+    /**
      * Encodes a Metrics Columnar SoA batch payload into {@code seg} starting at {@code payloadStart},
      * enforcing {@code 1 <= rowCount <= 256}, {@code totalAttrs <= 4096}, and {@code 8 + payloadLen <= maxFrameSize <= 8192}.
      *

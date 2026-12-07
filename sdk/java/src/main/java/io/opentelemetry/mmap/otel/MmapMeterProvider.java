@@ -66,16 +66,30 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
     private final MmapFile mmapFile;
     private final int resourceRef;
     private final long asyncCollectIntervalMs;
+    private final boolean columnarMetrics;
+    private final boolean attrSetDict;
+    private final int maxInternedAttrSets;
     private final ConcurrentHashMap<ScopeKey, MmapMeter> meters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Attributes, Integer> attrSetCache = new ConcurrentHashMap<>();
+    private final ThreadLocal<AttrCache> localAttrCache = ThreadLocal.withInitial(AttrCache::new);
     private final CopyOnWriteArrayList<Runnable> asyncCallbacks = new CopyOnWriteArrayList<>();
     private final AtomicBoolean schedulerStarted = new AtomicBoolean(false);
     private volatile ScheduledExecutorService asyncScheduler;
+
+    private static final class AttrCache {
+        Attributes a0;
+        int r0;
+        Attributes a1;
+        int r1;
+    }
 
     MmapMeterProvider(MmapFile mmapFile, int resourceRef, long asyncCollectIntervalMs) {
         this.mmapFile = mmapFile;
         this.resourceRef = resourceRef;
         this.asyncCollectIntervalMs = Math.max(50L, asyncCollectIntervalMs);
+        this.columnarMetrics = mmapFile.config().columnarMetrics();
+        this.attrSetDict = mmapFile.config().attrSetDict();
+        this.maxInternedAttrSets = mmapFile.config().maxInternedAttrSets();
     }
 
     @Override
@@ -160,7 +174,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         int attrSetRef = 0;
         List<AnyValue.TlvAttr> inlineAttrs = List.of();
         if (attributes != null && !attributes.isEmpty()) {
-            if (mmapFile.config().attrSetDict()) {
+            if (attrSetDict) {
                 attrSetRef = lookupOrInternAttrSet(attributes);
             }
             if (attrSetRef == 0) {
@@ -168,9 +182,13 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
             }
         }
 
-        if (mmapFile.config().columnarMetrics()) {
-            mmapFile.recordMeasurement(new Codec02.MetricRow(
-                    metricRef, nowNs, isDouble, valueBits, false, attrSetRef, exemplar, inlineAttrs));
+        if (columnarMetrics) {
+            if (exemplar == null && inlineAttrs.isEmpty()) {
+                mmapFile.recordMeasurementFast(metricRef, nowNs, isDouble, valueBits, false, attrSetRef);
+            } else {
+                mmapFile.recordMeasurement(new Codec02.MetricRow(
+                        metricRef, nowNs, isDouble, valueBits, false, attrSetRef, exemplar, inlineAttrs));
+            }
         } else if (inlineAttrs.isEmpty()) {
             mmapFile.writeMeasurement01Fast(metricRef, nowNs, isDouble, valueBits, attrSetRef, exemplar);
         } else {
@@ -180,26 +198,60 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
     }
 
     private int lookupOrInternAttrSet(Attributes attributes) {
+        boolean isPlatform = !Thread.currentThread().isVirtual();
+        AttrCache local = null;
+        if (isPlatform) {
+            local = localAttrCache.get();
+            if (local.a0 == attributes) {
+                return local.r0;
+            }
+            if (local.a1 == attributes) {
+                return local.r1;
+            }
+        }
+
         Integer cached = attrSetCache.get(attributes);
         if (cached != null) {
-            return cached;
+            int ref = cached;
+            if (local != null) {
+                local.a1 = local.a0;
+                local.r1 = local.r0;
+                local.a0 = attributes;
+                local.r0 = ref;
+            }
+            return ref;
         }
-        if (attrSetCache.size() >= mmapFile.config().maxInternedAttrSets()) {
+        if (attrSetCache.size() >= maxInternedAttrSets) {
             return 0;
         }
         List<AnyValue.TlvAttr> attrs = OtelConverters.toTlvAttrs(mmapFile.dictionary(), attributes);
         int ref = mmapFile.dictionary().internAttributeSet(attrs);
         if (ref != 0) {
-            attrSetCache.putIfAbsent(attributes, ref);
+            Integer existing = attrSetCache.putIfAbsent(attributes, ref);
+            if (existing != null) {
+                ref = existing;
+            }
+            if (local != null) {
+                local.a1 = local.a0;
+                local.r1 = local.r0;
+                local.a0 = attributes;
+                local.r0 = ref;
+            }
         }
         return ref;
     }
 
     private static SpanContextData extractExemplar(Context context) {
         Context ctx = context != null ? context : Context.current();
+        if (ctx == Context.root()) {
+            return null;
+        }
         Span span = Span.fromContextOrNull(ctx);
         if (span == null) {
             return null;
+        }
+        if (span instanceof MmapTracerProvider.MmapSpan ms) {
+            return ms.toSpanContextData();
         }
         var sc = span.getSpanContext();
         if (!sc.isValid() || !sc.isSampled()) {

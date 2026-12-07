@@ -20,6 +20,8 @@ public final class MpscShard {
     private final long mask;
     private final int maxFrameSize;
     private final int tombstoneTimeoutMs;
+    // Shared monotonic cached head for virtual threads / non-cached callers (avoids per-frame MPSC_HEAD_OFF acquire & wakeup storm)
+    private volatile long sharedCachedHead;
 
     public MpscShard(MemorySegment fileSegment, long mpscOffset, long capacity, int maxFrameSize, int tombstoneTimeoutMs) {
         this.header = fileSegment.asSlice(mpscOffset, MPSC_HEADER_SIZE);
@@ -28,6 +30,7 @@ public final class MpscShard {
         this.mask = capacity - 1L;
         this.maxFrameSize = maxFrameSize;
         this.tombstoneTimeoutMs = tombstoneTimeoutMs;
+        this.sharedCachedHead = Atomics.getLongAcquire(header, MPSC_HEAD_OFF);
     }
 
     /**
@@ -66,17 +69,16 @@ public final class MpscShard {
 
         long cachedHead = cachedHeadHolder != null
                 ? cachedHeadHolder[0]
-                : Atomics.getLongAcquire(header, MPSC_HEAD_OFF);
+                : sharedCachedHead;
 
-        long cur;
+        long cur = Atomics.getLongOpaque(header, MPSC_TAIL_OFF);
         long off;
         long padBytes;
         long writeOff;
         long needed;
 
-        // Reservation CAS loop
+        // Reservation CAS loop using witness-returning compareAndExchange
         while (true) {
-            cur = Atomics.getLongOpaque(header, MPSC_TAIL_OFF);
             off = cur & mask;
             long remaining = capacity - off;
             if (alignedLen <= remaining) {
@@ -94,15 +96,19 @@ public final class MpscShard {
                 cachedHead = Atomics.getLongAcquire(header, MPSC_HEAD_OFF);
                 if (cachedHeadHolder != null) {
                     cachedHeadHolder[0] = cachedHead;
+                } else {
+                    sharedCachedHead = cachedHead;
                 }
                 if (Long.compareUnsigned(cur + needed, cachedHead + capacity) > 0) {
                     return SpscShard.WriteResult.FULL;
                 }
             }
 
-            if (Atomics.casLong(header, MPSC_TAIL_OFF, cur, cur + needed)) {
+            long witness = Atomics.caeLong(header, MPSC_TAIL_OFF, cur, cur + needed);
+            if (witness == cur) {
                 break;
             }
+            cur = witness;
             Thread.onSpinWait();
         }
 
@@ -110,16 +116,12 @@ public final class MpscShard {
         Atomics.setIntRelease(data, writeOff, -alignedLen);
 
         if (padBytes > 0) {
-            WireBuffer.putU8(data, off + 4, CODEC_PADDING);
-            WireBuffer.putU8(data, off + 5, SIGNAL_PADDING);
-            WireBuffer.putU16(data, off + 6, 0);
+            WireBuffer.putI32(data, off + 4, (CODEC_PADDING & 0xFF) | ((SIGNAL_PADDING & 0xFF) << 8));
             Atomics.setIntRelease(data, off, (int) padBytes);
         }
 
         // Payload write
-        WireBuffer.putU8(data, writeOff + 4, codecId);
-        WireBuffer.putU8(data, writeOff + 5, signalKind);
-        WireBuffer.putU16(data, writeOff + 6, 0);
+        WireBuffer.putI32(data, writeOff + 4, (codecId & 0xFF) | ((signalKind & 0xFF) << 8));
         if (payloadLen > 0) {
             MemorySegment.copy(payloadSrc, payloadOffset, data, writeOff + FRAME_ENVELOPE_SIZE, payloadLen);
         }

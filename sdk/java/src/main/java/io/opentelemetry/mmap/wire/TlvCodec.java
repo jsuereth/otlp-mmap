@@ -12,6 +12,11 @@ import static io.opentelemetry.mmap.wire.ProtocolConstants.*;
  */
 public final class TlvCodec {
 
+    public static final byte INLINE_STRING = 1;
+    public static final byte INLINE_LONG = 2;
+    public static final byte INLINE_DOUBLE = 3;
+    public static final byte INLINE_BOOL = 4;
+
     private TlvCodec() {}
 
     // ---- LpStr ----
@@ -23,8 +28,110 @@ public final class TlvCodec {
         }
         WireBuffer.checkWritable(pos, 2L + byteLen, limit, "LpStr");
         WireBuffer.putU16(seg, pos, byteLen);
-        WireBuffer.writeUtf8(seg, pos + 2, limit, value);
+        WireBuffer.writeUtf8Unchecked(seg, pos + 2, value, byteLen);
         return pos + 2L + byteLen;
+    }
+
+    /**
+     * Zero-allocation encoder for a standalone String {@link AnyValue}.
+     */
+    public static long writeAnyValueString(MemorySegment seg, long pos, long limit, String value) {
+        int len = WireBuffer.utf8Length(value);
+        if (len <= 255) {
+            WireBuffer.checkWritable(pos, 2L + len, limit, "AnyValue.STRING");
+            WireBuffer.putU8(seg, pos, VAL_STRING | TLV_SHORT_LEN_BIT);
+            WireBuffer.putU8(seg, pos + 1, len);
+            WireBuffer.writeUtf8Unchecked(seg, pos + 2, value, len);
+            return pos + 2L + len;
+        }
+        if (len > 0xFFFF) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "String > 65535 bytes");
+        }
+        WireBuffer.checkWritable(pos, 3L + len, limit, "AnyValue.STRING");
+        WireBuffer.putU8(seg, pos, VAL_STRING);
+        WireBuffer.putU16(seg, pos + 1, len);
+        WireBuffer.writeUtf8Unchecked(seg, pos + 3, value, len);
+        return pos + 3L + len;
+    }
+
+    public static int encodedStringAnyValueSize(String value) {
+        int len = WireBuffer.utf8Length(value);
+        return (len <= 255 ? 2 : 3) + len;
+    }
+
+    /**
+     * Exact wire byte size of a primitive/string inline attribute with 32-bit dictionary {@code keyRef}.
+     */
+    public static int encodedInlineAttrSize(byte attrType, String strVal, long longVal) {
+        return switch (attrType) {
+            case INLINE_STRING -> {
+                int len = WireBuffer.utf8Length(strVal);
+                yield 5 + (len <= 255 ? 1 : 2) + len;
+            }
+            case INLINE_LONG -> (longVal >= Integer.MIN_VALUE && longVal <= Integer.MAX_VALUE) ? 9 : 13;
+            case INLINE_DOUBLE -> 13;
+            case INLINE_BOOL -> 5;
+            default -> throw new IllegalArgumentException("Unknown inline attrType: " + attrType);
+        };
+    }
+
+    /**
+     * Zero-allocation encoder for a primitive/string {@code TlvAttr} with 32-bit dictionary {@code keyRef}.
+     */
+    public static long writeInlineAttr(
+            MemorySegment seg, long pos, long limit, int keyRef, byte attrType, String strVal, long longVal) {
+        return switch (attrType) {
+            case INLINE_STRING -> {
+                int len = WireBuffer.utf8Length(strVal);
+                if (len <= 255) {
+                    WireBuffer.checkWritable(pos, 6L + len, limit, "TlvAttr.STRING");
+                    WireBuffer.putU8(seg, pos, VAL_STRING | TLV_SHORT_LEN_BIT);
+                    WireBuffer.putI32(seg, pos + 1, keyRef);
+                    WireBuffer.putU8(seg, pos + 5, len);
+                    WireBuffer.writeUtf8Unchecked(seg, pos + 6, strVal, len);
+                    yield pos + 6L + len;
+                } else {
+                    if (len > 0xFFFF) {
+                        throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "String > 65535 bytes");
+                    }
+                    WireBuffer.checkWritable(pos, 7L + len, limit, "TlvAttr.STRING");
+                    WireBuffer.putU8(seg, pos, VAL_STRING);
+                    WireBuffer.putI32(seg, pos + 1, keyRef);
+                    WireBuffer.putU16(seg, pos + 5, len);
+                    WireBuffer.writeUtf8Unchecked(seg, pos + 7, strVal, len);
+                    yield pos + 7L + len;
+                }
+            }
+            case INLINE_LONG -> {
+                if (longVal >= Integer.MIN_VALUE && longVal <= Integer.MAX_VALUE) {
+                    WireBuffer.checkWritable(pos, 9L, limit, "TlvAttr.INT32");
+                    WireBuffer.putU8(seg, pos, VAL_INT32);
+                    WireBuffer.putI32(seg, pos + 1, keyRef);
+                    WireBuffer.putI32(seg, pos + 5, (int) longVal);
+                    yield pos + 9L;
+                } else {
+                    WireBuffer.checkWritable(pos, 13L, limit, "TlvAttr.INT64");
+                    WireBuffer.putU8(seg, pos, VAL_INT64);
+                    WireBuffer.putI32(seg, pos + 1, keyRef);
+                    WireBuffer.putI64(seg, pos + 5, longVal);
+                    yield pos + 13L;
+                }
+            }
+            case INLINE_DOUBLE -> {
+                WireBuffer.checkWritable(pos, 13L, limit, "TlvAttr.DOUBLE");
+                WireBuffer.putU8(seg, pos, VAL_DOUBLE);
+                WireBuffer.putI32(seg, pos + 1, keyRef);
+                WireBuffer.putI64(seg, pos + 5, longVal);
+                yield pos + 13L;
+            }
+            case INLINE_BOOL -> {
+                WireBuffer.checkWritable(pos, 5L, limit, "TlvAttr.BOOL");
+                WireBuffer.putU8(seg, pos, longVal != 0L ? VAL_BOOL_TRUE : VAL_BOOL_FALSE);
+                WireBuffer.putI32(seg, pos + 1, keyRef);
+                yield pos + 5L;
+            }
+            default -> throw new IllegalArgumentException("Unknown inline attrType: " + attrType);
+        };
     }
 
     public static String readLpStr(MemorySegment seg, WireBuffer.Cursor cur) {

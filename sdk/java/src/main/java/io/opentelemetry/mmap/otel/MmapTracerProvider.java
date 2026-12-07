@@ -19,16 +19,20 @@ import io.opentelemetry.mmap.transport.MmapFile;
 import io.opentelemetry.mmap.wire.AnyValue;
 import io.opentelemetry.mmap.wire.Codec01;
 import io.opentelemetry.mmap.wire.DictionaryCodec;
+import io.opentelemetry.mmap.wire.SpanContextData;
 import io.opentelemetry.mmap.wire.TlvCodec;
 import io.opentelemetry.mmap.wire.WireBuffer;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * OpenTelemetry {@link TracerProvider} backed by OTLP-MMAP v2 crash-immediate Codec {@code 0x01} SpanEvents.
@@ -38,6 +42,8 @@ public final class MmapTracerProvider implements TracerProvider {
     private final MmapFile mmapFile;
     private final int resourceRef;
     private final ConcurrentHashMap<ScopeKey, MmapTracer> tracers = new ConcurrentHashMap<>();
+    private final ThreadLocal<MmapSpanBuilder> localSpanBuilder =
+            ThreadLocal.withInitial(() -> new MmapSpanBuilder(Thread.currentThread()));
 
     MmapTracerProvider(MmapFile mmapFile, int resourceRef) {
         this.mmapFile = mmapFile;
@@ -111,23 +117,73 @@ public final class MmapTracerProvider implements TracerProvider {
 
         @Override
         public SpanBuilder spanBuilder(String spanName) {
-            return new MmapSpanBuilder(scopeRef, spanName == null ? "" : spanName);
+            String n = spanName == null ? "" : spanName;
+            if (!Thread.currentThread().isVirtual()) {
+                MmapSpanBuilder b = localSpanBuilder.get();
+                if (!b.inUse) {
+                    b.reset(scopeRef, n);
+                    return b;
+                }
+            }
+            return new MmapSpanBuilder(scopeRef, n);
         }
     }
 
     private final class MmapSpanBuilder implements SpanBuilder {
-        private final int scopeRef;
-        private final String name;
+        private final Thread ownerThread; // non-null only for thread-local pooled builder
+        private boolean inUse;
+        private int scopeRef;
+        private String name;
         private Context parentContext;
         private boolean noParent = false;
         private SpanKind spanKind = SpanKind.INTERNAL;
         private long startTimeNanos = 0L;
-        private final List<AnyValue.TlvAttr> attributes = new ArrayList<>();
-        private final List<Codec01.LinkRecord> links = new ArrayList<>();
+
+        // 4 inline attribute slots (zero ArrayList/TlvAttr/AnyValue allocation on common 0..4-attr spans)
+        private int inlineCount = 0;
+        private int k0, k1, k2, k3;
+        private byte t0, t1, t2, t3;
+        private String o0, o1, o2, o3;
+        private long v0, v1, v2, v3;
+        private List<AnyValue.TlvAttr> extraAttrs;
+        private List<Codec01.LinkRecord> links;
+
+        MmapSpanBuilder(Thread ownerThread) {
+            this.ownerThread = ownerThread;
+            this.inUse = false;
+        }
 
         MmapSpanBuilder(int scopeRef, String name) {
+            this.ownerThread = null;
+            this.inUse = true;
             this.scopeRef = scopeRef;
             this.name = name;
+        }
+
+        void reset(int scopeRef, String name) {
+            this.inUse = true;
+            this.scopeRef = scopeRef;
+            this.name = name;
+            this.parentContext = null;
+            this.noParent = false;
+            this.spanKind = SpanKind.INTERNAL;
+            this.startTimeNanos = 0L;
+            this.inlineCount = 0;
+        }
+
+        private void releaseIfPooled() {
+            if (ownerThread == Thread.currentThread()) {
+                this.name = null;
+                this.parentContext = null;
+                this.o0 = null;
+                this.o1 = null;
+                this.o2 = null;
+                this.o3 = null;
+                this.extraAttrs = null;
+                this.links = null;
+                this.inlineCount = 0;
+                this.inUse = false;
+            }
         }
 
         @Override
@@ -155,6 +211,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 int flags = Byte.toUnsignedInt(spanContext.getTraceFlags().asByte()) | 0x100
                         | (spanContext.isRemote() ? 0x200 : 0);
                 String ts = OtelConverters.formatTraceState(spanContext.getTraceState());
+                if (links == null) {
+                    links = new ArrayList<>(2);
+                }
                 links.add(new Codec01.LinkRecord(
                         spanContext.getTraceIdBytes(),
                         spanContext.getSpanIdBytes(),
@@ -169,7 +228,7 @@ public final class MmapTracerProvider implements TracerProvider {
         @Override
         public SpanBuilder setAttribute(String key, String value) {
             if (key != null && !key.isEmpty() && value != null) {
-                addAttr(key, AnyValue.ofString(value));
+                addInlineAttr(mmapFile.dictionary().internString(key), TlvCodec.INLINE_STRING, value, 0L);
             }
             return this;
         }
@@ -177,7 +236,7 @@ public final class MmapTracerProvider implements TracerProvider {
         @Override
         public SpanBuilder setAttribute(String key, long value) {
             if (key != null && !key.isEmpty()) {
-                addAttr(key, AnyValue.ofLong(value));
+                addInlineAttr(mmapFile.dictionary().internString(key), TlvCodec.INLINE_LONG, null, value);
             }
             return this;
         }
@@ -185,7 +244,7 @@ public final class MmapTracerProvider implements TracerProvider {
         @Override
         public SpanBuilder setAttribute(String key, double value) {
             if (key != null && !key.isEmpty()) {
-                addAttr(key, AnyValue.ofDouble(value));
+                addInlineAttr(mmapFile.dictionary().internString(key), TlvCodec.INLINE_DOUBLE, null, Double.doubleToRawLongBits(value));
             }
             return this;
         }
@@ -193,22 +252,55 @@ public final class MmapTracerProvider implements TracerProvider {
         @Override
         public SpanBuilder setAttribute(String key, boolean value) {
             if (key != null && !key.isEmpty()) {
-                addAttr(key, AnyValue.ofBoolean(value));
+                addInlineAttr(mmapFile.dictionary().internString(key), TlvCodec.INLINE_BOOL, null, value ? 1L : 0L);
             }
             return this;
         }
 
         @Override
         public <T> SpanBuilder setAttribute(AttributeKey<T> key, T value) {
-            if (key != null && !key.getKey().isEmpty() && value != null) {
-                addAttr(key.getKey(), OtelConverters.attributeToAnyValue(key, value));
+            if (key == null || key.getKey().isEmpty() || value == null) {
+                return this;
+            }
+            int keyRef = mmapFile.dictionary().internString(key.getKey());
+            switch (key.getType()) {
+                case STRING -> addInlineAttr(keyRef, TlvCodec.INLINE_STRING, (String) value, 0L);
+                case LONG -> addInlineAttr(keyRef, TlvCodec.INLINE_LONG, null, ((Long) value).longValue());
+                case DOUBLE -> addInlineAttr(keyRef, TlvCodec.INLINE_DOUBLE, null, Double.doubleToRawLongBits(((Double) value).doubleValue()));
+                case BOOLEAN -> addInlineAttr(keyRef, TlvCodec.INLINE_BOOL, null, ((Boolean) value).booleanValue() ? 1L : 0L);
+                default -> addExtraAttr(keyRef, OtelConverters.attributeToAnyValue(key, value));
             }
             return this;
         }
 
-        private void addAttr(String key, AnyValue val) {
-            int keyRef = mmapFile.dictionary().internString(key);
-            attributes.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(keyRef), val));
+        private void addInlineAttr(int keyRef, byte type, String strVal, long longVal) {
+            switch (inlineCount) {
+                case 0 -> { k0 = keyRef; t0 = type; o0 = strVal; v0 = longVal; inlineCount = 1; }
+                case 1 -> { k1 = keyRef; t1 = type; o1 = strVal; v1 = longVal; inlineCount = 2; }
+                case 2 -> { k2 = keyRef; t2 = type; o2 = strVal; v2 = longVal; inlineCount = 3; }
+                case 3 -> { k3 = keyRef; t3 = type; o3 = strVal; v3 = longVal; inlineCount = 4; }
+                default -> addExtraAttr(keyRef, inlineToAnyValue(type, strVal, longVal));
+            }
+        }
+
+        private void addExtraAttr(int keyRef, AnyValue val) {
+            if (extraAttrs == null) {
+                extraAttrs = new ArrayList<>(4);
+            }
+            extraAttrs.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(keyRef), val));
+        }
+
+        private List<AnyValue.TlvAttr> materializeAllAttrs() {
+            int total = inlineCount + (extraAttrs != null ? extraAttrs.size() : 0);
+            List<AnyValue.TlvAttr> out = new ArrayList<>(total);
+            if (inlineCount > 0) out.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(k0), inlineToAnyValue(t0, o0, v0)));
+            if (inlineCount > 1) out.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(k1), inlineToAnyValue(t1, o1, v1)));
+            if (inlineCount > 2) out.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(k2), inlineToAnyValue(t2, o2, v2)));
+            if (inlineCount > 3) out.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(k3), inlineToAnyValue(t3, o3, v3)));
+            if (extraAttrs != null) {
+                out.addAll(extraAttrs);
+            }
+            return out;
         }
 
         @Override
@@ -229,41 +321,141 @@ public final class MmapTracerProvider implements TracerProvider {
 
         @Override
         public Span startSpan() {
-            SpanContext parentSpanCtx = null;
+            try {
+                if (!noParent && parentContext == null) {
+                    Context ctx = Context.current();
+                    if (ctx == Context.root() && extraAttrs == null && links == null && inlineCount == 0) {
+                        ThreadLocalRandom rng = ThreadLocalRandom.current();
+                        long hi = rng.nextLong();
+                        long lo = rng.nextLong();
+                        if (hi == 0L && lo == 0L) lo = nonZeroLong(rng);
+                        long sid = rng.nextLong();
+                        if (sid == 0L) sid = nonZeroLong(rng);
+                        long startNs = startTimeNanos != 0L ? startTimeNanos : MmapConfig.currentEpochNanos();
+                        int maxPayload = mmapFile.tracesLane().maxPayloadSize();
+                        if (50 + WireBuffer.utf8Length(name) <= maxPayload) {
+                            mmapFile.tracesLane().writeStartSpanNoAttrsFast(
+                                    scopeRef, hi, lo, sid, startNs,
+                                    OtelConverters.toWireSpanKind(spanKind),
+                                    OtelConverters.SPAN_FLAG_SAMPLED_LOCAL,
+                                    false, 0L, name, null);
+                            return new MmapSpan(MmapTracerProvider.this, scopeRef, hi, lo, sid, TraceState.getDefault());
+                        }
+                    }
+                }
+                return startSpanGeneral();
+            } finally {
+                releaseIfPooled();
+            }
+        }
+
+        private static long nonZeroLong(ThreadLocalRandom rng) {
+            long v;
+            do {
+                v = rng.nextLong();
+            } while (v == 0L);
+            return v;
+        }
+
+        private Span startSpanGeneral() {
+            long traceIdHi = 0L;
+            long traceIdLo = 0L;
+            long parentSpanId = 0L;
+            boolean hasParent = false;
+            TraceState traceState = TraceState.getDefault();
+
             if (!noParent) {
                 Context ctx = parentContext != null ? parentContext : Context.current();
-                Span parentSpan = Span.fromContext(ctx);
-                if (parentSpan != null && parentSpan.getSpanContext().isValid()) {
-                    parentSpanCtx = parentSpan.getSpanContext();
+                if (ctx != Context.root()) {
+                    Span parentSpan = Span.fromContextOrNull(ctx);
+                    if (parentSpan instanceof MmapSpan mp) {
+                        traceIdHi = mp.traceIdHi;
+                        traceIdLo = mp.traceIdLo;
+                        parentSpanId = mp.spanId;
+                        hasParent = true;
+                        traceState = mp.traceState;
+                    } else if (parentSpan != null) {
+                        SpanContext psc = parentSpan.getSpanContext();
+                        if (psc.isValid()) {
+                            byte[] pt = psc.getTraceIdBytes();
+                            byte[] ps = psc.getSpanIdBytes();
+                            traceIdHi = OtelConverters.getBigEndianLong(pt, 0);
+                            traceIdLo = OtelConverters.getBigEndianLong(pt, 8);
+                            parentSpanId = OtelConverters.getBigEndianLong(ps, 0);
+                            hasParent = true;
+                            traceState = psc.getTraceState();
+                        }
+                    }
                 }
             }
 
-            byte[] traceId = parentSpanCtx != null ? parentSpanCtx.getTraceIdBytes() : OtelConverters.randomTraceId();
-            byte[] spanId = OtelConverters.randomSpanId();
-            byte[] parentSpanId = parentSpanCtx != null ? parentSpanCtx.getSpanIdBytes() : null;
-            TraceState traceState = parentSpanCtx != null ? parentSpanCtx.getTraceState() : TraceState.getDefault();
+            ThreadLocalRandom rng = ThreadLocalRandom.current();
+            if (!hasParent) {
+                traceIdHi = rng.nextLong();
+                traceIdLo = rng.nextLong();
+                if (traceIdHi == 0L && traceIdLo == 0L) traceIdLo = nonZeroLong(rng);
+            }
+            long spanId = rng.nextLong();
+            if (spanId == 0L) spanId = nonZeroLong(rng);
+
             String traceStateStr = OtelConverters.formatTraceState(traceState);
-            int flags = 0x01 | 0x100; // SAMPLED | HAS_IS_REMOTE (IS_REMOTE=0)
             long startNs = startTimeNanos != 0L ? startTimeNanos : MmapConfig.currentEpochNanos();
+            int wireKind = OtelConverters.toWireSpanKind(spanKind);
 
-            SpanContext spanContext = SpanContext.create(
-                    OtelConverters.toHex(traceId),
-                    OtelConverters.toHex(spanId),
-                    TraceFlags.getSampled(),
-                    traceState);
-
-            // Split initial attributes if needed to strictly respect max_frame_size (zero dictionary spilling!)
             int maxPayload = mmapFile.tracesLane().maxPayloadSize();
             int baseSize = 48
-                    + (parentSpanId != null ? 8 : 0)
+                    + (hasParent ? 8 : 0)
                     + 2 + WireBuffer.utf8Length(name)
                     + (traceStateStr != null ? 2 + WireBuffer.utf8Length(traceStateStr) : 0);
 
-            List<AnyValue.TlvAttr> firstBatch = new ArrayList<>();
+            if (extraAttrs == null && links == null) {
+                int inlineSize = 0;
+                if (inlineCount > 0) inlineSize += TlvCodec.encodedInlineAttrSize(t0, o0, v0);
+                if (inlineCount > 1) inlineSize += TlvCodec.encodedInlineAttrSize(t1, o1, v1);
+                if (inlineCount > 2) inlineSize += TlvCodec.encodedInlineAttrSize(t2, o2, v2);
+                if (inlineCount > 3) inlineSize += TlvCodec.encodedInlineAttrSize(t3, o3, v3);
+
+                if (baseSize + inlineSize <= maxPayload) {
+                    mmapFile.tracesLane().writeStartSpanInlineFast(
+                            scopeRef, traceIdHi, traceIdLo, spanId, startNs,
+                            wireKind, OtelConverters.SPAN_FLAG_SAMPLED_LOCAL,
+                            hasParent, parentSpanId, name, traceStateStr,
+                            inlineCount,
+                            k0, t0, o0, v0,
+                            k1, t1, o1, v1,
+                            k2, t2, o2, v2,
+                            k3, t3, o3, v3);
+                    return new MmapSpan(MmapTracerProvider.this, scopeRef, traceIdHi, traceIdLo, spanId, traceState);
+                }
+            }
+
+            return startSpanSlow(traceIdHi, traceIdLo, spanId, hasParent, parentSpanId,
+                    traceState, traceStateStr, startNs, wireKind, baseSize, maxPayload);
+        }
+
+        private Span startSpanSlow(
+                long traceIdHi, long traceIdLo, long spanId, boolean hasParent, long parentSpanId,
+                TraceState traceState, String traceStateStr, long startNs, int wireKind, int baseSize, int maxPayload) {
+            byte[] traceIdBytes = new byte[16];
+            OtelConverters.putBigEndianLong(traceIdBytes, 0, traceIdHi);
+            OtelConverters.putBigEndianLong(traceIdBytes, 8, traceIdLo);
+            byte[] spanIdBytes = new byte[8];
+            OtelConverters.putBigEndianLong(spanIdBytes, 0, spanId);
+            byte[] parentBytes = null;
+            if (hasParent) {
+                parentBytes = new byte[8];
+                OtelConverters.putBigEndianLong(parentBytes, 0, parentSpanId);
+            }
+
+            List<AnyValue.TlvAttr> allAttrs = (inlineCount == 0 && extraAttrs == null)
+                    ? List.of()
+                    : materializeAllAttrs();
+
+            List<AnyValue.TlvAttr> firstBatch = allAttrs.isEmpty() ? List.of() : new ArrayList<>(allAttrs.size());
             int idx = 0;
             int used = baseSize;
-            while (idx < attributes.size()) {
-                AnyValue.TlvAttr attr = attributes.get(idx);
+            while (idx < allAttrs.size()) {
+                AnyValue.TlvAttr attr = allAttrs.get(idx);
                 int sz = TlvCodec.encodedSize(attr);
                 if (used + sz > maxPayload) {
                     break;
@@ -274,22 +466,29 @@ public final class MmapTracerProvider implements TracerProvider {
             }
 
             mmapFile.writeSpanEvent(new Codec01.StartSpan(
-                    scopeRef, traceId, spanId, startNs,
-                    OtelConverters.toWireSpanKind(spanKind), flags,
-                    parentSpanId, 0, name, traceStateStr, firstBatch));
+                    scopeRef, traceIdBytes, spanIdBytes, startNs,
+                    wireKind, OtelConverters.SPAN_FLAG_SAMPLED_LOCAL,
+                    parentBytes, 0, name, traceStateStr, firstBatch));
 
-            // Emit remaining attributes in split UpdateAttributes frames
-            if (idx < attributes.size()) {
-                emitSplitAttributes(scopeRef, traceId, spanId, attributes.subList(idx, attributes.size()));
+            if (idx < allAttrs.size()) {
+                emitSplitAttributes(scopeRef, traceIdBytes, spanIdBytes, allAttrs.subList(idx, allAttrs.size()));
+            }
+            if (links != null && !links.isEmpty()) {
+                emitSplitLinks(scopeRef, traceIdBytes, spanIdBytes, links);
             }
 
-            // Emit links (splitting one per frame if needed)
-            if (!links.isEmpty()) {
-                emitSplitLinks(scopeRef, traceId, spanId, links);
-            }
-
-            return new MmapSpan(scopeRef, traceId, spanId, spanContext);
+            return new MmapSpan(MmapTracerProvider.this, scopeRef, traceIdHi, traceIdLo, spanId, traceState);
         }
+    }
+
+    static AnyValue inlineToAnyValue(byte type, String strVal, long longVal) {
+        return switch (type) {
+            case TlvCodec.INLINE_STRING -> AnyValue.ofString(strVal);
+            case TlvCodec.INLINE_LONG -> AnyValue.ofLong(longVal);
+            case TlvCodec.INLINE_DOUBLE -> AnyValue.ofDouble(Double.longBitsToDouble(longVal));
+            case TlvCodec.INLINE_BOOL -> AnyValue.ofBoolean(longVal != 0L);
+            default -> AnyValue.Empty.INSTANCE;
+        };
     }
 
     private void emitSplitAttributes(int scopeRef, byte[] traceId, byte[] spanId, List<AnyValue.TlvAttr> attrs) {
@@ -348,41 +547,150 @@ public final class MmapTracerProvider implements TracerProvider {
         }
     }
 
-    private final class MmapSpan implements Span {
-        private final int scopeRef;
-        private final byte[] traceId;
-        private final byte[] spanId;
-        private final SpanContext spanContext;
-        private final AtomicBoolean ended = new AtomicBoolean(false);
-        private volatile int statusCode = 0; // UNSET
-        private volatile String statusMessage = null;
+    static final class MmapSpan implements Span {
 
-        MmapSpan(int scopeRef, byte[] traceId, byte[] spanId, SpanContext spanContext) {
+        private static final VarHandle ENDED_VH;
+
+        static {
+            try {
+                ENDED_VH = MethodHandles.lookup().findVarHandle(MmapSpan.class, "ended", int.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        private final MmapTracerProvider provider;
+        private final int scopeRef;
+        final long traceIdHi;
+        final long traceIdLo;
+        final long spanId;
+        final TraceState traceState;
+
+        @SuppressWarnings("unused") // accessed via ENDED_VH
+        private volatile int ended = 0;
+        private volatile int statusCode = 0; // 0=UNSET, 1=OK, 2=ERROR
+        private volatile String statusMessage = null;
+        private MmapSpanContext cachedSpanContext;
+
+        MmapSpan(MmapTracerProvider provider, int scopeRef, long traceIdHi, long traceIdLo, long spanId, TraceState traceState) {
+            this.provider = provider;
             this.scopeRef = scopeRef;
-            this.traceId = traceId;
+            this.traceIdHi = traceIdHi;
+            this.traceIdLo = traceIdLo;
             this.spanId = spanId;
-            this.spanContext = spanContext;
+            this.traceState = traceState;
+        }
+
+        byte[] traceIdBytes() {
+            byte[] out = new byte[16];
+            OtelConverters.putBigEndianLong(out, 0, traceIdHi);
+            OtelConverters.putBigEndianLong(out, 8, traceIdLo);
+            return out;
+        }
+
+        byte[] spanIdBytes() {
+            byte[] out = new byte[8];
+            OtelConverters.putBigEndianLong(out, 0, spanId);
+            return out;
+        }
+
+        SpanContextData toSpanContextData() {
+            return new SpanContextData(traceIdBytes(), spanIdBytes(), OtelConverters.SPAN_FLAG_SAMPLED_LOCAL);
+        }
+
+        private void emitSingleInlineAttr(int keyRef, byte type, String strVal, long longVal) {
+            int maxPayload = provider.mmapFile.tracesLane().maxPayloadSize();
+            int size = 40 + TlvCodec.encodedInlineAttrSize(type, strVal, longVal);
+            if (size > maxPayload) {
+                provider.mmapFile.tracesLane().recordDrop(size);
+                return;
+            }
+            provider.mmapFile.tracesLane().writeUpdateSingleAttrFast(
+                    scopeRef, traceIdHi, traceIdLo, spanId, keyRef, type, strVal, longVal);
+        }
+
+        @Override
+        public Span setAttribute(String key, String value) {
+            if (ended != 0 || key == null || key.isEmpty() || value == null) {
+                return this;
+            }
+            emitSingleInlineAttr(provider.mmapFile.dictionary().internString(key), TlvCodec.INLINE_STRING, value, 0L);
+            return this;
+        }
+
+        @Override
+        public Span setAttribute(String key, long value) {
+            if (ended != 0 || key == null || key.isEmpty()) {
+                return this;
+            }
+            emitSingleInlineAttr(provider.mmapFile.dictionary().internString(key), TlvCodec.INLINE_LONG, null, value);
+            return this;
+        }
+
+        @Override
+        public Span setAttribute(String key, double value) {
+            if (ended != 0 || key == null || key.isEmpty()) {
+                return this;
+            }
+            emitSingleInlineAttr(
+                    provider.mmapFile.dictionary().internString(key),
+                    TlvCodec.INLINE_DOUBLE,
+                    null,
+                    Double.doubleToRawLongBits(value));
+            return this;
+        }
+
+        @Override
+        public Span setAttribute(String key, boolean value) {
+            if (ended != 0 || key == null || key.isEmpty()) {
+                return this;
+            }
+            emitSingleInlineAttr(provider.mmapFile.dictionary().internString(key), TlvCodec.INLINE_BOOL, null, value ? 1L : 0L);
+            return this;
         }
 
         @Override
         public <T> Span setAttribute(AttributeKey<T> key, T value) {
-            if (ended.get() || key == null || key.getKey().isEmpty() || value == null) {
+            if (ended != 0 || key == null || key.getKey().isEmpty() || value == null) {
                 return this;
             }
-            int keyRef = mmapFile.dictionary().internString(key.getKey());
-            AnyValue.TlvAttr attr = new AnyValue.TlvAttr(
-                    Integer.toUnsignedLong(keyRef), OtelConverters.attributeToAnyValue(key, value));
-            emitSplitAttributes(scopeRef, traceId, spanId, List.of(attr));
+            int keyRef = provider.mmapFile.dictionary().internString(key.getKey());
+            switch (key.getType()) {
+                case STRING -> emitSingleInlineAttr(keyRef, TlvCodec.INLINE_STRING, (String) value, 0L);
+                case LONG -> emitSingleInlineAttr(keyRef, TlvCodec.INLINE_LONG, null, ((Long) value).longValue());
+                case DOUBLE -> emitSingleInlineAttr(keyRef, TlvCodec.INLINE_DOUBLE, null, Double.doubleToRawLongBits(((Double) value).doubleValue()));
+                case BOOLEAN -> emitSingleInlineAttr(keyRef, TlvCodec.INLINE_BOOL, null, ((Boolean) value).booleanValue() ? 1L : 0L);
+                default -> {
+                    AnyValue.TlvAttr attr = new AnyValue.TlvAttr(
+                            Integer.toUnsignedLong(keyRef), OtelConverters.attributeToAnyValue(key, value));
+                    provider.emitSplitAttributes(scopeRef, traceIdBytes(), spanIdBytes(), List.of(attr));
+                }
+            }
             return this;
         }
 
         @Override
         public Span setAllAttributes(Attributes attributes) {
-            if (ended.get() || attributes == null || attributes.isEmpty()) {
+            if (ended != 0 || attributes == null || attributes.isEmpty()) {
                 return this;
             }
-            List<AnyValue.TlvAttr> attrs = OtelConverters.toTlvAttrs(mmapFile.dictionary(), attributes);
-            emitSplitAttributes(scopeRef, traceId, spanId, attrs);
+            List<AnyValue.TlvAttr> attrs = OtelConverters.toTlvAttrs(provider.mmapFile.dictionary(), attributes);
+            provider.emitSplitAttributes(scopeRef, traceIdBytes(), spanIdBytes(), attrs);
+            return this;
+        }
+
+        @Override
+        public Span addEvent(String name) {
+            if (ended != 0 || name == null) {
+                return this;
+            }
+            long tsNs = MmapConfig.currentEpochNanos();
+            int size = 40 + 2 + WireBuffer.utf8Length(name);
+            if (size > provider.mmapFile.tracesLane().maxPayloadSize()) {
+                provider.mmapFile.tracesLane().recordDrop(size);
+                return this;
+            }
+            provider.mmapFile.tracesLane().writeAddEventEmptyFast(scopeRef, traceIdHi, traceIdLo, spanId, tsNs, name);
             return this;
         }
 
@@ -393,13 +701,23 @@ public final class MmapTracerProvider implements TracerProvider {
 
         @Override
         public Span addEvent(String name, Attributes attributes, long timestamp, TimeUnit unit) {
-            if (ended.get() || name == null) {
+            if (ended != 0 || name == null) {
                 return this;
             }
             long tsNs = unit != null ? unit.toNanos(timestamp) : MmapConfig.currentEpochNanos();
-            List<AnyValue.TlvAttr> attrs = OtelConverters.toTlvAttrs(mmapFile.dictionary(), attributes);
-            int maxPayload = mmapFile.tracesLane().maxPayloadSize();
+            int maxPayload = provider.mmapFile.tracesLane().maxPayloadSize();
             int size = 40 + 2 + WireBuffer.utf8Length(name);
+
+            if (attributes == null || attributes.isEmpty()) {
+                if (size > maxPayload) {
+                    provider.mmapFile.tracesLane().recordDrop(size);
+                    return this;
+                }
+                provider.mmapFile.tracesLane().writeAddEventEmptyFast(scopeRef, traceIdHi, traceIdLo, spanId, tsNs, name);
+                return this;
+            }
+
+            List<AnyValue.TlvAttr> attrs = OtelConverters.toTlvAttrs(provider.mmapFile.dictionary(), attributes);
             List<AnyValue.TlvAttr> fitted = new ArrayList<>(attrs.size());
             int dropped = 0;
             for (AnyValue.TlvAttr a : attrs) {
@@ -412,28 +730,39 @@ public final class MmapTracerProvider implements TracerProvider {
                 }
             }
             if (size + (dropped > 0 ? 4 : 0) > maxPayload) {
-                mmapFile.tracesLane().recordDrop(size);
+                provider.mmapFile.tracesLane().recordDrop(size);
                 return this;
             }
-            mmapFile.writeSpanEvent(new Codec01.AddEvent(scopeRef, traceId, spanId, tsNs, dropped, name, fitted));
+            provider.mmapFile.writeSpanEvent(
+                    new Codec01.AddEvent(scopeRef, traceIdBytes(), spanIdBytes(), tsNs, dropped, name, fitted));
             return this;
         }
 
         @Override
         public Span setStatus(StatusCode statusCode, String description) {
-            if (ended.get() || statusCode == null) {
+            if (ended != 0 || statusCode == null || statusCode == StatusCode.UNSET) {
                 return this;
             }
-            int code = OtelConverters.toWireStatusCode(statusCode);
-            this.statusCode = code;
-            this.statusMessage = (statusCode == StatusCode.ERROR) ? description : null;
-            mmapFile.writeSpanEvent(new Codec01.SetStatus(scopeRef, traceId, spanId, code, this.statusMessage));
+            // Per OpenTelemetry spec, once status is OK, further status updates are ignored.
+            if (this.statusCode == 1) {
+                return this;
+            }
+            if (statusCode == StatusCode.OK) {
+                // Coalesce OK into EndSpan (EndSpan already carries status_code) to avoid an extra frame per span.
+                this.statusCode = 1;
+                this.statusMessage = null;
+                return this;
+            }
+            // StatusCode.ERROR: emit SetStatus immediately for crash durability!
+            this.statusCode = 2;
+            this.statusMessage = description;
+            provider.mmapFile.tracesLane().writeSetStatusFast(scopeRef, traceIdHi, traceIdLo, spanId, 2, description);
             return this;
         }
 
         @Override
         public Span recordException(Throwable exception, Attributes additionalAttributes) {
-            if (ended.get() || exception == null) {
+            if (ended != 0 || exception == null) {
                 return this;
             }
             var ab = Attributes.builder();
@@ -456,16 +785,16 @@ public final class MmapTracerProvider implements TracerProvider {
 
         @Override
         public Span updateName(String name) {
-            if (ended.get() || name == null) {
+            if (ended != 0 || name == null) {
                 return this;
             }
-            mmapFile.writeSpanEvent(new Codec01.ChangeSpanName(scopeRef, traceId, spanId, name));
+            provider.mmapFile.tracesLane().writeChangeSpanNameFast(scopeRef, traceIdHi, traceIdLo, spanId, name);
             return this;
         }
 
         @Override
         public Span addLink(SpanContext spanContext, Attributes attributes) {
-            if (ended.get() || spanContext == null || !spanContext.isValid()) {
+            if (ended != 0 || spanContext == null || !spanContext.isValid()) {
                 return this;
             }
             int flags = Byte.toUnsignedInt(spanContext.getTraceFlags().asByte()) | 0x100
@@ -477,34 +806,150 @@ public final class MmapTracerProvider implements TracerProvider {
                     flags,
                     0,
                     ts == null ? "" : ts,
-                    OtelConverters.toTlvAttrs(mmapFile.dictionary(), attributes));
-            emitSplitLinks(scopeRef, traceId, spanId, List.of(lr));
+                    OtelConverters.toTlvAttrs(provider.mmapFile.dictionary(), attributes));
+            provider.emitSplitLinks(scopeRef, traceIdBytes(), spanIdBytes(), List.of(lr));
             return this;
         }
 
         @Override
         public void end() {
-            end(MmapConfig.currentEpochNanos(), TimeUnit.NANOSECONDS);
+            if (!ENDED_VH.compareAndSet(this, 0, 1)) {
+                return;
+            }
+            provider.mmapFile.tracesLane().writeEndSpanFast(
+                    scopeRef, traceIdHi, traceIdLo, spanId, MmapConfig.currentEpochNanos(), statusCode, statusMessage);
         }
 
         @Override
         public void end(long timestamp, TimeUnit unit) {
-            if (!ended.compareAndSet(false, true)) {
+            if (!ENDED_VH.compareAndSet(this, 0, 1)) {
                 return;
             }
             long endNs = unit != null ? unit.toNanos(timestamp) : MmapConfig.currentEpochNanos();
-            mmapFile.writeSpanEvent(new Codec01.EndSpan(
-                    scopeRef, traceId, spanId, endNs, statusCode, false, 0, 0, 0, statusMessage));
+            provider.mmapFile.tracesLane().writeEndSpanFast(
+                    scopeRef, traceIdHi, traceIdLo, spanId, endNs, statusCode, statusMessage);
         }
 
         @Override
         public SpanContext getSpanContext() {
-            return spanContext;
+            MmapSpanContext ctx = cachedSpanContext;
+            if (ctx == null) {
+                ctx = new MmapSpanContext(traceIdHi, traceIdLo, spanId, traceState);
+                cachedSpanContext = ctx;
+            }
+            return ctx;
         }
 
         @Override
         public boolean isRecording() {
-            return !ended.get();
+            return ended == 0;
+        }
+    }
+
+    /**
+     * Lazy-hex {@link SpanContext} avoiding eager hex string formatting and validation unless requested.
+     */
+    private static final class MmapSpanContext implements SpanContext {
+        private final long traceIdHi;
+        private final long traceIdLo;
+        private final long spanId;
+        private final TraceState traceState;
+        private String traceIdHex;
+        private String spanIdHex;
+
+        MmapSpanContext(long traceIdHi, long traceIdLo, long spanId, TraceState traceState) {
+            this.traceIdHi = traceIdHi;
+            this.traceIdLo = traceIdLo;
+            this.spanId = spanId;
+            this.traceState = traceState;
+        }
+
+        @Override
+        public String getTraceId() {
+            String hex = traceIdHex;
+            if (hex == null) {
+                hex = OtelConverters.traceIdToHex(traceIdHi, traceIdLo);
+                traceIdHex = hex;
+            }
+            return hex;
+        }
+
+        @Override
+        public byte[] getTraceIdBytes() {
+            byte[] out = new byte[16];
+            OtelConverters.putBigEndianLong(out, 0, traceIdHi);
+            OtelConverters.putBigEndianLong(out, 8, traceIdLo);
+            return out;
+        }
+
+        @Override
+        public String getSpanId() {
+            String hex = spanIdHex;
+            if (hex == null) {
+                hex = OtelConverters.spanIdToHex(spanId);
+                spanIdHex = hex;
+            }
+            return hex;
+        }
+
+        @Override
+        public byte[] getSpanIdBytes() {
+            byte[] out = new byte[8];
+            OtelConverters.putBigEndianLong(out, 0, spanId);
+            return out;
+        }
+
+        @Override
+        public TraceFlags getTraceFlags() {
+            return TraceFlags.getSampled();
+        }
+
+        @Override
+        public TraceState getTraceState() {
+            return traceState;
+        }
+
+        @Override
+        public boolean isRemote() {
+            return false;
+        }
+
+        @Override
+        public boolean isValid() {
+            return true;
+        }
+
+        @Override
+        public boolean isSampled() {
+            return true;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o instanceof MmapSpanContext other) {
+                return traceIdHi == other.traceIdHi
+                        && traceIdLo == other.traceIdLo
+                        && spanId == other.spanId
+                        && Objects.equals(traceState, other.traceState);
+            }
+            if (o instanceof SpanContext other) {
+                return !other.isRemote()
+                        && TraceFlags.getSampled().equals(other.getTraceFlags())
+                        && Objects.equals(traceState, other.getTraceState())
+                        && getTraceId().equals(other.getTraceId())
+                        && getSpanId().equals(other.getSpanId());
+            }
+            return false;
+        }
+
+        @Override
+        public int hashCode() {
+            int h = Long.hashCode(traceIdHi);
+            h = 31 * h + Long.hashCode(traceIdLo);
+            h = 31 * h + Long.hashCode(spanId);
+            h = 31 * h + Objects.hashCode(traceState);
+            return h;
         }
     }
 }

@@ -3,12 +3,13 @@ package io.opentelemetry.mmap.transport;
 import io.opentelemetry.mmap.wire.AnyValue;
 import io.opentelemetry.mmap.wire.Codec01;
 import io.opentelemetry.mmap.wire.Codec02;
-import io.opentelemetry.mmap.wire.SpanContextData;
 import io.opentelemetry.mmap.wire.WireException;
 
 import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -20,16 +21,29 @@ import static io.opentelemetry.mmap.wire.ProtocolConstants.*;
  * Bounded Codec {@code 0x02} Columnar SoA micro-batcher for Metrics:
  * enforces {@code <= 256} rows, {@code <= 4096} total attrs, {@code <= min(maxFrameSize, 8192)} bytes,
  * a {@code <= 2 ms} daemon flush timer, and a JVM shutdown hook.
+ *
+ * <p>Uses per-platform-thread primitive columnar staging buffers (zero global lock, zero heap allocation)
+ * for steady-state {@code attr_set_ref} rows without exemplars or inline attributes, and a bounded fallback
+ * staging buffer for inline-attribute, exemplar, and virtual-thread rows.
  */
 public final class MetricsBatcher implements AutoCloseable {
 
+    private static final int DEFAULT_FAST_BATCH_CAP = 128;
+
     private final LaneWriter metricsLane;
     private final int maxFrameSize;
-    private final ReentrantLock lock = new ReentrantLock();
-    private final List<Codec02.MetricRow> pending = new ArrayList<>(64);
-    private int pendingAttrs = 0;
-    private int estimatedBytes = FRAME_ENVELOPE_SIZE + SOA_BATCH_HEADER_SIZE;
-    private final MemorySegment encodeScratch;
+    private final int fastBatchCap;
+
+    // Fast path: per-platform-thread primitive columnar staging buffers
+    private final Set<ThreadBuffer> activeBuffers = ConcurrentHashMap.newKeySet();
+    private final ThreadLocal<ThreadBuffer> threadBuffer;
+
+    // Fallback path: inline-attribute, exemplar, and virtual-thread rows
+    private final ReentrantLock fallbackLock = new ReentrantLock();
+    private final List<Codec02.MetricRow> fallbackPending = new ArrayList<>(64);
+    private int fallbackPendingAttrs = 0;
+    private int fallbackEstimatedBytes = FRAME_ENVELOPE_SIZE + SOA_BATCH_HEADER_SIZE;
+    private final MemorySegment fallbackScratch;
 
     private final ScheduledFuture<?> flushTask;
     private final Thread shutdownHook;
@@ -41,10 +55,21 @@ public final class MetricsBatcher implements AutoCloseable {
             long flushIntervalMs) {
         this.metricsLane = metricsLane;
         this.maxFrameSize = Math.min(metricsLane.maxFrameSize(), MAX_SOA_FRAME_SIZE);
-        this.encodeScratch = MemorySegment.ofArray(new byte[this.maxFrameSize]);
+        // Worst-case bytes per primitive row (no inline attrs, no exemplar):
+        // 8(val) + 8(ts64) + 4(metric_ref) + 4(attr_set_ref) + 1(row_flags) = 25 B,
+        // plus 8(envelope) + 32(header) + up to 16(section alignment padding) = 56 B.
+        int maxSafeRows = Math.max(1, (this.maxFrameSize - (FRAME_ENVELOPE_SIZE + SOA_BATCH_HEADER_SIZE + 16)) / 25);
+        this.fastBatchCap = Math.min(DEFAULT_FAST_BATCH_CAP, maxSafeRows);
+        this.fallbackScratch = MemorySegment.ofArray(new byte[this.maxFrameSize]);
+
+        this.threadBuffer = ThreadLocal.withInitial(() -> {
+            ThreadBuffer tb = new ThreadBuffer(Thread.currentThread(), fastBatchCap, maxFrameSize);
+            activeBuffers.add(tb);
+            return tb;
+        });
 
         this.flushTask = daemonScheduler.scheduleAtFixedRate(
-                this::flushQuietly,
+                this::flushFromDaemonQuietly,
                 flushIntervalMs,
                 flushIntervalMs,
                 TimeUnit.MILLISECONDS);
@@ -60,104 +85,246 @@ public final class MetricsBatcher implements AutoCloseable {
     }
 
     /**
-     * Records a metric row into the micro-batcher; automatically flushes if row, attribute,
-     * or byte budget would be exceeded.
+     * Zero-allocation, lock-free-across-threads fast path for recording a steady-state measurement
+     * (no inline attributes, no exemplar) into this platform thread's primitive columnar staging buffer.
+     */
+    public boolean recordFast(
+            int metricRef,
+            long timeUnixNano,
+            boolean isDouble,
+            long valueBits,
+            boolean noRecordedValue,
+            int attrSetRef) {
+        if (closed) {
+            return false;
+        }
+        if (Thread.currentThread().isVirtual()) {
+            return recordFallback(new Codec02.MetricRow(
+                    metricRef, timeUnixNano, isDouble, valueBits, noRecordedValue, attrSetRef, null, List.of()));
+        }
+
+        int rf = 0;
+        if (isDouble) rf |= SOA_METRIC_ROW_VAL_IS_DOUBLE;
+        if (noRecordedValue) rf |= SOA_METRIC_ROW_NO_RECORDED_VALUE;
+        if (attrSetRef != 0) rf |= SOA_METRIC_ROW_USES_ATTR_SET;
+
+        ThreadBuffer buf = threadBuffer.get();
+        buf.bufLock.lock();
+        try {
+            if (closed) {
+                return false;
+            }
+            int idx = buf.count;
+            buf.metricRefs[idx] = metricRef;
+            buf.timestamps[idx] = timeUnixNano;
+            buf.valueBits[idx] = valueBits;
+            buf.attrSetRefs[idx] = attrSetRef;
+            buf.rowFlags[idx] = (byte) rf;
+            idx++;
+            buf.count = idx;
+            if (idx == 1) {
+                buf.hasPending = true;
+            }
+            if (idx >= fastBatchCap) {
+                flushThreadBufferLocked(buf, true);
+            }
+            return true;
+        } finally {
+            buf.bufLock.unlock();
+        }
+    }
+
+    /**
+     * Records a metric row into the micro-batcher; automatically routes primitive rows to the
+     * thread-local fast path and inline-attribute / exemplar rows to the general path.
      */
     public boolean record(Codec02.MetricRow row) {
         if (closed) {
             return false;
         }
+        if (row.exemplar() == null && row.attributes().isEmpty() && !Thread.currentThread().isVirtual()) {
+            return recordFast(
+                    row.metricRef(),
+                    row.timeUnixNano(),
+                    row.isDouble(),
+                    row.valueBits(),
+                    row.noRecordedValue(),
+                    row.attrSetRef());
+        }
+        return recordFallback(row);
+    }
+
+    private boolean recordFallback(Codec02.MetricRow row) {
         int rowAttrs = row.attributes().size();
         int rowEst = estimateRowBytes(row);
 
         List<Codec02.MetricRow> toFlush = null;
-        lock.lock();
+        fallbackLock.lock();
         try {
             if (closed) {
                 return false;
             }
-            if (!pending.isEmpty()
-                    && (pending.size() >= MAX_SOA_ROWS
-                            || pendingAttrs + rowAttrs > MAX_SOA_TOTAL_ATTRS
-                            || estimatedBytes + rowEst > maxFrameSize)) {
-                toFlush = detachPendingLocked();
+            if (!fallbackPending.isEmpty()
+                    && (fallbackPending.size() >= MAX_SOA_ROWS
+                            || fallbackPendingAttrs + rowAttrs > MAX_SOA_TOTAL_ATTRS
+                            || fallbackEstimatedBytes + rowEst > maxFrameSize)) {
+                toFlush = detachFallbackLocked();
             }
-            pending.add(row);
-            pendingAttrs += rowAttrs;
-            estimatedBytes += rowEst;
+            fallbackPending.add(row);
+            fallbackPendingAttrs += rowAttrs;
+            fallbackEstimatedBytes += rowEst;
         } finally {
-            lock.unlock();
+            fallbackLock.unlock();
         }
 
         if (toFlush != null) {
-            emitBatch(toFlush);
+            emitFallbackBatch(toFlush, false);
         }
         return true;
     }
 
+    /**
+     * Deterministically flushes all staged per-thread buffers and fallback rows.
+     */
     public void flush() {
-        List<Codec02.MetricRow> toFlush;
-        lock.lock();
-        try {
-            if (pending.isEmpty()) {
-                return;
+        flushFallback(false);
+        Thread current = Thread.currentThread();
+        for (ThreadBuffer buf : activeBuffers) {
+            buf.bufLock.lock();
+            try {
+                if (buf.count > 0) {
+                    flushThreadBufferLocked(buf, buf.owner == current);
+                }
+                if (!buf.owner.isAlive() && buf.count == 0) {
+                    activeBuffers.remove(buf);
+                }
+            } finally {
+                buf.bufLock.unlock();
             }
-            toFlush = detachPendingLocked();
-        } finally {
-            lock.unlock();
         }
-        emitBatch(toFlush);
+    }
+
+    private void flushFromDaemonQuietly() {
+        try {
+            for (ThreadBuffer buf : activeBuffers) {
+                if (!buf.hasPending) {
+                    if (!buf.owner.isAlive() && buf.bufLock.tryLock()) {
+                        try {
+                            if (buf.count == 0) {
+                                activeBuffers.remove(buf);
+                            }
+                        } finally {
+                            buf.bufLock.unlock();
+                        }
+                    }
+                    continue;
+                }
+                if (buf.bufLock.tryLock()) {
+                    try {
+                        if (buf.count > 0) {
+                            // Never lease an SPSC shard on the daemon thread; route to MPSC directly
+                            flushThreadBufferLocked(buf, false);
+                        }
+                    } finally {
+                        buf.bufLock.unlock();
+                    }
+                }
+            }
+            flushFallback(true);
+        } catch (Throwable ignored) {
+            // Never kill the daemon scheduler thread
+        }
     }
 
     private void flushQuietly() {
         try {
             flush();
         } catch (Throwable ignored) {
-            // Never kill the daemon scheduler thread
+            // Never fail shutdown hook
         }
     }
 
-    private List<Codec02.MetricRow> detachPendingLocked() {
-        List<Codec02.MetricRow> batch = new ArrayList<>(pending);
-        pending.clear();
-        pendingAttrs = 0;
-        estimatedBytes = FRAME_ENVELOPE_SIZE + SOA_BATCH_HEADER_SIZE;
+    private void flushThreadBufferLocked(ThreadBuffer buf, boolean useOwnerLane) {
+        int n = buf.count;
+        if (n <= 0) {
+            buf.hasPending = false;
+            return;
+        }
+        buf.count = 0;
+        buf.hasPending = false;
+        int payloadLen = Codec02.encodePrimitiveMetricsPayload(
+                buf.scratch, 0L, buf.scratch.byteSize(),
+                buf.metricRefs, buf.timestamps, buf.valueBits, buf.attrSetRefs, buf.rowFlags,
+                n, maxFrameSize);
+        if (useOwnerLane) {
+            metricsLane.writeEncoded(CODEC_COLUMNAR_SOA, buf.scratch, 0L, payloadLen);
+        } else {
+            metricsLane.writeEncodedMpscOnly(CODEC_COLUMNAR_SOA, buf.scratch, 0L, payloadLen);
+        }
+    }
+
+    private void flushFallback(boolean fromDaemon) {
+        List<Codec02.MetricRow> toFlush;
+        fallbackLock.lock();
+        try {
+            if (fallbackPending.isEmpty()) {
+                return;
+            }
+            toFlush = detachFallbackLocked();
+        } finally {
+            fallbackLock.unlock();
+        }
+        emitFallbackBatch(toFlush, fromDaemon);
+    }
+
+    private List<Codec02.MetricRow> detachFallbackLocked() {
+        List<Codec02.MetricRow> batch = new ArrayList<>(fallbackPending);
+        fallbackPending.clear();
+        fallbackPendingAttrs = 0;
+        fallbackEstimatedBytes = FRAME_ENVELOPE_SIZE + SOA_BATCH_HEADER_SIZE;
         return batch;
     }
 
-    private void emitBatch(List<Codec02.MetricRow> rows) {
+    private void emitFallbackBatch(List<Codec02.MetricRow> rows, boolean fromDaemon) {
         if (rows.isEmpty()) {
             return;
         }
-        // Synchronize scratch encoding (or split in half if exact encoded size exceeds maxFrameSize)
-        synchronized (encodeScratch) {
-            emitBatchRecursive(rows, 0, rows.size());
+        synchronized (fallbackScratch) {
+            emitFallbackBatchRecursive(rows, 0, rows.size(), fromDaemon);
         }
     }
 
-    private void emitBatchRecursive(List<Codec02.MetricRow> rows, int start, int end) {
+    private void emitFallbackBatchRecursive(List<Codec02.MetricRow> rows, int start, int end, boolean fromDaemon) {
         int count = end - start;
         if (count <= 0) {
             return;
         }
         List<Codec02.MetricRow> slice = (start == 0 && end == rows.size()) ? rows : rows.subList(start, end);
         try {
-            int payloadLen = Codec02.encodeMetricsPayload(encodeScratch, 0L, encodeScratch.byteSize(), slice, maxFrameSize);
-            metricsLane.writeEncoded(CODEC_COLUMNAR_SOA, encodeScratch, 0L, payloadLen);
+            int payloadLen = Codec02.encodeMetricsPayload(
+                    fallbackScratch, 0L, fallbackScratch.byteSize(), slice, maxFrameSize);
+            if (fromDaemon) {
+                metricsLane.writeEncodedMpscOnly(CODEC_COLUMNAR_SOA, fallbackScratch, 0L, payloadLen);
+            } else {
+                metricsLane.writeEncoded(CODEC_COLUMNAR_SOA, fallbackScratch, 0L, payloadLen);
+            }
         } catch (WireException e) {
             if (e.code() == WireException.Code.MESSAGE_TOO_LARGE && count > 1) {
                 int mid = start + (count / 2);
-                emitBatchRecursive(rows, start, mid);
-                emitBatchRecursive(rows, mid, end);
+                emitFallbackBatchRecursive(rows, start, mid, fromDaemon);
+                emitFallbackBatchRecursive(rows, mid, end, fromDaemon);
             } else if (e.code() == WireException.Code.MESSAGE_TOO_LARGE && count == 1) {
-                // Single row too big for SoA batch -> try Codec 0x01 fallback or drop cleanly
                 Codec02.MetricRow r = rows.get(start);
                 try {
                     Codec01.Measurement m = new Codec01.Measurement(
                             r.metricRef(), r.timeUnixNano(), r.isDouble(), r.valueBits(),
                             r.noRecordedValue(), r.attrSetRef(), r.exemplar(), r.attributes());
-                    int len = Codec01.encodeMeasurementPayload(encodeScratch, 0L, encodeScratch.byteSize(), m);
-                    metricsLane.writeEncoded(CODEC_BINARY, encodeScratch, 0L, len);
+                    int len = Codec01.encodeMeasurementPayload(fallbackScratch, 0L, fallbackScratch.byteSize(), m);
+                    if (fromDaemon) {
+                        metricsLane.writeEncodedMpscOnly(CODEC_BINARY, fallbackScratch, 0L, len);
+                    } else {
+                        metricsLane.writeEncoded(CODEC_BINARY, fallbackScratch, 0L, len);
+                    }
                 } catch (WireException oversized) {
                     metricsLane.recordDrop(maxFrameSize);
                 }
@@ -168,13 +335,11 @@ public final class MetricsBatcher implements AutoCloseable {
     }
 
     private static int estimateRowBytes(Codec02.MetricRow row) {
-        // Conservative upper bound: 8(val) + 8(ts) + 4(metric_ref) + 4(attr_set_ref) + 1(flags) + 2(csr_off) + pad
         int bytes = 32;
         if (row.exemplar() != null) {
             bytes += 36;
         }
         for (AnyValue.TlvAttr a : row.attributes()) {
-            // 4(key_ref) + 4(val_u32) + 1(tag) + value bytes
             bytes += 12;
             AnyValue v = a.value();
             if (v instanceof AnyValue.Str s) {
@@ -200,5 +365,29 @@ public final class MetricsBatcher implements AutoCloseable {
             // JVM already shutting down
         }
         flush();
+        activeBuffers.clear();
+    }
+
+    private static final class ThreadBuffer {
+        final ReentrantLock bufLock = new ReentrantLock();
+        final Thread owner;
+        final int[] metricRefs;
+        final long[] timestamps;
+        final long[] valueBits;
+        final int[] attrSetRefs;
+        final byte[] rowFlags;
+        final MemorySegment scratch;
+        int count;
+        volatile boolean hasPending;
+
+        ThreadBuffer(Thread owner, int cap, int maxFrameSize) {
+            this.owner = owner;
+            this.metricRefs = new int[cap];
+            this.timestamps = new long[cap];
+            this.valueBits = new long[cap];
+            this.attrSetRefs = new int[cap];
+            this.rowFlags = new byte[cap];
+            this.scratch = MemorySegment.ofArray(new byte[maxFrameSize]);
+        }
     }
 }
