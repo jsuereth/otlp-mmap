@@ -13,12 +13,12 @@ use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::Trac
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
-use otlp_mmap_core::PartialScope;
-use otlp_mmap_protocol::{any_value::Value, AnyValue, KeyValueRef, MetricRef};
+use otlp_mmap_core::{PartialResource, PartialScope};
+use otlp_mmap_protocol::{AnyValue, KeyValueRef, MetricRef, any_value::Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 
 /// Mock for performing lookups on OTLP-MMAP dictionary.
@@ -26,8 +26,15 @@ pub struct MockSdkLookup {
     pub strings: HashMap<i64, String>,
     pub scopes: HashMap<i64, PartialScope>,
     pub resources: HashMap<i64, opentelemetry_proto::tonic::resource::v1::Resource>,
+    pub resource_schemas: HashMap<i64, String>,
     pub metrics: HashMap<i64, MetricRef>,
     pub should_error: bool,
+}
+
+impl Default for MockSdkLookup {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MockSdkLookup {
@@ -36,6 +43,7 @@ impl MockSdkLookup {
             strings: HashMap::new(),
             scopes: HashMap::new(),
             resources: HashMap::new(),
+            resource_schemas: HashMap::new(),
             metrics: HashMap::new(),
             should_error: false,
         }
@@ -93,13 +101,27 @@ impl SdkLookup for MockSdkLookup {
         &self,
         resource_ref: i64,
     ) -> Result<opentelemetry_proto::tonic::resource::v1::Resource, Error> {
+        self.try_lookup_resource_with_schema(resource_ref)
+            .map(|pr| pr.resource)
+    }
+
+    fn try_lookup_resource_with_schema(&self, resource_ref: i64) -> Result<PartialResource, Error> {
         if self.should_error {
             return Err(
                 otlp_mmap_core::Error::NotFoundInDictionary("intentional".to_owned(), 0).into(),
             );
         }
-        self.resources.get(&resource_ref).cloned().ok_or_else(|| {
-            otlp_mmap_core::Error::NotFoundInDictionary("resource".to_owned(), resource_ref).into()
+        let resource = self.resources.get(&resource_ref).cloned().ok_or_else(|| {
+            otlp_mmap_core::Error::NotFoundInDictionary("resource".to_owned(), resource_ref)
+        })?;
+        let schema_url = self
+            .resource_schemas
+            .get(&resource_ref)
+            .cloned()
+            .unwrap_or_default();
+        Ok(PartialResource {
+            resource,
+            schema_url,
         })
     }
 
@@ -108,6 +130,9 @@ impl SdkLookup for MockSdkLookup {
             return Err(
                 otlp_mmap_core::Error::NotFoundInDictionary("intentional".to_owned(), 0).into(),
             );
+        }
+        if string_ref == 0 {
+            return Ok(String::new());
         }
         self.strings.get(&string_ref).cloned().ok_or_else(|| {
             otlp_mmap_core::Error::NotFoundInDictionary("string".to_owned(), string_ref).into()
@@ -236,8 +261,6 @@ impl<T: prost::Message + Default + Clone + Sync + 'static> AsyncEventQueue<T>
             *idx += 1;
             Ok(self.events[real_idx].to_owned())
         } else {
-            // Return an error that we can catch to stop looping if needed,
-            // though usually we use timeouts.
             Err(otlp_mmap_core::Error::NotFoundInDictionary("queue".to_owned(), *idx as i64).into())
         }
     }

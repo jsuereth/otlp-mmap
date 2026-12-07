@@ -1,14 +1,18 @@
 //! Timeseries identity helpers.
 
+use std::collections::{BTreeMap, HashSet};
+
+use opentelemetry_proto::tonic::common::v1::{AnyValue as OtlpAnyValue, KeyValue};
 use otlp_mmap_protocol::KeyValueRef;
 
 use crate::{AttributeLookup, Error};
 
-/// A hashable time series identity.
-#[derive(Debug)]
+/// A hashable/orderable time series identity with sorted, deduplicated attributes.
+#[derive(Debug, Clone)]
 pub struct TimeSeriesIdentity {
-    attributes: Vec<opentelemetry_proto::tonic::common::v1::KeyValue>,
+    attributes: Vec<KeyValue>,
 }
+
 impl TimeSeriesIdentity {
     /// Constructs a new timeseries identity.
     ///
@@ -16,30 +20,84 @@ impl TimeSeriesIdentity {
     ///
     /// For testing.
     #[cfg(test)]
-    pub fn new<T: Into<Vec<opentelemetry_proto::tonic::common::v1::KeyValue>>>(
-        attributes: T,
-    ) -> TimeSeriesIdentity {
+    pub fn new<T: Into<Vec<KeyValue>>>(attributes: T) -> TimeSeriesIdentity {
         TimeSeriesIdentity {
             attributes: attributes.into(),
         }
     }
-    /// Constructs a new timeseries identifier from the given attribute key value refs.
+
+    /// Constructs a new timeseries identifier from the given attribute key value refs,
+    /// sorting by key and deduplicating duplicate keys (last-write-wins).
+    #[cfg(test)]
     pub fn from_keyvalue_refs<T: AttributeLookup>(
         attributes: &[KeyValueRef],
         sdk: &T,
     ) -> Result<TimeSeriesIdentity, Error> {
-        let mut kvs = Vec::new();
-        for kv in attributes {
-            // TODO - avoid copying kv here.
-            kvs.push(sdk.try_convert_attribute(kv.clone())?);
-        }
-        // Sort by key name for faster comparisons later.
-        kvs.sort_by(|l, r| l.key.cmp(&r.key));
-        // TODO - remove duplicate keys (Ideally we dedup while sorting).
-        Ok(TimeSeriesIdentity { attributes: kvs })
+        let (id, _) = Self::from_keyvalue_refs_filtered(attributes, sdk, None)?;
+        Ok(id)
     }
 
-    pub fn to_otlp_attributes(&self) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> {
+    /// Constructs a new timeseries identifier from the given attribute key value refs,
+    /// sorting by key, deduplicating duplicate keys (last-write-wins), and optionally
+    /// filtering by an `allowed_keys` allow-list.
+    ///
+    /// When `allowed_keys` is `Some(allow_list)`, attributes whose keys are NOT in
+    /// `allow_list` are excluded from the returned `TimeSeriesIdentity` and returned
+    /// in the second element so they can be preserved on exemplars as `filtered_attributes`.
+    pub fn from_keyvalue_refs_filtered<T: AttributeLookup>(
+        attributes: &[KeyValueRef],
+        sdk: &T,
+        allowed_keys: Option<&HashSet<String>>,
+    ) -> Result<(TimeSeriesIdentity, Vec<KeyValue>), Error> {
+        if attributes.is_empty() {
+            return Ok((
+                TimeSeriesIdentity {
+                    attributes: Vec::new(),
+                },
+                Vec::new(),
+            ));
+        }
+
+        // BTreeMap sorts by key name and performs deterministic last-write-wins deduplication.
+        let mut deduped: BTreeMap<String, Option<OtlpAnyValue>> = BTreeMap::new();
+        for kv in attributes {
+            let converted = sdk.try_convert_attribute(kv.clone())?;
+            deduped.insert(converted.key, converted.value);
+        }
+
+        match allowed_keys {
+            Some(allowed) => {
+                let mut kept = Vec::with_capacity(deduped.len());
+                let mut filtered = Vec::new();
+                for (key, value) in deduped {
+                    let kv = KeyValue {
+                        key,
+                        value,
+                        ..Default::default()
+                    };
+                    if allowed.contains(&kv.key) {
+                        kept.push(kv);
+                    } else {
+                        filtered.push(kv);
+                    }
+                }
+                Ok((TimeSeriesIdentity { attributes: kept }, filtered))
+            }
+            None => {
+                let kept = deduped
+                    .into_iter()
+                    .map(|(key, value)| KeyValue {
+                        key,
+                        value,
+                        ..Default::default()
+                    })
+                    .collect();
+                Ok((TimeSeriesIdentity { attributes: kept }, Vec::new()))
+            }
+        }
+    }
+
+    pub fn to_otlp_attributes(&self) -> Vec<KeyValue> {
         self.attributes.clone()
     }
 }
@@ -59,7 +117,6 @@ impl PartialOrd for TimeSeriesIdentity {
 
 impl Ord for TimeSeriesIdentity {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // TODO - Check Efficiency of implementation.
         for (l, r) in self.attributes.iter().zip(other.attributes.iter()) {
             match l.key.cmp(&r.key) {
                 std::cmp::Ordering::Less => return std::cmp::Ordering::Less,
@@ -130,9 +187,7 @@ fn compare_values(
         (Value::KvlistValue(lk), Value::KvlistValue(rk)) => {
             match lk.values.len().cmp(&rk.values.len()) {
                 std::cmp::Ordering::Equal => {
-                    // For Kvlist we should ideally sort them to compare as maps,
-                    // but the user suggested JSON-like strings for complex types.
-                    // Fallthrough to string comparison.
+                    // Fallthrough to normalized string comparison below.
                 }
                 ord => return ord,
             }
@@ -199,9 +254,10 @@ fn any_value_to_string_opt(v: &Option<opentelemetry_proto::tonic::common::v1::An
 mod tests {
     use super::*;
     use opentelemetry_proto::tonic::common::v1::{
-        any_value::Value as OTLPValue, AnyValue as OTLPAnyValue, KeyValue,
+        AnyValue as OTLPAnyValue, KeyValue, any_value::Value as OTLPValue,
     };
-    use otlp_mmap_protocol::{any_value::Value, AnyValue};
+    use otlp_mmap_protocol::{AnyValue, any_value::Value};
+
     fn kv(key: &str, value: OTLPValue) -> KeyValue {
         KeyValue {
             key: key.to_string(),
@@ -210,7 +266,6 @@ mod tests {
         }
     }
 
-    // Mock implementation of `AttributeLookup` for testing `from_keyvalue_refs`
     struct MockAttributeLookup;
 
     impl MockAttributeLookup {
@@ -246,21 +301,14 @@ mod tests {
                         values,
                     })
                 }
-                Value::ValueRef(r) => {
-                    // In this simple mock, we just use the ref as a string
-                    OTLPValue::StringValue(format!("ref_{}", r))
-                }
+                Value::ValueRef(r) => OTLPValue::StringValue(format!("ref_{}", r)),
             })
         }
     }
 
     impl AttributeLookup for MockAttributeLookup {
-        fn try_convert_attribute(
-            &self,
-            kv_ref: KeyValueRef,
-        ) -> Result<opentelemetry_proto::tonic::common::v1::KeyValue, Error> {
-            let key_string = format!("key_{}", kv_ref.key_ref); // Simplified key lookup
-
+        fn try_convert_attribute(&self, kv_ref: KeyValueRef) -> Result<KeyValue, Error> {
+            let key_string = format!("key_{}", kv_ref.key_ref);
             let otlp_value = if let Some(any_value) = kv_ref.value {
                 self.try_convert_anyvalue_internal(any_value)
                     .map(|v| OTLPAnyValue { value: Some(v) })
@@ -268,7 +316,7 @@ mod tests {
                 None
             };
 
-            Ok(opentelemetry_proto::tonic::common::v1::KeyValue {
+            Ok(KeyValue {
                 key: key_string,
                 value: otlp_value,
                 ..Default::default()
@@ -331,6 +379,73 @@ mod tests {
 
         assert_eq!(id.attributes[0].key, "key_1");
         assert_eq!(id.attributes[1].key, "key_2");
+    }
+
+    #[test]
+    fn test_from_keyvalue_refs_deduplicates_last_write_wins() {
+        let sdk = MockAttributeLookup;
+        let attributes_dup = vec![
+            KeyValueRef {
+                key_ref: 2,
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("first".to_string())),
+                }),
+            },
+            KeyValueRef {
+                key_ref: 1,
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("only".to_string())),
+                }),
+            },
+            KeyValueRef {
+                key_ref: 2,
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("second".to_string())),
+                }),
+            },
+        ];
+        let id = TimeSeriesIdentity::from_keyvalue_refs(&attributes_dup, &sdk)
+            .expect("Failed to deduplicate attributes");
+
+        assert_eq!(id.attributes.len(), 2);
+        assert_eq!(
+            id.attributes[0],
+            kv("key_1", OTLPValue::StringValue("only".to_string()))
+        );
+        assert_eq!(
+            id.attributes[1],
+            kv("key_2", OTLPValue::StringValue("second".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_from_keyvalue_refs_filtered_partitions_allowed() {
+        let sdk = MockAttributeLookup;
+        let attrs = vec![
+            KeyValueRef {
+                key_ref: 1,
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("keep".to_string())),
+                }),
+            },
+            KeyValueRef {
+                key_ref: 2,
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("drop".to_string())),
+                }),
+            },
+        ];
+        let mut allowed = HashSet::new();
+        allowed.insert("key_1".to_owned());
+
+        let (id, filtered) =
+            TimeSeriesIdentity::from_keyvalue_refs_filtered(&attrs, &sdk, Some(&allowed))
+                .expect("Failed to filter attributes");
+
+        assert_eq!(id.attributes.len(), 1);
+        assert_eq!(id.attributes[0].key, "key_1");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].key, "key_2");
     }
 
     #[test]
@@ -424,7 +539,7 @@ mod tests {
         assert_eq!(id1, id3);
         assert!(id1 <= id3);
         assert!(id1 >= id3);
-        assert!(id1 < id4); // "value1" < "valueA"
+        assert!(id1 < id4);
     }
 
     #[test]
@@ -454,14 +569,14 @@ mod tests {
 
     #[test]
     fn test_compare_values_kvlist_sorting() {
-        let kv1 = opentelemetry_proto::tonic::common::v1::KeyValue {
+        let kv1 = KeyValue {
             key: "a".to_owned(),
             value: Some(OTLPAnyValue {
                 value: Some(OTLPValue::IntValue(1)),
             }),
             ..Default::default()
         };
-        let kv2 = opentelemetry_proto::tonic::common::v1::KeyValue {
+        let kv2 = KeyValue {
             key: "b".to_owned(),
             value: Some(OTLPAnyValue {
                 value: Some(OTLPValue::IntValue(2)),
@@ -473,10 +588,9 @@ mod tests {
             values: vec![kv1.clone(), kv2.clone()],
         });
         let l2 = OTLPValue::KvlistValue(opentelemetry_proto::tonic::common::v1::KeyValueList {
-            values: vec![kv2.clone(), kv1.clone()],
+            values: vec![kv2, kv1],
         });
 
-        // They should be equal because value_to_string sorts them
         assert_eq!(compare_values(&l1, &l2), std::cmp::Ordering::Equal);
     }
 

@@ -1,10 +1,24 @@
 //! Gauge Aggregation
 
+use opentelemetry_proto::tonic::{
+    common::v1::KeyValue,
+    metrics::v1::{Exemplar, NumberDataPoint, number_data_point},
+};
+
+use super::build_exemplar;
+
 /// Configuration for a Gauge.
 pub struct GaugeAggregationConfig {}
+
 impl super::AggregationConfig for GaugeAggregationConfig {
     fn new_aggregation(&self) -> Box<dyn super::Aggregation> {
-        Box::new(GaugeAggregation { latest_value: 0. })
+        Box::new(GaugeAggregation {
+            latest_value: None,
+            is_double: false,
+            exemplar: None,
+            explicit_start_time: None,
+            flags: 0,
+        })
     }
 
     fn new_collection_data(&self) -> Option<opentelemetry_proto::tonic::metrics::v1::metric::Data> {
@@ -18,38 +32,81 @@ impl super::AggregationConfig for GaugeAggregationConfig {
     }
 }
 
-struct GaugeAggregation {
-    latest_value: f64,
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GaugeValue {
+    Int(i64),
+    Double(f64),
 }
+
+struct GaugeAggregation {
+    latest_value: Option<GaugeValue>,
+    /// Promotes to `AsDouble` once any double measurement is observed on this series.
+    is_double: bool,
+    exemplar: Option<Exemplar>,
+    explicit_start_time: Option<u64>,
+    flags: u32,
+}
+
 impl super::Aggregation for GaugeAggregation {
-    fn join(&mut self, m: otlp_mmap_protocol::Measurement) -> Result<(), crate::Error> {
-        if let Some(v) = m.value {
-            match v {
-                otlp_mmap_protocol::measurement::Value::AsLong(lv) => self.latest_value = lv as f64,
-                otlp_mmap_protocol::measurement::Value::AsDouble(dv) => self.latest_value = dv,
+    fn join(
+        &mut self,
+        m: otlp_mmap_protocol::Measurement,
+        filtered_attributes: Vec<KeyValue>,
+    ) -> Result<(), crate::Error> {
+        let Some(v) = m.value else {
+            return Ok(());
+        };
+        match v {
+            otlp_mmap_protocol::measurement::Value::AsLong(lv) => {
+                self.latest_value = Some(if self.is_double {
+                    GaugeValue::Double(lv as f64)
+                } else {
+                    GaugeValue::Int(lv)
+                });
             }
+            otlp_mmap_protocol::measurement::Value::AsDouble(dv) => {
+                if dv.is_nan() {
+                    return Ok(());
+                }
+                self.is_double = true;
+                self.latest_value = Some(GaugeValue::Double(dv));
+            }
+        }
+        if m.start_time_unix_nano != 0 {
+            self.explicit_start_time = Some(m.start_time_unix_nano);
+        }
+        self.flags = m.flags;
+        if let Some(ex) = build_exemplar(&m, filtered_attributes) {
+            self.exemplar = Some(ex);
         }
         Ok(())
     }
 
     fn collect(
-        &self,
+        &mut self,
         id: &crate::metric::timeseries_id::TimeSeriesIdentity,
         ctx: &crate::metric::CollectionContext,
         cell: &mut opentelemetry_proto::tonic::metrics::v1::metric::Data,
     ) {
+        let Some(latest) = self.latest_value else {
+            return;
+        };
         if let opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge(gauge) = cell {
-            let point = opentelemetry_proto::tonic::metrics::v1::NumberDataPoint {
+            let value = match latest {
+                GaugeValue::Int(i) => number_data_point::Value::AsInt(i),
+                GaugeValue::Double(d) => number_data_point::Value::AsDouble(d),
+            };
+            let exemplars = self.exemplar.take().into_iter().collect();
+            let start_time_unix_nano = self
+                .explicit_start_time
+                .unwrap_or_else(|| ctx.cumulative_start_unix_nano());
+            let point = NumberDataPoint {
                 attributes: id.to_otlp_attributes(),
-                start_time_unix_nano: ctx.start_unix_nano,
-                time_unix_nano: ctx.current_unix_nano,
-                exemplars: Vec::new(),
-                flags: 0,
-                value: Some(
-                    opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(
-                        self.latest_value,
-                    ),
-                ),
+                start_time_unix_nano,
+                time_unix_nano: ctx.current_unix_nano(),
+                exemplars,
+                flags: self.flags,
+                value: Some(value),
             };
             gauge.data_points.push(point);
         }
@@ -59,14 +116,14 @@ impl super::Aggregation for GaugeAggregation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metric::CollectionContext;
     use crate::metric::aggregation::AggregationConfig;
     use crate::metric::timeseries_id::TimeSeriesIdentity;
-    use crate::metric::CollectionContext;
-    use otlp_mmap_protocol::measurement::Value;
-    use otlp_mmap_protocol::Measurement;
+    use opentelemetry_proto::tonic::metrics::v1::exemplar;
+    use otlp_mmap_protocol::{Measurement, SpanContext, measurement::Value};
 
     #[test]
-    fn test_gauge_aggregation_latest() {
+    fn test_gauge_aggregation_latest_preserves_int() {
         let config = GaugeAggregationConfig {};
         let mut agg = config.new_aggregation();
         let id = TimeSeriesIdentity::new(vec![]);
@@ -75,24 +132,34 @@ mod tests {
             .new_collection_data()
             .expect("Failed to create collection data");
 
-        agg.join(Measurement {
-            metric_ref: 1,
-            attributes: vec![],
-            time_unix_nano: 150,
-            span_context: None,
-            value: Some(Value::AsLong(10)),
-            ..Default::default()
-        })
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                attributes: vec![],
+                time_unix_nano: 150,
+                span_context: None,
+                value: Some(Value::AsLong(10)),
+                ..Default::default()
+            },
+            vec![],
+        )
         .expect("Failed to join measurement");
 
-        agg.join(Measurement {
-            metric_ref: 1,
-            attributes: vec![],
-            time_unix_nano: 160,
-            span_context: None,
-            value: Some(Value::AsLong(20)),
-            ..Default::default()
-        })
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                attributes: vec![],
+                time_unix_nano: 160,
+                span_context: Some(SpanContext {
+                    trace_id: vec![5; 16],
+                    span_id: vec![6; 8],
+                    flags: 1,
+                }),
+                value: Some(Value::AsLong(20)),
+                ..Default::default()
+            },
+            vec![],
+        )
         .expect("Failed to join measurement");
 
         agg.collect(&id, &ctx, &mut data);
@@ -102,21 +169,16 @@ mod tests {
             let dp = &gauge.data_points[0];
             assert_eq!(dp.start_time_unix_nano, 100);
             assert_eq!(dp.time_unix_nano, 200);
-            if let Some(
-                opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(v),
-            ) = dp.value
-            {
-                assert_eq!(v, 20.0);
-            } else {
-                panic!("Expected double value");
-            }
+            assert_eq!(dp.value, Some(number_data_point::Value::AsInt(20)));
+            assert_eq!(dp.exemplars.len(), 1);
+            assert_eq!(dp.exemplars[0].value, Some(exemplar::Value::AsInt(20)));
         } else {
             panic!("Expected Gauge data");
         }
     }
 
     #[test]
-    fn test_gauge_aggregation_double() {
+    fn test_gauge_aggregation_double_and_mixed_promotion() {
         let config = GaugeAggregationConfig {};
         let mut agg = config.new_aggregation();
         let id = TimeSeriesIdentity::new(vec![]);
@@ -125,39 +187,37 @@ mod tests {
             .new_collection_data()
             .expect("Failed to create collection data");
 
-        agg.join(Measurement {
-            metric_ref: 1,
-            attributes: vec![],
-            time_unix_nano: 150,
-            span_context: None,
-            value: Some(Value::AsDouble(10.5)),
-            ..Default::default()
-        })
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                time_unix_nano: 150,
+                value: Some(Value::AsDouble(10.5)),
+                ..Default::default()
+            },
+            vec![],
+        )
         .expect("Failed to join measurement");
 
-        agg.join(Measurement {
-            metric_ref: 1,
-            attributes: vec![],
-            time_unix_nano: 160,
-            span_context: None,
-            value: Some(Value::AsDouble(20.25)),
-            ..Default::default()
-        })
+        // Subsequent int on a series that already saw a double promotes to AsDouble
+        agg.join(
+            Measurement {
+                metric_ref: 1,
+                time_unix_nano: 160,
+                value: Some(Value::AsLong(20)),
+                ..Default::default()
+            },
+            vec![],
+        )
         .expect("Failed to join measurement");
 
         agg.collect(&id, &ctx, &mut data);
 
         if let opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge(gauge) = data {
             assert_eq!(gauge.data_points.len(), 1);
-            let dp = &gauge.data_points[0];
-            if let Some(
-                opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(v),
-            ) = dp.value
-            {
-                assert_eq!(v, 20.25);
-            } else {
-                panic!("Expected double value");
-            }
+            assert_eq!(
+                gauge.data_points[0].value,
+                Some(number_data_point::Value::AsDouble(20.0))
+            );
         } else {
             panic!("Expected Gauge data");
         }
