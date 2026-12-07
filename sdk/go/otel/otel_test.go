@@ -1,0 +1,336 @@
+package otel
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/jsuereth/otlp-mmap/sdk/go/mmap"
+)
+
+func TestOTelProviderEndToEndAllSignals(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "otel-e2e.otlp")
+	p, err := NewProvider(
+		path,
+		WithPreset(mmap.PresetEdge2MiB),
+		WithResourceAttributes(
+			attribute.String("service.name", "demo-go"),
+			attribute.String("service.version", "2.0.0"),
+		),
+		WithObservableInterval(0), // drive async callbacks deterministically via Flush/Shutdown
+	)
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// --- 1. Traces ---
+	tr := p.TracerProvider().Tracer("test.tracer", trace.WithInstrumentationVersion("1.0.0"))
+	parentCtx, parentSpan := tr.Start(ctx, "parent-op",
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(attribute.String("demo.lang", "go")),
+	)
+	parentSpan.AddEvent("work.done", trace.WithAttributes(attribute.Int("items", 3)))
+	parentSpan.SetAttributes(attribute.Bool("ok", true))
+	parentSpan.SetName("parent-op-renamed")
+	parentSpan.RecordError(errors.New("transient"))
+	parentSpan.SetStatus(codes.Error, "failed once")
+	parentSpan.SetStatus(codes.Ok, "recovered") // Ok overrides Error per OTel spec
+	parentSpan.SetStatus(codes.Error, "ignored after Ok")
+
+	childCtx, childSpan := tr.Start(parentCtx, "child-op",
+		trace.WithLinks(trace.Link{SpanContext: parentSpan.SpanContext()}),
+	)
+	childSpan.SetStatus(codes.Ok, "")
+	childSpan.End()
+	childSpan.End() // idempotent!
+	parentSpan.End()
+
+	if childSpan.IsRecording() || parentSpan.IsRecording() {
+		t.Fatalf("ended spans must not be recording")
+	}
+
+	// --- 2. Metrics (sync + async) ---
+	m := p.MeterProvider().Meter("test.meter", metric.WithInstrumentationVersion("1.0.0"))
+	reqCounter, err := m.Int64Counter("demo.requests", metric.WithUnit("{req}"))
+	if err != nil {
+		t.Fatalf("Int64Counter: %v", err)
+	}
+	udCounter, err := m.Int64UpDownCounter("demo.inflight")
+	if err != nil {
+		t.Fatalf("Int64UpDownCounter: %v", err)
+	}
+	latHist, err := m.Float64Histogram("demo.latency_ms", metric.WithUnit("ms"))
+	if err != nil {
+		t.Fatalf("Float64Histogram: %v", err)
+	}
+	tempGauge, err := m.Float64Gauge("demo.temp")
+	if err != nil {
+		t.Fatalf("Float64Gauge: %v", err)
+	}
+	fCounter, _ := m.Float64Counter("demo.bytes")
+	fUD, _ := m.Float64UpDownCounter("demo.balance")
+	iHist, _ := m.Int64Histogram("demo.size")
+	iGauge, _ := m.Int64Gauge("demo.active")
+
+	attrSet := attribute.NewSet(
+		attribute.String("demo.lang", "go"),
+		attribute.String("http.method", "GET"),
+	)
+	reqCounter.Add(childCtx, 1, metric.WithAttributeSet(attrSet))
+	reqCounter.Add(childCtx, 2, metric.WithAttributeSet(attrSet))
+	udCounter.Add(ctx, -1, metric.WithAttributes(attribute.String("demo.lang", "go")))
+	latHist.Record(ctx, 12.5, metric.WithAttributeSet(attrSet))
+	tempGauge.Record(ctx, 36.6)
+	fCounter.Add(ctx, 10.5)
+	fUD.Add(ctx, -2.5)
+	iHist.Record(ctx, 42)
+	iGauge.Record(ctx, 7)
+
+	// Async observable instruments + RegisterCallback + Unregister.
+	obsCounter, err := m.Int64ObservableCounter("demo.async_count",
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(55, metric.WithAttributeSet(attrSet))
+			return nil
+		}),
+	)
+	if err != nil || obsCounter == nil {
+		t.Fatalf("Int64ObservableCounter: %v", err)
+	}
+	obsGauge, err := m.Float64ObservableGauge("demo.async_gauge")
+	if err != nil {
+		t.Fatalf("Float64ObservableGauge: %v", err)
+	}
+	reg, err := m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		o.ObserveFloat64(obsGauge, 99.25)
+		return nil
+	}, obsGauge)
+	if err != nil {
+		t.Fatalf("RegisterCallback: %v", err)
+	}
+
+	// --- 3. Logs ---
+	lg := p.LoggerProvider().Logger("test.logger")
+	if !lg.Enabled(ctx, log.EnabledParameters{}) {
+		t.Fatalf("logger should be enabled before Shutdown")
+	}
+	var rec log.Record
+	rec.SetTimestamp(time.Now())
+	rec.SetObservedTimestamp(time.Now())
+	rec.SetSeverity(log.SeverityInfo)
+	rec.SetSeverityText("INFO")
+	rec.SetEventName("demo.log")
+	rec.SetBody(attribute.StringValue("hello from go 0"))
+	rec.AddAttributes(
+		attribute.String("demo.lang", "go"),
+		attribute.Map("nested", attribute.Int("k", 7)),
+	)
+	lg.Emit(childCtx, rec)
+
+	// Flush async callbacks & columnar metric batcher.
+	if err := p.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := reg.Unregister(); err != nil {
+		t.Fatalf("Unregister: %v", err)
+	}
+
+	// Verify Traces drained from mmap.
+	var spanEvents []mmap.SpanEvent
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		spanEvents = append(spanEvents, ev)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	if len(spanEvents) < 9 {
+		t.Fatalf("expected >= 9 span events (starts, events, rename, attrs, status, link, ends), got %d", len(spanEvents))
+	}
+	// Verify parent EndSpan has final status OK (not overridden by Error after Ok).
+	lastEnd := spanEvents[len(spanEvents)-1]
+	if lastEnd.EventKind != mmap.SpanEventEnd || lastEnd.StatusCode != mmap.StatusCodeOK {
+		t.Fatalf("parent EndSpan status = %+v, want OK", lastEnd)
+	}
+
+	// Verify Metrics drained from mmap (Codec 0x02 rows including async observations!).
+	var metricRows []mmap.Measurement
+	_, err = p.Writer().DrainAllMetrics(func(f mmap.Frame) error {
+		if f.CodecID == mmap.CodecColumnarSoA {
+			b, err := mmap.DecodeColumnarMetrics(f.Payload)
+			if err != nil {
+				return err
+			}
+			metricRows = append(metricRows, b.Rows...)
+		} else {
+			dm, err := mmap.DecodeMeasurement(f.Payload)
+			if err != nil {
+				return err
+			}
+			metricRows = append(metricRows, dm)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllMetrics: %v", err)
+	}
+	// 9 sync + 2 async = 11 measurements.
+	if len(metricRows) != 11 {
+		t.Fatalf("expected 11 metric rows (9 sync + 2 async), got %d", len(metricRows))
+	}
+	// First measurement should carry interned attr_set_ref AND span context exemplar!
+	if !metricRows[0].HasAttrSetRef || metricRows[0].AttrSetRef == 0 {
+		t.Fatalf("expected interned attr_set_ref on measurement 0, got %+v", metricRows[0])
+	}
+	if !metricRows[0].HasSpanContext {
+		t.Fatalf("expected exemplar span context on measurement 0")
+	}
+
+	// Verify Logs drained from mmap.
+	var logs []mmap.LogEvent
+	_, err = p.Writer().DrainAllLogs(func(f mmap.Frame) error {
+		le, err := mmap.DecodeLogEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		logs = append(logs, le)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllLogs: %v", err)
+	}
+	if len(logs) != 1 || logs[0].Body.StringVal != "hello from go 0" || !logs[0].HasSpanContext || !logs[0].HasEventName {
+		t.Fatalf("unexpected log events: %+v", logs)
+	}
+
+	// Shutdown must transition producer_state to CLOSED (3) on disk.
+	if err := p.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile after shutdown: %v", err)
+	}
+	hdr, err := mmap.DecodeFileHeader(raw)
+	if err != nil {
+		t.Fatalf("DecodeFileHeader after shutdown: %v", err)
+	}
+	if hdr.ProducerState != mmap.ProducerStateClosed {
+		t.Fatalf("producer_state after Shutdown = %d, want CLOSED (3)", hdr.ProducerState)
+	}
+}
+
+func TestOTelProviderConcurrentRace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "otel-race.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetStandard8MiB), WithResourceAttributes(attribute.String("service.name", "race-go")))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("race")
+	mt := p.MeterProvider().Meter("race")
+	lg := p.LoggerProvider().Logger("race")
+	cnt, _ := mt.Int64Counter("race.reqs")
+	set := attribute.NewSet(attribute.String("k", "v"))
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := context.Background()
+			for i := 0; i < 100; i++ {
+				sCtx, sp := tr.Start(ctx, "op")
+				cnt.Add(sCtx, 1, metric.WithAttributeSet(set))
+				var r log.Record
+				r.SetSeverity(log.SeverityInfo)
+				r.SetBody(attribute.StringValue("msg"))
+				lg.Emit(sCtx, r)
+				sp.End()
+			}
+		}()
+	}
+	wg.Wait()
+	if err := p.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+}
+
+func TestOTelCounterZeroAllocsHotPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "otel-zeroalloc.otlp")
+	cfg := mmap.DefaultConfig(mmap.PresetStandard8MiB)
+	cfg.EnableColumnarMetrics = false // test direct zero-alloc path
+	cfg.HeartbeatInterval = 0
+	p, err := NewProvider(path, WithConfig(cfg), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	m := p.MeterProvider().Meter("bench")
+	cnt, err := m.Int64Counter("bench.reqs")
+	if err != nil {
+		t.Fatalf("Int64Counter: %v", err)
+	}
+	set := attribute.NewSet(attribute.String("http.method", "GET"))
+	opts := []metric.AddOption{metric.WithAttributeSet(set)}
+	ctx := context.Background()
+
+	// Warm caches.
+	cnt.Add(ctx, 1, opts...)
+	_, _ = p.Writer().DrainAllMetrics(func(mmap.Frame) error { return nil })
+
+	allocs := testing.AllocsPerRun(1000, func() {
+		cnt.Add(ctx, 1, opts...)
+		_, _ = p.Writer().DrainAllMetrics(func(mmap.Frame) error { return nil })
+	})
+	if allocs != 0 {
+		t.Fatalf("OTel Int64Counter.Add(WithAttributeSet) warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func BenchmarkOTelCounterAdd(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "bench-otel.otlp")
+	cfg := mmap.DefaultConfig(mmap.PresetStandard8MiB)
+	cfg.EnableColumnarMetrics = false
+	cfg.HeartbeatInterval = 0
+	p, err := NewProvider(path, WithConfig(cfg), WithObservableInterval(0))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	m := p.MeterProvider().Meter("bench")
+	cnt, _ := m.Int64Counter("bench.reqs")
+	set := attribute.NewSet(attribute.String("http.method", "GET"))
+	opts := []metric.AddOption{metric.WithAttributeSet(set)}
+	ctx := context.Background()
+
+	cnt.Add(ctx, 1, opts...)
+	_, _ = p.Writer().DrainAllMetrics(func(mmap.Frame) error { return nil })
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cnt.Add(ctx, 1, opts...)
+		if i&1023 == 1023 {
+			_, _ = p.Writer().DrainAllMetrics(func(mmap.Frame) error { return nil })
+		}
+	}
+}

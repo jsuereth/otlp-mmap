@@ -1,0 +1,84 @@
+//go:build linux
+
+package mmap
+
+import (
+	"sync/atomic"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// Shared (non-private) futex operations per Spec §10.1:
+	// MUST NOT include FUTEX_PRIVATE_FLAG (128) so independent processes mapping
+	// the same file coordinate via (inode, page_offset).
+	futexWait = 0
+	futexWake = 1
+)
+
+// notifier implements Spec §10 cross-process wakeup via Linux shared SYS_FUTEX
+// and optional AF_UNIX SOCK_DGRAM doorbell fallback.
+type notifier struct {
+	waitState  *atomic.Uint32
+	wakeEpoch  *atomic.Uint32
+	useFutex   bool
+	useUDS     bool
+	udsFD      int
+	udsAddr    *unix.SockaddrUnix
+	oneByteBuf [1]byte
+}
+
+func newNotifier(hdr headerAtomics, mmapPath string, featureFlags uint32) *notifier {
+	n := &notifier{
+		waitState:  hdr.waitState,
+		wakeEpoch:  hdr.wakeEpoch,
+		useFutex:   (featureFlags & FeatureFutexWakeup) != 0,
+		useUDS:     (featureFlags & FeatureUDSDoorbell) != 0,
+		udsFD:      -1,
+		oneByteBuf: [1]byte{1},
+	}
+	if n.useUDS && mmapPath != "" {
+		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err == nil {
+			n.udsFD = fd
+			n.udsAddr = &unix.SockaddrUnix{Name: mmapPath + ".sock"}
+		}
+	}
+	return n
+}
+
+// Notify executes the Dekker empty-transition producer wakeup protocol (Spec §10.1 & §10.2).
+// CompareAndSwap(WaitStateSleeping, WaitStateRunning) provides full SeqCst ordering on x86_64/arm64
+// so it cannot reorder before the preceding ring tail/frame_len Release store.
+func (n *notifier) Notify() {
+	if n == nil || n.waitState == nil {
+		return
+	}
+	if !n.waitState.CompareAndSwap(WaitStateSleeping, WaitStateRunning) {
+		return
+	}
+	n.wakeEpoch.Add(1)
+	if n.useFutex {
+		_, _, _ = unix.Syscall6(
+			unix.SYS_FUTEX,
+			uintptr(unsafe.Pointer(n.waitState)),
+			futexWake,
+			1,
+			0,
+			0,
+			0,
+		)
+	}
+	if n.useUDS && n.udsFD >= 0 && n.udsAddr != nil {
+		_ = unix.Sendto(n.udsFD, n.oneByteBuf[:], unix.MSG_DONTWAIT, n.udsAddr)
+	}
+}
+
+// Close releases the optional UDS socket descriptor.
+func (n *notifier) Close() {
+	if n != nil && n.udsFD >= 0 {
+		_ = unix.Close(n.udsFD)
+		n.udsFD = -1
+	}
+}
