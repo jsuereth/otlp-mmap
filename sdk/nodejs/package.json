@@ -1,0 +1,43 @@
+{
+  "name": "@opentelemetry/otlp-mmap",
+  "version": "2.0.0",
+  "description": "OTLP-MMAP v2 high-performance shared-memory OpenTelemetry SDK for Node.js (C++20 N-API + TypeScript)",
+  "type": "module",
+  "gypfile": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "native/",
+    "scripts/",
+    "binding.gyp",
+    "build/Release/otlp_mmap_native.node"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:native": "node scripts/build-native.mjs",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "npm run build:native && npm run build:ts",
+    "test": "node --test test/*.test.mjs",
+    "bench": "node bench/bench.mjs",
+    "demo": "node demo/index.mjs",
+    "clean": "rm -rf build dist"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/api-logs": "^0.200.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.0",
+    "typescript": "^5.8.3"
+  },
+  "license": "Apache-2.0"
+}
