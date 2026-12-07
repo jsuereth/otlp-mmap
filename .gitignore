@@ -1,0 +1,36 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Java
+sdk/java/.gradle/
+sdk/java/build/
+sdk/java/target/
+*.class
+*.jar
+
+# Go
+sdk/go/bin/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+dist/
+wheels/
+
+# Node.js
+node_modules/
+sdk/nodejs/build/
+sdk/nodejs/dist/
+npm-debug.log*
+
+# Runtime / Benchmarks / Temp
+*.otlp
+*.mmap
+*.sock
+/tmp/
+.DS_Store
