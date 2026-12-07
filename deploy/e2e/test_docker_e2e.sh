@@ -437,10 +437,11 @@ scenario_wakeup() {
   log "=== Scenario 4: Cross-Container Shared futex Wakeup (${CHAOS_LANG}) ==="
   start_stack "wakeup" 200 200
 
-  # Step 1: Run a tiny producer to establish the mmap file and confirm separate PID namespaces
+  # Step 1: Run producer in `crash` mode in background so it emits telemetry and
+  # stays alive (producer_state=1 ACTIVE) while the collector drains & parks in FUTEX_WAIT.
   local cname_init="otlp-${RUN_ID}-wakeup-init"
   ACTIVE_CONTAINERS+=("${cname_init}")
-  docker run --name "${cname_init}" \
+  docker run -d --name "${cname_init}" \
     --network "${SC_NET}" \
     --user 10001:10001 \
     -e "OTLP_MMAP_FILE=/otlp/export/wakeup.otlp" \
@@ -448,11 +449,22 @@ scenario_wakeup() {
     -e "OTLP_MMAP_DEMO_SPANS=10" \
     -e "OTLP_MMAP_DEMO_METRICS=10" \
     -e "OTLP_MMAP_DEMO_LOGS=10" \
-    -e "OTLP_MMAP_DEMO_MODE=normal" \
+    -e "OTLP_MMAP_DEMO_MODE=crash" \
     -v "${SC_MMAP_VOL}:/otlp/export" \
     "$(image_for_lang "${CHAOS_LANG}")" >/dev/null
 
-  # Verify collector and producer used separate PID namespaces (default Docker isolation)
+  local deadline=$((SECONDS + 30))
+  until docker logs "${cname_init}" 2>&1 | grep -q "READY_FOR_SIGKILL"; do
+    if (( SECONDS >= deadline )); then
+      echo "ERROR: wakeup producer did not emit READY_FOR_SIGKILL within 30s" >&2
+      docker logs "${cname_init}" >&2 || true
+      cleanup_resources
+      return 1
+    fi
+    sleep 0.2
+  done
+
+  # Verify collector and producer use separate PID namespaces (default Docker isolation)
   local col_pid_ns prod_pid_ns
   col_pid_ns="$(docker inspect -f '{{.HostConfig.PidMode}}' "${SC_MMAP_COL}")"
   prod_pid_ns="$(docker inspect -f '{{.HostConfig.PidMode}}' "${cname_init}")"
@@ -462,15 +474,20 @@ scenario_wakeup() {
     return 1
   fi
 
-  # Wait briefly for collector to drain wakeup.otlp and enter idle FUTEX_WAIT
-  sleep 1
+  # Wait briefly for collector to drain the initial 10 events and park in FUTEX_WAIT
+  sleep 0.5
 
   local hdr_info
   hdr_info="$(inspect_mmap_header "wakeup.otlp")"
   log "MMap header (magic ver flags state dropped_frames dropped_bytes wait wake): ${hdr_info}"
-  read -r magic ver flags _state dropped_frames _dropped_bytes _wait wake_epoch <<< "${hdr_info}"
+  read -r magic ver flags prod_state dropped_frames _dropped_bytes _wait wake_epoch <<< "${hdr_info}"
   if [[ "${magic}" != "OTLPMMP2" || "${ver}" != "2" ]]; then
     echo "ERROR: unexpected mmap header magic=${magic} ver=${ver}" >&2
+    cleanup_resources
+    return 1
+  fi
+  if [[ "${prod_state}" != "1" ]]; then
+    echo "ERROR: expected active producer_state=1 during wakeup probe, got ${prod_state}" >&2
     cleanup_resources
     return 1
   fi
@@ -480,75 +497,84 @@ scenario_wakeup() {
     return 1
   fi
 
-  # Verify HAS_FUTEX_WAKEUP (bit 0) or HAS_UDS_DOORBELL (bit 4) and wake_epoch > 0,
-  # then measure cross-container ring drain latency using a Python probe container on the
-  # same tmpfs volume (proving FUTEX_WAKE wakes the sleeping collector far faster than the
-  # 250ms fallback polling timeout!).
-  local drain_ms
-  drain_ms="$(docker run --rm --user 10001:10001 \
+  # Step 2: From a third isolated container sharing the same tmpfs volume, wait until
+  # the collector parks in wait_state == 1 (SLEEPING) and execute 3 shared SYS_futex
+  # FUTEX_WAKE calls (WITHOUT FUTEX_PRIVATE_FLAG). Assert the kernel wakes the collector
+  # across container PID & mount namespaces (woken >= 1) well below the 250ms fallback!
+  docker run --rm --user 10001:10001 \
     -v "${SC_MMAP_VOL}:/otlp/export" \
     python:3.13-alpine python3 -c "
-import ctypes, mmap, os, struct, time
+import ctypes, mmap, os, platform, statistics, struct, sys, time
 
-# Wait until collector is parked (wait_state == 1) or up to 1s
+arch = platform.machine()
+sys_futex = {'x86_64': 202, 'aarch64': 98, 'arm64': 98}.get(arch)
+if sys_futex is None:
+    raise RuntimeError(f'Unsupported architecture for SYS_futex probe: {arch}')
+
+FUTEX_WAKE = 1  # shared (explicitly NO FUTEX_PRIVATE_FLAG)
+libc = ctypes.CDLL(None, use_errno=True)
+
 path = '/otlp/export/wakeup.otlp'
 fd = os.open(path, os.O_RDWR)
 size = os.fstat(fd).st_size
 mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-
-deadline = time.monotonic() + 1.0
-while time.monotonic() < deadline:
-    wait_state = struct.unpack_from('<I', mm, 128)[0]
-    if wait_state == 1:
-        break
-    time.sleep(0.005)
-
-wait_before, wake_before = struct.unpack_from('<II', mm, 128)
-# Trigger Linux SYS_futex(FUTEX_WAKE, 1) without FUTEX_PRIVATE_FLAG across container namespaces
-libc = ctypes.CDLL('libc.so.6' if os.path.exists('/lib/libc.so.6') else 'libc.musl-x86_64.so.1', use_errno=True)
 buf_addr = ctypes.addressof(ctypes.c_char.from_buffer(mm, 128))
-SYS_futex = 202  # x86_64
-FUTEX_WAKE = 1   # shared (no FUTEX_PRIVATE_FLAG)
 
-t0 = time.perf_counter_ns()
-struct.pack_into('<I', mm, 132, (wake_before + 1) & 0xFFFFFFFF)
-woken = libc.syscall(SYS_futex, ctypes.c_void_p(buf_addr), FUTEX_WAKE, 1, None, None, 0)
-t_wake = time.perf_counter_ns()
+latencies_ms = []
+woken_counts = []
 
-# Poll wait_state returning to 0 (RUNNING) after wakeup
-while time.perf_counter_ns() - t0 < 250_000_000:
-    if struct.unpack_from('<I', mm, 128)[0] == 0:
-        break
-t1 = time.perf_counter_ns()
+for trial in range(3):
+    deadline = time.monotonic() + 2.0
+    wait_before = 0
+    while time.monotonic() < deadline:
+        wait_before = struct.unpack_from('<I', mm, 128)[0]
+        if wait_before == 1:
+            break
+        time.sleep(0.002)
+    assert wait_before == 1, f'Trial {trial}: collector never parked in FUTEX_WAIT (wait_state={wait_before})'
+
+    wake_before = struct.unpack_from('<I', mm, 132)[0]
+    t0 = time.perf_counter_ns()
+    struct.pack_into('<I', mm, 132, (wake_before + 1) & 0xFFFFFFFF)
+    woken = libc.syscall(sys_futex, ctypes.c_void_p(buf_addr), FUTEX_WAKE, 1, None, None, 0)
+    if woken < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f'SYS_futex(FUTEX_WAKE) failed with errno={err}')
+
+    # Measure time until woken collector clears wait_state -> 0 (or returns from FUTEX_WAIT)
+    saw_zero = False
+    while time.perf_counter_ns() - t0 < 250_000_000:
+        if struct.unpack_from('<I', mm, 128)[0] == 0:
+            saw_zero = True
+            break
+    t1 = time.perf_counter_ns()
+    elapsed_ms = (t1 - t0) / 1e6
+    assert woken >= 1, f'Trial {trial}: expected kernel to wake >= 1 cross-container waiter, got woken={woken}'
+    woken_counts.append(woken)
+    if saw_zero:
+        latencies_ms.append(elapsed_ms)
+    # Give collector a brief moment to re-park before next trial
+    time.sleep(0.05)
+
 mm.close()
 os.close(fd)
-elapsed_ms = (t1 - t0) / 1e6
-print(f'{elapsed_ms:.3f} {wait_before} {wake_before} {woken}')
-" 2>/dev/null || echo "0.000 0 0 0")"
 
-  log "Cross-container shared futex probe (elapsed_ms wait_before wake_before futex_woken): ${drain_ms}"
-  read -r elapsed_ms wait_before _wake_before futex_woken <<< "${drain_ms}"
+assert latencies_ms, 'Never observed collector transitioning wait_state 1 -> 0 after FUTEX_WAKE'
+med_ms = statistics.median(latencies_ms)
+assert med_ms < 100.0, f'Cross-container shared futex wakeup too slow: median={med_ms:.3f} ms (expected < 100 ms)'
+print(f'Verified cross-container shared futex wakeup across 3 trials: woken={woken_counts}, median={med_ms:.3f} ms, samples={[round(x, 3) for x in latencies_ms]} ms')
+"
 
-  # Verify end-to-end telemetry delivery too
+  # Step 3: Terminate the sleeping wakeup producer and verify end-to-end telemetry delivery
+  docker kill -s SIGKILL "${cname_init}" >/dev/null 2>&1 || true
+
   local out_file="${TMP_WORKDIR}/wakeup-output.json"
   wait_and_verify "${out_file}" \
     --services "demo-wakeup" \
     --lang "${CHAOS_LANG}" \
     --expected-spans 10 \
-    --expected-metrics 10 \
-    --expected-logs 10
-
-  # If collector was parked in FUTEX_WAIT (wait_before == 1), assert fast wakeup (< 100ms, well below 250ms timeout)
-  if [[ "${wait_before}" == "1" ]]; then
-    python3 -c "
-ms = float('${elapsed_ms}')
-woken = int('${futex_woken}')
-assert ms < 100.0, f'Cross-container futex wakeup too slow: {ms:.3f} ms (expected < 100 ms)'
-print(f'Verified cross-container shared futex wakeup: {ms:.3f} ms (woken={woken}, well below 250ms fallback)')
-"
-  else
-    log "Collector remained active (wait_state=${wait_before}, wake_epoch=${wake_epoch}, flags=${flags}); telemetry drained cleanly across container namespaces."
-  fi
+    --expected-logs 10 \
+    --skip-metrics
 
   cleanup_resources
   log "PASS: Scenario 4 (Cross-Container Shared futex Wakeup)"
