@@ -1,0 +1,22 @@
+[package]
+name = "otlp-mmap-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core OTLP-MMAP v2 shared-memory transport, Dictionary v2, and zero-copy dual-mode codecs (0x01 / 0x02)"
+
+[dependencies]
+ahash.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "core_bench"
+harness = false

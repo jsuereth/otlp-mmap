@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/otlp-mmap-core",
+    "crates/otlp-mmap-collector",
+    "crates/otlp-mmap-sdk",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+
+[workspace.dependencies]
+ahash = "0.8"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+criterion = { version = "0.8", features = ["html_reports"] }
+libc = "0.2"
+memmap2 = "0.9"
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "metrics", "trace", "logs"] }
+parking_lot = "0.12"
+prost = "0.14"
+smallvec = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tonic = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+otlp-mmap-core = { path = "crates/otlp-mmap-core" }
+otlp-mmap-collector = { path = "crates/otlp-mmap-collector" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
