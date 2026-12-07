@@ -1,0 +1,145 @@
+# Interactive Head-to-Head Demo: Traditional OTel SDK (OTLP/gRPC) vs OTLP-MMAP v2
+#
+# Runs both Java 25 and Python 3.14 HTTP servers in BOTH modes side-by-side:
+#   - java-pure   (http://localhost:8081) : Traditional OpenTelemetry Java SDK -> OTLP/gRPC
+#   - java-mmap   (http://localhost:8082) : OTLP-MMAP v2 Java FFM SDK -> tmpfs -> otlp-mmap-collector
+#   - python-pure (http://localhost:8083) : Traditional OpenTelemetry Python SDK -> OTLP/gRPC
+#   - python-mmap (http://localhost:8084) : OTLP-MMAP v2 Python PyO3 SDK -> tmpfs -> otlp-mmap-collector
+#
+# Usage (interactive exploration):
+#   docker compose -f demos/vs-pure-sdk/docker-compose.yml up --build
+#   curl http://localhost:8081/hello
+#   curl http://localhost:8082/fib?n=15
+#   curl http://localhost:8083/hello
+#   curl http://localhost:8084/fib?n=15
+#   curl -s http://localhost:8888/metrics | grep otelcol_receiver_accepted
+#
+# For rigorous, CPU-isolated sequential head-to-head benchmarks, run:
+#   ./demos/vs-pure-sdk/run_comparison.sh
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.161.0
+    user: "10001:10001"
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8888:8888"
+      - "13133:13133"
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    networks:
+      - vs-net
+
+  otlp-mmap-collector:
+    build:
+      context: ../../rust
+      dockerfile: collector.Dockerfile
+    image: otlp-mmap-collector:v2
+    user: "10001:10001"
+    depends_on:
+      - otel-collector
+    environment:
+      OTLP_MMAP_DIR: /otlp/export
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTLP_MMAP_FLUSH_INTERVAL_MS: "1000"
+      OTLP_MMAP_METRIC_INTERVAL_MS: "1000"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - vs-net
+
+  java-pure:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/java-server/Dockerfile
+    image: otlp-mmap-vs-pure-java:v2
+    user: "10001:10001"
+    depends_on:
+      - otel-collector
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-java-pure
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "16"
+    ports:
+      - "8081:8080"
+    networks:
+      - vs-net
+
+  java-mmap:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/java-server/Dockerfile
+    image: otlp-mmap-vs-pure-java:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-java-mmap
+      OTLP_MMAP_FILE: /otlp/export/java.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "16"
+    ports:
+      - "8082:8080"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - vs-net
+
+  python-pure:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/python-server/Dockerfile
+    image: otlp-mmap-vs-pure-python:v2
+    user: "10001:10001"
+    depends_on:
+      - otel-collector
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-python-pure
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "8"
+    ports:
+      - "8083:8080"
+    networks:
+      - vs-net
+
+  python-mmap:
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/python-server/Dockerfile
+    image: otlp-mmap-vs-pure-python:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-python-mmap
+      OTLP_MMAP_FILE: /otlp/export/python.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "8"
+    ports:
+      - "8084:8080"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - vs-net
+
+networks:
+  vs-net:
+    driver: bridge
+
+volumes:
+  mmap-shared:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=256m,mode=1777"
