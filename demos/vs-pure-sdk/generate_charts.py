@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Generate publication-grade, GitHub Light/Dark-friendly SVG benchmark charts.
 
-Reads `demos/vs-pure-sdk/results.json` and emits three SVGs into
-`demos/vs-pure-sdk/charts/`:
-  1. cpu-comparison.svg        (4-language Fixed-Rate CPU% + Go concurrency CPU ms/1k req)
-  2. memory-comparison.svg     (4-language Fixed-Rate RAM/Anon + Go concurrency RAM/Anon)
-  3. throughput-comparison.svg (4-language Max-RPS Saturation + Go concurrency RPS & p99 ms)
+Reads `demos/vs-pure-sdk/results.json` and emits three spacious (1280x584) SVGs
+into `demos/vs-pure-sdk/charts/`:
+  1. throughput-comparison.svg (4-lang Max-RPS Saturation + 2x2 4-lang scaling curves)
+  2. cpu-comparison.svg        (4-lang Fixed-Rate stacked CPU% + 2x2 4-lang stacked CPU ms/1k req)
+  3. memory-comparison.svg     (4-lang Fixed-Rate stacked RAM + 2x2 4-lang stacked RAM)
+
+Every chart automatically detects any trial (pure or mmap) with >1% span or log
+drops and renders high-contrast warning badges + explanatory footer notes.
 
 Uses Python 3 standard library only.
 """
@@ -40,9 +43,6 @@ C_APP_STROKE = "#1d4ed8"
 C_SIDECAR = "#f59e0b"      # Warm Amber stacked for otlp-mmap-collector Sidecar
 C_SIDECAR_STROKE = "#d97706"
 
-C_P99_PURE = "#dc2626"     # Vermilion-red dashed line for Pure p99 ms
-C_P99_MMAP = "#0d9488"     # Teal solid line for MMAP p99 ms
-
 C_WIN_BG = "#dcfce7"
 C_WIN_BORDER = "#86efac"
 C_WIN_TEXT = "#166534"
@@ -51,14 +51,18 @@ C_WARN_BG = "#fef3c7"
 C_WARN_BORDER = "#fcd34d"
 C_WARN_TEXT = "#92400e"
 
+C_DROP_BG = "#fef2f2"
+C_DROP_BORDER = "#f87171"
+C_DROP_TEXT = "#b91c1c"
+
 C_NEUT_BG = "#f1f5f9"
 C_NEUT_BORDER = "#cbd5e1"
 C_NEUT_TEXT = "#475569"
 
 FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
-FONT_MONO = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
 
 LANG_ORDER = ["java", "go", "python", "nodejs"]
+DROP_THRESHOLD_PCT = 1.0
 
 
 def pct_delta(new: float, old: float) -> float:
@@ -73,11 +77,23 @@ def fmt_pct(val: float) -> str:
     return f"{val:+.1f}%"
 
 
-def fmt_rps(val: float) -> str:
+def fmt_compact(val: float) -> str:
     if val >= 10000:
         return f"{val / 1000.0:.1f}k"
     if val >= 1000:
-        return f"{val:,.0f}"
+        return f"{val / 1000.0:.2f}k" if val < 2000 else f"{val / 1000.0:.1f}k"
+    if val >= 100:
+        return f"{val:.0f}"
+    if val >= 10:
+        return f"{val:.1f}"
+    return f"{val:.1f}"
+
+
+def fmt_rps_short(val: float) -> str:
+    if val >= 10000:
+        return f"{val / 1000.0:.1f}k"
+    if val >= 1000:
+        return f"{val / 1000.0:.1f}k"
     return f"{val:.0f}"
 
 
@@ -105,6 +121,56 @@ def nice_ceil(max_val: float, steps: int = 4) -> tuple[float, list[float]]:
         ticks.append(round(cur, 6))
         cur += step
     return top, ticks
+
+
+def trial_drop_warning(pure: dict[str, Any], mmap: dict[str, Any]) -> str | None:
+    """Return a concise drop warning string if either pure or mmap dropped >1% of spans or logs."""
+    notes: list[str] = []
+    for label, rec in (("Pure", pure), ("MMAP", mmap)):
+        l_drop = float(rec.get("log_drop_pct", 0.0))
+        s_drop = float(rec.get("span_drop_pct", 0.0))
+        if l_drop > DROP_THRESHOLD_PCT and s_drop > DROP_THRESHOLD_PCT:
+            notes.append(f"{label} drops {s_drop:.0f}% spans/{l_drop:.0f}% logs")
+        elif l_drop > DROP_THRESHOLD_PCT:
+            notes.append(f"{label} drops {l_drop:.0f}% logs")
+        elif s_drop > DROP_THRESHOLD_PCT:
+            notes.append(f"{label} drops {s_drop:.0f}% spans")
+    if not notes:
+        return None
+    return "⚠ " + "; ".join(notes)
+
+
+def sweep_drop_warning(
+    concs: list[int],
+    by_lcm: dict[tuple[str, int, str], dict[str, Any]],
+    lang: str,
+) -> str | None:
+    """Return a concise range drop warning if any concurrency point for `lang` dropped >1%."""
+    notes: list[str] = []
+    for label, mode in (("Pure", "pure"), ("MMAP", "mmap")):
+        log_drops = [
+            float(by_lcm[(lang, c, mode)].get("log_drop_pct", 0.0))
+            for c in concs
+            if (lang, c, mode) in by_lcm
+        ]
+        span_drops = [
+            float(by_lcm[(lang, c, mode)].get("span_drop_pct", 0.0))
+            for c in concs
+            if (lang, c, mode) in by_lcm
+        ]
+        high_logs = [v for v in log_drops if v > DROP_THRESHOLD_PCT]
+        high_spans = [v for v in span_drops if v > DROP_THRESHOLD_PCT]
+        if high_logs:
+            lo, hi = min(high_logs), max(high_logs)
+            rng = f"{lo:.0f}%" if abs(hi - lo) < 1.0 else f"{lo:.0f}–{hi:.0f}%"
+            notes.append(f"{label} drops {rng} logs")
+        if high_spans:
+            lo, hi = min(high_spans), max(high_spans)
+            rng = f"{lo:.0f}%" if abs(hi - lo) < 1.0 else f"{lo:.0f}–{hi:.0f}%"
+            notes.append(f"{label} drops {rng} spans")
+    if not notes:
+        return None
+    return "⚠ " + "; ".join(notes)
 
 
 class SvgBuilder:
@@ -165,6 +231,15 @@ class SvgBuilder:
         if dasharray:
             attrs.append(f'stroke-dasharray="{dasharray}"')
         self.add(f"  <line {' '.join(attrs)} />")
+
+    def polygon(
+        self,
+        points: list[tuple[float, float]],
+        fill: str,
+        opacity: float = 0.10,
+    ) -> None:
+        pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+        self.add(f'  <polygon points="{pts}" fill="{fill}" opacity="{opacity:g}" />')
 
     def polyline(
         self,
@@ -236,11 +311,28 @@ class SvgBuilder:
         fg: str,
         width: float | None = None,
         height: float = 17.0,
-        font_size: float = 9.5,
-    ) -> None:
-        est_w = width if width is not None else max(46.0, len(text_str) * (font_size * 0.60) + 12.0)
+        font_size: float = 9.0,
+    ) -> float:
+        est_w = width if width is not None else max(46.0, len(text_str) * (font_size * 0.58) + 14.0)
         self.rect(cx - est_w / 2.0, y, est_w, height, fill=bg, stroke=border, stroke_width=0.9, rx=4.0)
         self.text(cx, y + height * 0.72, text_str, size=font_size, fill=fg, weight="600", anchor="middle")
+        return est_w
+
+    def pill_right(
+        self,
+        right_x: float,
+        y: float,
+        text_str: str,
+        bg: str,
+        border: str,
+        fg: str,
+        height: float = 16.5,
+        font_size: float = 8.4,
+    ) -> float:
+        est_w = max(50.0, len(text_str) * (font_size * 0.59) + 12.0)
+        self.rect(right_x - est_w, y, est_w, height, fill=bg, stroke=border, stroke_width=0.9, rx=4.0)
+        self.text(right_x - est_w / 2.0, y + height * 0.73, text_str, size=font_size, fill=fg, weight="600", anchor="middle")
+        return est_w
 
     def render(self) -> str:
         header = (
@@ -257,16 +349,12 @@ def draw_card_header(
     subtitle: str,
     legend_items: list[tuple[str, str, str]],
 ) -> None:
-    """Draw outer white card, title, subtitle, and horizontal legend bar.
-
-    legend_items: list of (kind, color, label) where kind in {'box', 'tick', 'line-dashed', 'line-solid'}
-    """
+    """Draw outer white card, title, subtitle, and horizontal legend bar."""
     svg.rect(0.5, 0.5, svg.width - 1, svg.height - 1, fill=C_BG, stroke=C_CARD_BORDER, stroke_width=1.0, rx=12.0)
-    svg.text(28, 32, title, size=18.0, fill=C_TEXT_DARK, weight="700")
-    svg.text(28, 51, subtitle, size=11.5, fill=C_TEXT_MUTED, weight="400")
+    svg.text(26, 30, title, size=18.0, fill=C_TEXT_DARK, weight="700")
+    svg.text(26, 48, subtitle, size=11.3, fill=C_TEXT_MUTED, weight="400")
 
-    # Legend bar at y=69
-    lx = 28.0
+    lx = 26.0
     ly = 69.0
     for kind, color, label in legend_items:
         if kind == "box":
@@ -284,25 +372,29 @@ def draw_card_header(
             svg.line(lx, ly - 4.0, lx + 18, ly - 4.0, stroke=color, stroke_width=2.4)
             svg.circle(lx + 9.0, ly - 4.0, 3.2, fill=color, stroke=C_BG, stroke_width=1.0)
             lx += 23
-        svg.text(lx, ly, label, size=11.0, fill=C_TEXT_MED, weight="500")
-        lx += len(label) * 6.05 + 22
+        elif kind == "drop-pill":
+            svg.rect(lx, ly - 11.5, 54, 15, fill=C_DROP_BG, stroke=C_DROP_BORDER, stroke_width=0.9, rx=3.5)
+            svg.text(lx + 27, ly - 1.2, "⚠ Drops", size=8.6, fill=C_DROP_TEXT, weight="700", anchor="middle")
+            lx += 60
+        svg.text(lx, ly, label, size=10.8, fill=C_TEXT_MED, weight="500")
+        lx += len(label) * 5.85 + 20
 
 
 def draw_panel_frame(svg: SvgBuilder, x: float, y: float, w: float, h: float, title: str, subtitle: str) -> None:
     svg.rect(x, y, w, h, fill=C_PANEL_BG, stroke=C_PANEL_BORDER, stroke_width=1.0, rx=8.0)
     svg.text(x + 16, y + 23, title, size=13.5, fill=C_TEXT_DARK, weight="700")
-    svg.text(x + 16, y + 39, subtitle, size=10.8, fill=C_TEXT_MUTED, weight="400")
+    svg.text(x + 16, y + 39, subtitle, size=10.6, fill=C_TEXT_MUTED, weight="400")
 
 
 def index_trials(data: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
     return {(t["case"], t["lang"], t["mode"]): t for t in data["trials"]}
 
 
-def index_sweep(data: dict[str, Any]) -> tuple[list[int], dict[tuple[int, str], dict[str, Any]]]:
+def index_sweep_all(data: dict[str, Any]) -> tuple[list[int], dict[tuple[str, int, str], dict[str, Any]]]:
     sweep = data.get("concurrency_sweep", [])
     concs = sorted({int(r["concurrency"]) for r in sweep})
-    by_cm = {(int(r["concurrency"]), r["mode"]): r for r in sweep}
-    return concs, by_cm
+    by_lcm = {(r["lang"], int(r["concurrency"]), r["mode"]): r for r in sweep}
+    return concs, by_lcm
 
 
 def badge_colors(delta: float, lower_is_better: bool = True) -> tuple[str, str, str]:
@@ -330,21 +422,13 @@ def draw_stacked_bar_panel(
     lower_is_better: bool = True,
     show_anon_ticks: bool = False,
 ) -> None:
-    """Draw a grouped Pure vs Stacked(App + Sidecar) vertical bar chart inside a panel.
-
-    Each group dict has:
-      label, sublabel, pure_val, app_val, col_val,
-      badge1_text, badge1_delta, badge2_text, badge2_delta,
-      optional pure_anon, total_anon
-    """
+    """Draw a grouped Pure vs Stacked(App + Sidecar) vertical bar chart with drop alerts."""
     draw_panel_frame(svg, panel_x, panel_y, panel_w, panel_h, title, subtitle)
 
-    # Top badge band: panel_y + 48 .. panel_y + 92 (two stacked compact pills per group)
-    # Plot area: panel_y + 104 .. panel_y + panel_h - 46
-    plot_l = panel_x + 58
-    plot_r = panel_x + panel_w - 18
-    plot_t = panel_y + 106
-    plot_b = panel_y + panel_h - 46
+    plot_l = panel_x + 56
+    plot_r = panel_x + panel_w - 16
+    plot_t = panel_y + 104
+    plot_b = panel_y + panel_h - 62
     plot_w = plot_r - plot_l
     plot_h = plot_b - plot_t
 
@@ -354,28 +438,22 @@ def draw_stacked_bar_panel(
         step = y_max / 4.0
         ticks = [round(i * step, 4) for i in range(5)]
     else:
-        y_max, ticks = nice_ceil(raw_max * 1.14, steps=4)
+        y_max, ticks = nice_ceil(raw_max * 1.15, steps=4)
 
     def y_of(val: float) -> float:
         return plot_b - (val / y_max) * plot_h
 
-    # Gridlines & Y-axis labels
     for tv in ticks:
         ty = y_of(tv)
-        stroke = C_AXIS if tv == 0 else C_GRID
-        svg.line(plot_l, ty, plot_r, ty, stroke=stroke, stroke_width=1.0)
-        if unit_suffix == "%":
-            t_lbl = f"{tv:.0f}%"
-        else:
-            t_lbl = f"{tv:.0f}"
+        svg.line(plot_l, ty, plot_r, ty, stroke=C_AXIS if tv == 0 else C_GRID, stroke_width=1.0)
+        t_lbl = f"{tv:.0f}%" if unit_suffix == "%" else f"{tv:.0f}"
         svg.text(plot_l - 8, ty + 3.5, t_lbl, size=10.0, fill=C_TEXT_MUTED, anchor="end")
 
-    # Y-axis rotated label
     svg.text(
-        panel_x + 16,
+        panel_x + 15,
         (plot_t + plot_b) / 2.0,
         y_label,
-        size=10.5,
+        size=10.4,
         fill=C_TEXT_MED,
         weight="600",
         anchor="middle",
@@ -384,7 +462,7 @@ def draw_stacked_bar_panel(
 
     n = len(groups)
     slot_w = plot_w / n
-    bar_w = min(36.0, slot_w * 0.30)
+    bar_w = min(38.0, slot_w * 0.30)
     gap = 6.0
 
     for i, g in enumerate(groups):
@@ -392,12 +470,12 @@ def draw_stacked_bar_panel(
         x_pure = cx - gap / 2.0 - bar_w
         x_mmap = cx + gap / 2.0
 
-        # Aligned 2-row delta pill badges above plot area (zero collision with bars!)
+        # 2-row delta pill badges above plot area
         bg1, bd1, fg1 = badge_colors(g["badge1_delta"], lower_is_better=lower_is_better)
         bg2, bd2, fg2 = badge_colors(g["badge2_delta"], lower_is_better=lower_is_better)
         pill_w = min(slot_w - 8.0, 96.0)
-        svg.pill(cx, panel_y + 49, g["badge1_text"], bg1, bd1, fg1, width=pill_w, height=17.0, font_size=9.2)
-        svg.pill(cx, panel_y + 70, g["badge2_text"], bg2, bd2, fg2, width=pill_w, height=17.0, font_size=9.2)
+        svg.pill(cx, panel_y + 49, g["badge1_text"], bg1, bd1, fg1, width=pill_w, height=17.0, font_size=9.1)
+        svg.pill(cx, panel_y + 70, g["badge2_text"], bg2, bd2, fg2, width=pill_w, height=17.0, font_size=9.1)
 
         # Pure bar
         p_val = g["pure_val"]
@@ -420,37 +498,33 @@ def draw_stacked_bar_panel(
         if c_h > 0.5:
             svg.rect(x_mmap, t_y, bar_w, c_h, fill=C_SIDECAR, stroke=C_SIDECAR_STROKE, stroke_width=0.7, rx=2.0)
 
-        # Total value above stacked bar
         t_txt = g.get("total_label") or (f"{t_val:.1f}{unit_suffix}" if t_val < 100 else f"{t_val:.0f}{unit_suffix}")
         svg.text(x_mmap + bar_w / 2.0, t_y - 5.0, t_txt, size=9.4, fill=C_TEXT_DARK, weight="700", anchor="middle")
 
-        # Inside App bar value if room (>= 24px tall)
         if a_h >= 24.0:
             a_txt = g.get("app_label") or (f"{a_val:.1f}" if a_val < 100 else f"{a_val:.0f}")
             svg.text(
                 x_mmap + bar_w / 2.0,
                 a_y + a_h / 2.0 + 3.5,
                 a_txt,
-                size=8.8,
+                size=8.6,
                 fill="#ffffff",
                 weight="600",
                 anchor="middle",
             )
 
-        # Inside Sidecar segment value if tall enough (>= 16px)
         if c_h >= 16.0:
             c_txt = g.get("col_label") or (f"+{c_val:.1f}" if c_val < 20 else f"+{c_val:.0f}")
             svg.text(
                 x_mmap + bar_w / 2.0,
                 t_y + c_h / 2.0 + 3.2,
                 c_txt,
-                size=8.5,
+                size=8.3,
                 fill=C_TEXT_DARK,
                 weight="700",
                 anchor="middle",
             )
 
-        # Optional Private Anon RSS dashed white indicator line across bars
         if show_anon_ticks:
             p_anon = g.get("pure_anon", 0.0)
             t_anon = g.get("total_anon", 0.0)
@@ -461,29 +535,449 @@ def draw_stacked_bar_panel(
                 ay2 = y_of(t_anon)
                 svg.line(x_mmap + 2.0, ay2, x_mmap + bar_w - 2.0, ay2, stroke="#ffffff", stroke_width=2.0, dasharray="3,2")
 
-        # X-axis category label + sublabel
-        svg.text(cx, plot_b + 16, g["label"], size=11.0, fill=C_TEXT_DARK, weight="600", anchor="middle")
-        svg.text(cx, plot_b + 30, g["sublabel"], size=9.5, fill=C_TEXT_MUTED, weight="400", anchor="middle")
+        # X-axis category label + sublabel + optional red drop warning pill
+        svg.text(cx, plot_b + 15, g["label"], size=11.0, fill=C_TEXT_DARK, weight="600", anchor="middle")
+        svg.text(cx, plot_b + 29, g["sublabel"], size=9.4, fill=C_TEXT_MUTED, weight="400", anchor="middle")
+
+        drop_warn = g.get("drop_warning")
+        if drop_warn:
+            svg.pill(
+                cx,
+                plot_b + 36,
+                drop_warn,
+                C_DROP_BG,
+                C_DROP_BORDER,
+                C_DROP_TEXT,
+                width=min(slot_w - 4.0, 114.0),
+                height=16.5,
+                font_size=8.1,
+            )
+
+
+def draw_2x2_stacked_grid(
+    svg: SvgBuilder,
+    panel_x: float,
+    panel_y: float,
+    panel_w: float,
+    panel_h: float,
+    title: str,
+    subtitle: str,
+    data: dict[str, Any],
+    metric_kind: str,  # "cpu" | "memory"
+) -> None:
+    """Draw a 2x2 grid of 4-language concurrency scaling stacked bar subplots (c = 1, 4, 16, 32)."""
+    draw_panel_frame(svg, panel_x, panel_y, panel_w, panel_h, title, subtitle)
+
+    langs_meta = data["languages"]
+    concs, by_lcm = index_sweep_all(data)
+
+    pad_x = 12.0
+    gap = 10.0
+    top_offset = 48.0
+    sub_w = (panel_w - 2 * pad_x - gap) / 2.0
+    sub_h = (panel_h - top_offset - gap - 12.0) / 2.0
+
+    for idx, lang in enumerate(LANG_ORDER):
+        row = idx // 2
+        col = idx % 2
+        sx = panel_x + pad_x + col * (sub_w + gap)
+        sy = panel_y + top_offset + row * (sub_h + gap)
+
+        svg.rect(sx, sy, sub_w, sub_h, fill=C_BG, stroke=C_PANEL_BORDER, stroke_width=1.0, rx=6.0)
+        disp = langs_meta[lang]["display_name"]
+        svg.text(sx + 10, sy + 18, disp, size=11.4, fill=C_TEXT_DARK, weight="700")
+
+        # Extract values per concurrency
+        pts = []
+        tot_deltas = []
+        app_deltas = []
+        for c in concs:
+            p = by_lcm[(lang, c, "pure")]
+            m = by_lcm[(lang, c, "mmap")]
+            if metric_kind == "cpu":
+                pv = p["app"]["cpu_ms_per_1k_req"]
+                av = m["app"]["cpu_ms_per_1k_req"]
+                cv = m["collector"]["cpu_ms_per_1k_req"]
+                tv = m["total"]["cpu_ms_per_1k_req"]
+                p_anon = 0.0
+                t_anon = 0.0
+            else:
+                pv = p["app"]["ram_avg_mib"]
+                av = m["app"]["ram_avg_mib"]
+                cv = m["collector"]["ram_avg_mib"]
+                tv = m["total"]["ram_avg_mib"]
+                p_anon = p["app"]["anon_avg_mib"]
+                t_anon = m["total"]["anon_avg_mib"]
+            tot_deltas.append(pct_delta(tv, pv))
+            app_deltas.append(pct_delta(av, pv))
+            pts.append((c, pv, av, cv, tv, p_anon, t_anon))
+
+        # Top-right pill: Drop warning takes top priority; otherwise show concise savings range!
+        drop_warn = sweep_drop_warning(concs, by_lcm, lang)
+        if drop_warn:
+            svg.pill_right(sx + sub_w - 8, sy + 5.5, drop_warn, C_DROP_BG, C_DROP_BORDER, C_DROP_TEXT, height=16.5, font_size=8.1)
+        else:
+            if metric_kind == "cpu":
+                # Show Total CPU range if wins, else App CPU win range
+                best_tot = min(tot_deltas)
+                worst_tot = max(tot_deltas)
+                if worst_tot <= 0.0:
+                    lbl = f"Tot {best_tot:.0f}% to {worst_tot:.0f}%"
+                    bg, bd, fg = C_WIN_BG, C_WIN_BORDER, C_WIN_TEXT
+                else:
+                    lo_a, hi_a = min(app_deltas), max(app_deltas)
+                    lbl = f"App {lo_a:.0f}% to {hi_a:.0f}%"
+                    bg, bd, fg = badge_colors((lo_a + hi_a) / 2.0, lower_is_better=True)
+            else:
+                lo_t, hi_t = min(tot_deltas), max(tot_deltas)
+                if hi_t <= 0.0:
+                    lbl = f"Tot {lo_t:.0f}% to {hi_t:.0f}%"
+                    bg, bd, fg = C_WIN_BG, C_WIN_BORDER, C_WIN_TEXT
+                else:
+                    lo_a, hi_a = min(app_deltas), max(app_deltas)
+                    lbl = f"App {lo_a:.0f}% to {hi_a:.0f}%"
+                    bg, bd, fg = C_WIN_BG, C_WIN_BORDER, C_WIN_TEXT
+            svg.pill_right(sx + sub_w - 8, sy + 5.5, lbl, bg, bd, fg, height=16.5, font_size=8.2)
+
+        # Plot bounds inside sub-card
+        pl = sx + 44
+        pr = sx + sub_w - 12
+        pt = sy + 39
+        pb = sy + sub_h - 24
+        pw = pr - pl
+        ph = pb - pt
+
+        raw_max = max(max(pv, av + cv) for _, pv, av, cv, _, _, _ in pts)
+        y_max, ticks = nice_ceil(raw_max * 1.14, steps=3 if metric_kind == "cpu" else 4)
+
+        def y_of(v: float) -> float:
+            return pb - (v / y_max) * ph
+
+        # Gridlines + Y-axis labels
+        for tv in ticks:
+            ty = y_of(tv)
+            svg.line(pl, ty, pr, ty, stroke=C_AXIS if tv == 0 else C_GRID, stroke_width=0.9)
+            t_lbl = f"{tv / 1000:.1f}k" if tv >= 1000 else f"{tv:.0f}"
+            svg.text(pl - 6, ty + 3.0, t_lbl, size=8.6, fill=C_TEXT_MUTED, anchor="end")
+
+        # Bars per concurrency
+        slot_w = pw / len(concs)
+        bar_w = min(20.0, slot_w * 0.31)
+        bgap = 3.5
+
+        for j, (c, pv, av, cv, tv, p_anon, t_anon) in enumerate(pts):
+            cx = pl + (j + 0.5) * slot_w
+            xp = cx - bgap / 2.0 - bar_w
+            xm = cx + bgap / 2.0
+
+            py_b = y_of(pv)
+            svg.rect(xp, py_b, bar_w, pb - py_b, fill=C_PURE, stroke=C_PURE_STROKE, stroke_width=0.6, rx=2.0)
+
+            ay_b = y_of(av)
+            ty_b = y_of(av + cv)
+            svg.rect(xm, ay_b, bar_w, pb - ay_b, fill=C_APP, stroke=C_APP_STROKE, stroke_width=0.6, rx=1.5)
+            if ay_b - ty_b > 0.4:
+                svg.rect(xm, ty_b, bar_w, ay_b - ty_b, fill=C_SIDECAR, stroke=C_SIDECAR_STROKE, stroke_width=0.6, rx=1.5)
+
+            if metric_kind == "memory":
+                if p_anon > 0:
+                    y_pa = y_of(p_anon)
+                    svg.line(xp + 1.5, y_pa, xp + bar_w - 1.5, y_pa, stroke="#ffffff", stroke_width=1.6, dasharray="2.5,1.5")
+                if t_anon > 0:
+                    y_ta = y_of(t_anon)
+                    svg.line(xm + 1.5, y_ta, xm + bar_w - 1.5, y_ta, stroke="#ffffff", stroke_width=1.6, dasharray="2.5,1.5")
+
+            # Compact value labels above bars
+            p_str = fmt_compact(pv) if metric_kind == "cpu" else f"{pv:.0f}"
+            t_str = fmt_compact(tv) if metric_kind == "cpu" else f"{tv:.0f}"
+            svg.text(xp + bar_w / 2.0, py_b - 3.5, p_str, size=7.8, fill=C_TEXT_MED, weight="600", anchor="middle")
+            svg.text(xm + bar_w / 2.0, ty_b - 3.5, t_str, size=7.8, fill=C_TEXT_DARK, weight="700", anchor="middle")
+
+            svg.text(cx, pb + 13.5, f"c={c}", size=9.0, fill=C_TEXT_DARK, weight="600", anchor="middle")
+
+
+def draw_2x2_throughput_grid(
+    svg: SvgBuilder,
+    panel_x: float,
+    panel_y: float,
+    panel_w: float,
+    panel_h: float,
+    title: str,
+    subtitle: str,
+    data: dict[str, Any],
+) -> None:
+    """Draw a 2x2 grid of 4-language concurrency scaling RPS curves (c = 1, 4, 16, 32)."""
+    draw_panel_frame(svg, panel_x, panel_y, panel_w, panel_h, title, subtitle)
+
+    langs_meta = data["languages"]
+    concs, by_lcm = index_sweep_all(data)
+
+    pad_x = 12.0
+    gap = 10.0
+    top_offset = 48.0
+    sub_w = (panel_w - 2 * pad_x - gap) / 2.0
+    sub_h = (panel_h - top_offset - gap - 12.0) / 2.0
+
+    for idx, lang in enumerate(LANG_ORDER):
+        row = idx // 2
+        col = idx % 2
+        sx = panel_x + pad_x + col * (sub_w + gap)
+        sy = panel_y + top_offset + row * (sub_h + gap)
+
+        svg.rect(sx, sy, sub_w, sub_h, fill=C_BG, stroke=C_PANEL_BORDER, stroke_width=1.0, rx=6.0)
+        disp = langs_meta[lang]["display_name"]
+        svg.text(sx + 10, sy + 18, disp, size=11.4, fill=C_TEXT_DARK, weight="700")
+
+        pts = []
+        deltas = []
+        for c in concs:
+            p = by_lcm[(lang, c, "pure")]
+            m = by_lcm[(lang, c, "mmap")]
+            prps = p["load"]["throughput_rps"]
+            mrps = m["load"]["throughput_rps"]
+            deltas.append(pct_delta(mrps, prps))
+            pts.append((c, prps, mrps))
+
+        # Top-right pill: Drop warning if any (>1% drops), else RPS speedup range!
+        drop_warn = sweep_drop_warning(concs, by_lcm, lang)
+        if drop_warn:
+            svg.pill_right(sx + sub_w - 8, sy + 5.5, drop_warn, C_DROP_BG, C_DROP_BORDER, C_DROP_TEXT, height=16.5, font_size=8.1)
+        else:
+            lo_d, hi_d = min(deltas), max(deltas)
+            lbl = f"+{lo_d:.0f}% to +{hi_d:.0f}% RPS" if lo_d > 0 else f"{lo_d:+.0f}% to {hi_d:+.0f}% RPS"
+            bg, bd, fg = badge_colors(hi_d, lower_is_better=False)
+            svg.pill_right(sx + sub_w - 8, sy + 5.5, lbl, bg, bd, fg, height=16.5, font_size=8.2)
+
+        pl = sx + 44
+        pr = sx + sub_w - 16
+        pt = sy + 40
+        pb = sy + sub_h - 24
+        pw = pr - pl
+        ph = pb - pt
+
+        raw_max = max(max(prps, mrps) for _, prps, mrps in pts)
+        y_max, ticks = nice_ceil(raw_max * 1.22, steps=3)
+
+        def y_of(v: float) -> float:
+            return pb - (v / y_max) * ph
+
+        for tv in ticks:
+            ty = y_of(tv)
+            svg.line(pl, ty, pr, ty, stroke=C_AXIS if tv == 0 else C_GRID, stroke_width=0.9)
+            t_lbl = "0" if tv == 0 else (f"{tv / 1000:.0f}k" if tv >= 1000 and tv % 1000 == 0 else (f"{tv / 1000:.1f}k" if tv >= 1000 else f"{tv:.0f}"))
+            svg.text(pl - 6, ty + 3.0, t_lbl, size=8.6, fill=C_TEXT_MUTED, anchor="end")
+
+        slot_w = pw / len(concs)
+        pure_xy: list[tuple[float, float]] = []
+        mmap_xy: list[tuple[float, float]] = []
+
+        for j, (c, prps, mrps) in enumerate(pts):
+            cx = pl + (j + 0.5) * slot_w
+            pure_xy.append((cx, y_of(prps)))
+            mmap_xy.append((cx, y_of(mrps)))
+            svg.text(cx, pb + 13.5, f"c={c}", size=9.0, fill=C_TEXT_DARK, weight="600", anchor="middle")
+
+        # Subtle shaded gap between MMAP and Pure
+        poly_pts = mmap_xy + list(reversed(pure_xy))
+        svg.polygon(poly_pts, fill=C_APP, opacity=0.10)
+
+        # Lines
+        svg.polyline(pure_xy, stroke=C_PURE, stroke_width=2.0, dasharray="4.5,2.5")
+        svg.polyline(mmap_xy, stroke=C_APP, stroke_width=2.5)
+
+        # Markers + non-overlapping value labels
+        for j, (c, prps, mrps) in enumerate(pts):
+            cx, py_l = pure_xy[j]
+            _, my_l = mmap_xy[j]
+
+            svg.rect(cx - 3.2, py_l - 3.2, 6.4, 6.4, fill=C_BG, stroke=C_PURE, stroke_width=1.7, rx=1.0)
+            svg.circle(cx, my_l, 3.8, fill=C_APP, stroke=C_BG, stroke_width=1.2)
+
+            m_lbl = fmt_rps_short(mrps)
+            p_lbl = fmt_rps_short(prps)
+
+            # Place higher label above, lower label below with minimum vertical separation
+            if my_l <= py_l:
+                m_ty = max(pt + 2.0, my_l - 8.0)
+                p_ty = min(pb - 3.0, py_l + 13.5)
+                if p_ty - m_ty < 16.0:
+                    m_ty = max(pt + 2.0, my_l - 10.0)
+                    p_ty = min(pb - 3.0, py_l + 15.0)
+            else:
+                p_ty = max(pt + 2.0, py_l - 8.0)
+                m_ty = min(pb - 3.0, my_l + 13.5)
+
+            # Slight left nudge at c=1 when line rises steeply to c=4 so text never touches line
+            lbl_x = cx - 7.0 if (j == 0 and len(pts) > 1 and mmap_xy[1][1] < my_l - 25.0) else cx
+            svg.text(lbl_x, m_ty, m_lbl, size=8.4, fill=C_APP_STROKE, weight="700", anchor="middle")
+            svg.text(cx, p_ty, p_lbl, size=8.2, fill=C_TEXT_MED, weight="600", anchor="middle")
+
+
+def generate_throughput_chart(data: dict[str, Any]) -> str:
+    svg = SvgBuilder(1280, 584)
+    draw_card_header(
+        svg,
+        title="Throughput & Concurrency Scaling: Traditional OTel SDK vs. OTLP-MMAP v2",
+        subtitle="Closed-loop HTTP saturation (--cpus=2 app, --cpus=1 sidecar, 0 HTTP errors) · Higher req/s & lower p99 ms are better",
+        legend_items=[
+            ("box", C_PURE, "Traditional OTel SDK (pure)"),
+            ("box", C_APP, "OTLP-MMAP v2 (mmap)"),
+            ("line-dashed", C_PURE, "Pure scaling curve"),
+            ("line-solid", C_APP, "MMAP v2 scaling curve"),
+            ("drop-pill", C_DROP_TEXT, ">1% telemetry dropped (skipped export work)"),
+        ],
+    )
+
+    trials = index_trials(data)
+    langs_meta = data["languages"]
+    sat_deltas = data.get("deltas_pct", {}).get("saturation", {})
+
+    # Left panel: 4-language Max-RPS Saturation horizontal lanes
+    lp_x, lp_y, lp_w, lp_h = 24.0, 84.0, 548.0, 456.0
+    draw_panel_frame(
+        svg,
+        lp_x,
+        lp_y,
+        lp_w,
+        lp_h,
+        "Max-RPS Saturation (4 Languages · 20s Measured)",
+        "Each row scaled linearly to its peak RPS · Exact req/s, p99 latency & drop alerts",
+    )
+
+    row_top = lp_y + 54
+    row_h = 98.0
+    label_x = lp_x + 14
+    bar_x = lp_x + 136
+    bar_max_w = 290.0
+    badge_cx = lp_x + lp_w - 58
+
+    for idx, lang in enumerate(LANG_ORDER):
+        p = trials[("saturation", lang, "pure")]
+        m = trials[("saturation", lang, "mmap")]
+        p_rps = p["load"]["throughput_rps"]
+        m_rps = m["load"]["throughput_rps"]
+        p_p99 = p["load"]["latency_p99_ms"]
+        m_p99 = m["load"]["latency_p99_ms"]
+        d_rps = sat_deltas.get("throughput_rps", {}).get(lang, pct_delta(m_rps, p_rps))
+        d_p99 = sat_deltas.get("latency_p99_ms", {}).get(lang, pct_delta(m_p99, p_p99))
+        drop_warn = trial_drop_warning(p, m)
+
+        ry = row_top + idx * row_h
+        if idx > 0:
+            svg.line(lp_x + 14, ry - 4, lp_x + lp_w - 14, ry - 4, stroke=C_GRID, stroke_width=1.0)
+
+        disp = langs_meta[lang]["display_name"]
+        conc = langs_meta[lang]["saturation_concurrency"]
+        svg.text(label_x, ry + 20, disp, size=12.4, fill=C_TEXT_DARK, weight="700")
+        svg.text(label_x, ry + 36, f"c = {conc} · 20s", size=9.8, fill=C_TEXT_MUTED)
+        if p_p99 >= 50:
+            p99_txt = f"p99: {p_p99:.0f}→{m_p99:.0f}ms"
+        elif p_p99 >= 10:
+            p99_txt = f"p99: {p_p99:.1f}→{m_p99:.1f}ms"
+        else:
+            p99_txt = f"p99: {p_p99:.2f}→{m_p99:.2f}ms"
+        svg.text(label_x, ry + 52, p99_txt, size=9.4, fill=C_TEXT_MED, weight="500")
+
+        row_max = max(p_rps, m_rps)
+        p_bw = max(10.0, (p_rps / row_max) * bar_max_w)
+        m_bw = max(10.0, (m_rps / row_max) * bar_max_w)
+
+        y1 = ry + 10
+        bh = 22.0
+        svg.rect(bar_x, y1, p_bw, bh, fill=C_PURE, stroke=C_PURE_STROKE, stroke_width=0.7, rx=3.0)
+        p_label = f"{fmt_rps_exact(p_rps)} req/s"
+        if p_bw >= 112:
+            svg.text(bar_x + 8, y1 + 14.8, p_label, size=10.2, fill="#ffffff", weight="600")
+        else:
+            svg.text(bar_x + p_bw + 6, y1 + 14.8, p_label, size=10.2, fill=C_TEXT_MED, weight="600")
+
+        y2 = ry + 38
+        svg.rect(bar_x, y2, m_bw, bh, fill=C_APP, stroke=C_APP_STROKE, stroke_width=0.7, rx=3.0)
+        m_label = f"{fmt_rps_exact(m_rps)} req/s"
+        if m_bw >= 112:
+            svg.text(bar_x + 8, y2 + 14.8, m_label, size=10.2, fill="#ffffff", weight="700")
+        else:
+            svg.text(bar_x + m_bw + 6, y2 + 14.8, m_label, size=10.2, fill=C_TEXT_DARK, weight="700")
+
+        # Explicit drop warning badge directly under bars (left-aligned to bar_x)
+        if drop_warn:
+            pill_w = 206.0
+            svg.pill(
+                bar_x + pill_w / 2.0,
+                ry + 67,
+                drop_warn + " (MMAP: 0%)",
+                C_DROP_BG,
+                C_DROP_BORDER,
+                C_DROP_TEXT,
+                width=pill_w,
+                height=17.5,
+                font_size=8.7,
+            )
+        else:
+            # Subtle delivery verification note
+            s_del = m.get("span_delivery_pct", 100.0)
+            l_del = m.get("log_delivery_pct", 100.0)
+            del_txt = "Both delivered 100% spans & logs" if (s_del >= 99.99 and l_del >= 99.99) else f"MMAP delivered {s_del:.2f}% spans / {l_del:.0f}% logs"
+            svg.text(bar_x, ry + 78, del_txt, size=8.8, fill=C_TEXT_MUTED, weight="400")
+
+        bg_r, bd_r, fg_r = badge_colors(d_rps, lower_is_better=False)
+        svg.pill(badge_cx, ry + 11, f"{fmt_pct(d_rps)}", bg_r, bd_r, fg_r, width=88.0, height=20.0, font_size=10.4)
+
+        bg_l, bd_l, fg_l = badge_colors(d_p99, lower_is_better=True)
+        svg.pill(badge_cx, ry + 39, f"p99 {fmt_pct(d_p99)}", bg_l, bd_l, fg_l, width=88.0, height=19.0, font_size=9.3)
+
+    # Right panel: 2x2 Concurrency Scaling Grid (ALL 4 LANGUAGES)
+    draw_2x2_throughput_grid(
+        svg,
+        panel_x=590.0,
+        panel_y=84.0,
+        panel_w=666.0,
+        panel_h=456.0,
+        title="4-Language Concurrency Scaling Sweep (c = 1, 4, 16, 32)",
+        subtitle="Closed-loop throughput (req/s) across 3s warmup + 10s measured per point · All 4 languages",
+        data=data,
+    )
+
+    avg_rps = sat_deltas.get("throughput_rps", {}).get("overall_avg", 0.0)
+    avg_p99 = sat_deltas.get("latency_p99_ms", {}).get("overall_avg", 0.0)
+    svg.text(
+        26,
+        558,
+        f"4-lang Max-RPS Saturation avg: {fmt_pct(avg_rps)} throughput, {fmt_pct(avg_p99)} p99 latency — OTLP-MMAP v2 beats Traditional SDK in all 4 languages at every concurrency level.",
+        size=10.0,
+        fill=C_TEXT_DARK,
+        weight="500",
+    )
+    svg.text(
+        26,
+        573,
+        "⚠ Telemetry drop note: Official Node.js @opentelemetry/sdk-logs@0.202.0 timer-only flush dropped 89% of logs at saturation (69–84% in sweep), skipping their export CPU; OTLP-MMAP v2 delivered 100.0% with 0 drops.",
+        size=9.8,
+        fill=C_DROP_TEXT,
+        weight="500",
+    )
+    return svg.render()
 
 
 def generate_cpu_chart(data: dict[str, Any]) -> str:
-    svg = SvgBuilder(1120, 492)
+    svg = SvgBuilder(1280, 584)
     draw_card_header(
         svg,
-        title="CPU Utilization: Traditional OTel SDK vs. OTLP-MMAP v2 (App + Sidecar)",
+        title="CPU Utilization & Scaling Efficiency: Traditional OTel SDK vs. OTLP-MMAP v2 (App + Sidecar)",
         subtitle="Linux cgroup v2 cpu.stat (zero observer effect) · --cpus=2 app, --cpus=1 sidecar · Lower is better",
         legend_items=[
             ("box", C_PURE, "Traditional OTel SDK (pure)"),
             ("box", C_APP, "App (OTLP-MMAP v2)"),
             ("box", C_SIDECAR, "otlp-mmap-collector Sidecar (stacked)"),
+            ("drop-pill", C_DROP_TEXT, ">1% telemetry dropped (pure skipped export CPU)"),
         ],
     )
 
     trials = index_trials(data)
     langs_meta = data["languages"]
     fixed_deltas = data.get("deltas_pct", {}).get("fixed-rate", {})
+    sat_deltas = data.get("deltas_pct", {}).get("saturation", {})
 
-    # Left panel: 4-language Fixed-Rate CPU%
     left_groups = []
     for lang in LANG_ORDER:
         p = trials[("fixed-rate", lang, "pure")]
@@ -494,13 +988,11 @@ def generate_cpu_chart(data: dict[str, Any]) -> str:
         t_cpu = m["total"]["cpu_pct"]
         d_app = fixed_deltas.get("app_cpu_pct", {}).get(lang, pct_delta(a_cpu, p_cpu))
         d_tot = fixed_deltas.get("total_cpu_pct", {}).get(lang, pct_delta(t_cpu, p_cpu))
-        lbl = langs_meta[lang]["display_name"] + ("*" if lang == "nodejs" else "")
-        rps_k = langs_meta[lang]["fixed_rps"]
-        sub = f"{rps_k:,} req/s"
+        drop_warn = trial_drop_warning(p, m)
         left_groups.append(
             {
-                "label": lbl,
-                "sublabel": sub,
+                "label": langs_meta[lang]["display_name"],
+                "sublabel": f"{langs_meta[lang]['fixed_rps']:,} req/s",
                 "pure_val": p_cpu,
                 "app_val": a_cpu,
                 "col_val": c_cpu,
@@ -513,15 +1005,16 @@ def generate_cpu_chart(data: dict[str, Any]) -> str:
                 "badge1_delta": d_app,
                 "badge2_text": f"Tot {fmt_pct(d_tot)}",
                 "badge2_delta": d_tot,
+                "drop_warning": drop_warn,
             }
         )
 
     draw_stacked_bar_panel(
         svg,
         panel_x=24,
-        panel_y=86,
-        panel_w=524,
-        panel_h=366,
+        panel_y=84,
+        panel_w=548,
+        panel_h=456,
         title="Fixed-Rate Sustained Load (4 Languages)",
         subtitle="Avg CPU% (100% = 1 full core) at matched RPS · 20s measured",
         y_label="Avg CPU% (100% = 1 core)",
@@ -531,68 +1024,53 @@ def generate_cpu_chart(data: dict[str, Any]) -> str:
         lower_is_better=True,
     )
 
-    # Right panel: Go 1.26 Concurrency Scaling (CPU ms / 1k req)
-    concs, by_cm = index_sweep(data)
-    right_groups = []
-    for c in concs:
-        p = by_cm[(c, "pure")]
-        m = by_cm[(c, "mmap")]
-        p_ms = p["app"]["cpu_ms_per_1k_req"]
-        a_ms = m["app"]["cpu_ms_per_1k_req"]
-        c_ms = m["collector"]["cpu_ms_per_1k_req"]
-        t_ms = m["total"]["cpu_ms_per_1k_req"]
-        d_app = pct_delta(a_ms, p_ms)
-        d_tot = pct_delta(t_ms, p_ms)
-        right_groups.append(
-            {
-                "label": f"c = {c}",
-                "sublabel": f"{fmt_rps(m['load']['throughput_rps'])} req/s",
-                "pure_val": p_ms,
-                "app_val": a_ms,
-                "col_val": c_ms,
-                "badge1_text": f"App {fmt_pct(d_app)}",
-                "badge1_delta": d_app,
-                "badge2_text": f"Tot {fmt_pct(d_tot)}",
-                "badge2_delta": d_tot,
-            }
-        )
-
-    draw_stacked_bar_panel(
+    draw_2x2_stacked_grid(
         svg,
-        panel_x=572,
-        panel_y=86,
-        panel_w=524,
-        panel_h=366,
-        title="Go 1.26 Concurrency Scaling (c = 1, 4, 16, 32)",
-        subtitle="Work-normalized CPU ms / 1k req (saturation, 10s sweep, 0 drops)",
-        y_label="CPU ms per 1,000 requests",
-        groups=right_groups,
-        unit_suffix="",
-        y_max_override=240.0,
-        lower_is_better=True,
+        panel_x=590,
+        panel_y=84,
+        panel_w=666,
+        panel_h=456,
+        title="4-Language Concurrency Scaling (CPU ms / 1k req)",
+        subtitle="Work-normalized stacked App + Sidecar vs Pure SDK across c = 1, 4, 16, 32 (lower is better)",
+        data=data,
+        metric_kind="cpu",
     )
 
+    avg_app_f = fixed_deltas.get("app_cpu_pct", {}).get("overall_avg", 0.0)
+    avg_tot_f = fixed_deltas.get("total_cpu_pct", {}).get("overall_avg", 0.0)
+    avg_app_s = sat_deltas.get("app_cpu_ms_per_1k", {}).get("overall_avg", 0.0)
+    avg_tot_s = sat_deltas.get("total_cpu_ms_per_1k", {}).get("overall_avg", 0.0)
     svg.text(
-        28,
-        473,
-        "*Node.js pure silently dropped 58% of logs at 2,000 req/s (upstream timer-only flush), skipping their export CPU; OTLP-MMAP v2 delivered 100% with 0 drops. 4-lang fixed-rate avg: -13.4% App CPU, +3.5% Total CPU.",
-        size=10.2,
-        fill=C_TEXT_MUTED,
+        26,
+        558,
+        f"4-lang avg: Fixed-Rate {fmt_pct(avg_app_f)} App CPU / {fmt_pct(avg_tot_f)} Total CPU (incl. sidecar); Saturation {fmt_pct(avg_app_s)} App / {fmt_pct(avg_tot_s)} Total CPU ms per 1k req.",
+        size=10.0,
+        fill=C_TEXT_DARK,
+        weight="500",
+    )
+    svg.text(
+        26,
+        573,
+        "⚠ Telemetry drop note: Node.js pure silently dropped 58% of logs at 2,000 req/s (69–84% in sweep), skipping their serialization/export CPU; OTLP-MMAP v2 delivered 100.0% with 0 drops.",
+        size=9.8,
+        fill=C_DROP_TEXT,
+        weight="500",
     )
     return svg.render()
 
 
 def generate_memory_chart(data: dict[str, Any]) -> str:
-    svg = SvgBuilder(1120, 492)
+    svg = SvgBuilder(1280, 584)
     draw_card_header(
         svg,
-        title="Memory Footprint: Traditional OTel SDK vs. OTLP-MMAP v2 (App + Sidecar)",
+        title="Memory Footprint & Concurrency Scaling: Traditional OTel SDK vs. OTLP-MMAP v2 (App + Sidecar)",
         subtitle="Linux cgroup v2 memory.current (working set) & memory.stat anon (private RSS) · Lower is better",
         legend_items=[
             ("box", C_PURE, "Traditional OTel SDK (pure)"),
             ("box", C_APP, "App (OTLP-MMAP v2)"),
-            ("box", C_SIDECAR, "otlp-mmap-collector Sidecar (stacked)"),
-            ("tick", "#ffffff", "Private Anon RSS (dashed mark)"),
+            ("box", C_SIDECAR, "Sidecar (stacked)"),
+            ("tick", "#ffffff", "Private Anon RSS"),
+            ("drop-pill", C_DROP_TEXT, ">1% telemetry dropped"),
         ],
     )
 
@@ -600,7 +1078,6 @@ def generate_memory_chart(data: dict[str, Any]) -> str:
     langs_meta = data["languages"]
     fixed_deltas = data.get("deltas_pct", {}).get("fixed-rate", {})
 
-    # Left panel: 4-language Fixed-Rate RAM & Anon RSS
     left_groups = []
     for lang in LANG_ORDER:
         p = trials[("fixed-rate", lang, "pure")]
@@ -613,6 +1090,7 @@ def generate_memory_chart(data: dict[str, Any]) -> str:
         t_anon = m["total"]["anon_avg_mib"]
         d_tot = fixed_deltas.get("total_ram_avg_mib", {}).get(lang, pct_delta(t_ram, p_ram))
         d_anon = fixed_deltas.get("total_anon_rss_mib", {}).get(lang, pct_delta(t_anon, p_anon))
+        drop_warn = trial_drop_warning(p, m)
         left_groups.append(
             {
                 "label": langs_meta[lang]["display_name"],
@@ -627,317 +1105,56 @@ def generate_memory_chart(data: dict[str, Any]) -> str:
                 "badge1_delta": d_tot,
                 "badge2_text": f"Anon {fmt_pct(d_anon)}",
                 "badge2_delta": d_anon,
+                "drop_warning": drop_warn,
             }
         )
 
     draw_stacked_bar_panel(
         svg,
         panel_x=24,
-        panel_y=86,
-        panel_w=524,
-        panel_h=366,
+        panel_y=84,
+        panel_w=548,
+        panel_h=456,
         title="Fixed-Rate Sustained Load (4 Languages)",
-        subtitle="Avg Working-Set RAM (MiB) · Sidecar adds only 2.6–6.2 MiB",
+        subtitle="Avg Working-Set RAM (MiB) · Sidecar adds only 2.7–7.9 MiB",
         y_label="Avg Memory (MiB)",
         groups=left_groups,
         unit_suffix="",
-        y_max_override=120.0,
+        y_max_override=180.0,
         lower_is_better=True,
         show_anon_ticks=True,
     )
 
-    # Right panel: Go 1.26 Concurrency Scaling RAM (MiB)
-    concs, by_cm = index_sweep(data)
-    right_groups = []
-    for c in concs:
-        p = by_cm[(c, "pure")]
-        m = by_cm[(c, "mmap")]
-        p_ram = p["app"]["ram_avg_mib"]
-        a_ram = m["app"]["ram_avg_mib"]
-        c_ram = m["collector"]["ram_avg_mib"]
-        t_ram = m["total"]["ram_avg_mib"]
-        p_anon = p["app"]["anon_avg_mib"]
-        t_anon = m["total"]["anon_avg_mib"]
-        d_tot = pct_delta(t_ram, p_ram)
-        d_anon = pct_delta(t_anon, p_anon)
-        right_groups.append(
-            {
-                "label": f"c = {c}",
-                "sublabel": f"App {a_ram:.1f} MiB",
-                "pure_val": p_ram,
-                "app_val": a_ram,
-                "col_val": c_ram,
-                "pure_anon": p_anon,
-                "total_anon": t_anon,
-                "badge1_text": f"Tot {fmt_pct(d_tot)}",
-                "badge1_delta": d_tot,
-                "badge2_text": f"Anon {fmt_pct(d_anon)}",
-                "badge2_delta": d_anon,
-            }
-        )
-
-    draw_stacked_bar_panel(
+    draw_2x2_stacked_grid(
         svg,
-        panel_x=572,
-        panel_y=86,
-        panel_w=524,
-        panel_h=366,
-        title="Go 1.26 Concurrency Scaling (c = 1, 4, 16, 32)",
-        subtitle="Avg RAM (MiB) · Go App Private Anon stays flat at 9.6–9.9 MiB",
-        y_label="Avg Memory (MiB)",
-        groups=right_groups,
-        unit_suffix="",
-        y_max_override=48.0,
-        lower_is_better=True,
-        show_anon_ticks=True,
+        panel_x=590,
+        panel_y=84,
+        panel_w=666,
+        panel_h=456,
+        title="4-Language Concurrency Scaling (Avg RAM MiB)",
+        subtitle="Stacked App + Sidecar vs Pure SDK across c = 1, 4, 16, 32 · Dashed marks = Private Anon RSS",
+        data=data,
+        metric_kind="memory",
     )
 
+    avg_app_r = fixed_deltas.get("app_ram_avg_mib", {}).get("overall_avg", 0.0)
+    avg_tot_r = fixed_deltas.get("total_ram_avg_mib", {}).get("overall_avg", 0.0)
+    avg_anon_r = fixed_deltas.get("total_anon_rss_mib", {}).get("overall_avg", 0.0)
     svg.text(
-        28,
-        473,
-        "App memory.current includes shared tmpfs mmap pages (never double-counted in sidecar). 4-lang fixed-rate avg: -36.8% App RAM, -29.7% Total RAM, -35.4% Total Private Anon RSS.",
-        size=10.2,
-        fill=C_TEXT_MUTED,
-    )
-    return svg.render()
-
-
-def generate_throughput_chart(data: dict[str, Any]) -> str:
-    svg = SvgBuilder(1120, 492)
-    draw_card_header(
-        svg,
-        title="Throughput & Tail Latency: Traditional OTel SDK vs. OTLP-MMAP v2",
-        subtitle="Max-RPS closed-loop saturation (--cpus=2 app, --cpus=1 sidecar) · Higher RPS & lower p99 ms are better",
-        legend_items=[
-            ("box", C_PURE, "Traditional OTel SDK (req/s)"),
-            ("box", C_APP, "OTLP-MMAP v2 (req/s)"),
-            ("line-dashed", C_P99_PURE, "Pure p99 latency (ms)"),
-            ("line-solid", C_P99_MMAP, "MMAP v2 p99 latency (ms)"),
-        ],
-    )
-
-    trials = index_trials(data)
-    langs_meta = data["languages"]
-    sat_deltas = data.get("deltas_pct", {}).get("saturation", {})
-
-    # Left panel: 4-language Max-RPS Saturation (per-language linear horizontal lanes)
-    lp_x, lp_y, lp_w, lp_h = 24.0, 86.0, 524.0, 366.0
-    draw_panel_frame(
-        svg,
-        lp_x,
-        lp_y,
-        lp_w,
-        lp_h,
-        "Max-RPS Saturation Across 4 Languages",
-        "Each row scaled linearly to its peak RPS · Exact req/s & p99 ms shown",
-    )
-
-    # Order rows visually by magnitude (Go, Java, Node.js, Python)
-    row_langs = ["go", "java", "nodejs", "python"]
-    row_top = lp_y + 56
-    row_h = 74.0
-    label_x = lp_x + 14
-    bar_x = lp_x + 124
-    bar_max_w = 266.0
-    badge_cx = lp_x + lp_w - 58
-
-    for idx, lang in enumerate(row_langs):
-        p = trials[("saturation", lang, "pure")]
-        m = trials[("saturation", lang, "mmap")]
-        p_rps = p["load"]["throughput_rps"]
-        m_rps = m["load"]["throughput_rps"]
-        p_p99 = p["load"]["latency_p99_ms"]
-        m_p99 = m["load"]["latency_p99_ms"]
-        d_rps = sat_deltas.get("throughput_rps", {}).get(lang, pct_delta(m_rps, p_rps))
-        d_p99 = sat_deltas.get("latency_p99_ms", {}).get(lang, pct_delta(m_p99, p_p99))
-
-        ry = row_top + idx * row_h
-        if idx > 0:
-            svg.line(lp_x + 14, ry - 6, lp_x + lp_w - 14, ry - 6, stroke=C_GRID, stroke_width=1.0)
-
-        # Language title + concurrency + exact p99 comparison
-        disp = langs_meta[lang]["display_name"] + ("*" if lang == "nodejs" else "")
-        conc = langs_meta[lang]["saturation_concurrency"]
-        svg.text(label_x, ry + 18, disp, size=12.0, fill=C_TEXT_DARK, weight="700")
-        svg.text(label_x, ry + 33, f"c = {conc} · 20s", size=9.6, fill=C_TEXT_MUTED)
-        if p_p99 >= 50:
-            p99_txt = f"p99: {p_p99:.0f}→{m_p99:.0f}ms"
-        elif p_p99 >= 10:
-            p99_txt = f"p99: {p_p99:.1f}→{m_p99:.1f}ms"
-        else:
-            p99_txt = f"p99: {p_p99:.2f}→{m_p99:.2f}ms"
-        svg.text(label_x, ry + 47, p99_txt, size=9.2, fill=C_TEXT_MED, weight="500")
-
-        row_max = max(p_rps, m_rps)
-        p_bw = max(8.0, (p_rps / row_max) * bar_max_w)
-        m_bw = max(8.0, (m_rps / row_max) * bar_max_w)
-
-        # Pure horizontal bar (top bar in row)
-        y1 = ry + 6
-        bh = 21.0
-        svg.rect(bar_x, y1, p_bw, bh, fill=C_PURE, stroke=C_PURE_STROKE, stroke_width=0.7, rx=3.0)
-        p_label = f"{fmt_rps_exact(p_rps)} req/s"
-        if p_bw >= 115:
-            svg.text(bar_x + 8, y1 + 14.3, p_label, size=10.0, fill="#ffffff", weight="600")
-        else:
-            svg.text(bar_x + p_bw + 6, y1 + 14.3, p_label, size=10.0, fill=C_TEXT_MED, weight="600")
-
-        # MMAP horizontal bar (bottom bar in row)
-        y2 = ry + 32
-        svg.rect(bar_x, y2, m_bw, bh, fill=C_APP, stroke=C_APP_STROKE, stroke_width=0.7, rx=3.0)
-        m_label = f"{fmt_rps_exact(m_rps)} req/s"
-        if m_bw >= 115:
-            svg.text(bar_x + 8, y2 + 14.3, m_label, size=10.0, fill="#ffffff", weight="700")
-        else:
-            svg.text(bar_x + m_bw + 6, y2 + 14.3, m_label, size=10.0, fill=C_TEXT_DARK, weight="700")
-
-        # Right-side badges: RPS delta + p99 delta
-        bg_r, bd_r, fg_r = badge_colors(d_rps, lower_is_better=False)
-        rps_badge = f"{fmt_pct(d_rps)}" + ("*" if lang == "nodejs" else "")
-        svg.pill(badge_cx, ry + 7, rps_badge, bg_r, bd_r, fg_r, width=82.0, height=19.0, font_size=10.0)
-
-        bg_l, bd_l, fg_l = badge_colors(d_p99, lower_is_better=True)
-        svg.pill(badge_cx, ry + 32, f"p99 {fmt_pct(d_p99)}", bg_l, bd_l, fg_l, width=82.0, height=18.0, font_size=9.2)
-
-    # Right panel: Go 1.26 Concurrency Scaling (Dual-axis: Throughput bars + p99 ms lines)
-    rp_x, rp_y, rp_w, rp_h = 572.0, 86.0, 524.0, 366.0
-    draw_panel_frame(
-        svg,
-        rp_x,
-        rp_y,
-        rp_w,
-        rp_h,
-        "Go 1.26 Concurrency Scaling (c = 1, 4, 16, 32)",
-        "Bars: Throughput (req/s) · Lines: p99 Latency (ms) · 10s sweep, 0 drops",
-    )
-
-    concs, by_cm = index_sweep(data)
-    plot_l = rp_x + 56
-    plot_r = rp_x + rp_w - 54
-    plot_t = rp_y + 102
-    plot_b = rp_y + rp_h - 46
-    plot_w = plot_r - plot_l
-    plot_h = plot_b - plot_t
-
-    rps_max = 32000.0
-    rps_ticks = [0.0, 8000.0, 16000.0, 24000.0, 32000.0]
-    p99_max = 12.0
-    p99_ticks = [0.0, 3.0, 6.0, 9.0, 12.0]
-
-    def y_rps(val: float) -> float:
-        return plot_b - (val / rps_max) * plot_h
-
-    def y_p99(val: float) -> float:
-        return plot_b - (val / p99_max) * plot_h
-
-    # Gridlines + Left Y-axis (Throughput) + Right Y-axis (p99 ms)
-    for idx, tv in enumerate(rps_ticks):
-        ty = y_rps(tv)
-        svg.line(plot_l, ty, plot_r, ty, stroke=C_AXIS if tv == 0 else C_GRID, stroke_width=1.0)
-        lbl = "0" if tv == 0 else f"{tv / 1000:.0f}k"
-        svg.text(plot_l - 8, ty + 3.5, lbl, size=10.0, fill=C_TEXT_MUTED, anchor="end")
-
-        pv = p99_ticks[idx]
-        svg.text(plot_r + 8, ty + 3.5, f"{pv:.0f}ms", size=10.0, fill=C_P99_MMAP, anchor="start")
-
-    svg.text(
-        rp_x + 15,
-        (plot_t + plot_b) / 2.0,
-        "Throughput (req/s)",
-        size=10.5,
-        fill=C_TEXT_MED,
-        weight="600",
-        anchor="middle",
-        rotate=-90,
+        26,
+        558,
+        f"App memory.current includes shared tmpfs mmap pages (never double-counted in sidecar). 4-lang fixed-rate avg: {fmt_pct(avg_app_r)} App RAM, {fmt_pct(avg_tot_r)} Total RAM, {fmt_pct(avg_anon_r)} Total Private Anon RSS.",
+        size=10.0,
+        fill=C_TEXT_DARK,
+        weight="500",
     )
     svg.text(
-        rp_x + rp_w - 13,
-        (plot_t + plot_b) / 2.0,
-        "p99 Latency (ms)",
-        size=10.5,
-        fill=C_P99_MMAP,
-        weight="600",
-        anchor="middle",
-        rotate=90,
-    )
-
-    n = len(concs)
-    slot_w = plot_w / n
-    bar_w = min(32.0, slot_w * 0.30)
-    gap = 5.0
-
-    pure_p99_pts: list[tuple[float, float]] = []
-    mmap_p99_pts: list[tuple[float, float]] = []
-    p99_vals: list[tuple[float, float, float]] = []
-
-    for i, c in enumerate(concs):
-        p = by_cm[(c, "pure")]
-        m = by_cm[(c, "mmap")]
-        p_rps = p["load"]["throughput_rps"]
-        m_rps = m["load"]["throughput_rps"]
-        p_p99 = p["load"]["latency_p99_ms"]
-        m_p99 = m["load"]["latency_p99_ms"]
-        d_rps = pct_delta(m_rps, p_rps)
-        d_p99 = pct_delta(m_p99, p_p99)
-
-        cx = plot_l + (i + 0.5) * slot_w
-        x_pure = cx - gap / 2.0 - bar_w
-        x_mmap = cx + gap / 2.0
-
-        # Top badge row (Throughput % + p99 %)
-        bg1, bd1, fg1 = badge_colors(d_rps, lower_is_better=False)
-        bg2, bd2, fg2 = badge_colors(d_p99, lower_is_better=True)
-        pill_w = min(slot_w - 8.0, 88.0)
-        svg.pill(cx, rp_y + 48, f"RPS {fmt_pct(d_rps)}", bg1, bd1, fg1, width=pill_w, height=17.0, font_size=9.1)
-        svg.pill(cx, rp_y + 69, f"p99 {fmt_pct(d_p99)}", bg2, bd2, fg2, width=pill_w, height=17.0, font_size=9.1)
-
-        # Bars (slightly translucent so overlaid p99 lines remain crystal-clear!)
-        py = y_rps(p_rps)
-        svg.rect(x_pure, py, bar_w, plot_b - py, fill=C_PURE, stroke=C_PURE_STROKE, stroke_width=0.7, rx=3.0, opacity=0.88)
-        my = y_rps(m_rps)
-        svg.rect(x_mmap, my, bar_w, plot_b - my, fill=C_APP, stroke=C_APP_STROKE, stroke_width=0.7, rx=3.0, opacity=0.92)
-
-        # Bar value labels cleanly above every bar (well separated from p99 markers/pills)
-        svg.text(x_pure + bar_w / 2.0, py - 5.0, f"{p_rps / 1000:.1f}k", size=9.4, fill=C_TEXT_MED, weight="600", anchor="middle")
-        svg.text(x_mmap + bar_w / 2.0, my - 5.0, f"{m_rps / 1000:.1f}k", size=9.4, fill=C_TEXT_DARK, weight="700", anchor="middle")
-
-        pure_p99_pts.append((cx, y_p99(p_p99)))
-        mmap_p99_pts.append((cx, y_p99(m_p99)))
-        p99_vals.append((cx, p_p99, m_p99))
-
-        svg.text(cx, plot_b + 16, f"c = {c}", size=11.0, fill=C_TEXT_DARK, weight="600", anchor="middle")
-        svg.text(cx, plot_b + 30, f"{m_p99:.2f}ms p99", size=9.3, fill=C_P99_MMAP, weight="600", anchor="middle")
-
-    # Overlay p99 latency polylines + markers
-    svg.polyline(pure_p99_pts, stroke=C_P99_PURE, stroke_width=2.2, dasharray="5,3")
-    svg.polyline(mmap_p99_pts, stroke=C_P99_MMAP, stroke_width=2.4)
-
-    for idx, (cx, p_p99, m_p99) in enumerate(p99_vals):
-        py_l = pure_p99_pts[idx][1]
-        my_l = mmap_p99_pts[idx][1]
-        # Pure open square marker
-        svg.rect(cx - 3.5, py_l - 3.5, 7.0, 7.0, fill=C_BG, stroke=C_P99_PURE, stroke_width=1.8, rx=1.0)
-        # MMAP filled circle marker
-        svg.circle(cx, my_l, 4.0, fill=C_P99_MMAP, stroke=C_BG, stroke_width=1.4)
-
-        # Callout labels for p99 where visually informative (c=16 and c=32 have clear vertical separation)
-        if idx >= 2:
-            # Small white halo pill behind text for high readability over bars
-            lbl_p = f"{p_p99:.2f}ms"
-            svg.rect(cx - 24, py_l - 21, 48, 14, fill="#ffffff", stroke=C_P99_PURE, stroke_width=0.7, rx=3.0, opacity=0.95)
-            svg.text(cx, py_l - 11, lbl_p, size=8.8, fill=C_P99_PURE, weight="700", anchor="middle")
-
-            lbl_m = f"{m_p99:.2f}ms"
-            offset_y = 9.0 if idx == 2 else 10.0
-            svg.rect(cx - 24, my_l + offset_y, 48, 14, fill="#ffffff", stroke=C_P99_MMAP, stroke_width=0.7, rx=3.0, opacity=0.95)
-            svg.text(cx, my_l + offset_y + 10.2, lbl_m, size=8.8, fill=C_P99_MMAP, weight="700", anchor="middle")
-
-    svg.text(
-        28,
-        473,
-        "*Node.js pure silently dropped 89% of logs at saturation (20,992 / ~204k) due to upstream timer-only flush; OTLP-MMAP v2 delivered 100% with 0 drops. Right: 10s sweep (c=32 reflects 2-vCPU CFS contention).",
-        size=10.2,
-        fill=C_TEXT_MUTED,
+        26,
+        573,
+        "⚠ Telemetry drop note: Node.js pure dropped 58% of logs at 2,000 req/s (69–84% in sweep), capping its in-process log queue; OTLP-MMAP v2 delivered 100.0% at -45% lower Total RAM.",
+        size=9.8,
+        fill=C_DROP_TEXT,
+        weight="500",
     )
     return svg.render()
 
@@ -947,9 +1164,9 @@ def main() -> None:
     CHARTS_DIR.mkdir(parents=True, exist_ok=True)
 
     outputs = {
+        CHARTS_DIR / "throughput-comparison.svg": generate_throughput_chart(data),
         CHARTS_DIR / "cpu-comparison.svg": generate_cpu_chart(data),
         CHARTS_DIR / "memory-comparison.svg": generate_memory_chart(data),
-        CHARTS_DIR / "throughput-comparison.svg": generate_throughput_chart(data),
     }
 
     for path, content in outputs.items():

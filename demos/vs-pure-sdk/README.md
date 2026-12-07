@@ -32,7 +32,14 @@ See **[RESULTS.md](./RESULTS.md)** for full live measured numbers, exact `%` del
 Run the full automated suite (builds all images, runs all 16 isolated trials sequentially — Java, Python, Go, & Node.js, `pure` & `mmap`, `saturation` & `fixed-rate`, 5s warmup + 20s measured each — verifies downstream OTel Collector counts, and prints full raw + `% change` Markdown tables):
 
 ```bash
+# Fixed-rate + saturation (16 trials across all 4 languages):
 ./demos/vs-pure-sdk/run_comparison.sh
+
+# Full suite + 4-language concurrency scaling sweep (c = 1, 4, 16, 32 — 48 trials) + results.json:
+JSON_OUT=demos/vs-pure-sdk/results.json ./demos/vs-pure-sdk/run_comparison.sh --sweep
+
+# Concurrency scaling sweep only (reusing built images):
+./demos/vs-pure-sdk/run_comparison.sh --sweep-only --skip-build
 ```
 
 ### Useful Environment Overrides
