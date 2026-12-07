@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+    branches: [main, v2]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  infra-lint:
+    name: Infra & Manifest Validation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Validate shell scripts & Python verifier
+        run: |
+          bash -n demos/bench-compare.sh
+          bash -n deploy/e2e/test_docker_e2e.sh
+          bash -n deploy/e2e/test_k8s_e2e.sh
+          python3 -m py_compile deploy/e2e/verify_otlp_output.py
+
+      - name: Validate YAML files
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PYEOF'
+          import glob, yaml
+          files = (
+              glob.glob("demos/*.yaml")
+              + glob.glob("demos/*.yml")
+              + glob.glob("deploy/**/*.yaml", recursive=True)
+              + glob.glob("deploy/**/*.yml", recursive=True)
+              + glob.glob(".github/workflows/*.yml")
+          )
+          assert files, "No YAML files found"
+          for path in sorted(files):
+              with open(path, "r", encoding="utf-8") as fh:
+                  list(yaml.safe_load_all(fh))
+              print(f"YAML OK: {path}")
+          PYEOF
+
+      - name: Validate Kubernetes Kustomize rendering
+        run: |
+          kubectl kustomize deploy/k8s/ >/dev/null
+
+  rust-tests:
+    name: Rust Core, Collector & SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2.7.8
+        with:
+          workspaces: rust -> target
+
+      - name: Format, Clippy & Test
+        working-directory: rust
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --exclude otlp-mmap-pybindings --all-targets -- -D warnings
+          cargo test --workspace --exclude otlp-mmap-pybindings --all-targets
+
+  java-tests:
+    name: Java 25 FFM SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Set up Temurin JDK 25
+        uses: actions/setup-java@v4.7.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Build & Test
+        working-directory: sdk/java
+        run: mvn -B test
+
+  go-tests:
+    name: Go Native SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Set up Go
+        uses: actions/setup-go@v5.4.0
+        with:
+          go-version-file: sdk/go/go.mod
+          cache-dependency-path: sdk/go/go.sum
+
+      - name: Format, Vet & Race Test
+        working-directory: sdk/go
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+
+  python-tests:
+    name: Python PyO3 SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2.7.8
+        with:
+          workspaces: rust -> target
+
+      - name: Build PyO3 extension & run pytest
+        run: |
+          python3 -m pip install --upgrade pip maturin pytest opentelemetry-api
+          (cd rust/crates/otlp-mmap-pybindings && maturin develop --release)
+          python3 -m pip install --no-deps -e sdk/python
+          pytest sdk/python/tests
+
+  nodejs-tests:
+    name: Node.js N-API & TypeScript SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: sdk/nodejs/package-lock.json
+
+      - name: Install, Build & Test
+        working-directory: sdk/nodejs
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+  docker-e2e:
+    name: Docker Polyglot & Chaos E2E
+    runs-on: ubuntu-24.04
+    needs: [infra-lint, rust-tests, java-tests, go-tests, python-tests, nodejs-tests]
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Run 4-scenario Docker E2E suite (interop, sigkill, restart, wakeup)
+        run: ./deploy/e2e/test_docker_e2e.sh
+
+  k8s-e2e:
+    name: Kubernetes Native-Sidecar E2E (kind)
+    runs-on: ubuntu-24.04
+    needs: [infra-lint, rust-tests, java-tests, go-tests, python-tests, nodejs-tests]
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Create kind Kubernetes cluster
+        uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: otlp-mmap-e2e
+          node_image: kindest/node:v1.32.2
+
+      - name: Run real Kubernetes E2E suite
+        env:
+          USE_EXISTING_CONTEXT: "1"
+          KIND_CLUSTER_NAME: otlp-mmap-e2e
+        run: ./deploy/e2e/test_k8s_e2e.sh

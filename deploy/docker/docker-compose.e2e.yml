@@ -1,0 +1,197 @@
+# Polyglot 5-Language Docker Compose E2E Matrix (ADR-008)
+#
+# Starts OpenTelemetry Collector Contrib + otlp-mmap-collector + all 5 language
+# demo producers + an automated verifier container that polls and validates all
+# 3 signals (Traces, Metrics, Logs) from every language.
+#
+# Usage:
+#   docker compose -f deploy/docker/docker-compose.e2e.yml up --build --abort-on-container-exit
+#   docker compose -f deploy/docker/docker-compose.e2e.yml down -v
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.161.0
+    user: "10001:10001"
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ../../demos/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - otel-output:/otel-output
+    networks:
+      - e2e-net
+
+  otlp-mmap-collector:
+    build:
+      context: ../../rust
+      dockerfile: collector.Dockerfile
+    image: otlp-mmap-collector:v2
+    user: "10001:10001"
+    depends_on:
+      - otel-collector
+    environment:
+      OTLP_MMAP_DIR: /otlp/export
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTLP_MMAP_FLUSH_INTERVAL_MS: "1000"
+      OTLP_MMAP_METRIC_INTERVAL_MS: "1000"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - e2e-net
+
+  demo-rust:
+    build:
+      context: ../../rust
+      dockerfile: sdk-demo.Dockerfile
+    image: otlp-mmap-demo-rust:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/rust.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-rust
+      OTLP_MMAP_DEMO_SPANS: "50"
+      OTLP_MMAP_DEMO_METRICS: "100"
+      OTLP_MMAP_DEMO_LOGS: "50"
+      OTLP_MMAP_DEMO_MODE: normal
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - e2e-net
+
+  demo-java:
+    build:
+      context: ../../sdk/java
+      dockerfile: Dockerfile
+    image: otlp-mmap-demo-java:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/java.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-java
+      OTLP_MMAP_DEMO_SPANS: "50"
+      OTLP_MMAP_DEMO_METRICS: "100"
+      OTLP_MMAP_DEMO_LOGS: "50"
+      OTLP_MMAP_DEMO_MODE: normal
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - e2e-net
+
+  demo-go:
+    build:
+      context: ../../sdk/go
+      dockerfile: Dockerfile
+    image: otlp-mmap-demo-go:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/go.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-go
+      OTLP_MMAP_DEMO_SPANS: "50"
+      OTLP_MMAP_DEMO_METRICS: "100"
+      OTLP_MMAP_DEMO_LOGS: "50"
+      OTLP_MMAP_DEMO_MODE: normal
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - e2e-net
+
+  demo-python:
+    build:
+      context: ../..
+      dockerfile: sdk/python/Dockerfile
+    image: otlp-mmap-demo-python:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/python.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-python
+      OTLP_MMAP_DEMO_SPANS: "50"
+      OTLP_MMAP_DEMO_METRICS: "100"
+      OTLP_MMAP_DEMO_LOGS: "50"
+      OTLP_MMAP_DEMO_MODE: normal
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - e2e-net
+
+  demo-nodejs:
+    build:
+      context: ../../sdk/nodejs
+      dockerfile: Dockerfile
+    image: otlp-mmap-demo-nodejs:v2
+    user: "10001:10001"
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/nodejs.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-nodejs
+      OTLP_MMAP_DEMO_SPANS: "50"
+      OTLP_MMAP_DEMO_METRICS: "100"
+      OTLP_MMAP_DEMO_LOGS: "50"
+      OTLP_MMAP_DEMO_MODE: normal
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - e2e-net
+
+  verifier:
+    image: python:3.13-alpine
+    user: "10001:10001"
+    depends_on:
+      demo-rust:
+        condition: service_completed_successfully
+      demo-java:
+        condition: service_completed_successfully
+      demo-go:
+        condition: service_completed_successfully
+      demo-python:
+        condition: service_completed_successfully
+      demo-nodejs:
+        condition: service_completed_successfully
+    volumes:
+      - ../e2e/verify_otlp_output.py:/verify_otlp_output.py:ro
+      - otel-output:/otel-output:ro
+    command:
+      - sh
+      - -c
+      - |
+        for i in $$(seq 1 30); do
+          if [ -s /otel-output/otlp-output.json ] && python3 /verify_otlp_output.py \
+            --file /otel-output/otlp-output.json \
+            --services demo-rust,demo-java,demo-go,demo-python,demo-nodejs \
+            --expected-spans 50 --expected-metrics 100 --expected-logs 50 >/dev/null 2>&1; then
+            python3 /verify_otlp_output.py \
+              --file /otel-output/otlp-output.json \
+              --services demo-rust,demo-java,demo-go,demo-python,demo-nodejs \
+              --expected-spans 50 --expected-metrics 100 --expected-logs 50
+            exit 0
+          fi
+          sleep 1
+        done
+        python3 /verify_otlp_output.py \
+          --file /otel-output/otlp-output.json \
+          --services demo-rust,demo-java,demo-go,demo-python,demo-nodejs \
+          --expected-spans 50 --expected-metrics 100 --expected-logs 50
+    networks:
+      - e2e-net
+
+networks:
+  e2e-net:
+    driver: bridge
+
+volumes:
+  mmap-shared:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=256m,mode=1777"
+  otel-output:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=128m,mode=1777"
