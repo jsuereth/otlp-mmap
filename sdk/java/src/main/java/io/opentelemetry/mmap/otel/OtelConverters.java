@@ -1,0 +1,232 @@
+package io.opentelemetry.mmap.otel;
+
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.KeyValue;
+import io.opentelemetry.api.common.Value;
+import io.opentelemetry.api.trace.SpanContext;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.mmap.transport.DictionaryStore;
+import io.opentelemetry.mmap.wire.AnyValue;
+import io.opentelemetry.mmap.wire.ProtocolConstants;
+import io.opentelemetry.mmap.wire.SpanContextData;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
+
+/**
+ * Conversion helpers between OpenTelemetry Java API types and OTLP-MMAP v2 wire primitives.
+ */
+final class OtelConverters {
+
+    private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
+    private static final int SPAN_FLAG_HAS_IS_REMOTE = 0x100;
+    private static final int SPAN_FLAG_IS_REMOTE = 0x200;
+
+    private OtelConverters() {}
+
+    static byte[] randomTraceId() {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long hi = rng.nextLong();
+        long lo = rng.nextLong();
+        while (hi == 0L && lo == 0L) {
+            lo = rng.nextLong();
+        }
+        byte[] out = new byte[16];
+        putBigEndianLong(out, 0, hi);
+        putBigEndianLong(out, 8, lo);
+        return out;
+    }
+
+    static byte[] randomSpanId() {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long id = rng.nextLong();
+        while (id == 0L) {
+            id = rng.nextLong();
+        }
+        byte[] out = new byte[8];
+        putBigEndianLong(out, 0, id);
+        return out;
+    }
+
+    private static void putBigEndianLong(byte[] dst, int off, long v) {
+        dst[off] = (byte) (v >>> 56);
+        dst[off + 1] = (byte) (v >>> 48);
+        dst[off + 2] = (byte) (v >>> 40);
+        dst[off + 3] = (byte) (v >>> 32);
+        dst[off + 4] = (byte) (v >>> 24);
+        dst[off + 5] = (byte) (v >>> 16);
+        dst[off + 6] = (byte) (v >>> 8);
+        dst[off + 7] = (byte) v;
+    }
+
+    static String toHex(byte[] bytes) {
+        char[] chars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int b = bytes[i] & 0xFF;
+            chars[i * 2] = HEX_LOWER[b >>> 4];
+            chars[i * 2 + 1] = HEX_LOWER[b & 0x0F];
+        }
+        return new String(chars);
+    }
+
+    static byte[] fromHex(String hex, int expectedLen) {
+        if (hex == null || hex.length() != expectedLen * 2) {
+            return new byte[expectedLen];
+        }
+        byte[] out = new byte[expectedLen];
+        for (int i = 0; i < expectedLen; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    static SpanContextData toSpanContextData(SpanContext ctx) {
+        if (ctx == null || !ctx.isValid()) {
+            return null;
+        }
+        int flags = Byte.toUnsignedInt(ctx.getTraceFlags().asByte()) | SPAN_FLAG_HAS_IS_REMOTE;
+        if (ctx.isRemote()) {
+            flags |= SPAN_FLAG_IS_REMOTE;
+        }
+        return new SpanContextData(ctx.getTraceIdBytes(), ctx.getSpanIdBytes(), flags);
+    }
+
+    static int toWireSpanKind(SpanKind kind) {
+        if (kind == null) return 1; // INTERNAL
+        return switch (kind) {
+            case INTERNAL -> 1;
+            case SERVER -> 2;
+            case CLIENT -> 3;
+            case PRODUCER -> 4;
+            case CONSUMER -> 5;
+        };
+    }
+
+    static int toWireStatusCode(StatusCode code) {
+        if (code == null) return 0;
+        return switch (code) {
+            case UNSET -> 0;
+            case OK -> 1;
+            case ERROR -> 2;
+        };
+    }
+
+    static List<AnyValue.TlvAttr> toTlvAttrs(DictionaryStore dict, Attributes attributes) {
+        if (attributes == null || attributes.isEmpty()) {
+            return List.of();
+        }
+        List<AnyValue.TlvAttr> out = new ArrayList<>(attributes.size());
+        attributes.forEach((key, val) -> {
+            if (key != null && !key.getKey().isEmpty() && val != null) {
+                int keyRef = dict.internString(key.getKey());
+                out.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(keyRef), attributeToAnyValue(key, val)));
+            }
+        });
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    static AnyValue attributeToAnyValue(AttributeKey<?> key, Object val) {
+        return switch (key.getType()) {
+            case STRING -> AnyValue.ofString((String) val);
+            case BOOLEAN -> AnyValue.ofBoolean((Boolean) val);
+            case LONG -> AnyValue.ofLong((Long) val);
+            case DOUBLE -> AnyValue.ofDouble((Double) val);
+            case STRING_ARRAY -> {
+                List<String> src = (List<String>) val;
+                List<AnyValue> elems = new ArrayList<>(src.size());
+                for (String s : src) {
+                    elems.add(s == null ? AnyValue.Empty.INSTANCE : AnyValue.ofString(s));
+                }
+                yield new AnyValue.Array(elems);
+            }
+            case BOOLEAN_ARRAY -> {
+                List<Boolean> src = (List<Boolean>) val;
+                List<AnyValue> elems = new ArrayList<>(src.size());
+                for (Boolean b : src) {
+                    elems.add(b == null ? AnyValue.Empty.INSTANCE : AnyValue.ofBoolean(b));
+                }
+                yield new AnyValue.Array(elems);
+            }
+            case LONG_ARRAY -> {
+                List<Long> src = (List<Long>) val;
+                List<AnyValue> elems = new ArrayList<>(src.size());
+                for (Long l : src) {
+                    elems.add(l == null ? AnyValue.Empty.INSTANCE : AnyValue.ofLong(l));
+                }
+                yield new AnyValue.Array(elems);
+            }
+            case DOUBLE_ARRAY -> {
+                List<Double> src = (List<Double>) val;
+                List<AnyValue> elems = new ArrayList<>(src.size());
+                for (Double d : src) {
+                    elems.add(d == null ? AnyValue.Empty.INSTANCE : AnyValue.ofDouble(d));
+                }
+                yield new AnyValue.Array(elems);
+            }
+        };
+    }
+
+    static AnyValue valueToAnyValue(DictionaryStore dict, Value<?> value) {
+        return valueToAnyValue(dict, value, 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static AnyValue valueToAnyValue(DictionaryStore dict, Value<?> value, int depth) {
+        if (value == null) {
+            return AnyValue.Empty.INSTANCE;
+        }
+        if (depth > ProtocolConstants.MAX_TLV_DEPTH) {
+            return AnyValue.ofString(value.asString());
+        }
+        return switch (value.getType()) {
+            case STRING -> AnyValue.ofString((String) value.getValue());
+            case BOOLEAN -> AnyValue.ofBoolean((Boolean) value.getValue());
+            case LONG -> AnyValue.ofLong((Long) value.getValue());
+            case DOUBLE -> AnyValue.ofDouble((Double) value.getValue());
+            case BYTES -> {
+                ByteBuffer bb = ((ByteBuffer) value.getValue()).duplicate();
+                byte[] b = new byte[bb.remaining()];
+                bb.get(b);
+                yield AnyValue.ofBytes(b);
+            }
+            case ARRAY -> {
+                List<Value<?>> src = (List<Value<?>>) value.getValue();
+                List<AnyValue> out = new ArrayList<>(src.size());
+                for (Value<?> elem : src) {
+                    out.add(valueToAnyValue(dict, elem, depth + 1));
+                }
+                yield new AnyValue.Array(out);
+            }
+            case KEY_VALUE_LIST -> {
+                List<KeyValue> src = (List<KeyValue>) value.getValue();
+                List<AnyValue.TlvAttr> out = new ArrayList<>(src.size());
+                for (KeyValue kv : src) {
+                    int kRef = dict.internString(kv.getKey());
+                    out.add(new AnyValue.TlvAttr(
+                            Integer.toUnsignedLong(kRef),
+                            valueToAnyValue(dict, kv.getValue(), depth + 1)));
+                }
+                yield new AnyValue.KvList(out);
+            }
+        };
+    }
+
+    static String formatTraceState(io.opentelemetry.api.trace.TraceState ts) {
+        if (ts == null || ts.isEmpty()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        ts.forEach((k, v) -> {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(k).append('=').append(v);
+        });
+        return sb.toString();
+    }
+}
