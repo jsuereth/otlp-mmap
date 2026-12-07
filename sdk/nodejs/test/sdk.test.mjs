@@ -542,13 +542,20 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
       assert.equal(snap.header.producerState, ProducerState.CLOSED);
       assert.equal(snap.header.droppedFrames, 0n);
 
-      // Traces: root StartSpan + SetStatus + EndSpan (3), child StartSpan + AddLink + UpdateAttrs + ChangeName + AddEvent + SetStatus + EndSpan (7) = 10
-      assert.equal(snap.tracesFrames.length, 10);
+      // Traces: root StartSpan + EndSpan(OK) (2), child StartSpan + AddLink + UpdateAttrs + ChangeName + AddEvent + EndSpan(OK) (6) = 8
+      // (StatusCode.OK is coalesced into EndSpan on the happy path; StatusCode.ERROR emits SetStatus immediately)
+      assert.equal(snap.tracesFrames.length, 8);
       const startChild = native.decodeSpanEventFrame(snap.tracesFrames[1].rawFrame);
       assert.equal(startChild.eventKind, SpanEventKind.START_SPAN);
       assert.equal(startChild.spanKind, 3); // CLIENT = 3 on OTLP wire!
       assert.equal(startChild.traceId.toString('hex'), rootSpan.spanContext().traceId);
       assert.equal(startChild.parentSpanId.toString('hex'), rootSpan.spanContext().spanId);
+      const endChild = native.decodeSpanEventFrame(snap.tracesFrames[6].rawFrame);
+      assert.equal(endChild.eventKind, SpanEventKind.END_SPAN);
+      assert.equal(endChild.statusCode, SpanStatusCode.OK);
+      const endRoot = native.decodeSpanEventFrame(snap.tracesFrames[7].rawFrame);
+      assert.equal(endRoot.eventKind, SpanEventKind.END_SPAN);
+      assert.equal(endRoot.statusCode, SpanStatusCode.OK);
 
       // Logs: 1 correlated log event
       assert.equal(snap.logsFrames.length, 1);
@@ -636,6 +643,54 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
       assert.equal(writer.getStats().droppedFrames, 0n);
       writer.shutdown();
     }));
+
+  it('emits SetStatus immediately for ERROR (crash durability) and attaches exemplars on fast metric path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'otlp-mmap-err-'));
+    const file = join(dir, 'err.otlp');
+    try {
+      const sdk = initOtlpMmap({
+        path: file,
+        preset: 'light',
+        resource: { serviceName: 'err-svc' },
+        metricsFlushIntervalMs: 2,
+      });
+      const tracer = sdk.tracerProvider.getTracer('err.tracer');
+      const meter = sdk.meterProvider.getMeter('err.meter');
+      const counter = meter.createCounter('err.count', { valueType: ValueType.INT });
+
+      const span = tracer.startSpan('failing-op', { kind: SpanKind.SERVER });
+      const ctx = otelTrace.setSpan(otelContext.active(), span);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'db timeout' });
+
+      // Before span.end(), SetStatus(ERROR) MUST already be durable in mmap!
+      const midSnap = native.drainMmapFile(file, false);
+      assert.equal(midSnap.tracesFrames.length, 2);
+      const stEv = native.decodeSpanEventFrame(midSnap.tracesFrames[1].rawFrame);
+      assert.equal(stEv.eventKind, SpanEventKind.SET_STATUS);
+      assert.equal(stEv.statusCode, SpanStatusCode.ERROR);
+      assert.equal(stEv.statusMessage, 'db timeout');
+
+      // Reused attribute object hits WeakMap identity cache AND carries active MmapSpan exemplar
+      const sharedAttrs = { route: '/err', code: 500 };
+      counter.add(1, sharedAttrs, ctx);
+      counter.add(2, sharedAttrs, ctx);
+
+      span.end();
+      await sdk.shutdown();
+
+      const snap = native.drainMmapFile(file, true);
+      assert.equal(snap.tracesFrames.length, 3); // StartSpan + SetStatus(ERROR) + EndSpan(ERROR)
+      assert.equal(snap.metricsFrames.length, 1);
+      const rows = native.decodeSoaMetricsFrame(snap.metricsFrames[0].rawFrame);
+      assert.equal(rows.length, 2);
+      assert.ok(rows[0].attrSetRef > 0);
+      assert.equal(rows[0].attrSetRef, rows[1].attrSetRef);
+      assert.equal(rows[0].exemplar.traceId.toString('hex'), span.spanContext().traceId);
+      assert.equal(rows[0].exemplar.spanId.toString('hex'), span.spanContext().spanId);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('unrefs flush and heartbeat timers so Node exits cleanly without hanging', () =>
     withTempDir((dir) => {

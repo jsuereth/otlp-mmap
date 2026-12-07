@@ -1,5 +1,6 @@
 import {
   context as otelContext,
+  ROOT_CONTEXT,
   trace as otelTrace,
   SpanKind,
   SpanStatusCode,
@@ -17,13 +18,29 @@ import {
   type Tracer,
   type TracerOptions,
   type TracerProvider,
+  type TraceState,
 } from '@opentelemetry/api';
 import type { OtlpMmapClient } from './client.js';
-import { native, SpanEventKind, type NativeLinkInput } from './native.js';
-import { bytesToHex, hexToFixedBytes, timeInputToUnixNano } from './types.js';
+import { SpanEventKind, type NativeLinkInput } from './native.js';
+import { hexToFixedBytes, spanContextHexToIdBuf24, timeInputToUnixNanoOpt } from './types.js';
 
 const SPAN_FLAG_HAS_IS_REMOTE = 0x100;
 const SPAN_FLAG_IS_REMOTE = 0x200;
+
+// Slab allocator for 24-byte [traceId(16) | spanId(8)] Buffers — avoids ~2.4us napi_create_buffer!
+const ID_POOL_SIZE = 16384;
+let idPool = Buffer.allocUnsafe(ID_POOL_SIZE);
+let idPoolOffset = 0;
+
+function allocIdBuf24(): Buffer {
+  if (idPoolOffset + 24 > ID_POOL_SIZE) {
+    idPool = Buffer.allocUnsafe(ID_POOL_SIZE);
+    idPoolOffset = 0;
+  }
+  const buf = idPool.subarray(idPoolOffset, idPoolOffset + 24);
+  idPoolOffset += 24;
+  return buf;
+}
 
 function apiSpanKindToWire(kind?: SpanKind): number {
   if (kind === undefined) return 1; // INTERNAL
@@ -64,11 +81,15 @@ function isTimeInput(v: unknown): v is TimeInput {
 export class MmapSpan implements Span {
   private readonly client: OtlpMmapClient;
   private readonly scopeRef: number;
-  private readonly traceIdBytes: Buffer;
-  private readonly spanIdBytes: Buffer;
-  private readonly ctx: SpanContext;
+  /** @internal Raw 24-byte [traceId(16) | spanId(8)] buffer for zero-copy native fast paths. */
+  readonly _idBuf: Buffer;
+  /** @internal Trace flags (low 8 bits) for fast child/log/exemplar correlation. */
+  readonly _traceFlags: number;
+  /** @internal TraceState inherited from parent (if any). */
+  readonly _traceState: TraceState | undefined;
+  private _ctx: SpanContext | undefined;
   private statusCode: SpanStatusCode = SpanStatusCode.UNSET;
-  private statusMessage?: string;
+  private statusMessage: string | undefined;
   private ended = false;
 
   constructor(
@@ -76,48 +97,92 @@ export class MmapSpan implements Span {
     scopeRef: number,
     name: string,
     options: SpanOptions | undefined,
-    parentSpanCtx: SpanContext | undefined,
+    parentSpan: Span | undefined,
   ) {
     this.client = client;
     this.scopeRef = scopeRef;
 
-    const hasParent =
-      !options?.root &&
-      parentSpanCtx !== undefined &&
-      otelTrace.isSpanContextValid(parentSpanCtx);
+    let parentIdBuf: Buffer | undefined;
+    let traceFlags: number = TraceFlags.SAMPLED;
+    let traceState: TraceState | undefined;
 
-    this.traceIdBytes = hasParent
-      ? hexToFixedBytes(parentSpanCtx.traceId, 16)
-      : native.generateTraceId();
-    this.spanIdBytes = native.generateSpanId();
+    if (!options?.root && parentSpan !== undefined) {
+      if (parentSpan instanceof MmapSpan) {
+        parentIdBuf = parentSpan._idBuf;
+        traceFlags = parentSpan._traceFlags;
+        traceState = parentSpan._traceState;
+      } else {
+        const parentSpanCtx = parentSpan.spanContext();
+        if (otelTrace.isSpanContextValid(parentSpanCtx)) {
+          parentIdBuf = spanContextHexToIdBuf24(parentSpanCtx.traceId, parentSpanCtx.spanId);
+          traceFlags = parentSpanCtx.traceFlags;
+          traceState = parentSpanCtx.traceState;
+        }
+      }
+    }
 
-    const traceFlags = hasParent ? parentSpanCtx.traceFlags : TraceFlags.SAMPLED;
-    const traceState = hasParent ? parentSpanCtx.traceState : undefined;
+    this._traceFlags = traceFlags;
+    this._traceState = traceState;
 
-    this.ctx = {
-      traceId: bytesToHex(this.traceIdBytes),
-      spanId: bytesToHex(this.spanIdBytes),
-      traceFlags,
-      traceState,
-      isRemote: false,
-    };
+    // Locally created spans always have isRemote = false => HAS_IS_REMOTE set, IS_REMOTE unset
+    const wireFlags = (traceFlags & 0xff) | SPAN_FLAG_HAS_IS_REMOTE;
+    const startTimeNs =
+      options?.startTime !== undefined ? timeInputToUnixNanoOpt(options.startTime) : undefined;
+    const traceStateStr = traceState?.serialize();
+    const rawAttrs = options?.attributes as Record<string, unknown> | undefined;
 
-    const startTimeNs = timeInputToUnixNano(options?.startTime);
-    const wireFlags = spanContextToWireFlags(this.ctx);
-
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.START_SPAN,
-      scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
-      timestampNs: startTimeNs,
-      spanKind: apiSpanKindToWire(options?.kind),
-      flags: wireFlags,
-      parentSpanId: hasParent ? hexToFixedBytes(parentSpanCtx.spanId, 8) : undefined,
-      traceState: traceState?.serialize(),
-      name,
-      attributes: options?.attributes as Record<string, unknown> | undefined,
-    });
+    this._idBuf = allocIdBuf24();
+    if (rawAttrs !== undefined) {
+      const preLen = this.client.encodeAttrsFast(rawAttrs);
+      if (preLen >= 0) {
+        this.client.writer.startSpanFast(
+          this._idBuf,
+          this.scopeRef,
+          name,
+          apiSpanKindToWire(options?.kind),
+          parentIdBuf,
+          wireFlags,
+          traceStateStr,
+          startTimeNs,
+          this.client._lastAttrsBuf,
+          preLen,
+        );
+      } else {
+        this.client.writer.startSpanFast(
+          this._idBuf,
+          this.scopeRef,
+          name,
+          apiSpanKindToWire(options?.kind),
+          parentIdBuf,
+          wireFlags,
+          traceStateStr,
+          startTimeNs,
+          undefined,
+          undefined,
+          rawAttrs,
+        );
+      }
+    } else if (traceStateStr === undefined && startTimeNs === undefined) {
+      this.client.writer.startSpanFast(
+        this._idBuf,
+        this.scopeRef,
+        name,
+        apiSpanKindToWire(options?.kind),
+        parentIdBuf,
+        wireFlags,
+      );
+    } else {
+      this.client.writer.startSpanFast(
+        this._idBuf,
+        this.scopeRef,
+        name,
+        apiSpanKindToWire(options?.kind),
+        parentIdBuf,
+        wireFlags,
+        traceStateStr,
+        startTimeNs,
+      );
+    }
 
     if (options?.links && options.links.length > 0) {
       this.addLinks(options.links);
@@ -125,34 +190,47 @@ export class MmapSpan implements Span {
   }
 
   spanContext(): SpanContext {
-    return this.ctx;
+    if (this._ctx === undefined) {
+      this._ctx = {
+        traceId: this._idBuf.toString('hex', 0, 16),
+        spanId: this._idBuf.toString('hex', 16, 24),
+        traceFlags: this._traceFlags,
+        traceState: this._traceState,
+        isRemote: false,
+      };
+    }
+    return this._ctx;
   }
 
   setAttribute(key: string, value: AttributeValue): this {
     if (this.ended) return this;
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.UPDATE_ATTRIBUTES,
-      scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
-      timestampNs: 0n,
-      attributes: { [key]: value },
-    });
+    const keyRef = this.client.internStringCached(key);
+    this.client.writer.setAttributeFast(this.scopeRef, this._idBuf, keyRef, value);
     return this;
   }
 
   setAttributes(attributes: Attributes): this {
     if (this.ended) return this;
-    const entries = Object.keys(attributes);
-    if (entries.length === 0) return this;
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.UPDATE_ATTRIBUTES,
-      scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
-      timestampNs: 0n,
-      attributes: attributes as Record<string, unknown>,
-    });
+    const raw = attributes as Record<string, unknown>;
+    const preLen = this.client.encodeAttrsFast(raw);
+    if (preLen >= 0) {
+      if (preLen > 2) {
+        this.client.writer.updateAttributesFast(
+          this.scopeRef,
+          this._idBuf,
+          this.client._lastAttrsBuf,
+          preLen,
+        );
+      }
+    } else {
+      this.client.writer.updateAttributesFast(
+        this.scopeRef,
+        this._idBuf,
+        undefined,
+        undefined,
+        raw,
+      );
+    }
     return this;
   }
 
@@ -162,6 +240,10 @@ export class MmapSpan implements Span {
     startTime?: TimeInput,
   ): this {
     if (this.ended) return this;
+    if (attributesOrStartTime === undefined && startTime === undefined) {
+      this.client.writer.addEventFast(this.scopeRef, this._idBuf, name);
+      return this;
+    }
     let attrs: Record<string, unknown> | undefined;
     let timeInput: TimeInput | undefined = startTime;
     if (attributesOrStartTime !== undefined) {
@@ -171,15 +253,32 @@ export class MmapSpan implements Span {
         attrs = attributesOrStartTime as Record<string, unknown>;
       }
     }
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.ADD_EVENT,
-      scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
-      timestampNs: timeInputToUnixNano(timeInput),
-      name,
-      attributes: attrs,
-    });
+    const tsNs = timeInput !== undefined ? timeInputToUnixNanoOpt(timeInput) : undefined;
+    if (attrs !== undefined) {
+      const preLen = this.client.encodeAttrsFast(attrs);
+      if (preLen >= 0) {
+        this.client.writer.addEventFast(
+          this.scopeRef,
+          this._idBuf,
+          name,
+          tsNs,
+          this.client._lastAttrsBuf,
+          preLen,
+        );
+      } else {
+        this.client.writer.addEventFast(
+          this.scopeRef,
+          this._idBuf,
+          name,
+          tsNs,
+          undefined,
+          undefined,
+          attrs,
+        );
+      }
+    } else {
+      this.client.writer.addEventFast(this.scopeRef, this._idBuf, name, tsNs);
+    }
     return this;
   }
 
@@ -193,8 +292,8 @@ export class MmapSpan implements Span {
     this.client.writer.writeSpanEvent({
       eventKind: SpanEventKind.ADD_LINK,
       scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
+      traceId: this._idBuf.subarray(0, 16),
+      spanId: this._idBuf.subarray(16, 24),
       timestampNs: 0n,
       links: links.map(linkToNative),
     });
@@ -207,45 +306,43 @@ export class MmapSpan implements Span {
     if (this.statusCode === SpanStatusCode.OK || status.code === SpanStatusCode.UNSET) {
       return this;
     }
+    const prevCode = this.statusCode;
     this.statusCode = status.code;
     this.statusMessage = status.code === SpanStatusCode.ERROR ? status.message : undefined;
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.SET_STATUS,
-      scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
-      timestampNs: 0n,
-      statusCode: this.statusCode,
-      statusMessage: this.statusMessage,
-    });
+    // Coalesce UNSET -> OK into EndSpan to halve trace frames on the happy path;
+    // emit SetStatus immediately for ERROR (or ERROR -> OK override) for crash durability.
+    if (status.code === SpanStatusCode.ERROR || prevCode === SpanStatusCode.ERROR) {
+      this.client.writer.setStatusFast(
+        this.scopeRef,
+        this._idBuf,
+        this.statusCode,
+        this.statusMessage,
+      );
+    }
     return this;
   }
 
   updateName(name: string): this {
     if (this.ended) return this;
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.CHANGE_SPAN_NAME,
-      scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
-      timestampNs: 0n,
-      name,
-    });
+    this.client.writer.updateNameFast(this.scopeRef, this._idBuf, name);
     return this;
   }
 
   end(endTime?: TimeInput): void {
     if (this.ended) return;
     this.ended = true;
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.END_SPAN,
-      scopeRef: this.scopeRef,
-      traceId: this.traceIdBytes,
-      spanId: this.spanIdBytes,
-      timestampNs: timeInputToUnixNano(endTime),
-      statusCode: this.statusCode,
-      statusMessage: this.statusMessage,
-    });
+    if (this.statusMessage === undefined && endTime === undefined) {
+      this.client.writer.endSpanFast(this.scopeRef, this._idBuf, this.statusCode);
+      return;
+    }
+    const endNs = endTime !== undefined ? timeInputToUnixNanoOpt(endTime) : undefined;
+    this.client.writer.endSpanFast(
+      this.scopeRef,
+      this._idBuf,
+      this.statusCode,
+      this.statusMessage,
+      endNs,
+    );
   }
 
   isRecording(): boolean {
@@ -277,9 +374,14 @@ export class MmapTracer implements Tracer {
   }
 
   startSpan(name: string, options?: SpanOptions, context?: Context): Span {
-    const activeCtx = context ?? otelContext.active();
-    const parentSpanCtx = otelTrace.getSpanContext(activeCtx);
-    return new MmapSpan(this.client, this.scopeRef, name, options, parentSpanCtx);
+    let parentSpan: Span | undefined;
+    if (!options?.root) {
+      const activeCtx = context ?? otelContext.active();
+      if (activeCtx !== ROOT_CONTEXT) {
+        parentSpan = otelTrace.getSpan(activeCtx);
+      }
+    }
+    return new MmapSpan(this.client, this.scopeRef, name, options, parentSpan);
   }
 
   startActiveSpan<F extends (span: Span) => unknown>(name: string, fn: F): ReturnType<F>;

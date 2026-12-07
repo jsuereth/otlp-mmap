@@ -126,22 +126,76 @@ inline double to_f64(napi_env env, napi_value v) {
     return d;
 }
 
-inline std::vector<uint8_t> to_bytes(napi_env env, napi_value v) {
-    bool is_buf = false;
-    napi_is_buffer(env, v, &is_buf);
-    if (is_buf) {
-        void* data = nullptr;
-        size_t len = 0;
-        check_napi(env, napi_get_buffer_info(env, v, &data, &len), "Failed get_buffer_info");
-        const auto* p = static_cast<const uint8_t*>(data);
-        return std::vector<uint8_t>(p, p + len);
+inline bool get_prop_val(napi_env env, napi_value obj, const char* key, napi_value& out,
+                         napi_valuetype& type) noexcept {
+    if (napi_get_named_property(env, obj, key, &out) != napi_ok || !out) return false;
+    if (napi_typeof(env, out, &type) != napi_ok) return false;
+    return type != napi_undefined && type != napi_null;
+}
+
+inline uint32_t to_u32_fast(napi_env env, napi_value v) {
+    uint32_t u = 0;
+    if (napi_get_value_uint32(env, v, &u) == napi_ok) return u;
+    return to_u32(env, v);
+}
+
+inline uint32_t to_u32_typed(napi_env env, napi_value v, napi_valuetype t) {
+    if (t == napi_number) {
+        uint32_t u = 0;
+        check_napi(env, napi_get_value_uint32(env, v, &u), "Expected uint32");
+        return u;
+    }
+    if (t == napi_bigint) {
+        uint64_t val = 0;
+        bool lossless = false;
+        check_napi(env, napi_get_value_bigint_uint64(env, v, &val, &lossless), "Expected uint64");
+        return static_cast<uint32_t>(val);
+    }
+    throw ProtocolError("Expected uint32 or bigint");
+}
+
+inline uint64_t to_u64_typed(napi_env env, napi_value v, napi_valuetype t) {
+    if (t == napi_bigint) {
+        uint64_t val = 0;
+        bool lossless = false;
+        check_napi(env, napi_get_value_bigint_uint64(env, v, &val, &lossless), "Expected bigint u64");
+        return val;
+    }
+    if (t == napi_number) {
+        double d = 0.0;
+        check_napi(env, napi_get_value_double(env, v, &d), "Expected number");
+        if (d < 0.0 || !std::isfinite(d)) {
+            throw ProtocolError("Expected non-negative finite uint64");
+        }
+        return static_cast<uint64_t>(d);
+    }
+    throw ProtocolError("Expected number or bigint");
+}
+
+inline int64_t to_i64_typed(napi_env env, napi_value v, napi_valuetype t) {
+    if (t == napi_number) {
+        int64_t val = 0;
+        check_napi(env, napi_get_value_int64(env, v, &val), "Expected int64");
+        return val;
+    }
+    if (t == napi_bigint) {
+        int64_t val = 0;
+        bool lossless = false;
+        check_napi(env, napi_get_value_bigint_int64(env, v, &val, &lossless), "Expected bigint i64");
+        return val;
+    }
+    throw ProtocolError("Expected int64 or bigint");
+}
+
+inline void get_bytes_view(napi_env env, napi_value v, const uint8_t*& ptr, size_t& len) {
+    void* data = nullptr;
+    if (napi_get_buffer_info(env, v, &data, &len) == napi_ok) {
+        ptr = static_cast<const uint8_t*>(data);
+        return;
     }
     bool is_ta = false;
-    napi_is_typedarray(env, v, &is_ta);
-    if (is_ta) {
+    if (napi_is_typedarray(env, v, &is_ta) == napi_ok && is_ta) {
         napi_typedarray_type type;
-        size_t len = 0;
-        void* data = nullptr;
         napi_value ab = nullptr;
         size_t byte_off = 0;
         check_napi(env, napi_get_typedarray_info(env, v, &type, &len, &data, &ab, &byte_off),
@@ -149,22 +203,101 @@ inline std::vector<uint8_t> to_bytes(napi_env env, napi_value v) {
         if (type != napi_uint8_array && type != napi_uint8_clamped_array) {
             throw ProtocolError("Expected Uint8Array or Buffer");
         }
-        const auto* p = static_cast<const uint8_t*>(data);
-        return std::vector<uint8_t>(p, p + len);
+        ptr = static_cast<const uint8_t*>(data);
+        return;
     }
     throw ProtocolError("Expected Buffer or Uint8Array");
 }
 
+inline uint8_t* get_fixed_bytes_mut_ptr(napi_env env, napi_value v, size_t expected_len) {
+    void* data = nullptr;
+    size_t len = 0;
+    if (napi_get_buffer_info(env, v, &data, &len) == napi_ok) {
+        if (len != expected_len) {
+            throw ProtocolError("Expected exactly " + std::to_string(expected_len) + " bytes");
+        }
+        return static_cast<uint8_t*>(data);
+    }
+    throw ProtocolError("Expected writable Buffer");
+}
+
+template <size_t N>
+inline const uint8_t* get_fixed_bytes_ptr(napi_env env, napi_value v) {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    get_bytes_view(env, v, ptr, len);
+    if (len != N) {
+        throw ProtocolError("Expected exactly " + std::to_string(N) + " bytes, got " +
+                            std::to_string(len));
+    }
+    return ptr;
+}
+
+inline std::vector<uint8_t> to_bytes(napi_env env, napi_value v) {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    get_bytes_view(env, v, ptr, len);
+    return std::vector<uint8_t>(ptr, ptr + len);
+}
+
 template <size_t N>
 inline std::array<uint8_t, N> to_fixed_bytes(napi_env env, napi_value v) {
-    auto vec = to_bytes(env, v);
-    if (vec.size() != N) {
-        throw ProtocolError("Expected exactly " + std::to_string(N) + " bytes, got " +
-                            std::to_string(vec.size()));
-    }
+    const uint8_t* ptr = get_fixed_bytes_ptr<N>(env, v);
     std::array<uint8_t, N> out{};
-    std::memcpy(out.data(), vec.data(), N);
+    std::memcpy(out.data(), ptr, N);
     return out;
+}
+
+inline ByteWriter& tl_scratch() {
+    thread_local ByteWriter bw = [] {
+        ByteWriter init;
+        init.reserve(4096);
+        return init;
+    }();
+    bw.buf.clear();
+    return bw;
+}
+
+inline uint32_t intern_js_string(MmapWriter* writer, napi_env env, napi_value v) {
+    if (!writer) return 0;
+    char stack_buf[256];
+    size_t copied = 0;
+    check_napi(env, napi_get_value_string_utf8(env, v, stack_buf, sizeof(stack_buf), &copied),
+               "Expected string");
+    if (copied < sizeof(stack_buf) - 1) {
+        if (copied == 0) return 0;
+        return writer->intern_string(std::string_view(stack_buf, copied));
+    }
+    std::string full = to_string(env, v);
+    return writer->intern_string(full);
+}
+
+inline void write_js_lp_str(ByteWriter& w, napi_env env, napi_value v) {
+    char stack_buf[512];
+    size_t copied = 0;
+    check_napi(env, napi_get_value_string_utf8(env, v, stack_buf, sizeof(stack_buf), &copied),
+               "Expected string");
+    if (copied < sizeof(stack_buf) - 1) {
+        w.write_u16(static_cast<uint16_t>(copied));
+        if (copied > 0) {
+            w.write_bytes(reinterpret_cast<const uint8_t*>(stack_buf), copied);
+        }
+        return;
+    }
+    size_t full_len = 0;
+    check_napi(env, napi_get_value_string_utf8(env, v, nullptr, 0, &full_len), "Expected string");
+    if (full_len > 65535) {
+        throw ProtocolError("LpStr exceeds 65535 bytes");
+    }
+    w.write_u16(static_cast<uint16_t>(full_len));
+    size_t pos = w.buf.size();
+    w.buf.resize(pos + full_len + 1);
+    size_t written = 0;
+    check_napi(env,
+               napi_get_value_string_utf8(env, v, reinterpret_cast<char*>(w.buf.data() + pos),
+                                          full_len + 1, &written),
+               "Failed to read UTF-8 string");
+    w.buf.resize(pos + written);
 }
 
 inline napi_value make_buffer(napi_env env, const uint8_t* data, size_t len) {
@@ -406,6 +539,302 @@ inline std::vector<TlvAttr> js_to_attrs(napi_env env, napi_value v, MmapWriter* 
         out.push_back(std::move(a));
     }
     return out;
+}
+
+// ============================================================================
+// Direct Zero-Alloc JS -> ByteWriter Encoders (Codec 0x01 Fast Paths)
+// ============================================================================
+
+inline void encode_js_any_value_direct(ByteWriter& w, napi_env env, napi_value v,
+                                       MmapWriter* writer, uint32_t depth = 0) {
+    if (!v) {
+        w.write_u8(ValKind::EMPTY);
+        return;
+    }
+    napi_valuetype t = napi_undefined;
+    check_napi(env, napi_typeof(env, v, &t), "typeof failed");
+    switch (t) {
+    case napi_undefined:
+    case napi_null:
+        w.write_u8(ValKind::EMPTY);
+        return;
+    case napi_boolean: {
+        bool b = false;
+        check_napi(env, napi_get_value_bool(env, v, &b), "Expected boolean");
+        w.write_u8(b ? ValKind::BOOL_TRUE : ValKind::BOOL_FALSE);
+        return;
+    }
+    case napi_number: {
+        double d = 0.0;
+        check_napi(env, napi_get_value_double(env, v, &d), "Expected number");
+        if (std::isfinite(d) && std::trunc(d) == d &&
+            d >= -9007199254740991.0 && d <= 9007199254740991.0 &&
+            !(d == 0.0 && std::signbit(d))) {
+            int64_t i = static_cast<int64_t>(d);
+            if (i >= std::numeric_limits<int32_t>::min() &&
+                i <= std::numeric_limits<int32_t>::max()) {
+                w.write_u8(ValKind::INT32);
+                w.write_i32(static_cast<int32_t>(i));
+            } else {
+                w.write_u8(ValKind::INT64);
+                w.write_i64(i);
+            }
+        } else {
+            w.write_u8(ValKind::DOUBLE);
+            w.write_f64(d);
+        }
+        return;
+    }
+    case napi_string: {
+        char stack_buf[512];
+        size_t copied = 0;
+        check_napi(env, napi_get_value_string_utf8(env, v, stack_buf, sizeof(stack_buf), &copied),
+                   "Expected string");
+        if (copied < sizeof(stack_buf) - 1) {
+            if (copied <= 255) {
+                w.write_u8(static_cast<uint8_t>(ValKind::STRING | TAG_SHORT_LEN));
+                w.write_u8(static_cast<uint8_t>(copied));
+            } else {
+                w.write_u8(ValKind::STRING);
+                w.write_u16(static_cast<uint16_t>(copied));
+            }
+            if (copied > 0) {
+                w.write_bytes(reinterpret_cast<const uint8_t*>(stack_buf), copied);
+            }
+            return;
+        }
+        size_t full_len = 0;
+        check_napi(env, napi_get_value_string_utf8(env, v, nullptr, 0, &full_len), "Expected string");
+        if (full_len > 65535) {
+            throw ProtocolError("TLV string exceeds 65535 bytes");
+        }
+        w.write_u8(ValKind::STRING);
+        w.write_u16(static_cast<uint16_t>(full_len));
+        size_t pos = w.buf.size();
+        w.buf.resize(pos + full_len + 1);
+        size_t written = 0;
+        check_napi(env,
+                   napi_get_value_string_utf8(env, v, reinterpret_cast<char*>(w.buf.data() + pos),
+                                              full_len + 1, &written),
+                   "Failed to read UTF-8 string");
+        w.buf.resize(pos + written);
+        return;
+    }
+    case napi_bigint: {
+        int64_t i = to_i64_typed(env, v, t);
+        if (i >= std::numeric_limits<int32_t>::min() &&
+            i <= std::numeric_limits<int32_t>::max()) {
+            w.write_u8(ValKind::INT32);
+            w.write_i32(static_cast<int32_t>(i));
+        } else {
+            w.write_u8(ValKind::INT64);
+            w.write_i64(i);
+        }
+        return;
+    }
+    case napi_object: {
+        auto av = js_to_any_value(env, v, writer, depth);
+        encode_any_value(w, av, depth);
+        return;
+    }
+    default:
+        w.write_u8(ValKind::EMPTY);
+        return;
+    }
+}
+
+inline void encode_js_tlv_attr_direct(ByteWriter& w, napi_env env, uint64_t key_ref,
+                                      bool key_ref64, napi_value val, MmapWriter* writer) {
+    bool use_ref64 = key_ref64 || (key_ref > std::numeric_limits<uint32_t>::max());
+    uint8_t key_flag = use_ref64 ? TAG_KEY_REF64 : 0;
+
+    auto write_key = [&]() {
+        if (use_ref64) {
+            w.write_u64(key_ref);
+        } else {
+            w.write_u32(static_cast<uint32_t>(key_ref));
+        }
+    };
+
+    if (!val) {
+        w.write_u8(static_cast<uint8_t>(ValKind::EMPTY | key_flag));
+        write_key();
+        return;
+    }
+    napi_valuetype t = napi_undefined;
+    check_napi(env, napi_typeof(env, val, &t), "typeof failed");
+    switch (t) {
+    case napi_undefined:
+    case napi_null:
+        w.write_u8(static_cast<uint8_t>(ValKind::EMPTY | key_flag));
+        write_key();
+        return;
+    case napi_boolean: {
+        bool b = false;
+        check_napi(env, napi_get_value_bool(env, val, &b), "Expected boolean");
+        w.write_u8(static_cast<uint8_t>((b ? ValKind::BOOL_TRUE : ValKind::BOOL_FALSE) | key_flag));
+        write_key();
+        return;
+    }
+    case napi_number: {
+        double d = 0.0;
+        check_napi(env, napi_get_value_double(env, val, &d), "Expected number");
+        if (std::isfinite(d) && std::trunc(d) == d &&
+            d >= -9007199254740991.0 && d <= 9007199254740991.0 &&
+            !(d == 0.0 && std::signbit(d))) {
+            int64_t i = static_cast<int64_t>(d);
+            if (i >= std::numeric_limits<int32_t>::min() &&
+                i <= std::numeric_limits<int32_t>::max()) {
+                w.write_u8(static_cast<uint8_t>(ValKind::INT32 | key_flag));
+                write_key();
+                w.write_i32(static_cast<int32_t>(i));
+            } else {
+                w.write_u8(static_cast<uint8_t>(ValKind::INT64 | key_flag));
+                write_key();
+                w.write_i64(i);
+            }
+        } else {
+            w.write_u8(static_cast<uint8_t>(ValKind::DOUBLE | key_flag));
+            write_key();
+            w.write_f64(d);
+        }
+        return;
+    }
+    case napi_string: {
+        char stack_buf[512];
+        size_t copied = 0;
+        check_napi(env, napi_get_value_string_utf8(env, val, stack_buf, sizeof(stack_buf), &copied),
+                   "Expected string");
+        if (copied < sizeof(stack_buf) - 1) {
+            if (copied <= 255) {
+                w.write_u8(static_cast<uint8_t>(ValKind::STRING | key_flag | TAG_SHORT_LEN));
+                write_key();
+                w.write_u8(static_cast<uint8_t>(copied));
+            } else {
+                w.write_u8(static_cast<uint8_t>(ValKind::STRING | key_flag));
+                write_key();
+                w.write_u16(static_cast<uint16_t>(copied));
+            }
+            if (copied > 0) {
+                w.write_bytes(reinterpret_cast<const uint8_t*>(stack_buf), copied);
+            }
+            return;
+        }
+        size_t full_len = 0;
+        check_napi(env, napi_get_value_string_utf8(env, val, nullptr, 0, &full_len), "Expected string");
+        if (full_len > 65535) {
+            throw ProtocolError("TLV string exceeds 65535 bytes");
+        }
+        w.write_u8(static_cast<uint8_t>(ValKind::STRING | key_flag));
+        write_key();
+        w.write_u16(static_cast<uint16_t>(full_len));
+        size_t pos = w.buf.size();
+        w.buf.resize(pos + full_len + 1);
+        size_t written = 0;
+        check_napi(env,
+                   napi_get_value_string_utf8(env, val, reinterpret_cast<char*>(w.buf.data() + pos),
+                                              full_len + 1, &written),
+                   "Failed to read UTF-8 string");
+        w.buf.resize(pos + written);
+        return;
+    }
+    case napi_bigint: {
+        int64_t i = to_i64_typed(env, val, t);
+        if (i >= std::numeric_limits<int32_t>::min() &&
+            i <= std::numeric_limits<int32_t>::max()) {
+            w.write_u8(static_cast<uint8_t>(ValKind::INT32 | key_flag));
+            write_key();
+            w.write_i32(static_cast<int32_t>(i));
+        } else {
+            w.write_u8(static_cast<uint8_t>(ValKind::INT64 | key_flag));
+            write_key();
+            w.write_i64(i);
+        }
+        return;
+    }
+    case napi_object: {
+        TlvAttr a;
+        a.key_ref = key_ref;
+        a.key_ref64 = key_ref64;
+        a.value = js_to_any_value(env, val, writer, 0);
+        encode_tlv_attr(w, a, 0);
+        return;
+    }
+    default:
+        w.write_u8(static_cast<uint8_t>(ValKind::EMPTY | key_flag));
+        write_key();
+        return;
+    }
+}
+
+// Encodes Codec 0x01 inline TLV attributes directly into ByteWriter WITHOUT sorting or heap churn.
+inline uint16_t encode_js_attrs_direct(ByteWriter& w, napi_env env, napi_value v,
+                                       MmapWriter* writer) {
+    if (!v) return 0;
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, v, &vt) != napi_ok || vt == napi_undefined || vt == napi_null) {
+        return 0;
+    }
+    bool is_arr = false;
+    napi_is_array(env, v, &is_arr);
+    if (is_arr) {
+        uint32_t n = 0;
+        check_napi(env, napi_get_array_length(env, v, &n), "get_array_length failed");
+        if (n > 65535) throw ProtocolError("Attribute count exceeds 65535");
+        for (uint32_t i = 0; i < n; ++i) {
+            napi_value el = nullptr;
+            check_napi(env, napi_get_element(env, v, i, &el), "get_element failed");
+            uint64_t key_ref = 0;
+            bool key_ref64 = false;
+            napi_value kr_val = nullptr;
+            napi_valuetype kr_t = napi_undefined;
+            if (get_prop_val(env, el, "keyRef", kr_val, kr_t)) {
+                key_ref = to_u64_typed(env, kr_val, kr_t);
+                napi_value kr64_val = nullptr;
+                napi_valuetype kr64_t = napi_undefined;
+                if (get_prop_val(env, el, "keyRef64", kr64_val, kr64_t)) {
+                    key_ref64 = to_bool(env, kr64_val);
+                }
+            } else {
+                napi_value k_val = nullptr;
+                napi_valuetype k_t = napi_undefined;
+                if (get_prop_val(env, el, "key", k_val, k_t)) {
+                    key_ref = intern_js_string(writer, env, k_val);
+                }
+            }
+            napi_value val = get_prop(env, el, "value");
+            encode_js_tlv_attr_direct(w, env, key_ref, key_ref64, val, writer);
+        }
+        return static_cast<uint16_t>(n);
+    }
+
+    // Plain object { key: value } -> stream directly in JS property order (no sort, no std::vector!)
+    napi_value keys = nullptr;
+    check_napi(env,
+               napi_get_all_property_names(
+                   env, v, napi_key_own_only,
+                   static_cast<napi_key_filter>(napi_key_enumerable | napi_key_skip_symbols),
+                   napi_key_numbers_to_strings, &keys),
+               "get_all_property_names failed");
+    uint32_t n = 0;
+    check_napi(env, napi_get_array_length(env, keys, &n), "get_array_length failed");
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        napi_value k = nullptr;
+        check_napi(env, napi_get_element(env, keys, i, &k), "get_element failed");
+        napi_value val = nullptr;
+        check_napi(env, napi_get_property(env, v, k, &val), "get_property failed");
+        napi_valuetype val_t = napi_undefined;
+        if (napi_typeof(env, val, &val_t) != napi_ok || val_t == napi_undefined ||
+            val_t == napi_null) {
+            continue;
+        }
+        if (count >= 65535) throw ProtocolError("Attribute count exceeds 65535");
+        uint32_t key_ref = intern_js_string(writer, env, k);
+        encode_js_tlv_attr_direct(w, env, key_ref, false, val, writer);
+        ++count;
+    }
+    return static_cast<uint16_t>(count);
 }
 
 inline SpanContext js_to_span_context(napi_env env, napi_value obj) {
@@ -1141,8 +1570,7 @@ napi_value js_intern_string(napi_env env, napi_callback_info info) {
     check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
     auto* w = unwrap_writer(env, this_arg);
     if (argc < 1 || is_null_or_undef(env, argv[0])) return make_u32(env, 0);
-    std::string s = to_string(env, argv[0]);
-    return make_u32(env, w->intern_string(s));
+    return make_u32(env, intern_js_string(w, env, argv[0]));
     NAPI_TRY_END(env)
 }
 
@@ -1243,8 +1671,66 @@ napi_value js_write_measurement(napi_env env, napi_callback_info info) {
     napi_value this_arg = nullptr;
     check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
     auto* w = unwrap_writer(env, this_arg);
-    auto m = js_to_measurement(env, argv[0], w);
-    return make_u32(env, static_cast<uint32_t>(w->write_measurement(m)));
+    napi_value obj = argv[0];
+
+    napi_value v = nullptr;
+    napi_valuetype vt = napi_undefined;
+    uint32_t metric_ref = to_u32_fast(env, get_prop(env, obj, "metricRef"));
+    uint64_t time_ns = to_u64(env, get_prop(env, obj, "timeUnixNano"));
+    bool is_double = get_prop_val(env, obj, "isDouble", v, vt) && to_bool(env, v);
+    bool no_rec = get_prop_val(env, obj, "noRecordedValue", v, vt) && to_bool(env, v);
+
+    uint32_t attr_set_ref = 0;
+    if (get_prop_val(env, obj, "attrSetRef", v, vt)) {
+        attr_set_ref = to_u32_typed(env, v, vt);
+    }
+    napi_value sc_val = nullptr;
+    napi_valuetype sc_t = napi_undefined;
+    bool has_sc = get_prop_val(env, obj, "spanContext", sc_val, sc_t);
+    napi_value attrs_val = nullptr;
+    napi_valuetype attrs_t = napi_undefined;
+    bool has_attrs = get_prop_val(env, obj, "attributes", attrs_val, attrs_t);
+
+    uint8_t flags = 0;
+    if (is_double) flags |= MeasFlags::VAL_IS_DOUBLE;
+    if (has_sc) flags |= MeasFlags::HAS_SPAN_CTX;
+    if (attr_set_ref != 0) flags |= MeasFlags::HAS_ATTR_SET_REF;
+    if (no_rec) flags |= MeasFlags::NO_RECORDED_VALUE;
+
+    auto& bw = tl_scratch();
+    bw.write_u8(flags);
+    bw.write_u8(0); // attr_count patched below
+    bw.write_u16(0); // reserved
+    bw.write_u32(metric_ref);
+    bw.write_u64(time_ns);
+    napi_value val_prop = get_prop(env, obj, "value");
+    if (is_double) {
+        bw.write_f64(to_f64(env, val_prop));
+    } else {
+        bw.write_i64(to_i64(env, val_prop));
+    }
+    if (attr_set_ref != 0) {
+        bw.write_u32(attr_set_ref);
+    }
+    if (has_sc) {
+        const uint8_t* tid = get_fixed_bytes_ptr<16>(env, get_prop(env, sc_val, "traceId"));
+        const uint8_t* sid = get_fixed_bytes_ptr<8>(env, get_prop(env, sc_val, "spanId"));
+        uint32_t sc_flags = 0;
+        if (get_prop_val(env, sc_val, "flags", v, vt)) {
+            sc_flags = to_u32_typed(env, v, vt);
+        }
+        bw.write_bytes(tid, 16);
+        bw.write_bytes(sid, 8);
+        bw.write_u32(sc_flags);
+    }
+    if (has_attrs) {
+        uint16_t cnt = encode_js_attrs_direct(bw, env, attrs_val, w);
+        if (cnt > 255) throw ProtocolError("Codec 0x01 Measurement attr_count exceeds 255");
+        bw.buf[1] = static_cast<uint8_t>(cnt);
+    }
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             0, CodecId::COMPACT_BINARY, SignalKind::METRICS, bw.buf.data(),
+                             bw.buf.size())));
     NAPI_TRY_END(env)
 }
 
@@ -1260,26 +1746,61 @@ napi_value js_record_metric_batched(napi_env env, napi_callback_info info) {
     NAPI_TRY_END(env)
 }
 
-// Fast positional metric write: recordMetricFast(metricRef, value, isDouble, timeNs, attrSetRef)
+// Fast positional metric write:
+// recordMetricFast(metricRef, value, isDouble, timeNs?, attrSetRef?, exemplarIdBuf24?, exemplarFlags?)
 napi_value js_record_metric_fast(napi_env env, napi_callback_info info) {
     NAPI_TRY_BEGIN
-    size_t argc = 5;
-    napi_value argv[5] = {nullptr};
+    size_t argc = 7;
+    napi_value argv[7] = {nullptr};
     napi_value this_arg = nullptr;
     check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
     auto* w = unwrap_writer(env, this_arg);
-    SoaMetricRow row;
-    row.metric_ref = to_u32(env, argv[0]);
-    row.is_double = (argc >= 3) ? to_bool(env, argv[2]) : true;
-    if (row.is_double) {
-        row.double_value = to_f64(env, argv[1]);
-    } else {
-        row.int_value = to_i64(env, argv[1]);
+
+    uint32_t metric_ref = to_u32_fast(env, argv[0]);
+    bool is_double = true;
+    if (argc >= 3) {
+        check_napi(env, napi_get_value_bool(env, argv[2], &is_double), "Expected boolean");
     }
-    row.time_unix_nano = (argc >= 4 && !is_null_or_undef(env, argv[3])) ? to_u64(env, argv[3])
-                                                                        : now_unix_nano();
-    row.attr_set_ref = (argc >= 5 && !is_null_or_undef(env, argv[4])) ? to_u32(env, argv[4]) : 0;
-    return make_u32(env, static_cast<uint32_t>(w->record_metric_batched(std::move(row))));
+    int64_t int_val = 0;
+    double dbl_val = 0.0;
+    if (is_double) {
+        check_napi(env, napi_get_value_double(env, argv[1], &dbl_val), "Expected number");
+    } else {
+        if (napi_get_value_int64(env, argv[1], &int_val) != napi_ok) {
+            int_val = to_i64(env, argv[1]);
+        }
+    }
+    uint64_t ts_ns = 0;
+    if (argc >= 4) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, argv[3], &t);
+        if (t == napi_undefined || t == napi_null) {
+            ts_ns = now_unix_nano();
+        } else {
+            ts_ns = to_u64_typed(env, argv[3], t);
+        }
+    } else {
+        ts_ns = now_unix_nano();
+    }
+    uint32_t attr_set_ref = 0;
+    if (argc >= 5) {
+        if (napi_get_value_uint32(env, argv[4], &attr_set_ref) != napi_ok) {
+            if (!is_null_or_undef(env, argv[4])) {
+                attr_set_ref = to_u32(env, argv[4]);
+            }
+        }
+    }
+    const uint8_t* exemplar_id24 = nullptr;
+    uint32_t exemplar_flags = 0;
+    if (argc >= 6 && !is_null_or_undef(env, argv[5])) {
+        exemplar_id24 = get_fixed_bytes_ptr<24>(env, argv[5]);
+        if (argc >= 7 && !is_null_or_undef(env, argv[6])) {
+            exemplar_flags = to_u32_fast(env, argv[6]);
+        }
+    }
+    return make_u32(env, static_cast<uint32_t>(w->record_metric_fast(
+                             metric_ref, is_double, int_val, dbl_val, ts_ns, attr_set_ref,
+                             exemplar_id24, exemplar_flags)));
     NAPI_TRY_END(env)
 }
 
@@ -1292,6 +1813,452 @@ napi_value js_flush_metrics(napi_env env, napi_callback_info info) {
     NAPI_TRY_END(env)
 }
 
+// ============================================================================
+// Positional Zero-Object Fast Paths for Spans & Logs
+// ============================================================================
+
+inline uint16_t append_pre_encoded_attrs(ByteWriter& bw, napi_env env, napi_value buf_val,
+                                         napi_value len_val) {
+    uint32_t pre_len = to_u32_fast(env, len_val);
+    if (pre_len < 2) return 0;
+    const uint8_t* ptr = nullptr;
+    size_t buf_len = 0;
+    get_bytes_view(env, buf_val, ptr, buf_len);
+    if (pre_len > buf_len) {
+        throw ProtocolError("preAttrsLen exceeds buffer length");
+    }
+    uint16_t cnt = get_u16_le(ptr);
+    if (pre_len > 2) {
+        bw.write_bytes(ptr + 2, pre_len - 2);
+    }
+    return cnt;
+}
+
+// startSpanFast(outIdBuf24, scopeRef, name, spanKind, parentIdBuf24?, flags?, traceState?,
+//               startTimeNs?, preAttrsBuf?, preAttrsLen?, rawAttrsObj?) -> WriteStatusCode
+napi_value js_start_span_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 11;
+    napi_value argv[11] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    uint8_t* id24 = get_fixed_bytes_mut_ptr(env, argv[0], 24);
+    uint32_t scope_ref = to_u32_fast(env, argv[1]);
+    uint8_t span_kind = static_cast<uint8_t>(to_u32_fast(env, argv[3]));
+    uint32_t flags = (argc >= 6 && !is_null_or_undef(env, argv[5])) ? to_u32_fast(env, argv[5]) : 0;
+
+    const uint8_t* parent_id24 = nullptr;
+    uint8_t presence_mask = 0;
+    if (argc >= 5 && !is_null_or_undef(env, argv[4])) {
+        parent_id24 = get_fixed_bytes_ptr<24>(env, argv[4]);
+        std::memcpy(id24, parent_id24, 16);
+        presence_mask |= StartSpanMask::HAS_PARENT_SPAN_ID;
+    } else {
+        auto tid = thread_prng().next_trace_id();
+        std::memcpy(id24, tid.data(), 16);
+    }
+    {
+        auto sid = thread_prng().next_span_id();
+        std::memcpy(id24 + 16, sid.data(), 8);
+    }
+
+    bool has_trace_state = (argc >= 7 && !is_null_or_undef(env, argv[6]));
+    if (has_trace_state) presence_mask |= StartSpanMask::HAS_TRACE_STATE;
+
+    uint64_t ts_ns = 0;
+    if (argc >= 8) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, argv[7], &t);
+        ts_ns = (t == napi_undefined || t == napi_null) ? now_unix_nano() : to_u64_typed(env, argv[7], t);
+    } else {
+        ts_ns = now_unix_nano();
+    }
+
+    auto& bw = tl_scratch();
+    // 40B common SpanEvent header
+    bw.write_u8(SpanEventKind::START_SPAN);
+    bw.write_u8(presence_mask);
+    bw.write_u16(0); // item_count patched below
+    bw.write_u32(scope_ref);
+    bw.write_bytes(id24, 24); // traceId(16) + spanId(8) contiguous!
+    bw.write_u64(ts_ns);
+
+    // StartSpan fields
+    bw.write_u8(span_kind);
+    bw.write_zeros(3);
+    bw.write_u32(flags);
+    if (parent_id24 != nullptr) {
+        bw.write_bytes(parent_id24 + 16, 8);
+    }
+    write_js_lp_str(bw, env, argv[2]);
+    if (has_trace_state) {
+        write_js_lp_str(bw, env, argv[6]);
+    }
+    if (argc >= 10 && !is_null_or_undef(env, argv[8])) {
+        uint16_t cnt = append_pre_encoded_attrs(bw, env, argv[8], argv[9]);
+        put_u16_le(bw.buf.data() + 2, cnt);
+    } else if (argc >= 11 && !is_null_or_undef(env, argv[10])) {
+        uint16_t cnt = encode_js_attrs_direct(bw, env, argv[10], w);
+        put_u16_le(bw.buf.data() + 2, cnt);
+    }
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
+// setAttributeFast(scopeRef, idBuf24, keyRefOrKeyStr, value) -> WriteStatusCode
+napi_value js_set_attribute_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 4;
+    napi_value argv[4] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    if (is_null_or_undef(env, argv[3])) {
+        return make_u32(env, static_cast<uint32_t>(WriteStatus::Ok));
+    }
+
+    uint32_t scope_ref = to_u32_fast(env, argv[0]);
+    const uint8_t* id24 = get_fixed_bytes_ptr<24>(env, argv[1]);
+    uint32_t key_ref = 0;
+    if (napi_get_value_uint32(env, argv[2], &key_ref) != napi_ok) {
+        key_ref = intern_js_string(w, env, argv[2]);
+    }
+
+    auto& bw = tl_scratch();
+    bw.write_u8(SpanEventKind::UPDATE_ATTRIBUTES);
+    bw.write_u8(0); // presence_mask
+    bw.write_u16(1); // item_count = 1
+    bw.write_u32(scope_ref);
+    bw.write_bytes(id24, 24);
+    bw.write_u64(0); // timestamp_ns = 0
+    encode_js_tlv_attr_direct(bw, env, key_ref, false, argv[3], w);
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
+// updateAttributesFast(scopeRef, idBuf24, preAttrsBuf?, preAttrsLen?, rawAttrsObj?) -> WriteStatusCode
+napi_value js_update_attributes_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    uint32_t scope_ref = to_u32_fast(env, argv[0]);
+    const uint8_t* id24 = get_fixed_bytes_ptr<24>(env, argv[1]);
+
+    auto& bw = tl_scratch();
+    bw.write_u8(SpanEventKind::UPDATE_ATTRIBUTES);
+    bw.write_u8(0);
+    bw.write_u16(0); // patched below
+    bw.write_u32(scope_ref);
+    bw.write_bytes(id24, 24);
+    bw.write_u64(0);
+    uint16_t cnt = 0;
+    if (argc >= 4 && !is_null_or_undef(env, argv[2])) {
+        cnt = append_pre_encoded_attrs(bw, env, argv[2], argv[3]);
+    } else if (argc >= 5 && !is_null_or_undef(env, argv[4])) {
+        cnt = encode_js_attrs_direct(bw, env, argv[4], w);
+    }
+    if (cnt == 0) {
+        return make_u32(env, static_cast<uint32_t>(WriteStatus::Ok));
+    }
+    put_u16_le(bw.buf.data() + 2, cnt);
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
+// addEventFast(scopeRef, idBuf24, name, timestampNs?, preAttrsBuf?, preAttrsLen?, rawAttrsObj?)
+napi_value js_add_event_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 7;
+    napi_value argv[7] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    uint32_t scope_ref = to_u32_fast(env, argv[0]);
+    const uint8_t* id24 = get_fixed_bytes_ptr<24>(env, argv[1]);
+    uint64_t ts_ns = 0;
+    if (argc >= 4) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, argv[3], &t);
+        ts_ns = (t == napi_undefined || t == napi_null) ? now_unix_nano() : to_u64_typed(env, argv[3], t);
+    } else {
+        ts_ns = now_unix_nano();
+    }
+
+    auto& bw = tl_scratch();
+    bw.write_u8(SpanEventKind::ADD_EVENT);
+    bw.write_u8(0);
+    bw.write_u16(0); // patched below
+    bw.write_u32(scope_ref);
+    bw.write_bytes(id24, 24);
+    bw.write_u64(ts_ns);
+    write_js_lp_str(bw, env, argv[2]);
+    if (argc >= 6 && !is_null_or_undef(env, argv[4])) {
+        uint16_t cnt = append_pre_encoded_attrs(bw, env, argv[4], argv[5]);
+        put_u16_le(bw.buf.data() + 2, cnt);
+    } else if (argc >= 7 && !is_null_or_undef(env, argv[6])) {
+        uint16_t cnt = encode_js_attrs_direct(bw, env, argv[6], w);
+        put_u16_le(bw.buf.data() + 2, cnt);
+    }
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
+// updateNameFast(scopeRef, idBuf24, name) -> WriteStatusCode
+napi_value js_update_name_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    uint32_t scope_ref = to_u32_fast(env, argv[0]);
+    const uint8_t* id24 = get_fixed_bytes_ptr<24>(env, argv[1]);
+
+    auto& bw = tl_scratch();
+    bw.write_u8(SpanEventKind::CHANGE_SPAN_NAME);
+    bw.write_u8(0);
+    bw.write_u16(0);
+    bw.write_u32(scope_ref);
+    bw.write_bytes(id24, 24);
+    bw.write_u64(0);
+    write_js_lp_str(bw, env, argv[2]);
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
+// setStatusFast(scopeRef, idBuf24, statusCode, statusMsgOrUndef) -> WriteStatusCode
+napi_value js_set_status_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 4;
+    napi_value argv[4] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    uint32_t scope_ref = to_u32_fast(env, argv[0]);
+    const uint8_t* id24 = get_fixed_bytes_ptr<24>(env, argv[1]);
+    uint8_t status_code = static_cast<uint8_t>(to_u32_fast(env, argv[2]));
+    bool has_msg = (argc >= 4 && !is_null_or_undef(env, argv[3]));
+
+    if (!has_msg) {
+        uint8_t stack_payload[44];
+        stack_payload[0] = SpanEventKind::SET_STATUS;
+        stack_payload[1] = 0;
+        put_u16_le(stack_payload + 2, 0);
+        put_u32_le(stack_payload + 4, scope_ref);
+        std::memcpy(stack_payload + 8, id24, 24);
+        put_u64_le(stack_payload + 32, 0);
+        stack_payload[40] = status_code;
+        stack_payload[41] = 0;
+        stack_payload[42] = 0;
+        stack_payload[43] = 0;
+        return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                                 1, CodecId::COMPACT_BINARY, SignalKind::TRACES, stack_payload,
+                                 sizeof(stack_payload))));
+    }
+
+    auto& bw = tl_scratch();
+    bw.write_u8(SpanEventKind::SET_STATUS);
+    bw.write_u8(0x01);
+    bw.write_u16(0);
+    bw.write_u32(scope_ref);
+    bw.write_bytes(id24, 24);
+    bw.write_u64(0);
+    bw.write_u8(status_code);
+    bw.write_zeros(3);
+    write_js_lp_str(bw, env, argv[3]);
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
+// endSpanFast(scopeRef, idBuf24, statusCode, statusMsgOrUndef?, endTimeNsOrUndef?) -> WriteStatusCode
+napi_value js_end_span_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    uint32_t scope_ref = to_u32_fast(env, argv[0]);
+    const uint8_t* id24 = get_fixed_bytes_ptr<24>(env, argv[1]);
+    uint8_t status_code = static_cast<uint8_t>(to_u32_fast(env, argv[2]));
+    bool has_msg = (argc >= 4 && !is_null_or_undef(env, argv[3]));
+    uint64_t ts_ns = 0;
+    if (argc >= 5) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, argv[4], &t);
+        ts_ns = (t == napi_undefined || t == napi_null) ? now_unix_nano() : to_u64_typed(env, argv[4], t);
+    } else {
+        ts_ns = now_unix_nano();
+    }
+
+    if (!has_msg) {
+        uint8_t stack_payload[44];
+        stack_payload[0] = SpanEventKind::END_SPAN;
+        stack_payload[1] = 0;
+        put_u16_le(stack_payload + 2, 0);
+        put_u32_le(stack_payload + 4, scope_ref);
+        std::memcpy(stack_payload + 8, id24, 24);
+        put_u64_le(stack_payload + 32, ts_ns);
+        stack_payload[40] = status_code;
+        stack_payload[41] = 0;
+        stack_payload[42] = 0;
+        stack_payload[43] = 0;
+        return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                                 1, CodecId::COMPACT_BINARY, SignalKind::TRACES, stack_payload,
+                                 sizeof(stack_payload))));
+    }
+
+    auto& bw = tl_scratch();
+    bw.write_u8(SpanEventKind::END_SPAN);
+    bw.write_u8(EndSpanMask::HAS_STATUS_MSG);
+    bw.write_u16(0);
+    bw.write_u32(scope_ref);
+    bw.write_bytes(id24, 24);
+    bw.write_u64(ts_ns);
+    bw.write_u8(status_code);
+    bw.write_zeros(3);
+    write_js_lp_str(bw, env, argv[3]);
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
+// writeLogFast(scopeRef, severityNumber, severityText?, eventNameRefOrStr?, body?,
+//              idBuf24?, traceFlags?, preAttrsBuf?, preAttrsLen?, rawAttrsObj?,
+//              timeNs?, observedTimeNs?)
+napi_value js_write_log_fast(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    size_t argc = 12;
+    napi_value argv[12] = {nullptr};
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+
+    uint32_t scope_ref = to_u32_fast(env, argv[0]);
+    uint8_t severity_number = static_cast<uint8_t>(to_u32_fast(env, argv[1]));
+    if (severity_number > 24) {
+        throw ProtocolError("Invalid LogEvent severity_number");
+    }
+
+    bool has_sev_text = (argc >= 3 && !is_null_or_undef(env, argv[2]));
+    uint32_t event_name_ref = 0;
+    if (argc >= 4) {
+        if (napi_get_value_uint32(env, argv[3], &event_name_ref) != napi_ok) {
+            if (!is_null_or_undef(env, argv[3])) {
+                event_name_ref = intern_js_string(w, env, argv[3]);
+            }
+        }
+    }
+    bool has_body = (argc >= 5 && !is_null_or_undef(env, argv[4]));
+
+    const uint8_t* id24 = nullptr;
+    uint32_t trace_flags = 0;
+    if (argc >= 6 && !is_null_or_undef(env, argv[5])) {
+        id24 = get_fixed_bytes_ptr<24>(env, argv[5]);
+        if (argc >= 7 && !is_null_or_undef(env, argv[6])) {
+            trace_flags = to_u32_fast(env, argv[6]);
+        }
+    }
+
+    uint64_t time_ns = 0;
+    uint64_t obs_ns = 0;
+    bool has_explicit_ts = false;
+    bool has_explicit_obs = false;
+    if (argc >= 11) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, argv[10], &t);
+        if (t != napi_undefined && t != napi_null) {
+            time_ns = to_u64_typed(env, argv[10], t);
+            has_explicit_ts = true;
+        }
+    }
+    if (argc >= 12) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, argv[11], &t);
+        if (t != napi_undefined && t != napi_null) {
+            obs_ns = to_u64_typed(env, argv[11], t);
+            has_explicit_obs = true;
+        }
+    }
+    if (!has_explicit_ts || !has_explicit_obs) {
+        uint64_t now = now_unix_nano();
+        if (!has_explicit_ts) time_ns = now;
+        if (!has_explicit_obs) obs_ns = now;
+    }
+
+    uint8_t mask = LogPresenceMask::HAS_OBSERVED_TS;
+    if (event_name_ref != 0) mask |= LogPresenceMask::HAS_EVENT_NAME;
+    if (has_sev_text) mask |= LogPresenceMask::HAS_SEVERITY_TEXT;
+    if (id24 != nullptr) mask |= LogPresenceMask::HAS_SPAN_CTX;
+    if (has_body) mask |= LogPresenceMask::HAS_BODY;
+
+    auto& bw = tl_scratch();
+    bw.write_u8(mask);
+    bw.write_u8(severity_number);
+    bw.write_u16(0); // attr_count patched below
+    bw.write_u32(scope_ref);
+    bw.write_u64(time_ns);
+
+    // Strict trailer order (Section 8.1.C)
+    bw.write_u64(obs_ns);
+    if (event_name_ref != 0) {
+        bw.write_u32(event_name_ref);
+    }
+    if (id24 != nullptr) {
+        bw.write_bytes(id24, 24);
+        bw.write_u32(trace_flags);
+    }
+    if (has_sev_text) {
+        write_js_lp_str(bw, env, argv[2]);
+    }
+    if (has_body) {
+        encode_js_any_value_direct(bw, env, argv[4], w, 0);
+    }
+    if (argc >= 9 && !is_null_or_undef(env, argv[7])) {
+        uint16_t cnt = append_pre_encoded_attrs(bw, env, argv[7], argv[8]);
+        put_u16_le(bw.buf.data() + 2, cnt);
+    } else if (argc >= 10 && !is_null_or_undef(env, argv[9])) {
+        uint16_t cnt = encode_js_attrs_direct(bw, env, argv[9], w);
+        put_u16_le(bw.buf.data() + 2, cnt);
+    }
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             2, CodecId::COMPACT_BINARY, SignalKind::LOGS, bw.buf.data(),
+                             bw.buf.size())));
+    NAPI_TRY_END(env)
+}
+
 napi_value js_write_span_event(napi_env env, napi_callback_info info) {
     NAPI_TRY_BEGIN
     size_t argc = 1;
@@ -1299,8 +2266,148 @@ napi_value js_write_span_event(napi_env env, napi_callback_info info) {
     napi_value this_arg = nullptr;
     check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
     auto* w = unwrap_writer(env, this_arg);
-    auto ev = js_to_span_event(env, argv[0], w);
-    return make_u32(env, static_cast<uint32_t>(w->write_span_event(ev)));
+    napi_value obj = argv[0];
+
+    uint8_t event_kind = static_cast<uint8_t>(to_u32_fast(env, get_prop(env, obj, "eventKind")));
+    if (event_kind == SpanEventKind::ADD_LINK) {
+        auto ev = js_to_span_event(env, obj, w);
+        return make_u32(env, static_cast<uint32_t>(w->write_span_event(ev)));
+    }
+
+    napi_value v = nullptr;
+    napi_valuetype vt = napi_undefined;
+    uint32_t scope_ref = 0;
+    if (get_prop_val(env, obj, "scopeRef", v, vt)) scope_ref = to_u32_typed(env, v, vt);
+    const uint8_t* tid = get_fixed_bytes_ptr<16>(env, get_prop(env, obj, "traceId"));
+    const uint8_t* sid = get_fixed_bytes_ptr<8>(env, get_prop(env, obj, "spanId"));
+    uint64_t ts_ns = 0;
+    if (get_prop_val(env, obj, "timestampNs", v, vt)) ts_ns = to_u64_typed(env, v, vt);
+
+    auto& bw = tl_scratch();
+    bw.write_u8(event_kind);
+    bw.write_u8(0);  // presence_mask patched below
+    bw.write_u16(0); // item_count patched below
+    bw.write_u32(scope_ref);
+    bw.write_bytes(tid, 16);
+    bw.write_bytes(sid, 8);
+    bw.write_u64(ts_ns);
+
+    uint8_t presence_mask = 0;
+    switch (event_kind) {
+    case SpanEventKind::START_SPAN: {
+        uint8_t span_kind = 0;
+        if (get_prop_val(env, obj, "spanKind", v, vt)) {
+            span_kind = static_cast<uint8_t>(to_u32_typed(env, v, vt));
+        }
+        uint32_t flags = 0;
+        if (get_prop_val(env, obj, "flags", v, vt)) flags = to_u32_typed(env, v, vt);
+        bw.write_u8(span_kind);
+        bw.write_zeros(3);
+        bw.write_u32(flags);
+
+        if (get_prop_val(env, obj, "parentSpanId", v, vt)) {
+            presence_mask |= StartSpanMask::HAS_PARENT_SPAN_ID;
+            bw.write_bytes(get_fixed_bytes_ptr<8>(env, v), 8);
+        }
+        if (get_prop_val(env, obj, "droppedAttributesCount", v, vt)) {
+            presence_mask |= StartSpanMask::HAS_DROPPED_ATTRS;
+            bw.write_u32(to_u32_typed(env, v, vt));
+        }
+        if (get_prop_val(env, obj, "name", v, vt)) {
+            write_js_lp_str(bw, env, v);
+        } else {
+            bw.write_u16(0);
+        }
+        if (get_prop_val(env, obj, "traceState", v, vt)) {
+            presence_mask |= StartSpanMask::HAS_TRACE_STATE;
+            write_js_lp_str(bw, env, v);
+        }
+        if (get_prop_val(env, obj, "attributes", v, vt)) {
+            uint16_t cnt = encode_js_attrs_direct(bw, env, v, w);
+            put_u16_le(bw.buf.data() + 2, cnt);
+        }
+        break;
+    }
+    case SpanEventKind::END_SPAN: {
+        uint8_t status_code = 0;
+        if (get_prop_val(env, obj, "statusCode", v, vt)) {
+            status_code = static_cast<uint8_t>(to_u32_typed(env, v, vt));
+        }
+        bw.write_u8(status_code);
+        bw.write_zeros(3);
+        if (get_prop_val(env, obj, "endDroppedCounts", v, vt)) {
+            presence_mask |= EndSpanMask::HAS_DROPPED_COUNTS;
+            napi_value dv = nullptr;
+            napi_valuetype dvt = napi_undefined;
+            uint32_t da = get_prop_val(env, v, "attributes", dv, dvt) ? to_u32_typed(env, dv, dvt) : 0;
+            uint32_t de = get_prop_val(env, v, "events", dv, dvt) ? to_u32_typed(env, dv, dvt) : 0;
+            uint32_t dl = get_prop_val(env, v, "links", dv, dvt) ? to_u32_typed(env, dv, dvt) : 0;
+            bw.write_u32(da);
+            bw.write_u32(de);
+            bw.write_u32(dl);
+        }
+        if (get_prop_val(env, obj, "statusMessage", v, vt)) {
+            presence_mask |= EndSpanMask::HAS_STATUS_MSG;
+            write_js_lp_str(bw, env, v);
+        }
+        break;
+    }
+    case SpanEventKind::CHANGE_SPAN_NAME: {
+        if (get_prop_val(env, obj, "name", v, vt)) {
+            write_js_lp_str(bw, env, v);
+        } else {
+            bw.write_u16(0);
+        }
+        break;
+    }
+    case SpanEventKind::UPDATE_ATTRIBUTES: {
+        if (get_prop_val(env, obj, "droppedAttributesCount", v, vt)) {
+            presence_mask |= 0x01;
+            bw.write_u32(to_u32_typed(env, v, vt));
+        }
+        if (get_prop_val(env, obj, "attributes", v, vt)) {
+            uint16_t cnt = encode_js_attrs_direct(bw, env, v, w);
+            put_u16_le(bw.buf.data() + 2, cnt);
+        }
+        break;
+    }
+    case SpanEventKind::SET_STATUS: {
+        uint8_t status_code = 0;
+        if (get_prop_val(env, obj, "statusCode", v, vt)) {
+            status_code = static_cast<uint8_t>(to_u32_typed(env, v, vt));
+        }
+        bw.write_u8(status_code);
+        bw.write_zeros(3);
+        if (get_prop_val(env, obj, "statusMessage", v, vt)) {
+            presence_mask |= 0x01;
+            write_js_lp_str(bw, env, v);
+        }
+        break;
+    }
+    case SpanEventKind::ADD_EVENT: {
+        if (get_prop_val(env, obj, "droppedAttributesCount", v, vt)) {
+            presence_mask |= 0x01;
+            bw.write_u32(to_u32_typed(env, v, vt));
+        }
+        if (get_prop_val(env, obj, "name", v, vt)) {
+            write_js_lp_str(bw, env, v);
+        } else {
+            bw.write_u16(0);
+        }
+        if (get_prop_val(env, obj, "attributes", v, vt)) {
+            uint16_t cnt = encode_js_attrs_direct(bw, env, v, w);
+            put_u16_le(bw.buf.data() + 2, cnt);
+        }
+        break;
+    }
+    default:
+        throw ProtocolError("Invalid SpanEvent event_kind");
+    }
+    bw.buf[1] = presence_mask;
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             1, CodecId::COMPACT_BINARY, SignalKind::TRACES, bw.buf.data(),
+                             bw.buf.size())));
     NAPI_TRY_END(env)
 }
 
@@ -1311,8 +2418,80 @@ napi_value js_write_log_event(napi_env env, napi_callback_info info) {
     napi_value this_arg = nullptr;
     check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
     auto* w = unwrap_writer(env, this_arg);
-    auto log = js_to_log_event(env, argv[0], w);
-    return make_u32(env, static_cast<uint32_t>(w->write_log_event(log)));
+    napi_value obj = argv[0];
+
+    napi_value v = nullptr;
+    napi_valuetype vt = napi_undefined;
+    uint8_t severity_number = 0;
+    if (get_prop_val(env, obj, "severityNumber", v, vt)) {
+        severity_number = static_cast<uint8_t>(to_u32_typed(env, v, vt));
+    }
+    if (severity_number > 24) {
+        throw ProtocolError("Invalid LogEvent severity_number");
+    }
+    uint32_t scope_ref = 0;
+    if (get_prop_val(env, obj, "scopeRef", v, vt)) scope_ref = to_u32_typed(env, v, vt);
+    uint64_t time_ns = 0;
+    if (get_prop_val(env, obj, "timeUnixNano", v, vt)) time_ns = to_u64_typed(env, v, vt);
+
+    auto& bw = tl_scratch();
+    bw.write_u8(0); // presence_mask patched below
+    bw.write_u8(severity_number);
+    bw.write_u16(0); // attr_count patched below
+    bw.write_u32(scope_ref);
+    bw.write_u64(time_ns);
+
+    uint8_t mask = 0;
+    // Strict trailer order (Section 8.1.C)
+    if (get_prop_val(env, obj, "observedTimeUnixNano", v, vt)) {
+        mask |= LogPresenceMask::HAS_OBSERVED_TS;
+        bw.write_u64(to_u64_typed(env, v, vt));
+    }
+    if (get_prop_val(env, obj, "eventNameRef", v, vt)) {
+        uint32_t r = to_u32_typed(env, v, vt);
+        if (r != 0) {
+            mask |= LogPresenceMask::HAS_EVENT_NAME;
+            bw.write_u32(r);
+        }
+    } else if (get_prop_val(env, obj, "eventName", v, vt)) {
+        uint32_t r = intern_js_string(w, env, v);
+        if (r != 0) {
+            mask |= LogPresenceMask::HAS_EVENT_NAME;
+            bw.write_u32(r);
+        }
+    }
+    if (get_prop_val(env, obj, "droppedAttributesCount", v, vt)) {
+        mask |= LogPresenceMask::HAS_DROPPED_ATTRS;
+        bw.write_u32(to_u32_typed(env, v, vt));
+    }
+    if (get_prop_val(env, obj, "spanContext", v, vt)) {
+        mask |= LogPresenceMask::HAS_SPAN_CTX;
+        const uint8_t* tid = get_fixed_bytes_ptr<16>(env, get_prop(env, v, "traceId"));
+        const uint8_t* sid = get_fixed_bytes_ptr<8>(env, get_prop(env, v, "spanId"));
+        napi_value fv = nullptr;
+        napi_valuetype fvt = napi_undefined;
+        uint32_t sc_flags = get_prop_val(env, v, "flags", fv, fvt) ? to_u32_typed(env, fv, fvt) : 0;
+        bw.write_bytes(tid, 16);
+        bw.write_bytes(sid, 8);
+        bw.write_u32(sc_flags);
+    }
+    if (get_prop_val(env, obj, "severityText", v, vt)) {
+        mask |= LogPresenceMask::HAS_SEVERITY_TEXT;
+        write_js_lp_str(bw, env, v);
+    }
+    if (get_prop_val(env, obj, "body", v, vt)) {
+        mask |= LogPresenceMask::HAS_BODY;
+        encode_js_any_value_direct(bw, env, v, w, 0);
+    }
+    if (get_prop_val(env, obj, "attributes", v, vt)) {
+        uint16_t cnt = encode_js_attrs_direct(bw, env, v, w);
+        put_u16_le(bw.buf.data() + 2, cnt);
+    }
+    bw.buf[0] = mask;
+
+    return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
+                             2, CodecId::COMPACT_BINARY, SignalKind::LOGS, bw.buf.data(),
+                             bw.buf.size())));
     NAPI_TRY_END(env)
 }
 
@@ -1323,12 +2502,14 @@ napi_value js_write_raw_payload(napi_env env, napi_callback_info info) {
     napi_value this_arg = nullptr;
     check_napi(env, napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr), "cb_info");
     auto* w = unwrap_writer(env, this_arg);
-    size_t lane_idx = to_u32(env, argv[0]);
-    uint8_t codec_id = static_cast<uint8_t>(to_u32(env, argv[1]));
-    uint8_t signal_kind = static_cast<uint8_t>(to_u32(env, argv[2]));
-    auto bytes = to_bytes(env, argv[3]);
+    size_t lane_idx = to_u32_fast(env, argv[0]);
+    uint8_t codec_id = static_cast<uint8_t>(to_u32_fast(env, argv[1]));
+    uint8_t signal_kind = static_cast<uint8_t>(to_u32_fast(env, argv[2]));
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    get_bytes_view(env, argv[3], ptr, len);
     return make_u32(env, static_cast<uint32_t>(w->write_raw_payload(
-                             lane_idx, codec_id, signal_kind, bytes.data(), bytes.size())));
+                             lane_idx, codec_id, signal_kind, ptr, len)));
     NAPI_TRY_END(env)
 }
 
@@ -1742,6 +2923,14 @@ napi_value init_module(napi_env env, napi_value exports) {
         {"flushMetrics", nullptr, js_flush_metrics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"writeSpanEvent", nullptr, js_write_span_event, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"writeLogEvent", nullptr, js_write_log_event, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startSpanFast", nullptr, js_start_span_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setAttributeFast", nullptr, js_set_attribute_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"updateAttributesFast", nullptr, js_update_attributes_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"addEventFast", nullptr, js_add_event_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"updateNameFast", nullptr, js_update_name_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setStatusFast", nullptr, js_set_status_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"endSpanFast", nullptr, js_end_span_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"writeLogFast", nullptr, js_write_log_fast, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"writeRawPayload", nullptr, js_write_raw_payload, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"updateHeartbeat", nullptr, js_update_heartbeat, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"drain", nullptr, js_drain, nullptr, nullptr, nullptr, napi_default, nullptr},

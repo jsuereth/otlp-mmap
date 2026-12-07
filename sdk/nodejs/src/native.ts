@@ -259,10 +259,75 @@ export interface NativeMmapWriter {
     isDouble: boolean,
     timeNs?: bigint | number,
     attrSetRef?: number,
+    exemplarIdBuf24?: Uint8Array,
+    exemplarFlags?: number,
   ): WriteStatusCode;
   flushMetrics(): WriteStatusCode;
   writeSpanEvent(ev: NativeSpanEventInput): WriteStatusCode;
   writeLogEvent(log: NativeLogEventInput): WriteStatusCode;
+  startSpanFast(
+    outIdBuf24: Buffer,
+    scopeRef: number,
+    name: string,
+    spanKind: number,
+    parentIdBuf24?: Uint8Array,
+    flags?: number,
+    traceState?: string,
+    startTimeNs?: bigint | number,
+    preAttrsBuf?: Uint8Array,
+    preAttrsLen?: number,
+    rawAttrsObj?: Record<string, unknown>,
+  ): WriteStatusCode;
+  setAttributeFast(
+    scopeRef: number,
+    idBuf24: Uint8Array,
+    keyRefOrKey: number | string,
+    value: unknown,
+  ): WriteStatusCode;
+  updateAttributesFast(
+    scopeRef: number,
+    idBuf24: Uint8Array,
+    preAttrsBuf?: Uint8Array,
+    preAttrsLen?: number,
+    rawAttrsObj?: Record<string, unknown>,
+  ): WriteStatusCode;
+  addEventFast(
+    scopeRef: number,
+    idBuf24: Uint8Array,
+    name: string,
+    timestampNs?: bigint | number,
+    preAttrsBuf?: Uint8Array,
+    preAttrsLen?: number,
+    rawAttrsObj?: Record<string, unknown>,
+  ): WriteStatusCode;
+  updateNameFast(scopeRef: number, idBuf24: Uint8Array, name: string): WriteStatusCode;
+  setStatusFast(
+    scopeRef: number,
+    idBuf24: Uint8Array,
+    statusCode: number,
+    statusMessage?: string,
+  ): WriteStatusCode;
+  endSpanFast(
+    scopeRef: number,
+    idBuf24: Uint8Array,
+    statusCode: number,
+    statusMessage?: string,
+    endTimeNs?: bigint | number,
+  ): WriteStatusCode;
+  writeLogFast(
+    scopeRef: number,
+    severityNumber: number,
+    severityText?: string,
+    eventNameRefOrStr?: number | string,
+    body?: unknown,
+    idBuf24?: Uint8Array,
+    traceFlags?: number,
+    preAttrsBuf?: Uint8Array,
+    preAttrsLen?: number,
+    rawAttrsObj?: Record<string, unknown>,
+    timeUnixNano?: bigint | number,
+    observedTimeUnixNano?: bigint | number,
+  ): WriteStatusCode;
   writeRawPayload(
     laneIdx: number,
     codecId: number,

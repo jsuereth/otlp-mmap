@@ -1,4 +1,4 @@
-import { context as otelContext, trace as otelTrace } from '@opentelemetry/api';
+import { context as otelContext, ROOT_CONTEXT, trace as otelTrace } from '@opentelemetry/api';
 import type {
   Logger,
   LoggerOptions,
@@ -6,8 +6,8 @@ import type {
   LogRecord,
 } from '@opentelemetry/api-logs';
 import type { OtlpMmapClient } from './client.js';
-import { native, type NativeSpanContext } from './native.js';
-import { hexToFixedBytes, timeInputToUnixNano } from './types.js';
+import { MmapSpan } from './trace.js';
+import { spanContextHexToIdBuf24, timeInputToUnixNanoOpt } from './types.js';
 
 export interface ExtendedLogRecord extends LogRecord {
   /** Optional OTel LogRecord eventName (also supported in @opentelemetry/api >= 1.10). */
@@ -24,42 +24,117 @@ export class MmapLogger implements Logger {
   }
 
   emit(logRecord: ExtendedLogRecord): void {
-    const nowNs = native.nowUnixNano();
-    const timeUnixNano =
-      logRecord.timestamp !== undefined ? timeInputToUnixNano(logRecord.timestamp) : nowNs;
-    const observedTimeUnixNano =
-      logRecord.observedTimestamp !== undefined
-        ? timeInputToUnixNano(logRecord.observedTimestamp)
-        : nowNs;
+    let idBuf24: Buffer | undefined;
+    let traceFlags = 0;
 
-    let spanContext: NativeSpanContext | undefined;
     const ctx = logRecord.context ?? otelContext.active();
-    const sc = otelTrace.getSpanContext(ctx);
-    if (sc && otelTrace.isSpanContextValid(sc)) {
-      spanContext = {
-        traceId: hexToFixedBytes(sc.traceId, 16),
-        spanId: hexToFixedBytes(sc.spanId, 8),
-        flags: sc.traceFlags & 0xff,
-      };
+    if (ctx !== ROOT_CONTEXT) {
+      const span = otelTrace.getSpan(ctx);
+      if (span !== undefined) {
+        if (span instanceof MmapSpan) {
+          idBuf24 = span._idBuf;
+          traceFlags = span._traceFlags & 0xff;
+        } else {
+          const sc = span.spanContext();
+          if (otelTrace.isSpanContextValid(sc)) {
+            idBuf24 = spanContextHexToIdBuf24(sc.traceId, sc.spanId);
+            traceFlags = sc.traceFlags & 0xff;
+          }
+        }
+      }
     }
 
+    const attrs = logRecord.attributes as Record<string, unknown> | undefined;
     const eventName =
       logRecord.eventName ??
-      (typeof logRecord.attributes?.['event.name'] === 'string'
-        ? logRecord.attributes['event.name']
+      (attrs !== undefined && typeof attrs['event.name'] === 'string'
+        ? (attrs['event.name'] as string)
         : undefined);
+    const eventNameRef = eventName !== undefined ? this.client.internStringCached(eventName) : 0;
 
-    this.client.writer.writeLogEvent({
-      severityNumber: logRecord.severityNumber ?? 0,
-      scopeRef: this.scopeRef,
-      timeUnixNano,
-      observedTimeUnixNano,
-      eventName,
-      spanContext,
-      severityText: logRecord.severityText,
-      body: logRecord.body,
-      attributes: logRecord.attributes as Record<string, unknown> | undefined,
-    });
+    const timeUnixNano =
+      logRecord.timestamp !== undefined ? timeInputToUnixNanoOpt(logRecord.timestamp) : undefined;
+    const observedTimeUnixNano =
+      logRecord.observedTimestamp !== undefined
+        ? timeInputToUnixNanoOpt(logRecord.observedTimestamp)
+        : undefined;
+
+    if (attrs !== undefined) {
+      const preLen = this.client.encodeAttrsFast(attrs);
+      if (preLen >= 0) {
+        if (timeUnixNano === undefined && observedTimeUnixNano === undefined) {
+          this.client.writer.writeLogFast(
+            this.scopeRef,
+            logRecord.severityNumber ?? 0,
+            logRecord.severityText,
+            eventNameRef,
+            logRecord.body,
+            idBuf24,
+            traceFlags,
+            this.client._lastAttrsBuf,
+            preLen,
+          );
+        } else {
+          this.client.writer.writeLogFast(
+            this.scopeRef,
+            logRecord.severityNumber ?? 0,
+            logRecord.severityText,
+            eventNameRef,
+            logRecord.body,
+            idBuf24,
+            traceFlags,
+            this.client._lastAttrsBuf,
+            preLen,
+            undefined,
+            timeUnixNano,
+            observedTimeUnixNano,
+          );
+        }
+        return;
+      }
+      this.client.writer.writeLogFast(
+        this.scopeRef,
+        logRecord.severityNumber ?? 0,
+        logRecord.severityText,
+        eventNameRef,
+        logRecord.body,
+        idBuf24,
+        traceFlags,
+        undefined,
+        undefined,
+        attrs,
+        timeUnixNano,
+        observedTimeUnixNano,
+      );
+      return;
+    }
+
+    if (timeUnixNano === undefined && observedTimeUnixNano === undefined) {
+      this.client.writer.writeLogFast(
+        this.scopeRef,
+        logRecord.severityNumber ?? 0,
+        logRecord.severityText,
+        eventNameRef,
+        logRecord.body,
+        idBuf24,
+        traceFlags,
+      );
+    } else {
+      this.client.writer.writeLogFast(
+        this.scopeRef,
+        logRecord.severityNumber ?? 0,
+        logRecord.severityText,
+        eventNameRef,
+        logRecord.body,
+        idBuf24,
+        traceFlags,
+        undefined,
+        undefined,
+        undefined,
+        timeUnixNano,
+        observedTimeUnixNano,
+      );
+    }
   }
 }
 

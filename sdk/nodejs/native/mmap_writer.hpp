@@ -202,6 +202,9 @@ class MmapWriter {
         }
         init_uds_doorbell();
         claim_spsc_shards();
+        string_cache_.reserve(256);
+        batch_rows_.reserve(MAX_SOA_ROWS);
+        soa_scratch_.reserve(MAX_SOA_FRAME_SIZE);
     }
 
     ~MmapWriter() {
@@ -354,6 +357,63 @@ class MmapWriter {
 
         batch_rows_.push_back(std::move(row));
         batch_attrs_ += row_attrs;
+        batch_est_bytes_ += row_est;
+
+        if (batch_rows_.size() >= MAX_SOA_ROWS || batch_est_bytes_ >= max_sz - 128) {
+            return flush_metrics_locked();
+        }
+        return WriteStatus::Ok;
+    }
+
+    WriteStatus record_metric_fast(uint32_t metric_ref, bool is_double, int64_t int_val,
+                                   double double_val, uint64_t time_unix_nano,
+                                   uint32_t attr_set_ref,
+                                   const uint8_t* exemplar_id24 = nullptr,
+                                   uint32_t exemplar_flags = 0) {
+        if (closed_) return WriteStatus::Closed;
+        if (!cfg_.use_columnar_metrics ||
+            (feature_flags_ & FeatureFlags::HAS_COLUMNAR_SOA) == 0) {
+            MeasurementData m;
+            m.metric_ref = metric_ref;
+            m.time_unix_nano = time_unix_nano;
+            m.is_double = is_double;
+            m.int_value = int_val;
+            m.double_value = double_val;
+            if (attr_set_ref != 0) m.attr_set_ref = attr_set_ref;
+            if (exemplar_id24 != nullptr) {
+                SpanContext sc;
+                std::memcpy(sc.trace_id.data(), exemplar_id24, 16);
+                std::memcpy(sc.span_id.data(), exemplar_id24 + 16, 8);
+                sc.flags = exemplar_flags;
+                m.span_context = sc;
+            }
+            return write_measurement(m);
+        }
+
+        std::lock_guard<std::mutex> lk(batch_mu_);
+        uint32_t max_sz = std::min(lanes_[0].max_frame_size, MAX_SOA_FRAME_SIZE);
+        size_t row_est = exemplar_id24 ? (25 + 32) : 25;
+
+        if (!batch_rows_.empty() &&
+            (batch_rows_.size() >= MAX_SOA_ROWS ||
+             batch_est_bytes_ + row_est > max_sz - 64)) {
+            flush_metrics_locked();
+        }
+
+        auto& row = batch_rows_.emplace_back();
+        row.metric_ref = metric_ref;
+        row.time_unix_nano = time_unix_nano;
+        row.is_double = is_double;
+        row.int_value = int_val;
+        row.double_value = double_val;
+        row.attr_set_ref = attr_set_ref;
+        if (exemplar_id24 != nullptr) {
+            SpanContext sc;
+            std::memcpy(sc.trace_id.data(), exemplar_id24, 16);
+            std::memcpy(sc.span_id.data(), exemplar_id24 + 16, 8);
+            sc.flags = exemplar_flags;
+            row.exemplar = sc;
+        }
         batch_est_bytes_ += row_est;
 
         if (batch_rows_.size() >= MAX_SOA_ROWS || batch_est_bytes_ >= max_sz - 128) {
@@ -1104,19 +1164,24 @@ class MmapWriter {
 
     WriteStatus flush_metrics_locked() {
         if (batch_rows_.empty()) return WriteStatus::Ok;
-        auto rows = std::move(batch_rows_);
-        batch_rows_.clear();
-        batch_attrs_ = 0;
-        batch_est_bytes_ = 0;
 
         uint32_t max_sz = std::min(lanes_[0].max_frame_size, MAX_SOA_FRAME_SIZE);
-        // If batch somehow slightly exceeded max_sz due to conservative estimate, split cleanly
+        // Fast path: encode directly into reusable soa_scratch_ without releasing batch_rows_ capacity
         try {
-            auto payload = encode_soa_metrics_payload(rows, max_sz);
-            return write_frame(0, CodecId::COLUMNAR_SOA, SignalKind::METRICS, payload.data(),
-                               payload.size(), /*force_wake=*/true);
+            encode_soa_metrics_payload_into(batch_rows_, soa_scratch_, max_sz);
+            batch_rows_.clear();
+            batch_attrs_ = 0;
+            batch_est_bytes_ = 0;
+            return write_frame(0, CodecId::COLUMNAR_SOA, SignalKind::METRICS,
+                               soa_scratch_.buf.data(), soa_scratch_.buf.size(),
+                               /*force_wake=*/true);
         } catch (const ProtocolError&) {
-            // Split in half and flush recursively if multiple rows
+            // Split in half and flush recursively if multiple rows exceeded conservative estimate
+            auto rows = std::move(batch_rows_);
+            batch_rows_.clear();
+            batch_rows_.reserve(MAX_SOA_ROWS);
+            batch_attrs_ = 0;
+            batch_est_bytes_ = 0;
             if (rows.size() > 1) {
                 size_t mid = rows.size() / 2;
                 std::vector<SoaMetricRow> left(std::make_move_iterator(rows.begin()),
@@ -1155,6 +1220,7 @@ class MmapWriter {
     std::unordered_map<std::string, uint32_t> attr_set_cache_;
 
     std::vector<SoaMetricRow> batch_rows_;
+    ByteWriter soa_scratch_;
     size_t batch_attrs_ = 0;
     size_t batch_est_bytes_ = 0;
     bool closed_ = false;

@@ -12,7 +12,14 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ValueType } from '@opentelemetry/api';
+import {
+  context as otelContext,
+  SpanKind,
+  SpanStatusCode,
+  trace as otelTrace,
+  ValueType,
+} from '@opentelemetry/api';
+import { SeverityNumber } from '@opentelemetry/api-logs';
 import {
   AggFlags,
   AggKind,
@@ -140,6 +147,83 @@ try {
     counter.add(1, attrs);
   });
   await sdk.shutdown();
+
+  // 6. Full @opentelemetry/api Tracer Span Lifecycle (Start + AddEvent + OK + End)
+  const otelSpanFile = join(dir, 'bench-otel-span.otlp');
+  const spanSdk = initOtlpMmap({
+    path: otelSpanFile,
+    preset: 'extreme',
+    resource: { serviceName: 'bench-otel' },
+    metricsFlushIntervalMs: 2,
+    heartbeatIntervalMs: 0,
+    observableIntervalMs: 0,
+  });
+  const tracer = spanSdk.tracerProvider.getTracer('bench', '2.0.0');
+  const spanAttrs = { 'http.request.method': 'GET', 'http.route': '/hello', 'http.response.status_code': 200 };
+  bench('OTel API Span Start(3 attrs)+Event+OK+End', 100_000, () => {
+    const s = tracer.startSpan('GET /hello', { kind: SpanKind.SERVER, attributes: spanAttrs });
+    s.addEvent('request.handled');
+    s.setStatus({ code: SpanStatusCode.OK });
+    s.end();
+  });
+  await spanSdk.shutdown();
+
+  // 7. Full @opentelemetry/api Logger.emit() (2 attrs)
+  const otelLogFile = join(dir, 'bench-otel-log.otlp');
+  const logSdk = initOtlpMmap({
+    path: otelLogFile,
+    preset: 'extreme',
+    resource: { serviceName: 'bench-otel' },
+    metricsFlushIntervalMs: 2,
+    heartbeatIntervalMs: 0,
+    observableIntervalMs: 0,
+  });
+  const logger = logSdk.loggerProvider.getLogger('bench', '2.0.0');
+  const logAttrs = { 'http.route': '/hello', 'http.response.status_code': 200 };
+  bench('OTel API Logger.emit() (2 attrs)', 150_000, () => {
+    logger.emit({
+      eventName: 'http.request.completed',
+      severityNumber: SeverityNumber.INFO,
+      severityText: 'INFO',
+      body: 'handled GET /hello',
+      attributes: logAttrs,
+    });
+  });
+  await logSdk.shutdown();
+
+  // 8. Full /hello Request Telemetry (Span + Event + OK + Correlated Log + End + Counter + Histogram)
+  const otelFullFile = join(dir, 'bench-otel-full.otlp');
+  const fullSdk = initOtlpMmap({
+    path: otelFullFile,
+    preset: 'extreme',
+    resource: { serviceName: 'bench-otel' },
+    metricsFlushIntervalMs: 2,
+    heartbeatIntervalMs: 0,
+    observableIntervalMs: 0,
+  });
+  const fullTracer = fullSdk.tracerProvider.getTracer('bench', '2.0.0');
+  const fullMeter = fullSdk.meterProvider.getMeter('bench', '2.0.0');
+  const fullLogger = fullSdk.loggerProvider.getLogger('bench', '2.0.0');
+  const fullCounter = fullMeter.createCounter('http.server.requests', { valueType: ValueType.INT });
+  const fullHist = fullMeter.createHistogram('http.server.duration_ms', { valueType: ValueType.DOUBLE });
+  bench('OTel API Full /hello (Span+Event+Log+2Metrics)', 80_000, () => {
+    const span = fullTracer.startSpan('GET /hello', { kind: SpanKind.SERVER, attributes: spanAttrs });
+    const spanCtx = otelTrace.setSpan(otelContext.active(), span);
+    span.addEvent('request.handled');
+    span.setStatus({ code: SpanStatusCode.OK });
+    fullLogger.emit({
+      eventName: 'http.request.completed',
+      severityNumber: SeverityNumber.INFO,
+      severityText: 'INFO',
+      body: 'handled GET /hello',
+      attributes: logAttrs,
+      context: spanCtx,
+    });
+    span.end();
+    fullCounter.add(1, spanAttrs);
+    fullHist.record(0.42, spanAttrs);
+  });
+  await fullSdk.shutdown();
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

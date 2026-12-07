@@ -1,5 +1,6 @@
 import {
   context as otelContext,
+  ROOT_CONTEXT,
   trace as otelTrace,
   ValueType,
   type Attributes,
@@ -29,16 +30,26 @@ import {
   Temporality,
   type NativeSpanContext,
 } from './native.js';
-import { hexToFixedBytes } from './types.js';
+import { MmapSpan } from './trace.js';
+import { spanContextHexToIdBuf24 } from './types.js';
 
 const DEFAULT_HISTOGRAM_BOUNDARIES = [
   0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000,
 ];
 
 function canonicalAttrKey(attrs: Attributes): string {
-  const keys = Object.keys(attrs).sort();
+  const keys = Object.keys(attrs);
+  const len = keys.length;
+  if (len === 0) return '';
+  if (len === 1) {
+    const k = keys[0]!;
+    const v = attrs[k];
+    if (v === undefined) return '';
+    return `${k}=${typeof v}:${Array.isArray(v) ? JSON.stringify(v) : String(v)}\0`;
+  }
+  keys.sort();
   let out = '';
-  for (let i = 0; i < keys.length; i++) {
+  for (let i = 0; i < len; i++) {
     const k = keys[i]!;
     const v = attrs[k];
     if (v === undefined) continue;
@@ -47,23 +58,13 @@ function canonicalAttrKey(attrs: Attributes): string {
   return out;
 }
 
-function activeExemplar(ctx?: Context): NativeSpanContext | undefined {
-  const active = ctx ?? otelContext.active();
-  const sc = otelTrace.getSpanContext(active);
-  if (!sc || !otelTrace.isSpanContextValid(sc) || (sc.traceFlags & 0x01) === 0) {
-    return undefined;
-  }
-  return {
-    traceId: hexToFixedBytes(sc.traceId, 16),
-    spanId: hexToFixedBytes(sc.spanId, 8),
-    flags: sc.traceFlags & 0xff,
-  };
-}
-
 class MetricRecorder {
   private readonly client: OtlpMmapClient;
   readonly metricRef: number;
   readonly isDouble: boolean;
+  // O(1) reference-identity cache for reused attribute objects (e.g. static metric attrs).
+  // Value: >0 = interned attrSetRef, 0 = empty attrs.
+  private readonly attrObjCache = new WeakMap<object, number>();
   private readonly attrSetCache = new Map<string, number>();
   private readonly maxAttrSetCache = 4096;
 
@@ -74,37 +75,94 @@ class MetricRecorder {
   }
 
   record(value: number, attributes?: Attributes, ctx?: Context): void {
-    const exemplar = activeExemplar(ctx);
-    const hasAttrs = attributes !== undefined && Object.keys(attributes).length > 0;
-
+    // Resolve attribute set via O(1) WeakMap identity cache before canonical string hashing
     let attrSetRef = 0;
-    if (hasAttrs) {
-      const key = canonicalAttrKey(attributes);
-      if (key.length > 0) {
-        const cached = this.attrSetCache.get(key);
-        if (cached !== undefined) {
-          attrSetRef = cached;
-        } else if (this.attrSetCache.size < this.maxAttrSetCache) {
-          attrSetRef = this.client.writer.internAttributeSet(
-            attributes as Record<string, unknown>,
-          );
-          if (attrSetRef !== 0) {
-            this.attrSetCache.set(key, attrSetRef);
+    let needsInlineAttrs = false;
+
+    if (attributes !== undefined) {
+      const objCached = this.attrObjCache.get(attributes);
+      if (objCached !== undefined) {
+        attrSetRef = objCached;
+      } else {
+        const key = canonicalAttrKey(attributes);
+        if (key.length === 0) {
+          this.attrObjCache.set(attributes, 0);
+        } else {
+          const cached = this.attrSetCache.get(key);
+          if (cached !== undefined) {
+            attrSetRef = cached;
+            this.attrObjCache.set(attributes, attrSetRef);
+          } else if (this.attrSetCache.size < this.maxAttrSetCache) {
+            attrSetRef = this.client.writer.internAttributeSet(
+              attributes as Record<string, unknown>,
+            );
+            if (attrSetRef !== 0) {
+              this.attrSetCache.set(key, attrSetRef);
+              this.attrObjCache.set(attributes, attrSetRef);
+            } else {
+              needsInlineAttrs = true;
+            }
+          } else {
+            needsInlineAttrs = true;
           }
         }
       }
     }
 
-    // Ultra-fast positional native path when no exemplar and either no attrs or interned attrSetRef
-    if (exemplar === undefined && (!hasAttrs || attrSetRef !== 0)) {
-      this.client.writer.recordMetricFast(
-        this.metricRef,
-        this.isDouble ? value : Math.trunc(value),
-        this.isDouble,
-        undefined,
-        attrSetRef,
-      );
+    // Zero-alloc exemplar extraction when active span is an MmapSpan
+    let exemplarBuf: Buffer | undefined;
+    let exemplarFlags = 0;
+    const active = ctx ?? otelContext.active();
+    if (active !== ROOT_CONTEXT) {
+      const span = otelTrace.getSpan(active);
+      if (span !== undefined) {
+        if (span instanceof MmapSpan) {
+          if ((span._traceFlags & 0x01) !== 0) {
+            exemplarBuf = span._idBuf;
+            exemplarFlags = span._traceFlags & 0xff;
+          }
+        } else {
+          const sc = span.spanContext();
+          if (otelTrace.isSpanContextValid(sc) && (sc.traceFlags & 0x01) !== 0) {
+            exemplarBuf = spanContextHexToIdBuf24(sc.traceId, sc.spanId);
+            exemplarFlags = sc.traceFlags & 0xff;
+          }
+        }
+      }
+    }
+
+    // Fast positional native path (supports both no-exemplar and exemplar directly!)
+    if (!needsInlineAttrs) {
+      const numVal = this.isDouble ? value : Math.trunc(value);
+      if (exemplarBuf === undefined) {
+        this.client.writer.recordMetricFast(
+          this.metricRef,
+          numVal,
+          this.isDouble,
+          undefined,
+          attrSetRef,
+        );
+      } else {
+        this.client.writer.recordMetricFast(
+          this.metricRef,
+          numVal,
+          this.isDouble,
+          undefined,
+          attrSetRef,
+          exemplarBuf,
+          exemplarFlags,
+        );
+      }
       return;
+    }
+
+    let exemplar: NativeSpanContext | undefined;
+    if (exemplarBuf !== undefined) {
+      exemplar = {
+        traceId: exemplarBuf.subarray(0, 16),
+        spanId: exemplarBuf.subarray(16, 24),
+        flags: exemplarFlags,
+      };
     }
 
     this.client.writer.recordMetricBatched({
@@ -112,9 +170,9 @@ class MetricRecorder {
       timeUnixNano: native.nowUnixNano(),
       isDouble: this.isDouble,
       value: this.isDouble ? value : Math.trunc(value),
-      attrSetRef,
+      attrSetRef: 0,
       exemplar,
-      attributes: attrSetRef === 0 ? (attributes as Record<string, unknown> | undefined) : undefined,
+      attributes: attributes as Record<string, unknown>,
     });
   }
 }

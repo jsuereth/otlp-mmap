@@ -39,9 +39,9 @@ export interface OtlpMmapConfig {
   lanes?: [NativeLaneConfig, NativeLaneConfig, NativeLaneConfig];
 }
 
-export function timeInputToUnixNano(input?: TimeInput): bigint {
+export function timeInputToUnixNanoOpt(input?: TimeInput): bigint | undefined {
   if (input === undefined) {
-    return native.nowUnixNano();
+    return undefined;
   }
   if (typeof input === 'number') {
     // Milliseconds since epoch
@@ -54,13 +54,28 @@ export function timeInputToUnixNano(input?: TimeInput): bigint {
     // HrTime: [seconds, nanoseconds]
     return BigInt(Math.trunc(input[0])) * 1_000_000_000n + BigInt(Math.trunc(input[1]));
   }
-  return native.nowUnixNano();
+  return undefined;
+}
+
+export function timeInputToUnixNano(input?: TimeInput): bigint {
+  return timeInputToUnixNanoOpt(input) ?? native.nowUnixNano();
 }
 
 export function hexToFixedBytes(hex: string, byteLen: number): Buffer {
   const buf = Buffer.from(hex, 'hex');
   if (buf.length !== byteLen) {
     throw new Error(`Expected ${byteLen * 2} hex chars, got ${hex.length}`);
+  }
+  return buf;
+}
+
+export function spanContextHexToIdBuf24(traceIdHex: string, spanIdHex: string): Buffer {
+  if (traceIdHex.length !== 32 || spanIdHex.length !== 16) {
+    throw new Error(`Invalid SpanContext hex lengths: ${traceIdHex.length}, ${spanIdHex.length}`);
+  }
+  const buf = Buffer.allocUnsafe(24);
+  if (buf.write(traceIdHex, 0, 16, 'hex') !== 16 || buf.write(spanIdHex, 16, 8, 'hex') !== 8) {
+    throw new Error('Invalid hex characters in SpanContext');
   }
   return buf;
 }

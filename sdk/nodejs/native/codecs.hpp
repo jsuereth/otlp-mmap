@@ -1187,8 +1187,9 @@ struct SoaMetricsBatch {
     std::vector<SoaMetricRow> rows;
 };
 
-inline std::vector<uint8_t> encode_soa_metrics_payload(const std::vector<SoaMetricRow>& rows,
-                                                       uint32_t max_frame_size = MAX_SOA_FRAME_SIZE) {
+inline void encode_soa_metrics_payload_into(const std::vector<SoaMetricRow>& rows,
+                                            ByteWriter& w,
+                                            uint32_t max_frame_size = MAX_SOA_FRAME_SIZE) {
     if (rows.empty() || rows.size() > MAX_SOA_ROWS) {
         throw ProtocolError("SoA row_count must be in 1..256");
     }
@@ -1225,41 +1226,98 @@ inline std::vector<uint8_t> encode_soa_metrics_payload(const std::vector<SoaMetr
     if (has_aux) batch_flags |= BatchFlags::HAS_AUX;
     if (has_attr_sets) batch_flags |= BatchFlags::HAS_ATTR_SETS;
 
-    // Build CSR attributes & arenas (with intra-batch string deduplication!)
-    std::vector<uint64_t> wide_vals;
-    std::vector<uint32_t> attr_key_refs;
-    std::vector<uint32_t> attr_val_u32;
-    std::vector<uint16_t> attr_offsets;
-    std::vector<uint8_t> attr_val_tags;
-    std::vector<uint8_t> string_arena;
-    std::vector<uint8_t> bytes_arena;
-    std::unordered_map<std::string, uint32_t> str_dedup;
+    // Reserve 32 B Batch Header, then emit core columns with exact natural alignment
+    w.buf.clear();
+    if (w.buf.capacity() < 512) w.reserve(512);
+    w.write_zeros(32);
 
-    auto intern_batch_string = [&](const std::string& s) -> uint32_t {
-        auto it = str_dedup.find(s);
-        if (it != str_dedup.end()) return it->second;
-        if (string_arena.size() + s.size() > 65535 || s.size() > 65535) {
-            throw ProtocolError("SoA string_arena overflow");
+    // 1. values[row_count]: u64[] (align 8; cursor is 32)
+    w.align_to(8);
+    for (const auto& row : rows) {
+        if (row.is_double) {
+            w.write_f64(row.double_value);
+        } else {
+            w.write_i64(row.int_value);
         }
-        uint16_t off = static_cast<uint16_t>(string_arena.size());
-        uint16_t slen = static_cast<uint16_t>(s.size());
-        string_arena.insert(string_arena.end(), s.begin(), s.end());
-        uint32_t packed = static_cast<uint32_t>(off) | (static_cast<uint32_t>(slen) << 16);
-        str_dedup.emplace(s, packed);
-        return packed;
-    };
+    }
 
-    auto append_bytes_arena = [&](const uint8_t* ptr, size_t len) -> uint32_t {
-        if (bytes_arena.size() + len > 65535 || len > 65535) {
-            throw ProtocolError("SoA bytes_arena overflow");
+    // 2. timestamps[row_count]: u32[] (align 4) if DELTA_TS_U32 else u64[] (align 8)
+    if (delta_ts) {
+        w.align_to(4);
+        for (const auto& row : rows) {
+            w.write_u32(static_cast<uint32_t>(row.time_unix_nano - base_ts));
         }
-        uint16_t off = static_cast<uint16_t>(bytes_arena.size());
-        uint16_t blen = static_cast<uint16_t>(len);
-        bytes_arena.insert(bytes_arena.end(), ptr, ptr + len);
-        return static_cast<uint32_t>(off) | (static_cast<uint32_t>(blen) << 16);
-    };
+    } else {
+        w.align_to(8);
+        for (const auto& row : rows) {
+            w.write_u64(row.time_unix_nano);
+        }
+    }
 
+    // 3. metric_refs[row_count]: u32[] (align 4; omitted if UNIFORM_REF == 1)
+    if (!uniform_ref) {
+        w.align_to(4);
+        for (const auto& row : rows) {
+            w.write_u32(row.metric_ref);
+        }
+    }
+
+    // 4. attr_set_refs[row_count]: u32[] (align 4; omitted if HAS_ATTR_SETS == 0)
+    if (has_attr_sets) {
+        w.align_to(4);
+        for (const auto& row : rows) {
+            w.write_u32(row.attr_set_ref);
+        }
+    }
+
+    // 5. row_flags[row_count]: u8[] (align 1)
+    for (const auto& row : rows) {
+        uint8_t rf = 0;
+        if (row.is_double) rf |= SoaMetricRowFlags::VAL_IS_DOUBLE;
+        if (row.exemplar.has_value()) rf |= SoaMetricRowFlags::HAS_EXEMPLAR;
+        if (row.no_recorded_value) rf |= SoaMetricRowFlags::NO_RECORDED_VALUE;
+        if (row.attr_set_ref != 0) rf |= SoaMetricRowFlags::USES_ATTR_SET;
+        w.write_u8(rf);
+    }
+
+    // 6. Shared CSR Attribute & Arena Section (Section 8.2.C) — zero alloc when total_attrs == 0!
+    uint16_t wide_val_count = 0;
+    uint16_t string_arena_bytes = 0;
+    uint16_t bytes_arena_bytes = 0;
     if (total_attrs_check > 0) {
+        std::vector<uint64_t> wide_vals;
+        std::vector<uint32_t> attr_key_refs;
+        std::vector<uint32_t> attr_val_u32;
+        std::vector<uint16_t> attr_offsets;
+        std::vector<uint8_t> attr_val_tags;
+        std::vector<uint8_t> string_arena;
+        std::vector<uint8_t> bytes_arena;
+        std::unordered_map<std::string, uint32_t> str_dedup;
+
+        auto intern_batch_string = [&](const std::string& s) -> uint32_t {
+            auto it = str_dedup.find(s);
+            if (it != str_dedup.end()) return it->second;
+            if (string_arena.size() + s.size() > 65535 || s.size() > 65535) {
+                throw ProtocolError("SoA string_arena overflow");
+            }
+            uint16_t off = static_cast<uint16_t>(string_arena.size());
+            uint16_t slen = static_cast<uint16_t>(s.size());
+            string_arena.insert(string_arena.end(), s.begin(), s.end());
+            uint32_t packed = static_cast<uint32_t>(off) | (static_cast<uint32_t>(slen) << 16);
+            str_dedup.emplace(s, packed);
+            return packed;
+        };
+
+        auto append_bytes_arena = [&](const uint8_t* ptr, size_t len) -> uint32_t {
+            if (bytes_arena.size() + len > 65535 || len > 65535) {
+                throw ProtocolError("SoA bytes_arena overflow");
+            }
+            uint16_t off = static_cast<uint16_t>(bytes_arena.size());
+            uint16_t blen = static_cast<uint16_t>(len);
+            bytes_arena.insert(bytes_arena.end(), ptr, ptr + len);
+            return static_cast<uint32_t>(off) | (static_cast<uint32_t>(blen) << 16);
+        };
+
         attr_key_refs.reserve(total_attrs_check);
         attr_val_u32.reserve(total_attrs_check);
         attr_val_tags.reserve(total_attrs_check);
@@ -1339,68 +1397,15 @@ inline std::vector<uint8_t> encode_soa_metrics_payload(const std::vector<SoaMetr
             }
             attr_offsets.push_back(static_cast<uint16_t>(attr_key_refs.size()));
         }
-    }
 
-    // Reserve 32 B Batch Header, then emit core columns with exact natural alignment
-    ByteWriter w;
-    w.reserve(256);
-    w.write_zeros(32);
+        wide_val_count = static_cast<uint16_t>(wide_vals.size());
+        string_arena_bytes = static_cast<uint16_t>(string_arena.size());
+        bytes_arena_bytes = static_cast<uint16_t>(bytes_arena.size());
 
-    // 1. values[row_count]: u64[] (align 8; cursor is 32)
-    w.align_to(8);
-    for (const auto& row : rows) {
-        if (row.is_double) {
-            w.write_f64(row.double_value);
-        } else {
-            w.write_i64(row.int_value);
+        if (!wide_vals.empty()) {
+            w.align_to(8);
+            for (uint64_t wv : wide_vals) w.write_u64(wv);
         }
-    }
-
-    // 2. timestamps[row_count]: u32[] (align 4) if DELTA_TS_U32 else u64[] (align 8)
-    if (delta_ts) {
-        w.align_to(4);
-        for (const auto& row : rows) {
-            w.write_u32(static_cast<uint32_t>(row.time_unix_nano - base_ts));
-        }
-    } else {
-        w.align_to(8);
-        for (const auto& row : rows) {
-            w.write_u64(row.time_unix_nano);
-        }
-    }
-
-    // 3. metric_refs[row_count]: u32[] (align 4; omitted if UNIFORM_REF == 1)
-    if (!uniform_ref) {
-        w.align_to(4);
-        for (const auto& row : rows) {
-            w.write_u32(row.metric_ref);
-        }
-    }
-
-    // 4. attr_set_refs[row_count]: u32[] (align 4; omitted if HAS_ATTR_SETS == 0)
-    if (has_attr_sets) {
-        w.align_to(4);
-        for (const auto& row : rows) {
-            w.write_u32(row.attr_set_ref);
-        }
-    }
-
-    // 5. row_flags[row_count]: u8[] (align 1)
-    for (const auto& row : rows) {
-        uint8_t rf = 0;
-        if (row.is_double) rf |= SoaMetricRowFlags::VAL_IS_DOUBLE;
-        if (row.exemplar.has_value()) rf |= SoaMetricRowFlags::HAS_EXEMPLAR;
-        if (row.no_recorded_value) rf |= SoaMetricRowFlags::NO_RECORDED_VALUE;
-        if (row.attr_set_ref != 0) rf |= SoaMetricRowFlags::USES_ATTR_SET;
-        w.write_u8(rf);
-    }
-
-    // 6. Shared CSR Attribute & Arena Section (Section 8.2.C)
-    if (!wide_vals.empty()) {
-        w.align_to(8);
-        for (uint64_t wv : wide_vals) w.write_u64(wv);
-    }
-    if (total_attrs_check > 0) {
         w.align_to(4);
         for (uint32_t kr : attr_key_refs) w.write_u32(kr);
         w.align_to(4);
@@ -1408,12 +1413,12 @@ inline std::vector<uint8_t> encode_soa_metrics_payload(const std::vector<SoaMetr
         w.align_to(2);
         for (uint16_t ao : attr_offsets) w.write_u16(ao);
         for (uint8_t vt : attr_val_tags) w.write_u8(vt);
-    }
-    if (!string_arena.empty()) {
-        w.write_bytes(string_arena.data(), string_arena.size());
-    }
-    if (!bytes_arena.empty()) {
-        w.write_bytes(bytes_arena.data(), bytes_arena.size());
+        if (!string_arena.empty()) {
+            w.write_bytes(string_arena.data(), string_arena.size());
+        }
+        if (!bytes_arena.empty()) {
+            w.write_bytes(bytes_arena.data(), bytes_arena.size());
+        }
     }
 
     // 7. Sparse Aux Section — Exemplars (align 4; iff HAS_AUX == 1)
@@ -1447,12 +1452,17 @@ inline std::vector<uint8_t> encode_soa_metrics_payload(const std::vector<SoaMetr
     put_u32_le(w.buf.data() + 4, uniform_ref ? first_ref : 0u);
     put_u64_le(w.buf.data() + 8, base_ts);
     put_u16_le(w.buf.data() + 16, static_cast<uint16_t>(total_attrs_check));
-    put_u16_le(w.buf.data() + 18, static_cast<uint16_t>(wide_vals.size()));
-    put_u16_le(w.buf.data() + 20, static_cast<uint16_t>(string_arena.size()));
-    put_u16_le(w.buf.data() + 22, static_cast<uint16_t>(bytes_arena.size()));
+    put_u16_le(w.buf.data() + 18, wide_val_count);
+    put_u16_le(w.buf.data() + 20, string_arena_bytes);
+    put_u16_le(w.buf.data() + 22, bytes_arena_bytes);
     put_u32_le(w.buf.data() + 24, aux_offset);
     put_u32_le(w.buf.data() + 28, 0u); // reserved
+}
 
+inline std::vector<uint8_t> encode_soa_metrics_payload(const std::vector<SoaMetricRow>& rows,
+                                                       uint32_t max_frame_size = MAX_SOA_FRAME_SIZE) {
+    ByteWriter w;
+    encode_soa_metrics_payload_into(rows, w, max_frame_size);
     return w.buf;
 }
 
