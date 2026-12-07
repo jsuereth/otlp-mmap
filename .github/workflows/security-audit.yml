@@ -1,0 +1,158 @@
+name: Security Audit
+
+on:
+  push:
+    branches:
+      - main
+      - v2
+  pull_request:
+    branches:
+      - main
+      - v2
+  schedule:
+    # Run weekly on Mondays at 00:00 UTC
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-24.04
+    name: Cargo Audit (Rust Dependencies)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+
+      - name: Run cargo audit
+        working-directory: ./rust
+        run: cargo audit
+
+  go-vulncheck:
+    runs-on: ubuntu-24.04
+    name: Go Vulnerability Check (govulncheck)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: sdk/go/go.mod
+          cache-dependency-path: sdk/go/go.sum
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+
+      - name: Run govulncheck
+        working-directory: ./sdk/go
+        run: govulncheck ./...
+
+  nodejs-audit:
+    runs-on: ubuntu-24.04
+    name: Node.js Dependency Audit (npm audit)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Generate lockfile safely and run npm audit
+        working-directory: ./sdk/nodejs
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          npm audit --audit-level=high
+
+  filesystem-security-scan:
+    runs-on: ubuntu-24.04
+    name: Trivy Repository Scan (Rust, Java, Go, Python, Node.js, K8s)
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Trivy filesystem vulnerability, secret & misconfig scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret,misconfig'
+          format: 'sarif'
+          output: 'trivy-fs-results.sarif'
+
+      - name: Upload Trivy filesystem results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
+        if: always()
+        with:
+          sarif_file: 'trivy-fs-results.sarif'
+          category: 'trivy-fs'
+
+  docker-security-scan:
+    runs-on: ubuntu-24.04
+    name: Docker Image Security Scan
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dockerfile:
+          - path: ./rust/collector.Dockerfile
+            context: ./rust
+            name: otlp-mmap-collector
+          - path: ./rust/sdk-demo.Dockerfile
+            context: ./rust
+            name: otlp-mmap-demo-rust
+          - path: ./sdk/java/Dockerfile
+            context: ./sdk/java
+            name: otlp-mmap-demo-java
+          - path: ./sdk/go/Dockerfile
+            context: ./sdk/go
+            name: otlp-mmap-demo-go
+          - path: ./sdk/python/Dockerfile
+            context: .
+            name: otlp-mmap-demo-python
+          - path: ./sdk/nodejs/Dockerfile
+            context: ./sdk/nodejs
+            name: otlp-mmap-demo-nodejs
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.dockerfile.context }}
+          file: ${{ matrix.dockerfile.path }}
+          push: false
+          load: true
+          tags: ${{ matrix.dockerfile.name }}:scan
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ matrix.dockerfile.name }}:scan
+          format: 'sarif'
+          output: 'trivy-results-${{ matrix.dockerfile.name }}.sarif'
+
+      - name: Upload Trivy results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
+        if: always()
+        with:
+          sarif_file: 'trivy-results-${{ matrix.dockerfile.name }}.sarif'
+          category: 'trivy-image-${{ matrix.dockerfile.name }}'

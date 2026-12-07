@@ -1,0 +1,47 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "description": "Renovate configuration for otlp-mmap v2: groups dependency updates into a single PR across Cargo, Maven, Go modules, Python (PEP 621), npm, Docker, Kubernetes, and GitHub Actions",
+  "separateMajorMinor": false,
+  "packageRules": [
+    {
+      "description": "Group all dependency updates into a single PR",
+      "matchPackageNames": [
+        "*"
+      ],
+      "groupName": "all dependencies",
+      "groupSlug": "all-dependencies"
+    },
+    {
+      "description": "Ignore local monorepo packages from external registry lookups",
+      "matchPackageNames": [
+        "otlp-mmap-core",
+        "otlp-mmap-collector",
+        "otlp-mmap-sdk",
+        "otlp-mmap-pybindings",
+        "@opentelemetry/otlp-mmap"
+      ],
+      "enabled": false
+    }
+  ],
+  "dockerfile": {
+    "managerFilePatterns": [
+      "/(^|/)(?:Dockerfile|.*\\.Dockerfile)$/",
+      "/(^|/)Dockerfile\\.[^/]+$/"
+    ]
+  },
+  "docker-compose": {
+    "managerFilePatterns": [
+      "/(^|/)(?:docker-)?compose[^/]*\\.ya?ml$/",
+      "/(^|/)[^/]*\\.docker-compose\\.ya?ml$/"
+    ]
+  },
+  "kubernetes": {
+    "managerFilePatterns": [
+      "/^deploy/k8s/.*\\.ya?ml$/"
+    ]
+  }
+}
