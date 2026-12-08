@@ -434,6 +434,10 @@ inline AnyValue decode_any_value_payload(ByteReader& r, uint8_t val_kind, bool s
             throw ProtocolError("TLV recursion depth exceeds 64");
         }
         uint16_t count = r.read_u16();
+        // Each AnyValue element requires at least 1 byte (its tag)
+        if (static_cast<size_t>(count) > r.remaining()) {
+            throw ProtocolError("Truncated TLV array");
+        }
         v.array_val.reserve(count);
         for (uint16_t i = 0; i < count; ++i) {
             uint8_t tag = r.read_u8();
@@ -454,6 +458,10 @@ inline AnyValue decode_any_value_payload(ByteReader& r, uint8_t val_kind, bool s
             throw ProtocolError("TLV recursion depth exceeds 64");
         }
         uint16_t count = r.read_u16();
+        // Each TlvAttr requires at least 5 bytes (1B tag + 4B key_ref)
+        if (static_cast<size_t>(count) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated TLV kvlist");
+        }
         v.kvlist_val.reserve(count);
         for (uint16_t i = 0; i < count; ++i) {
             v.kvlist_val.push_back(decode_tlv_attr(r, depth + 1));
@@ -494,6 +502,95 @@ inline TlvAttr decode_tlv_attr(ByteReader& r, uint32_t depth = 0) {
     attr.key_ref = key_ref64 ? r.read_u64() : static_cast<uint64_t>(r.read_u32());
     attr.value = decode_any_value_payload(r, val_kind, short_len, depth);
     return attr;
+}
+
+// Zero-allocation wire validator for pre-encoded TlvAttr sequences
+inline void validate_tlv_attr_wire(ByteReader& r, uint32_t depth);
+
+inline void validate_any_value_payload_wire(ByteReader& r, uint8_t val_kind, bool short_len,
+                                            uint32_t depth) {
+    if (short_len && val_kind != ValKind::STRING && val_kind != ValKind::BYTES) {
+        throw ProtocolError("SHORT_LEN flag set on non-string/bytes value");
+    }
+    switch (val_kind) {
+    case ValKind::EMPTY:
+    case ValKind::BOOL_FALSE:
+    case ValKind::BOOL_TRUE:
+        return;
+    case ValKind::STRING: {
+        size_t n = short_len ? static_cast<size_t>(r.read_u8()) : static_cast<size_t>(r.read_u16());
+        r.require(n);
+        if (!is_valid_utf8(r.data + r.pos, n)) {
+            throw ProtocolError("Invalid UTF-8 bytes in pre-encoded attributes");
+        }
+        r.pos += n;
+        return;
+    }
+    case ValKind::INT32:
+    case ValKind::VALUE_REF32:
+        r.require(4);
+        r.pos += 4;
+        return;
+    case ValKind::INT64:
+    case ValKind::DOUBLE:
+    case ValKind::VALUE_REF64:
+        r.require(8);
+        r.pos += 8;
+        return;
+    case ValKind::BYTES: {
+        size_t n = short_len ? static_cast<size_t>(r.read_u8()) : static_cast<size_t>(r.read_u16());
+        r.require(n);
+        r.pos += n;
+        return;
+    }
+    case ValKind::ARRAY: {
+        if (depth >= MAX_TLV_DEPTH) {
+            throw ProtocolError("TLV recursion depth exceeds 64");
+        }
+        uint16_t count = r.read_u16();
+        if (static_cast<size_t>(count) > r.remaining()) {
+            throw ProtocolError("Truncated TLV array");
+        }
+        for (uint16_t i = 0; i < count; ++i) {
+            uint8_t tag = r.read_u8();
+            if ((tag & 0x70u) != 0) throw ProtocolError("Reserved bits set in AnyValue tag");
+            uint8_t child_kind = tag & 0x0Fu;
+            if (child_kind > ValKind::KVLIST) throw ProtocolError("InvalidValueTag");
+            validate_any_value_payload_wire(r, child_kind, (tag & TAG_SHORT_LEN) != 0, depth + 1);
+        }
+        return;
+    }
+    case ValKind::KVLIST: {
+        if (depth >= MAX_TLV_DEPTH) {
+            throw ProtocolError("TLV recursion depth exceeds 64");
+        }
+        uint16_t count = r.read_u16();
+        if (static_cast<size_t>(count) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated TLV kvlist");
+        }
+        for (uint16_t i = 0; i < count; ++i) {
+            validate_tlv_attr_wire(r, depth + 1);
+        }
+        return;
+    }
+    default:
+        throw ProtocolError("InvalidValueTag");
+    }
+}
+
+inline void validate_tlv_attr_wire(ByteReader& r, uint32_t depth = 0) {
+    uint8_t tag = r.read_u8();
+    if ((tag & 0x30u) != 0) {
+        throw ProtocolError("Reserved bits set in TlvAttr tag");
+    }
+    uint8_t val_kind = tag & 0x0Fu;
+    if (val_kind > ValKind::KVLIST) {
+        throw ProtocolError("InvalidValueTag");
+    }
+    size_t key_bytes = ((tag & TAG_KEY_REF64) != 0) ? 8 : 4;
+    r.require(key_bytes);
+    r.pos += key_bytes;
+    validate_any_value_payload_wire(r, val_kind, (tag & TAG_SHORT_LEN) != 0, depth);
 }
 
 } // namespace otlp_mmap

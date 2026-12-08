@@ -24,116 +24,121 @@ export class MmapLogger implements Logger {
   }
 
   emit(logRecord: ExtendedLogRecord): void {
-    let idBuf24: Buffer | undefined;
-    let traceFlags = 0;
+    try {
+      let idBuf24: Buffer | undefined;
+      let traceFlags = 0;
 
-    const ctx = logRecord.context ?? otelContext.active();
-    if (ctx !== ROOT_CONTEXT) {
-      const span = otelTrace.getSpan(ctx);
-      if (span !== undefined) {
-        if (span instanceof MmapSpan) {
-          idBuf24 = span._idBuf;
-          traceFlags = span._traceFlags & 0xff;
-        } else {
-          const sc = span.spanContext();
-          if (otelTrace.isSpanContextValid(sc)) {
-            idBuf24 = spanContextHexToIdBuf24(sc.traceId, sc.spanId);
-            traceFlags = sc.traceFlags & 0xff;
+      const ctx = logRecord.context ?? otelContext.active();
+      if (ctx !== ROOT_CONTEXT) {
+        const span = otelTrace.getSpan(ctx);
+        if (span !== undefined) {
+          if (span instanceof MmapSpan) {
+            idBuf24 = span._idBuf;
+            traceFlags = span._traceFlags & 0xff;
+          } else {
+            const sc = span.spanContext();
+            if (otelTrace.isSpanContextValid(sc)) {
+              idBuf24 = spanContextHexToIdBuf24(sc.traceId, sc.spanId);
+              traceFlags = sc.traceFlags & 0xff;
+            }
           }
         }
       }
-    }
 
-    const attrs = logRecord.attributes as Record<string, unknown> | undefined;
-    const eventName =
-      logRecord.eventName ??
-      (attrs !== undefined && typeof attrs['event.name'] === 'string'
-        ? (attrs['event.name'] as string)
-        : undefined);
-    const eventNameRef = eventName !== undefined ? this.client.internStringCached(eventName) : 0;
+      const attrs = logRecord.attributes as Record<string, unknown> | undefined;
+      const eventName =
+        logRecord.eventName ??
+        (attrs !== undefined && typeof attrs['event.name'] === 'string'
+          ? (attrs['event.name'] as string)
+          : undefined);
+      const eventNameRef = eventName !== undefined ? this.client.internStringCached(eventName) : 0;
 
-    const timeUnixNano =
-      logRecord.timestamp !== undefined ? timeInputToUnixNanoOpt(logRecord.timestamp) : undefined;
-    const observedTimeUnixNano =
-      logRecord.observedTimestamp !== undefined
-        ? timeInputToUnixNanoOpt(logRecord.observedTimestamp)
-        : undefined;
+      const timeUnixNano =
+        logRecord.timestamp !== undefined ? timeInputToUnixNanoOpt(logRecord.timestamp) : undefined;
+      const observedTimeUnixNano =
+        logRecord.observedTimestamp !== undefined
+          ? timeInputToUnixNanoOpt(logRecord.observedTimestamp)
+          : undefined;
 
-    if (attrs !== undefined) {
-      const preLen = this.client.encodeAttrsFast(attrs);
-      if (preLen >= 0) {
-        if (timeUnixNano === undefined && observedTimeUnixNano === undefined) {
-          this.client.writer.writeLogFast(
-            this.scopeRef,
-            logRecord.severityNumber ?? 0,
-            logRecord.severityText,
-            eventNameRef,
-            logRecord.body,
-            idBuf24,
-            traceFlags,
-            this.client._lastAttrsBuf,
-            preLen,
-          );
-        } else {
-          this.client.writer.writeLogFast(
-            this.scopeRef,
-            logRecord.severityNumber ?? 0,
-            logRecord.severityText,
-            eventNameRef,
-            logRecord.body,
-            idBuf24,
-            traceFlags,
-            this.client._lastAttrsBuf,
-            preLen,
-            undefined,
-            timeUnixNano,
-            observedTimeUnixNano,
-          );
+      if (attrs !== undefined) {
+        const preLen = this.client.encodeAttrsFast(attrs);
+        if (preLen >= 0) {
+          if (timeUnixNano === undefined && observedTimeUnixNano === undefined) {
+            this.client.writer.writeLogFast(
+              this.scopeRef,
+              logRecord.severityNumber ?? 0,
+              logRecord.severityText,
+              eventNameRef,
+              logRecord.body,
+              idBuf24,
+              traceFlags,
+              this.client._lastAttrsBuf,
+              preLen,
+            );
+          } else {
+            this.client.writer.writeLogFast(
+              this.scopeRef,
+              logRecord.severityNumber ?? 0,
+              logRecord.severityText,
+              eventNameRef,
+              logRecord.body,
+              idBuf24,
+              traceFlags,
+              this.client._lastAttrsBuf,
+              preLen,
+              undefined,
+              timeUnixNano,
+              observedTimeUnixNano,
+            );
+          }
+          return;
         }
+        this.client.writer.writeLogFast(
+          this.scopeRef,
+          logRecord.severityNumber ?? 0,
+          logRecord.severityText,
+          eventNameRef,
+          logRecord.body,
+          idBuf24,
+          traceFlags,
+          undefined,
+          undefined,
+          attrs,
+          timeUnixNano,
+          observedTimeUnixNano,
+        );
         return;
       }
-      this.client.writer.writeLogFast(
-        this.scopeRef,
-        logRecord.severityNumber ?? 0,
-        logRecord.severityText,
-        eventNameRef,
-        logRecord.body,
-        idBuf24,
-        traceFlags,
-        undefined,
-        undefined,
-        attrs,
-        timeUnixNano,
-        observedTimeUnixNano,
-      );
-      return;
-    }
 
-    if (timeUnixNano === undefined && observedTimeUnixNano === undefined) {
-      this.client.writer.writeLogFast(
-        this.scopeRef,
-        logRecord.severityNumber ?? 0,
-        logRecord.severityText,
-        eventNameRef,
-        logRecord.body,
-        idBuf24,
-        traceFlags,
-      );
-    } else {
-      this.client.writer.writeLogFast(
-        this.scopeRef,
-        logRecord.severityNumber ?? 0,
-        logRecord.severityText,
-        eventNameRef,
-        logRecord.body,
-        idBuf24,
-        traceFlags,
-        undefined,
-        undefined,
-        undefined,
-        timeUnixNano,
-        observedTimeUnixNano,
-      );
+      if (timeUnixNano === undefined && observedTimeUnixNano === undefined) {
+        this.client.writer.writeLogFast(
+          this.scopeRef,
+          logRecord.severityNumber ?? 0,
+          logRecord.severityText,
+          eventNameRef,
+          logRecord.body,
+          idBuf24,
+          traceFlags,
+        );
+      } else {
+        this.client.writer.writeLogFast(
+          this.scopeRef,
+          logRecord.severityNumber ?? 0,
+          logRecord.severityText,
+          eventNameRef,
+          logRecord.body,
+          idBuf24,
+          traceFlags,
+          undefined,
+          undefined,
+          undefined,
+          timeUnixNano,
+          observedTimeUnixNano,
+        );
+      }
+    } catch {
+      // OTel no-throw guarantee: drop cleanly and increment drop counter (N-07)
+      this.client.recordDrop(2);
     }
   }
 }

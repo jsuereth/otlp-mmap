@@ -114,6 +114,8 @@ export interface NativeWriterOptions {
   initialDictCapacity?: number;
   maxDictBytes?: number;
   maxAttrSetCache?: number;
+  maxStringCache?: number;
+  dictLockTimeoutMs?: number;
   lanes?: [NativeLaneConfig, NativeLaneConfig, NativeLaneConfig];
 }
 
@@ -334,6 +336,7 @@ export interface NativeMmapWriter {
     signalKind: number,
     payload: Uint8Array,
   ): WriteStatusCode;
+  recordDrop(laneIdx: number, payloadBytes?: number): void;
   updateHeartbeat(timeNs?: bigint | number): void;
   drain(): void;
   shutdown(): void;

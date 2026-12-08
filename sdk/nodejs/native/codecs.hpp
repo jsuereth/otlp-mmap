@@ -47,8 +47,8 @@ inline std::vector<uint8_t> encode_file_header(const FileHeaderData& h) {
     if (h.lane_dir_offset != LANE_DIR_OFFSET) {
         throw ProtocolError("lane_dir_offset must be 256");
     }
-    if ((h.dict_offset % 64) != 0) {
-        throw ProtocolError("dict_offset must be 64-byte aligned");
+    if (h.dict_offset < FIRST_LANE_OFFSET || (h.dict_offset % 64) != 0) {
+        throw ProtocolError("dict_offset must be >= 448 and 64-byte aligned");
     }
     std::vector<uint8_t> out(FILE_HEADER_SIZE, 0);
     std::memcpy(out.data(), MAGIC, 8);
@@ -94,8 +94,8 @@ inline FileHeaderData decode_file_header(const uint8_t* data, size_t len) {
         throw ProtocolError("Invalid lane_dir_offset");
     }
     h.dict_offset = get_u64_le(data + 32);
-    if ((h.dict_offset % 64) != 0) {
-        throw ProtocolError("Unaligned dict_offset");
+    if (h.dict_offset < FIRST_LANE_OFFSET || (h.dict_offset % 64) != 0) {
+        throw ProtocolError("Invalid or unaligned dict_offset");
     }
     h.max_dict_bytes = get_u64_le(data + 40);
     h.file_generation = get_u64_le(data + 48);
@@ -201,6 +201,81 @@ inline LaneDescriptorData decode_lane_descriptor(const uint8_t* data, size_t len
     return d;
 }
 
+// Validates all shared-memory region bounds (overflow-safe) and pairwise non-overlap.
+inline void validate_file_layout(const FileHeaderData& hdr,
+                                 const std::array<LaneDescriptorData, NUM_LANES>& lanes,
+                                 uint64_t file_len) {
+    if (file_len < FIRST_LANE_OFFSET) {
+        throw ProtocolError("File smaller than header + lane directory");
+    }
+    if (hdr.dict_offset < FIRST_LANE_OFFSET || (hdr.dict_offset % 64) != 0) {
+        throw ProtocolError("dict_offset out of valid range");
+    }
+    uint64_t dict_hdr_end = 0;
+    if (!checked_add_u64(hdr.dict_offset, DICT_HEADER_SIZE, dict_hdr_end) ||
+        dict_hdr_end > file_len) {
+        throw ProtocolError("Dictionary header out of file bounds");
+    }
+
+    bool has_staged = (hdr.feature_flags & FeatureFlags::HAS_MMAP_STAGED_SOA) != 0;
+    std::vector<std::pair<uint64_t, uint64_t>> regions;
+    regions.reserve(1 + NUM_LANES * 2 + 1);
+    regions.emplace_back(0ULL, static_cast<uint64_t>(FIRST_LANE_OFFSET));
+
+    for (size_t i = 0; i < NUM_LANES; ++i) {
+        const auto& ld = lanes[i];
+        if (ld.num_spsc_shards > 0) {
+            if (ld.spsc_base_offset < FIRST_LANE_OFFSET) {
+                throw ProtocolError("SPSC base offset overlaps file header");
+            }
+            uint64_t raw_stride = 0;
+            if (!checked_add_u64(SPSC_HEADER_SIZE, ld.spsc_shard_capacity, raw_stride)) {
+                throw ProtocolError("SPSC stride overflow");
+            }
+            if (has_staged && !checked_add_u64(raw_stride, SPSC_STAGING_SLAB_SIZE, raw_stride)) {
+                throw ProtocolError("SPSC staged stride overflow");
+            }
+            uint64_t stride = 0;
+            if (!checked_align_up_u64(raw_stride, 64, stride)) {
+                throw ProtocolError("SPSC stride align overflow");
+            }
+            uint64_t total_spsc = 0;
+            if (!checked_mul_u64(static_cast<uint64_t>(ld.num_spsc_shards), stride, total_spsc)) {
+                throw ProtocolError("SPSC region size overflow");
+            }
+            uint64_t spsc_end = 0;
+            if (!checked_add_u64(ld.spsc_base_offset, total_spsc, spsc_end) ||
+                spsc_end > file_len) {
+                throw ProtocolError("SPSC shard region out of file bounds");
+            }
+            regions.emplace_back(ld.spsc_base_offset, spsc_end);
+        }
+
+        if (ld.mpsc_offset < FIRST_LANE_OFFSET) {
+            throw ProtocolError("MPSC offset overlaps file header");
+        }
+        uint64_t mpsc_size = 0;
+        if (!checked_add_u64(MPSC_HEADER_SIZE, ld.mpsc_capacity, mpsc_size)) {
+            throw ProtocolError("MPSC size overflow");
+        }
+        uint64_t mpsc_end = 0;
+        if (!checked_add_u64(ld.mpsc_offset, mpsc_size, mpsc_end) || mpsc_end > file_len) {
+            throw ProtocolError("MPSC shard region out of file bounds");
+        }
+        regions.emplace_back(ld.mpsc_offset, mpsc_end);
+    }
+
+    // Dictionary occupies the trailing growable region [dict_offset, file_len)
+    regions.emplace_back(hdr.dict_offset, file_len);
+
+    std::sort(regions.begin(), regions.end());
+    for (size_t i = 0; i + 1 < regions.size(); ++i) {
+        if (regions[i].second > regions[i + 1].first) {
+            throw ProtocolError("Overlapping shared-memory regions in mmap file");
+        }
+    }
+}
+
 // ============================================================================
 // Dictionary v2 Entries (Vectors 3a..3e)
 // ============================================================================
@@ -265,6 +340,9 @@ struct DictEntry {
 };
 
 inline std::vector<uint8_t> wrap_dict_entry(uint8_t kind, const std::vector<uint8_t>& payload) {
+    if (payload.size() > std::numeric_limits<uint32_t>::max() - DICT_ENTRY_HEADER_SIZE) {
+        throw ProtocolError("Dictionary entry exceeds uint32_t max size");
+    }
     size_t entry_len = DICT_ENTRY_HEADER_SIZE + payload.size();
     size_t aligned_len = align_up(entry_len, 8);
     std::vector<uint8_t> out(aligned_len, 0);
@@ -367,13 +445,17 @@ inline std::vector<uint8_t> encode_dict_metric_ref(const MetricRefEntry& m) {
         w.write_u16(static_cast<uint16_t>(m.boundaries.size()));
         w.write_u16(0);
         for (size_t i = 0; i < m.boundaries.size(); ++i) {
-            if (i > 0 && !(m.boundaries[i] > m.boundaries[i - 1])) {
-                throw ProtocolError("Histogram boundaries must be strictly increasing");
+            if (!std::isfinite(m.boundaries[i]) ||
+                (i > 0 && !(m.boundaries[i] > m.boundaries[i - 1]))) {
+                throw ProtocolError("Histogram boundaries must be finite and strictly increasing");
             }
             w.write_f64(m.boundaries[i]);
         }
         break;
     case AggKind::EXPONENTIAL_HISTOGRAM:
+        if (!std::isfinite(m.zero_threshold) || m.zero_threshold < 0.0) {
+            throw ProtocolError("ExponentialHistogram zero_threshold must be finite and >= 0");
+        }
         w.write_u32(m.max_buckets);
         w.write_i32(m.max_scale);
         w.write_f64(m.zero_threshold);
@@ -385,9 +467,10 @@ inline std::vector<uint8_t> encode_dict_metric_ref(const MetricRefEntry& m) {
         w.write_u16(static_cast<uint16_t>(m.quantiles.size()));
         w.write_u16(0);
         for (size_t i = 0; i < m.quantiles.size(); ++i) {
-            if (m.quantiles[i] < 0.0 || m.quantiles[i] > 1.0 ||
+            if (!std::isfinite(m.quantiles[i]) ||
+                !(m.quantiles[i] >= 0.0 && m.quantiles[i] <= 1.0) ||
                 (i > 0 && !(m.quantiles[i] > m.quantiles[i - 1]))) {
-                throw ProtocolError("Summary quantiles must be strictly increasing in [0.0, 1.0]");
+                throw ProtocolError("Summary quantiles must be finite and strictly increasing in [0.0, 1.0]");
             }
             w.write_f64(m.quantiles[i]);
         }
@@ -444,9 +527,16 @@ inline DictEntry decode_dict_entry(const uint8_t* data, size_t len) {
         out.resource.dropped_attributes_count = r.read_u32();
         uint16_t attr_count = r.read_u16();
         uint16_t entity_count = r.read_u16();
+        if (static_cast<size_t>(attr_count) * 5 + static_cast<size_t>(entity_count) * 12 >
+            r.remaining()) {
+            throw ProtocolError("Truncated Resource dictionary entry");
+        }
         out.resource.attributes.reserve(attr_count);
         for (uint16_t i = 0; i < attr_count; ++i) {
             out.resource.attributes.push_back(decode_tlv_attr(r, 0));
+        }
+        if (static_cast<size_t>(entity_count) * 12 > r.remaining()) {
+            throw ProtocolError("Truncated Resource entity_refs");
         }
         out.resource.entity_refs.reserve(entity_count);
         for (uint16_t i = 0; i < entity_count; ++i) {
@@ -455,6 +545,9 @@ inline DictEntry decode_dict_entry(const uint8_t* data, size_t len) {
             e.type_ref = r.read_u32();
             uint16_t id_cnt = r.read_u16();
             uint16_t desc_cnt = r.read_u16();
+            if ((static_cast<size_t>(id_cnt) + static_cast<size_t>(desc_cnt)) * 4 > r.remaining()) {
+                throw ProtocolError("Truncated EntityRef key refs");
+            }
             e.id_key_refs.reserve(id_cnt);
             for (uint16_t j = 0; j < id_cnt; ++j) e.id_key_refs.push_back(r.read_u32());
             e.desc_key_refs.reserve(desc_cnt);
@@ -472,6 +565,9 @@ inline DictEntry decode_dict_entry(const uint8_t* data, size_t len) {
         uint16_t attr_count = r.read_u16();
         uint16_t res = r.read_u16();
         if (res != 0) throw ProtocolError("Non-zero reserved in Scope entry");
+        if (static_cast<size_t>(attr_count) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated Scope attributes");
+        }
         out.scope.attributes.reserve(attr_count);
         for (uint16_t i = 0; i < attr_count; ++i) {
             out.scope.attributes.push_back(decode_tlv_attr(r, 0));
@@ -505,11 +601,14 @@ inline DictEntry decode_dict_entry(const uint8_t* data, size_t len) {
         case AggKind::EXPLICIT_HISTOGRAM: {
             uint16_t bcnt = r.read_u16();
             if (r.read_u16() != 0) throw ProtocolError("Non-zero reserved in ExplicitHistogram");
+            if (static_cast<size_t>(bcnt) * 8 > r.remaining()) {
+                throw ProtocolError("Truncated ExplicitHistogram boundaries");
+            }
             m.boundaries.reserve(bcnt);
             for (uint16_t i = 0; i < bcnt; ++i) {
                 double b = r.read_f64();
-                if (i > 0 && !(b > m.boundaries.back())) {
-                    throw ProtocolError("Non-increasing histogram boundaries");
+                if (!std::isfinite(b) || (i > 0 && !(b > m.boundaries.back()))) {
+                    throw ProtocolError("Non-finite or non-increasing histogram boundaries");
                 }
                 m.boundaries.push_back(b);
             }
@@ -519,14 +618,21 @@ inline DictEntry decode_dict_entry(const uint8_t* data, size_t len) {
             m.max_buckets = r.read_u32();
             m.max_scale = r.read_i32();
             m.zero_threshold = r.read_f64();
+            if (!std::isfinite(m.zero_threshold) || m.zero_threshold < 0.0) {
+                throw ProtocolError("Invalid ExponentialHistogram zero_threshold");
+            }
             break;
         case AggKind::SUMMARY: {
             uint16_t qcnt = r.read_u16();
             if (r.read_u16() != 0) throw ProtocolError("Non-zero reserved in Summary");
+            if (static_cast<size_t>(qcnt) * 8 > r.remaining()) {
+                throw ProtocolError("Truncated Summary quantiles");
+            }
             m.quantiles.reserve(qcnt);
             for (uint16_t i = 0; i < qcnt; ++i) {
                 double q = r.read_f64();
-                if (q < 0.0 || q > 1.0 || (i > 0 && !(q > m.quantiles.back()))) {
+                if (!std::isfinite(q) || !(q >= 0.0 && q <= 1.0) ||
+                    (i > 0 && !(q > m.quantiles.back()))) {
                     throw ProtocolError("Invalid summary quantiles");
                 }
                 m.quantiles.push_back(q);
@@ -536,9 +642,16 @@ inline DictEntry decode_dict_entry(const uint8_t* data, size_t len) {
         default:
             throw ProtocolError("Invalid MetricRef agg_kind");
         }
+        if (static_cast<size_t>(allowed_cnt) * 4 + static_cast<size_t>(meta_cnt) * 5 >
+            r.remaining()) {
+            throw ProtocolError("Truncated MetricRef trailing sections");
+        }
         m.allowed_attr_key_refs.reserve(allowed_cnt);
         for (uint16_t i = 0; i < allowed_cnt; ++i) {
             m.allowed_attr_key_refs.push_back(r.read_u32());
+        }
+        if (static_cast<size_t>(meta_cnt) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated MetricRef metadata_attrs");
         }
         m.metadata_attrs.reserve(meta_cnt);
         for (uint16_t i = 0; i < meta_cnt; ++i) {
@@ -549,6 +662,9 @@ inline DictEntry decode_dict_entry(const uint8_t* data, size_t len) {
     case DictKind::ATTRIBUTE_SET: {
         uint16_t attr_count = r.read_u16();
         if (r.read_u16() != 0) throw ProtocolError("Non-zero reserved in AttributeSet");
+        if (static_cast<size_t>(attr_count) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated AttributeSet attributes");
+        }
         out.attr_set.attributes.reserve(attr_count);
         for (uint16_t i = 0; i < attr_count; ++i) {
             out.attr_set.attributes.push_back(decode_tlv_attr(r, 0));
@@ -696,6 +812,9 @@ inline MeasurementData decode_measurement_payload(const uint8_t* payload, size_t
     if ((flags & MeasFlags::HAS_SPAN_CTX) != 0) {
         m.span_context = r.read_span_context();
     }
+    if (static_cast<size_t>(attr_count) * 5 > r.remaining()) {
+        throw ProtocolError("Truncated Measurement attributes");
+    }
     m.attributes.reserve(attr_count);
     for (uint8_t i = 0; i < attr_count; ++i) {
         m.attributes.push_back(decode_tlv_attr(r, 0));
@@ -765,6 +884,7 @@ inline std::vector<uint8_t> encode_span_event_payload(const SpanEventData& ev) {
 
     switch (ev.event_kind) {
     case SpanEventKind::START_SPAN:
+        if (ev.span_kind > 5) throw ProtocolError("Invalid span_kind");
         if (ev.parent_span_id.has_value()) presence_mask |= StartSpanMask::HAS_PARENT_SPAN_ID;
         if (ev.trace_state.has_value()) presence_mask |= StartSpanMask::HAS_TRACE_STATE;
         if (ev.dropped_attributes_count.has_value()) presence_mask |= StartSpanMask::HAS_DROPPED_ATTRS;
@@ -772,6 +892,7 @@ inline std::vector<uint8_t> encode_span_event_payload(const SpanEventData& ev) {
         item_count = static_cast<uint16_t>(ev.attributes.size());
         break;
     case SpanEventKind::END_SPAN:
+        if (ev.status_code > 2) throw ProtocolError("Invalid status_code");
         if (ev.status_message.has_value()) presence_mask |= EndSpanMask::HAS_STATUS_MSG;
         if (ev.has_end_dropped_counts) presence_mask |= EndSpanMask::HAS_DROPPED_COUNTS;
         item_count = 0;
@@ -793,6 +914,7 @@ inline std::vector<uint8_t> encode_span_event_payload(const SpanEventData& ev) {
         item_count = static_cast<uint16_t>(ev.links.size());
         break;
     case SpanEventKind::SET_STATUS:
+        if (ev.status_code > 2) throw ProtocolError("Invalid status_code");
         if (ev.status_message.has_value()) presence_mask |= 0x01;
         item_count = 0;
         break;
@@ -937,6 +1059,9 @@ inline SpanEventData decode_span_event_payload(const uint8_t* payload, size_t le
         if ((presence_mask & StartSpanMask::HAS_TRACE_STATE) != 0) {
             ev.trace_state = r.read_lp_str();
         }
+        if (static_cast<size_t>(item_count) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated StartSpan attributes");
+        }
         ev.attributes.reserve(item_count);
         for (uint16_t i = 0; i < item_count; ++i) {
             ev.attributes.push_back(decode_tlv_attr(r, 0));
@@ -978,6 +1103,9 @@ inline SpanEventData decode_span_event_payload(const uint8_t* payload, size_t le
         if ((presence_mask & 0x01u) != 0) {
             ev.dropped_attributes_count = r.read_u32();
         }
+        if (static_cast<size_t>(item_count) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated UpdateAttributes");
+        }
         ev.attributes.reserve(item_count);
         for (uint16_t i = 0; i < item_count; ++i) {
             ev.attributes.push_back(decode_tlv_attr(r, 0));
@@ -986,6 +1114,9 @@ inline SpanEventData decode_span_event_payload(const uint8_t* payload, size_t le
     case SpanEventKind::ADD_LINK:
         if (presence_mask != 0 || item_count == 0) {
             throw ProtocolError("Invalid AddLink header");
+        }
+        if (static_cast<size_t>(item_count) * 36 > r.remaining()) {
+            throw ProtocolError("Truncated AddLink records");
         }
         ev.links.reserve(item_count);
         for (uint16_t i = 0; i < item_count; ++i) {
@@ -997,6 +1128,9 @@ inline SpanEventData decode_span_event_payload(const uint8_t* payload, size_t le
             uint16_t lattrs = r.read_u16();
             uint16_t tslen = r.read_u16();
             lk.trace_state = r.read_utf8(tslen);
+            if (static_cast<size_t>(lattrs) * 5 > r.remaining()) {
+                throw ProtocolError("Truncated AddLink attributes");
+            }
             lk.attributes.reserve(lattrs);
             for (uint16_t j = 0; j < lattrs; ++j) {
                 lk.attributes.push_back(decode_tlv_attr(r, 0));
@@ -1028,6 +1162,9 @@ inline SpanEventData decode_span_event_payload(const uint8_t* payload, size_t le
             ev.dropped_attributes_count = r.read_u32();
         }
         ev.name = r.read_lp_str();
+        if (static_cast<size_t>(item_count) * 5 > r.remaining()) {
+            throw ProtocolError("Truncated AddEvent attributes");
+        }
         ev.attributes.reserve(item_count);
         for (uint16_t i = 0; i < item_count; ++i) {
             ev.attributes.push_back(decode_tlv_attr(r, 0));
@@ -1150,6 +1287,9 @@ inline LogEventData decode_log_event_payload(const uint8_t* payload, size_t len)
     }
     if ((mask & LogPresenceMask::HAS_BODY) != 0) {
         log.body = decode_any_value(r, 0);
+    }
+    if (static_cast<size_t>(attr_count) * 5 > r.remaining()) {
+        throw ProtocolError("Truncated LogEvent attributes");
     }
     log.attributes.reserve(attr_count);
     for (uint16_t i = 0; i < attr_count; ++i) {
@@ -1574,19 +1714,30 @@ inline std::vector<SoaMetricRow> decode_soa_metrics_payload(const uint8_t* paylo
     }
 
     // 6. Shared CSR Attribute & Arena Section
-    std::vector<uint64_t> wide_vals(wide_val_count);
+    std::vector<uint64_t> wide_vals;
     if (wide_val_count > 0) {
         align_reader(8);
+        if (static_cast<size_t>(wide_val_count) * 8 > r.remaining()) {
+            throw ProtocolError("Truncated SoA wide_vals");
+        }
+        wide_vals.resize(wide_val_count);
         for (uint16_t i = 0; i < wide_val_count; ++i) {
             wide_vals[i] = r.read_u64();
         }
     }
 
-    std::vector<uint32_t> attr_key_refs(total_attrs);
-    std::vector<uint32_t> attr_val_u32(total_attrs);
+    std::vector<uint32_t> attr_key_refs;
+    std::vector<uint32_t> attr_val_u32;
     std::vector<uint16_t> attr_offsets;
-    std::vector<uint8_t> attr_val_tags(total_attrs);
+    std::vector<uint8_t> attr_val_tags;
     if (total_attrs > 0) {
+        if (static_cast<size_t>(total_attrs) * 9 + static_cast<size_t>(row_count + 1) * 2 >
+            r.remaining()) {
+            throw ProtocolError("Truncated SoA CSR attribute section");
+        }
+        attr_key_refs.resize(total_attrs);
+        attr_val_u32.resize(total_attrs);
+        attr_val_tags.resize(total_attrs);
         align_reader(4);
         for (uint16_t i = 0; i < total_attrs; ++i) attr_key_refs[i] = r.read_u32();
         align_reader(4);
@@ -1729,6 +1880,9 @@ inline std::vector<SoaMetricRow> decode_soa_metrics_payload(const uint8_t* paylo
         }
         uint16_t ex_count = r.read_u16();
         if (r.read_u16() != 0) throw ProtocolError("Non-zero reserved in SoA aux header");
+        if (static_cast<size_t>(ex_count) * 32 > r.remaining()) {
+            throw ProtocolError("Truncated SoA exemplar entries");
+        }
         for (uint16_t i = 0; i < ex_count; ++i) {
             uint16_t ridx = r.read_u16();
             if (r.read_u16() != 0) throw ProtocolError("Non-zero reserved in ExemplarEntry");

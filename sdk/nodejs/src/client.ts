@@ -3,6 +3,31 @@ import type { OtlpMmapConfig } from './types.js';
 
 export type ObservableCollectorFn = () => void | Promise<void>;
 
+interface CachedTlvEntry {
+  buf: Buffer;
+  frozen: boolean;
+  keys: string[];
+  vals: unknown[];
+}
+
+function matchesAttrSnapshot(
+  attrs: Record<string, unknown>,
+  keys: string[],
+  vals: unknown[],
+): boolean {
+  let count = 0;
+  for (const k in attrs) {
+    if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    const v = attrs[k];
+    if (v === undefined || v === null) continue;
+    if (count >= keys.length || keys[count] !== k || !Object.is(v, vals[count])) {
+      return false;
+    }
+    count++;
+  }
+  return count === keys.length;
+}
+
 export class OtlpMmapClient {
   readonly writer: NativeMmapWriter;
   readonly resourceRef: number;
@@ -10,8 +35,10 @@ export class OtlpMmapClient {
 
   private readonly scopeCache = new Map<string, number>();
   private readonly keyRefCache = new Map<string, number>();
-  private readonly tlvAttrCache = new WeakMap<object, Buffer | null>();
+  private readonly maxStringCache: number;
+  private readonly tlvAttrCache = new WeakMap<object, CachedTlvEntry | null>();
   private readonly attrScratch = Buffer.allocUnsafe(16384);
+  private attrScratchInUse = false;
   /** @internal Buffer holding the bytes from the most recent encodeAttrsFast() call. */
   _lastAttrsBuf: Buffer = this.attrScratch;
   private readonly observableCollectors = new Set<ObservableCollectorFn>();
@@ -23,6 +50,7 @@ export class OtlpMmapClient {
 
   constructor(config: OtlpMmapConfig) {
     this.path = config.path;
+    this.maxStringCache = config.maxStringCache ?? 16384;
     this.writer = new native.MmapWriter({
       path: config.path,
       preset: config.preset ?? 'standard',
@@ -32,6 +60,8 @@ export class OtlpMmapClient {
       initialDictCapacity: config.initialDictCapacity,
       maxDictBytes: config.maxDictBytes,
       maxAttrSetCache: config.maxAttrSetCache,
+      maxStringCache: this.maxStringCache,
+      dictLockTimeoutMs: config.dictLockTimeoutMs,
       lanes: config.lanes,
     });
 
@@ -51,7 +81,11 @@ export class OtlpMmapClient {
     if (useColumnar) {
       this.metricsFlushTimer = setInterval(() => {
         if (!this.closed) {
-          this.writer.flushMetrics();
+          try {
+            this.writer.flushMetrics();
+          } catch {
+            // OTel no-throw guarantee
+          }
         }
       }, flushMs);
       this.metricsFlushTimer.unref();
@@ -62,13 +96,26 @@ export class OtlpMmapClient {
     if (heartbeatMs > 0) {
       this.heartbeatTimer = setInterval(() => {
         if (!this.closed) {
-          this.writer.updateHeartbeat();
+          try {
+            this.writer.updateHeartbeat();
+          } catch {
+            // OTel no-throw guarantee
+          }
         }
       }, heartbeatMs);
       this.heartbeatTimer.unref();
     }
 
     this.observableIntervalMs = config.observableIntervalMs ?? 1000;
+  }
+
+  /** @internal Safely increment drop counters when SDK drops telemetry on error (N-07). */
+  recordDrop(laneIdx: number, payloadBytes = 0): void {
+    try {
+      this.writer.recordDrop(laneIdx, payloadBytes);
+    } catch {
+      // Ignore if writer is already closed
+    }
   }
 
   getScopeRef(name: string, version = '', schemaUrl = ''): number {
@@ -87,47 +134,83 @@ export class OtlpMmapClient {
     return ref;
   }
 
-  /** @internal O(1) JS-cached Dictionary v2 string interning. */
+  /** @internal O(1) bounded JS-cached Dictionary v2 string interning (N-07). */
   internStringCached(s: string): number {
     if (s.length === 0) return 0;
     let ref = this.keyRefCache.get(s);
     if (ref === undefined) {
       ref = this.writer.internString(s);
-      this.keyRefCache.set(s, ref);
+      if (this.keyRefCache.size < this.maxStringCache) {
+        this.keyRefCache.set(s, ref);
+      }
     }
     return ref;
   }
 
   /**
    * @internal Encodes plain JS attributes into `[u16 LE count | TlvAttr bytes]`.
-   * Reused object references hit a 2-hit WeakMap cache; fresh primitive objects encode into
-   * the reusable scratch Buffer with zero allocations. Returns byte length (>= 2) and sets
-   * `this._lastAttrsBuf`, or returns -1 to fall back to the C++ recursive encoder.
+   * Reused object references hit a 2-hit WeakMap cache with mutation validation
+   * (zero-iteration fast path for Object.freeze'd objects; cheap key/value check for
+   * mutable objects so mutations never return stale bytes). Re-entrant calls (e.g. from
+   * JS property getters) fall back to a local Buffer instead of corrupting attrScratch.
    */
   encodeAttrsFast(attrs: Record<string, unknown>): number {
     const cached = this.tlvAttrCache.get(attrs);
     if (cached !== undefined && cached !== null) {
-      this._lastAttrsBuf = cached;
-      return cached.length;
+      if (cached.frozen || matchesAttrSnapshot(attrs, cached.keys, cached.vals)) {
+        this._lastAttrsBuf = cached.buf;
+        return cached.buf.length;
+      }
+      // Object was mutated since caching — invalidate stale cache entry and re-encode
+      this.tlvAttrCache.delete(attrs);
     }
-    const len = this.encodeAttrsIntoScratch(attrs);
+
+    const useLocal = this.attrScratchInUse;
+    const targetBuf = useLocal ? Buffer.allocUnsafe(16384) : this.attrScratch;
+    const promoting = cached === null && !useLocal;
+    const frozen = promoting ? Object.isFrozen(attrs) : false;
+    const snapKeys = promoting && !frozen ? ([] as string[]) : null;
+    const snapVals = promoting && !frozen ? ([] as unknown[]) : null;
+    if (!useLocal) {
+      this.attrScratchInUse = true;
+    }
+    let len: number;
+    try {
+      len = this.encodeAttrsIntoBuffer(attrs, targetBuf, snapKeys, snapVals);
+    } finally {
+      if (!useLocal) {
+        this.attrScratchInUse = false;
+      }
+    }
     if (len < 0) return -1;
-    if (cached === null) {
+
+    if (promoting) {
       // 2nd hit on the same object reference: promote to WeakMap cache!
       const copy = Buffer.allocUnsafe(len);
-      this.attrScratch.copy(copy, 0, 0, len);
-      this.tlvAttrCache.set(attrs, copy);
+      targetBuf.copy(copy, 0, 0, len);
+      this.tlvAttrCache.set(attrs, {
+        buf: copy,
+        frozen,
+        keys: snapKeys ?? [],
+        vals: snapVals ?? [],
+      });
       this._lastAttrsBuf = copy;
       return len;
     }
-    // 1st hit: record sentinel without allocating a Buffer so ephemeral objects stay zero-alloc
-    this.tlvAttrCache.set(attrs, null);
-    this._lastAttrsBuf = this.attrScratch;
+    // 1st hit (or post-mutation / re-entrant encode): record sentinel without allocating a Buffer
+    if (!useLocal) {
+      this.tlvAttrCache.set(attrs, null);
+    }
+    this._lastAttrsBuf = targetBuf;
     return len;
   }
 
-  private encodeAttrsIntoScratch(attrs: Record<string, unknown>): number {
-    const buf = this.attrScratch;
+  private encodeAttrsIntoBuffer(
+    attrs: Record<string, unknown>,
+    buf: Buffer,
+    snapKeys: string[] | null,
+    snapVals: unknown[] | null,
+  ): number {
     const limit = buf.length - 16;
     let pos = 2;
     let count = 0;
@@ -140,7 +223,9 @@ export class OtlpMmapClient {
       let keyRef = this.keyRefCache.get(key);
       if (keyRef === undefined) {
         keyRef = this.writer.internString(key);
-        this.keyRefCache.set(key, keyRef);
+        if (this.keyRefCache.size < this.maxStringCache) {
+          this.keyRefCache.set(key, keyRef);
+        }
       }
       if (keyRef > 0xffff_ffff) return -1;
 
@@ -201,6 +286,10 @@ export class OtlpMmapClient {
         return -1;
       }
 
+      if (snapKeys !== null && snapVals !== null) {
+        snapKeys.push(key);
+        snapVals.push(val);
+      }
       if (++count > 65535) return -1;
     }
 
@@ -213,7 +302,9 @@ export class OtlpMmapClient {
     if (this.observableTimer === null && this.observableIntervalMs > 0 && !this.closed) {
       this.observableTimer = setInterval(() => {
         if (!this.closed) {
-          void this.collectObservables();
+          void this.collectObservables().catch(() => {
+            // Prevent unhandled promise rejection in timer (N-11)
+          });
         }
       }, this.observableIntervalMs);
       this.observableTimer.unref();
@@ -223,7 +314,11 @@ export class OtlpMmapClient {
   async collectObservables(): Promise<void> {
     if (this.closed) return;
     for (const fn of this.observableCollectors) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // OTel no-throw guarantee: isolate failing observable collector (N-11)
+      }
     }
   }
 

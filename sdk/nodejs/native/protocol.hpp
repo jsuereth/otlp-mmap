@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -198,15 +199,49 @@ inline constexpr uint8_t TAG_KEY_REF64 = 0x40;
 inline constexpr uint8_t TAG_SHORT_LEN = 0x80;
 
 // ============================================================================
-// Alignment & Little-Endian Helpers
+// Alignment, Checked Arithmetic & Little-Endian Helpers
 // ============================================================================
 
-[[nodiscard]] inline constexpr size_t align_up(size_t x, size_t a) noexcept {
-    return (x + (a - 1)) & ~(a - 1);
-}
+class ProtocolError : public std::runtime_error {
+  public:
+    explicit ProtocolError(const std::string& msg) : std::runtime_error(msg) {}
+};
 
 [[nodiscard]] inline constexpr bool is_power_of_two(uint64_t x) noexcept {
     return x != 0 && (x & (x - 1)) == 0;
+}
+
+[[nodiscard]] inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    return !__builtin_add_overflow(a, b, &out);
+}
+
+[[nodiscard]] inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    return !__builtin_mul_overflow(a, b, &out);
+}
+
+[[nodiscard]] inline bool checked_align_up_u64(uint64_t x, uint64_t a, uint64_t& out) noexcept {
+    if (a == 0 || !is_power_of_two(a)) return false;
+    uint64_t tmp = 0;
+    if (!checked_add_u64(x, a - 1, tmp)) return false;
+    out = tmp & ~(a - 1);
+    return true;
+}
+
+[[nodiscard]] inline uint64_t align_up_checked(uint64_t x, uint64_t a) {
+    uint64_t out = 0;
+    if (!checked_align_up_u64(x, a, out)) {
+        throw ProtocolError("Integer overflow in align_up");
+    }
+    return out;
+}
+
+[[nodiscard]] inline size_t align_up(size_t x, size_t a) {
+    uint64_t out = 0;
+    if (!checked_align_up_u64(static_cast<uint64_t>(x), static_cast<uint64_t>(a), out) ||
+        out > std::numeric_limits<size_t>::max()) {
+        throw ProtocolError("Integer overflow in align_up");
+    }
+    return static_cast<size_t>(out);
 }
 
 inline void put_u16_le(uint8_t* dst, uint16_t v) noexcept {
@@ -340,10 +375,5 @@ inline std::atomic_ref<uint64_t> atomic_u64_at(uint8_t* base, size_t offset) noe
     }
     return true;
 }
-
-class ProtocolError : public std::runtime_error {
-  public:
-    explicit ProtocolError(const std::string& msg) : std::runtime_error(msg) {}
-};
 
 } // namespace otlp_mmap

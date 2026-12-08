@@ -35,6 +35,10 @@ export interface OtlpMmapConfig {
   maxDictBytes?: number;
   /** Max entries in the AttributeSet interning cache (default 16384). */
   maxAttrSetCache?: number;
+  /** Max entries in the string/key interning caches (default 16384). */
+  maxStringCache?: number;
+  /** Timeout in ms when acquiring cross-process dictionary write lock (default 2000). */
+  dictLockTimeoutMs?: number;
   /** Explicit per-lane ring configuration [metrics, traces, logs]. */
   lanes?: [NativeLaneConfig, NativeLaneConfig, NativeLaneConfig];
 }
@@ -44,15 +48,39 @@ export function timeInputToUnixNanoOpt(input?: TimeInput): bigint | undefined {
     return undefined;
   }
   if (typeof input === 'number') {
+    if (!Number.isFinite(input)) {
+      return undefined;
+    }
+    if (input <= 0) {
+      return 0n;
+    }
     // Milliseconds since epoch
     return BigInt(Math.trunc(input)) * 1_000_000n;
   }
   if (input instanceof Date) {
-    return BigInt(input.getTime()) * 1_000_000n;
+    const ms = input.getTime();
+    if (!Number.isFinite(ms)) {
+      return undefined;
+    }
+    if (ms <= 0) {
+      return 0n;
+    }
+    return BigInt(Math.trunc(ms)) * 1_000_000n;
   }
   if (Array.isArray(input) && input.length === 2) {
+    const sec = input[0];
+    const ns = input[1];
+    if (
+      typeof sec !== 'number' ||
+      typeof ns !== 'number' ||
+      !Number.isFinite(sec) ||
+      !Number.isFinite(ns)
+    ) {
+      return undefined;
+    }
     // HrTime: [seconds, nanoseconds]
-    return BigInt(Math.trunc(input[0])) * 1_000_000_000n + BigInt(Math.trunc(input[1]));
+    const total = BigInt(Math.trunc(sec)) * 1_000_000_000n + BigInt(Math.trunc(ns));
+    return total < 0n ? 0n : total;
   }
   return undefined;
 }

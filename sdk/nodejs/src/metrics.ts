@@ -37,7 +37,22 @@ const DEFAULT_HISTOGRAM_BOUNDARIES = [
   0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000,
 ];
 
-function canonicalAttrKey(attrs: Attributes): string {
+function safeValueKey(v: unknown): string | null {
+  if (Array.isArray(v)) {
+    try {
+      return JSON.stringify(v);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return String(v);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalAttrKey(attrs: Attributes): string | null {
   const keys = Object.keys(attrs);
   const len = keys.length;
   if (len === 0) return '';
@@ -45,7 +60,9 @@ function canonicalAttrKey(attrs: Attributes): string {
     const k = keys[0]!;
     const v = attrs[k];
     if (v === undefined) return '';
-    return `${k}=${typeof v}:${Array.isArray(v) ? JSON.stringify(v) : String(v)}\0`;
+    const vk = safeValueKey(v);
+    if (vk === null) return null;
+    return `${k}=${typeof v}:${vk}\0`;
   }
   keys.sort();
   let out = '';
@@ -53,18 +70,65 @@ function canonicalAttrKey(attrs: Attributes): string {
     const k = keys[i]!;
     const v = attrs[k];
     if (v === undefined) continue;
-    out += `${k}=${typeof v}:${Array.isArray(v) ? JSON.stringify(v) : String(v)}\0`;
+    const vk = safeValueKey(v);
+    if (vk === null) return null;
+    out += `${k}=${typeof v}:${vk}\0`;
   }
   return out;
+}
+
+interface CachedAttrObjEntry {
+  ref: number;
+  frozen: boolean;
+  keys: string[];
+  vals: unknown[];
+}
+
+function matchesMetricAttrSnapshot(
+  attrs: Attributes,
+  keys: string[],
+  vals: unknown[],
+): boolean {
+  let count = 0;
+  for (const k in attrs) {
+    if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    const v = attrs[k];
+    if (v === undefined) continue;
+    if (count >= keys.length || keys[count] !== k || !Object.is(v, vals[count])) {
+      return false;
+    }
+    count++;
+  }
+  return count === keys.length;
+}
+
+function capturePrimitiveAttrSnapshot(
+  attrs: Attributes,
+): { keys: string[]; vals: unknown[] } | null {
+  const keys: string[] = [];
+  const vals: unknown[] = [];
+  for (const k in attrs) {
+    if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    const v = attrs[k];
+    if (v === undefined) continue;
+    const t = typeof v;
+    if (t !== 'string' && t !== 'number' && t !== 'boolean') {
+      // Non-primitive (e.g. mutable array): do not WeakMap-cache by object identity
+      return null;
+    }
+    keys.push(k);
+    vals.push(v);
+  }
+  return { keys, vals };
 }
 
 class MetricRecorder {
   private readonly client: OtlpMmapClient;
   readonly metricRef: number;
   readonly isDouble: boolean;
-  // O(1) reference-identity cache for reused attribute objects (e.g. static metric attrs).
-  // Value: >0 = interned attrSetRef, 0 = empty attrs.
-  private readonly attrObjCache = new WeakMap<object, number>();
+  // O(1) reference-identity cache for reused primitive attribute objects (frozen fast-path,
+  // cheap mutation check for mutable objects; N-11).
+  private readonly attrObjCache = new WeakMap<object, CachedAttrObjEntry>();
   private readonly attrSetCache = new Map<string, number>();
   private readonly maxAttrSetCache = 4096;
 
@@ -75,105 +139,145 @@ class MetricRecorder {
   }
 
   record(value: number, attributes?: Attributes, ctx?: Context): void {
-    // Resolve attribute set via O(1) WeakMap identity cache before canonical string hashing
-    let attrSetRef = 0;
-    let needsInlineAttrs = false;
+    // Reject non-finite values on integer instruments (N-10)
+    if (!this.isDouble && !Number.isFinite(value)) return;
 
-    if (attributes !== undefined) {
-      const objCached = this.attrObjCache.get(attributes);
-      if (objCached !== undefined) {
-        attrSetRef = objCached;
-      } else {
-        const key = canonicalAttrKey(attributes);
-        if (key.length === 0) {
-          this.attrObjCache.set(attributes, 0);
+    try {
+      // Resolve attribute set via O(1) WeakMap identity cache (mutation-safe) before canonical hashing
+      let attrSetRef = 0;
+      let needsInlineAttrs = false;
+
+      if (attributes !== undefined) {
+        const objCached = this.attrObjCache.get(attributes);
+        if (
+          objCached !== undefined &&
+          (objCached.frozen ||
+            matchesMetricAttrSnapshot(attributes, objCached.keys, objCached.vals))
+        ) {
+          attrSetRef = objCached.ref;
         } else {
-          const cached = this.attrSetCache.get(key);
-          if (cached !== undefined) {
-            attrSetRef = cached;
-            this.attrObjCache.set(attributes, attrSetRef);
-          } else if (this.attrSetCache.size < this.maxAttrSetCache) {
-            attrSetRef = this.client.writer.internAttributeSet(
-              attributes as Record<string, unknown>,
-            );
-            if (attrSetRef !== 0) {
-              this.attrSetCache.set(key, attrSetRef);
-              this.attrObjCache.set(attributes, attrSetRef);
+          if (objCached !== undefined) {
+            this.attrObjCache.delete(attributes);
+          }
+          const key = canonicalAttrKey(attributes);
+          if (key === null) {
+            needsInlineAttrs = true;
+          } else if (key.length === 0) {
+            const frozen = Object.isFrozen(attributes);
+            this.attrObjCache.set(attributes, { ref: 0, frozen, keys: [], vals: [] });
+          } else {
+            const cached = this.attrSetCache.get(key);
+            if (cached !== undefined) {
+              attrSetRef = cached;
+              const snap = capturePrimitiveAttrSnapshot(attributes);
+              if (snap !== null) {
+                const frozen = Object.isFrozen(attributes);
+                this.attrObjCache.set(attributes, {
+                  ref: attrSetRef,
+                  frozen,
+                  keys: frozen ? [] : snap.keys,
+                  vals: frozen ? [] : snap.vals,
+                });
+              }
+            } else if (this.attrSetCache.size < this.maxAttrSetCache) {
+              try {
+                attrSetRef = this.client.writer.internAttributeSet(
+                  attributes as Record<string, unknown>,
+                );
+              } catch {
+                attrSetRef = 0;
+              }
+              if (attrSetRef !== 0) {
+                this.attrSetCache.set(key, attrSetRef);
+                const snap = capturePrimitiveAttrSnapshot(attributes);
+                if (snap !== null) {
+                  const frozen = Object.isFrozen(attributes);
+                  this.attrObjCache.set(attributes, {
+                    ref: attrSetRef,
+                    frozen,
+                    keys: frozen ? [] : snap.keys,
+                    vals: frozen ? [] : snap.vals,
+                  });
+                }
+              } else {
+                needsInlineAttrs = true;
+              }
             } else {
               needsInlineAttrs = true;
             }
+          }
+        }
+      }
+
+      // Zero-alloc exemplar extraction when active span is an MmapSpan
+      let exemplarBuf: Buffer | undefined;
+      let exemplarFlags = 0;
+      const active = ctx ?? otelContext.active();
+      if (active !== ROOT_CONTEXT) {
+        const span = otelTrace.getSpan(active);
+        if (span !== undefined) {
+          if (span instanceof MmapSpan) {
+            if ((span._traceFlags & 0x01) !== 0) {
+              exemplarBuf = span._idBuf;
+              exemplarFlags = span._traceFlags & 0xff;
+            }
           } else {
-            needsInlineAttrs = true;
+            const sc = span.spanContext();
+            if (otelTrace.isSpanContextValid(sc) && (sc.traceFlags & 0x01) !== 0) {
+              exemplarBuf = spanContextHexToIdBuf24(sc.traceId, sc.spanId);
+              exemplarFlags = sc.traceFlags & 0xff;
+            }
           }
         }
       }
-    }
 
-    // Zero-alloc exemplar extraction when active span is an MmapSpan
-    let exemplarBuf: Buffer | undefined;
-    let exemplarFlags = 0;
-    const active = ctx ?? otelContext.active();
-    if (active !== ROOT_CONTEXT) {
-      const span = otelTrace.getSpan(active);
-      if (span !== undefined) {
-        if (span instanceof MmapSpan) {
-          if ((span._traceFlags & 0x01) !== 0) {
-            exemplarBuf = span._idBuf;
-            exemplarFlags = span._traceFlags & 0xff;
-          }
+      // Fast positional native path (supports both no-exemplar and exemplar directly!)
+      if (!needsInlineAttrs) {
+        const numVal = this.isDouble ? value : Math.trunc(value);
+        if (exemplarBuf === undefined) {
+          this.client.writer.recordMetricFast(
+            this.metricRef,
+            numVal,
+            this.isDouble,
+            undefined,
+            attrSetRef,
+          );
         } else {
-          const sc = span.spanContext();
-          if (otelTrace.isSpanContextValid(sc) && (sc.traceFlags & 0x01) !== 0) {
-            exemplarBuf = spanContextHexToIdBuf24(sc.traceId, sc.spanId);
-            exemplarFlags = sc.traceFlags & 0xff;
-          }
+          this.client.writer.recordMetricFast(
+            this.metricRef,
+            numVal,
+            this.isDouble,
+            undefined,
+            attrSetRef,
+            exemplarBuf,
+            exemplarFlags,
+          );
         }
+        return;
       }
-    }
 
-    // Fast positional native path (supports both no-exemplar and exemplar directly!)
-    if (!needsInlineAttrs) {
-      const numVal = this.isDouble ? value : Math.trunc(value);
-      if (exemplarBuf === undefined) {
-        this.client.writer.recordMetricFast(
-          this.metricRef,
-          numVal,
-          this.isDouble,
-          undefined,
-          attrSetRef,
-        );
-      } else {
-        this.client.writer.recordMetricFast(
-          this.metricRef,
-          numVal,
-          this.isDouble,
-          undefined,
-          attrSetRef,
-          exemplarBuf,
-          exemplarFlags,
-        );
+      let exemplar: NativeSpanContext | undefined;
+      if (exemplarBuf !== undefined) {
+        exemplar = {
+          traceId: exemplarBuf.subarray(0, 16),
+          spanId: exemplarBuf.subarray(16, 24),
+          flags: exemplarFlags,
+        };
       }
-      return;
-    }
 
-    let exemplar: NativeSpanContext | undefined;
-    if (exemplarBuf !== undefined) {
-      exemplar = {
-        traceId: exemplarBuf.subarray(0, 16),
-        spanId: exemplarBuf.subarray(16, 24),
-        flags: exemplarFlags,
-      };
+      this.client.writer.recordMetricBatched({
+        metricRef: this.metricRef,
+        timeUnixNano: native.nowUnixNano(),
+        isDouble: this.isDouble,
+        value: this.isDouble ? value : Math.trunc(value),
+        attrSetRef: 0,
+        exemplar,
+        attributes: attributes as Record<string, unknown>,
+      });
+    } catch {
+      // OTel no-throw guarantee: drop cleanly and increment drop counter (N-07)
+      this.client.recordDrop(0);
     }
-
-    this.client.writer.recordMetricBatched({
-      metricRef: this.metricRef,
-      timeUnixNano: native.nowUnixNano(),
-      isDouble: this.isDouble,
-      value: this.isDouble ? value : Math.trunc(value),
-      attrSetRef: 0,
-      exemplar,
-      attributes: attributes as Record<string, unknown>,
-    });
   }
 }
 
@@ -183,7 +287,7 @@ class MmapCounter<T extends Attributes = Attributes> implements Counter<T> {
     this.recorder = recorder;
   }
   add(value: number, attributes?: T, context?: Context): void {
-    if (value < 0) return; // OTel Counter is monotonic non-negative
+    if (!Number.isFinite(value) || value < 0) return; // OTel Counter is finite & non-negative (N-10)
     this.recorder.record(value, attributes, context);
   }
 }
@@ -214,7 +318,7 @@ class MmapHistogram<T extends Attributes = Attributes> implements Histogram<T> {
     this.recorder = recorder;
   }
   record(value: number, attributes?: T, context?: Context): void {
-    if (value < 0) return;
+    if (!Number.isFinite(value) || value < 0) return; // OTel Histogram is finite & non-negative (N-10)
     this.recorder.record(value, attributes, context);
   }
 }
@@ -223,10 +327,12 @@ class MmapObservable<T extends Attributes = Attributes>
   implements ObservableCounter<T>, ObservableUpDownCounter<T>, ObservableGauge<T>
 {
   readonly recorder: MetricRecorder;
+  readonly monotonic: boolean;
   private readonly callbacks = new Set<ObservableCallback<T>>();
 
-  constructor(recorder: MetricRecorder) {
+  constructor(recorder: MetricRecorder, monotonic = false) {
     this.recorder = recorder;
+    this.monotonic = monotonic;
   }
 
   addCallback(callback: ObservableCallback<T>): void {
@@ -241,11 +347,16 @@ class MmapObservable<T extends Attributes = Attributes>
     if (this.callbacks.size === 0) return;
     const result: ObservableResult<T> = {
       observe: (value: number, attributes?: T) => {
+        if (this.monotonic && (!Number.isFinite(value) || value < 0)) return;
         this.recorder.record(value, attributes);
       },
     };
     for (const cb of this.callbacks) {
-      await cb(result);
+      try {
+        await cb(result);
+      } catch {
+        // OTel no-throw guarantee: isolate failing observable callback (N-11)
+      }
     }
   }
 }
@@ -255,6 +366,7 @@ export class MmapMeter implements Meter {
   private readonly scopeRef: number;
   private readonly observables: MmapObservable[] = [];
   private readonly batchCallbacks = new Map<BatchObservableCallback, Set<MmapObservable>>();
+  private collectorRegistered = false;
 
   constructor(client: OtlpMmapClient, scopeRef: number) {
     this.client = client;
@@ -327,7 +439,10 @@ export class MmapMeter implements Meter {
   }
 
   private ensureCollectorRegistered(): void {
-    this.client.registerObservableCollector(() => this.collectAllObservables());
+    if (!this.collectorRegistered) {
+      this.collectorRegistered = true;
+      this.client.registerObservableCollector(() => this.collectAllObservables());
+    }
   }
 
   createObservableCounter<T extends Attributes = Attributes>(
@@ -341,7 +456,7 @@ export class MmapMeter implements Meter {
       AggFlags.IS_MONOTONIC,
       options,
     );
-    const obs = new MmapObservable<T>(rec);
+    const obs = new MmapObservable<T>(rec, true);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();
     return obs;
@@ -352,7 +467,7 @@ export class MmapMeter implements Meter {
     options?: MetricOptions,
   ): ObservableUpDownCounter<T> {
     const rec = this.registerInstrument(name, AggKind.SUM, Temporality.CUMULATIVE, 0, options);
-    const obs = new MmapObservable<T>(rec);
+    const obs = new MmapObservable<T>(rec, false);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();
     return obs;
@@ -363,7 +478,7 @@ export class MmapMeter implements Meter {
     options?: MetricOptions,
   ): ObservableGauge<T> {
     const rec = this.registerInstrument(name, AggKind.GAUGE, Temporality.UNSPECIFIED, 0, options);
-    const obs = new MmapObservable<T>(rec);
+    const obs = new MmapObservable<T>(rec, false);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();
     return obs;
@@ -398,11 +513,16 @@ export class MmapMeter implements Meter {
       const batchResult: BatchObservableResult = {
         observe: (metric, value, attributes) => {
           if (metric instanceof MmapObservable && allowed.has(metric)) {
+            if (metric.monotonic && (!Number.isFinite(value) || value < 0)) return;
             metric.recorder.record(value, attributes);
           }
         },
       };
-      await cb(batchResult);
+      try {
+        await cb(batchResult);
+      } catch {
+        // OTel no-throw guarantee: isolate failing batch callback (N-11)
+      }
     }
   }
 }

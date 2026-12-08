@@ -21,7 +21,7 @@ import {
   type TraceState,
 } from '@opentelemetry/api';
 import type { OtlpMmapClient } from './client.js';
-import { SpanEventKind, type NativeLinkInput } from './native.js';
+import { native, SpanEventKind, type NativeLinkInput } from './native.js';
 import { hexToFixedBytes, spanContextHexToIdBuf24, timeInputToUnixNanoOpt } from './types.js';
 
 const SPAN_FLAG_HAS_IS_REMOTE = 0x100;
@@ -132,9 +132,38 @@ export class MmapSpan implements Span {
     const rawAttrs = options?.attributes as Record<string, unknown> | undefined;
 
     this._idBuf = allocIdBuf24();
-    if (rawAttrs !== undefined) {
-      const preLen = this.client.encodeAttrsFast(rawAttrs);
-      if (preLen >= 0) {
+    try {
+      if (rawAttrs !== undefined) {
+        const preLen = this.client.encodeAttrsFast(rawAttrs);
+        if (preLen >= 0) {
+          this.client.writer.startSpanFast(
+            this._idBuf,
+            this.scopeRef,
+            name,
+            apiSpanKindToWire(options?.kind),
+            parentIdBuf,
+            wireFlags,
+            traceStateStr,
+            startTimeNs,
+            this.client._lastAttrsBuf,
+            preLen,
+          );
+        } else {
+          this.client.writer.startSpanFast(
+            this._idBuf,
+            this.scopeRef,
+            name,
+            apiSpanKindToWire(options?.kind),
+            parentIdBuf,
+            wireFlags,
+            traceStateStr,
+            startTimeNs,
+            undefined,
+            undefined,
+            rawAttrs,
+          );
+        }
+      } else if (traceStateStr === undefined && startTimeNs === undefined) {
         this.client.writer.startSpanFast(
           this._idBuf,
           this.scopeRef,
@@ -142,10 +171,6 @@ export class MmapSpan implements Span {
           apiSpanKindToWire(options?.kind),
           parentIdBuf,
           wireFlags,
-          traceStateStr,
-          startTimeNs,
-          this.client._lastAttrsBuf,
-          preLen,
         );
       } else {
         this.client.writer.startSpanFast(
@@ -157,31 +182,21 @@ export class MmapSpan implements Span {
           wireFlags,
           traceStateStr,
           startTimeNs,
-          undefined,
-          undefined,
-          rawAttrs,
         );
       }
-    } else if (traceStateStr === undefined && startTimeNs === undefined) {
-      this.client.writer.startSpanFast(
-        this._idBuf,
-        this.scopeRef,
-        name,
-        apiSpanKindToWire(options?.kind),
-        parentIdBuf,
-        wireFlags,
-      );
-    } else {
-      this.client.writer.startSpanFast(
-        this._idBuf,
-        this.scopeRef,
-        name,
-        apiSpanKindToWire(options?.kind),
-        parentIdBuf,
-        wireFlags,
-        traceStateStr,
-        startTimeNs,
-      );
+    } catch {
+      // OTel no-throw guarantee: populate valid IDs and record drop cleanly (N-07)
+      try {
+        if (parentIdBuf !== undefined) {
+          parentIdBuf.copy(this._idBuf, 0, 0, 16);
+        } else {
+          native.generateTraceId().copy(this._idBuf, 0, 0, 16);
+        }
+        native.generateSpanId().copy(this._idBuf, 16, 0, 8);
+      } catch {
+        this._idBuf.fill(0);
+      }
+      this.client.recordDrop(1);
     }
 
     if (options?.links && options.links.length > 0) {
@@ -204,32 +219,40 @@ export class MmapSpan implements Span {
 
   setAttribute(key: string, value: AttributeValue): this {
     if (this.ended) return this;
-    const keyRef = this.client.internStringCached(key);
-    this.client.writer.setAttributeFast(this.scopeRef, this._idBuf, keyRef, value);
+    try {
+      const keyRef = this.client.internStringCached(key);
+      this.client.writer.setAttributeFast(this.scopeRef, this._idBuf, keyRef, value);
+    } catch {
+      this.client.recordDrop(1);
+    }
     return this;
   }
 
   setAttributes(attributes: Attributes): this {
     if (this.ended) return this;
-    const raw = attributes as Record<string, unknown>;
-    const preLen = this.client.encodeAttrsFast(raw);
-    if (preLen >= 0) {
-      if (preLen > 2) {
+    try {
+      const raw = attributes as Record<string, unknown>;
+      const preLen = this.client.encodeAttrsFast(raw);
+      if (preLen >= 0) {
+        if (preLen > 2) {
+          this.client.writer.updateAttributesFast(
+            this.scopeRef,
+            this._idBuf,
+            this.client._lastAttrsBuf,
+            preLen,
+          );
+        }
+      } else {
         this.client.writer.updateAttributesFast(
           this.scopeRef,
           this._idBuf,
-          this.client._lastAttrsBuf,
-          preLen,
+          undefined,
+          undefined,
+          raw,
         );
       }
-    } else {
-      this.client.writer.updateAttributesFast(
-        this.scopeRef,
-        this._idBuf,
-        undefined,
-        undefined,
-        raw,
-      );
+    } catch {
+      this.client.recordDrop(1);
     }
     return this;
   }
@@ -240,44 +263,48 @@ export class MmapSpan implements Span {
     startTime?: TimeInput,
   ): this {
     if (this.ended) return this;
-    if (attributesOrStartTime === undefined && startTime === undefined) {
-      this.client.writer.addEventFast(this.scopeRef, this._idBuf, name);
-      return this;
-    }
-    let attrs: Record<string, unknown> | undefined;
-    let timeInput: TimeInput | undefined = startTime;
-    if (attributesOrStartTime !== undefined) {
-      if (isTimeInput(attributesOrStartTime) && startTime === undefined) {
-        timeInput = attributesOrStartTime;
-      } else if (typeof attributesOrStartTime === 'object') {
-        attrs = attributesOrStartTime as Record<string, unknown>;
+    try {
+      if (attributesOrStartTime === undefined && startTime === undefined) {
+        this.client.writer.addEventFast(this.scopeRef, this._idBuf, name);
+        return this;
       }
-    }
-    const tsNs = timeInput !== undefined ? timeInputToUnixNanoOpt(timeInput) : undefined;
-    if (attrs !== undefined) {
-      const preLen = this.client.encodeAttrsFast(attrs);
-      if (preLen >= 0) {
-        this.client.writer.addEventFast(
-          this.scopeRef,
-          this._idBuf,
-          name,
-          tsNs,
-          this.client._lastAttrsBuf,
-          preLen,
-        );
+      let attrs: Record<string, unknown> | undefined;
+      let timeInput: TimeInput | undefined = startTime;
+      if (attributesOrStartTime !== undefined) {
+        if (isTimeInput(attributesOrStartTime) && startTime === undefined) {
+          timeInput = attributesOrStartTime;
+        } else if (typeof attributesOrStartTime === 'object') {
+          attrs = attributesOrStartTime as Record<string, unknown>;
+        }
+      }
+      const tsNs = timeInput !== undefined ? timeInputToUnixNanoOpt(timeInput) : undefined;
+      if (attrs !== undefined) {
+        const preLen = this.client.encodeAttrsFast(attrs);
+        if (preLen >= 0) {
+          this.client.writer.addEventFast(
+            this.scopeRef,
+            this._idBuf,
+            name,
+            tsNs,
+            this.client._lastAttrsBuf,
+            preLen,
+          );
+        } else {
+          this.client.writer.addEventFast(
+            this.scopeRef,
+            this._idBuf,
+            name,
+            tsNs,
+            undefined,
+            undefined,
+            attrs,
+          );
+        }
       } else {
-        this.client.writer.addEventFast(
-          this.scopeRef,
-          this._idBuf,
-          name,
-          tsNs,
-          undefined,
-          undefined,
-          attrs,
-        );
+        this.client.writer.addEventFast(this.scopeRef, this._idBuf, name, tsNs);
       }
-    } else {
-      this.client.writer.addEventFast(this.scopeRef, this._idBuf, name, tsNs);
+    } catch {
+      this.client.recordDrop(1);
     }
     return this;
   }
@@ -289,14 +316,18 @@ export class MmapSpan implements Span {
 
   addLinks(links: Link[]): this {
     if (this.ended || links.length === 0) return this;
-    this.client.writer.writeSpanEvent({
-      eventKind: SpanEventKind.ADD_LINK,
-      scopeRef: this.scopeRef,
-      traceId: this._idBuf.subarray(0, 16),
-      spanId: this._idBuf.subarray(16, 24),
-      timestampNs: 0n,
-      links: links.map(linkToNative),
-    });
+    try {
+      this.client.writer.writeSpanEvent({
+        eventKind: SpanEventKind.ADD_LINK,
+        scopeRef: this.scopeRef,
+        traceId: this._idBuf.subarray(0, 16),
+        spanId: this._idBuf.subarray(16, 24),
+        timestampNs: 0n,
+        links: links.map(linkToNative),
+      });
+    } catch {
+      this.client.recordDrop(1);
+    }
     return this;
   }
 
@@ -312,37 +343,49 @@ export class MmapSpan implements Span {
     // Coalesce UNSET -> OK into EndSpan to halve trace frames on the happy path;
     // emit SetStatus immediately for ERROR (or ERROR -> OK override) for crash durability.
     if (status.code === SpanStatusCode.ERROR || prevCode === SpanStatusCode.ERROR) {
-      this.client.writer.setStatusFast(
-        this.scopeRef,
-        this._idBuf,
-        this.statusCode,
-        this.statusMessage,
-      );
+      try {
+        this.client.writer.setStatusFast(
+          this.scopeRef,
+          this._idBuf,
+          this.statusCode,
+          this.statusMessage,
+        );
+      } catch {
+        this.client.recordDrop(1);
+      }
     }
     return this;
   }
 
   updateName(name: string): this {
     if (this.ended) return this;
-    this.client.writer.updateNameFast(this.scopeRef, this._idBuf, name);
+    try {
+      this.client.writer.updateNameFast(this.scopeRef, this._idBuf, name);
+    } catch {
+      this.client.recordDrop(1);
+    }
     return this;
   }
 
   end(endTime?: TimeInput): void {
     if (this.ended) return;
     this.ended = true;
-    if (this.statusMessage === undefined && endTime === undefined) {
-      this.client.writer.endSpanFast(this.scopeRef, this._idBuf, this.statusCode);
-      return;
+    try {
+      if (this.statusMessage === undefined && endTime === undefined) {
+        this.client.writer.endSpanFast(this.scopeRef, this._idBuf, this.statusCode);
+        return;
+      }
+      const endNs = endTime !== undefined ? timeInputToUnixNanoOpt(endTime) : undefined;
+      this.client.writer.endSpanFast(
+        this.scopeRef,
+        this._idBuf,
+        this.statusCode,
+        this.statusMessage,
+        endNs,
+      );
+    } catch {
+      this.client.recordDrop(1);
     }
-    const endNs = endTime !== undefined ? timeInputToUnixNanoOpt(endTime) : undefined;
-    this.client.writer.endSpanFast(
-      this.scopeRef,
-      this._idBuf,
-      this.statusCode,
-      this.statusMessage,
-      endNs,
-    );
   }
 
   isRecording(): boolean {
