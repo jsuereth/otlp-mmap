@@ -140,7 +140,7 @@ jobs:
 
       - name: Upload Trivy filesystem results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
-        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always() && hashFiles('trivy-fs-results.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
           sarif_file: 'trivy-fs-results.sarif'
           category: 'trivy-fs'
@@ -215,11 +215,11 @@ jobs:
           limit-severities-for-sarif: true
           exit-code: '1'
           format: 'sarif'
-          output: 'trivy-results-${{ matrix.dockerfile.name }}.sarif'
+          output: 'trivy-image-results.sarif'
 
       - name: Upload Trivy results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
-        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always() && hashFiles('trivy-image-results.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
-          sarif_file: 'trivy-results-${{ matrix.dockerfile.name }}.sarif'
+          sarif_file: 'trivy-image-results.sarif'
           category: 'trivy-image-${{ matrix.dockerfile.name }}'
