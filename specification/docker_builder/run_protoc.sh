@@ -1,6 +1,0 @@
-#!/bin/ash
-
-# Builds the JAVA code
-protoc --java_out=/mmap/generated_java --proto_path=. mmap.proto
-# Builds the RUST code
-/mmap/rust/target/debug/otlp-mmap-proto-build
