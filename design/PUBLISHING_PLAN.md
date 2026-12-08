@@ -71,7 +71,7 @@ Until/unless donated to an upstream organization, packages that require a domain
       </dependency>
     </dependencies>
     ```
-  - **Note on Java class package name**: Currently the Maven `<groupId>` is `com.github.jsuereth` while Java classes remain under `io.opentelemetry.mmap.*`. Before cutting the first public release, decide whether to keep `io.opentelemetry.mmap.*` or also move Java source packages to `com.github.jsuereth.otlp.mmap.*` to avoid any namespace collision with official OpenTelemetry artifacts.
+  - **Java package namespace**: Both Maven `<groupId>` (`com.github.jsuereth`) and Java source packages (`com.github.jsuereth.otlp.mmap.*`) use the GitHub owner namespace to avoid any collision with official OpenTelemetry artifacts.
 - **Optional Dual-Publish (GitHub Packages)**: The same workflow can also run `mvn deploy` to `https://maven.pkg.github.com/jsuereth/otlp-mmap` using `GITHUB_TOKEN`, for teams that already authenticate to GitHub Packages.
 
 ### 2.5 Python (`otlp-mmap-sdk` + `otlp-mmap-pybindings`)

@@ -41,6 +41,7 @@ jobs:
           bash -n deploy/e2e/test_docker_e2e.sh
           bash -n deploy/e2e/test_k8s_e2e.sh
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
+          python3 -m py_compile .github/scripts/build_gh_pages_index.py
 
       - name: Validate YAML, JSON & pinned GitHub Action commit SHAs
         run: |

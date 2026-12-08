@@ -39,4 +39,4 @@ ENV OTEL_MODE=mmap \
     OTLP_MMAP_PRESET=standard \
     OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
 
-ENTRYPOINT ["java", "-XX:-UsePerfData", "-Dsun.net.httpserver.nodelay=true", "--enable-native-access=ALL-UNNAMED", "-cp", "/app/bench-java-server.jar:/app/lib/*", "io.opentelemetry.mmap.bench.BenchmarkHttpServer"]
+ENTRYPOINT ["java", "-XX:-UsePerfData", "-Dsun.net.httpserver.nodelay=true", "--enable-native-access=ALL-UNNAMED", "-cp", "/app/bench-java-server.jar:/app/lib/*", "com.github.jsuereth.otlp.mmap.bench.BenchmarkHttpServer"]

@@ -87,7 +87,7 @@
                     <finalName>otlp-mmap-sdk</finalName>
                     <archive>
                         <manifest>
-                            <mainClass>io.opentelemetry.mmap.demo.MmapDemoApp</mainClass>
+                            <mainClass>com.github.jsuereth.otlp.mmap.demo.MmapDemoApp</mainClass>
                         </manifest>
                     </archive>
                 </configuration>

@@ -82,7 +82,7 @@
                     <finalName>bench-java-server</finalName>
                     <archive>
                         <manifest>
-                            <mainClass>io.opentelemetry.mmap.bench.BenchmarkHttpServer</mainClass>
+                            <mainClass>com.github.jsuereth.otlp.mmap.bench.BenchmarkHttpServer</mainClass>
                         </manifest>
                     </archive>
                 </configuration>

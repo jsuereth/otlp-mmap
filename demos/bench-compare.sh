@@ -152,7 +152,7 @@ run_native_compare() {
       java)
         if [[ -d "${REPO_ROOT}/sdk/java" ]]; then
           if command -v mvn >/dev/null 2>&1; then
-            (cd "${REPO_ROOT}/sdk/java" && mvn -B -q test-compile exec:java -Dexec.mainClass="io.opentelemetry.mmap.benchmark.MmapBenchmark" 2>/dev/null || echo "  run Java benchmark via maven:3.9-eclipse-temurin-25 container")
+            (cd "${REPO_ROOT}/sdk/java" && mvn -B -q test-compile exec:java -Dexec.mainClass="com.github.jsuereth.otlp.mmap.benchmark.MmapBenchmark" 2>/dev/null || echo "  run Java benchmark via maven:3.9-eclipse-temurin-25 container")
           else
             echo "  mvn not on host; run Java benchmark inside maven:3.9-eclipse-temurin-25 container"
           fi

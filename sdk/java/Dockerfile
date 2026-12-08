@@ -21,4 +21,4 @@ COPY --from=builder /build/target/lib /app/lib
 
 USER 10001:10001
 
-ENTRYPOINT ["java", "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-cp", "/app/otlp-mmap-sdk.jar:/app/lib/*", "io.opentelemetry.mmap.demo.MmapDemoApp"]
+ENTRYPOINT ["java", "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-cp", "/app/otlp-mmap-sdk.jar:/app/lib/*", "com.github.jsuereth.otlp.mmap.demo.MmapDemoApp"]

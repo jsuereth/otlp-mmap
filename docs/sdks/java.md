@@ -44,8 +44,8 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Scope;
-import io.opentelemetry.mmap.otel.MmapOpenTelemetry;
-import io.opentelemetry.mmap.transport.MmapConfig;
+import com.github.jsuereth.otlp.mmap.otel.MmapOpenTelemetry;
+import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 
 import java.nio.file.Path;
 
@@ -98,4 +98,4 @@ try (Scope ignored = span.makeCurrent()) {
 
 - **Virtual Threads**: The SDK automatically handles both platform threads and Java Virtual Threads without pinning carrier threads.
 - **Reuse `Attributes` and `AttributeKey`**: Defining `AttributeKey` constants and reusing common `Attributes` sets (like HTTP method + route) avoids repeated allocation and gives the best throughput.
-- **Full example**: See [`sdk/java/src/main/java/io/opentelemetry/mmap/demo/MmapDemoApp.java`](../../sdk/java/src/main/java/io/opentelemetry/mmap/demo/MmapDemoApp.java).
+- **Full example**: See [`sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java`](../../sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java).
