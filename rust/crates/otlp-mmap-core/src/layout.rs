@@ -44,6 +44,20 @@ pub const CONSUMER_SPIN_ITERS: u32 = 500;
 pub const MIN_SHARD_CAPACITY: u64 = 4096;
 /// Minimum allowed `max_frame_size` (`64 B`).
 pub const MIN_FRAME_SIZE: u32 = 64;
+/// Hard ceiling on mapped `.otlp` file size (`256 MiB`).
+pub const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
+/// Hard ceiling on total ring data buffer bytes across all 3 lanes (`128 MiB`).
+pub const MAX_RING_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard ceiling on per-lane `max_frame_size` (`64 KiB`).
+pub const MAX_FRAME_SIZE: u32 = 64 * 1024;
+/// Hard ceiling on Dictionary v2 byte budget (`128 MiB`).
+pub const MAX_DICT_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard ceiling on a single Dictionary v2 entry size (`64 KiB`).
+pub const MAX_DICT_ENTRY_BYTES: usize = 64 * 1024;
+/// Hard ceiling on `ExplicitHistogram` boundaries (`1024`).
+pub const MAX_HISTOGRAM_BOUNDARIES: usize = 1024;
+/// Hard ceiling on `Summary` quantiles (`64`).
+pub const MAX_SUMMARY_QUANTILES: usize = 64;
 /// Hard ceiling for Codec `0x02` frames (`8 KiB`).
 pub const MAX_COLUMNAR_FRAME_SIZE: u32 = 8192;
 /// Maximum rows in a single Codec `0x02` batch.
@@ -147,18 +161,48 @@ impl CodecId {
     }
 }
 
+/// Checked upward alignment of `x` to a power-of-two `align`.
+#[inline]
+pub const fn checked_align_up(x: usize, align: usize) -> Option<usize> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    match x.checked_add(align - 1) {
+        Some(v) => Some(v & !(align - 1)),
+        None => None,
+    }
+}
+
+/// Checked upward alignment of `u64` to a power-of-two `align`.
+#[inline]
+pub const fn checked_align_up_u64(x: u64, align: u64) -> Option<u64> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    match x.checked_add(align - 1) {
+        Some(v) => Some(v & !(align - 1)),
+        None => None,
+    }
+}
+
 /// Aligns `x` upward to a power-of-two `align`.
 #[inline]
 pub const fn align_up(x: usize, align: usize) -> usize {
     debug_assert!(align.is_power_of_two());
-    (x + align - 1) & !(align - 1)
+    match checked_align_up(x, align) {
+        Some(v) => v,
+        None => panic!("align_up overflow"),
+    }
 }
 
 /// Aligns `u64` upward to a power-of-two `align`.
 #[inline]
 pub const fn align_up_u64(x: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
-    (x + align - 1) & !(align - 1)
+    match checked_align_up_u64(x, align) {
+        Some(v) => v,
+        None => panic!("align_up_u64 overflow"),
+    }
 }
 
 /// Plain-data snapshot of the `256 B` File Header.
@@ -393,9 +437,10 @@ impl LaneDescriptor {
             }
             if !self.spsc_shard_capacity.is_power_of_two()
                 || self.spsc_shard_capacity < MIN_SHARD_CAPACITY
+                || self.spsc_shard_capacity > MAX_RING_BYTES
             {
                 return Err(ProtocolError::InvalidLayout(
-                    "spsc_shard_capacity must be power-of-two >= 4096",
+                    "spsc_shard_capacity must be power-of-two in [4096, MAX_RING_BYTES]",
                 ));
             }
         }
@@ -405,9 +450,12 @@ impl LaneDescriptor {
                 align: 64,
             });
         }
-        if !self.mpsc_capacity.is_power_of_two() || self.mpsc_capacity < MIN_SHARD_CAPACITY {
+        if !self.mpsc_capacity.is_power_of_two()
+            || self.mpsc_capacity < MIN_SHARD_CAPACITY
+            || self.mpsc_capacity > MAX_RING_BYTES
+        {
             return Err(ProtocolError::InvalidLayout(
-                "mpsc_capacity must be power-of-two >= 4096",
+                "mpsc_capacity must be power-of-two in [4096, MAX_RING_BYTES]",
             ));
         }
 
@@ -416,13 +464,13 @@ impl LaneDescriptor {
         } else {
             self.mpsc_capacity
         };
-        let max_allowed = min_cap / 8;
+        let max_allowed = (min_cap / 8).min(MAX_FRAME_SIZE as u64);
         if self.max_frame_size < MIN_FRAME_SIZE
             || !self.max_frame_size.is_multiple_of(8)
             || (self.max_frame_size as u64) > max_allowed
         {
             return Err(ProtocolError::InvalidLayout(
-                "max_frame_size violates 64 <= max_frame_size <= min_cap / 8 (multiple of 8)",
+                "max_frame_size violates 64 <= max_frame_size <= min(min_cap / 8, 64 KiB) (multiple of 8)",
             ));
         }
 
@@ -748,12 +796,29 @@ pub struct ComputedLayout {
 }
 
 /// Validates that all header, lane, shard, and dictionary regions fit within `file_len`
+/// and hard security ceilings (`MAX_FILE_SIZE`, `MAX_RING_BYTES`, `MAX_DICT_BYTES`),
 /// and that no two regions overlap.
 pub fn validate_file_regions(
     header: &FileHeader,
     lanes: &[LaneDescriptor; NUM_LANES],
     file_len: u64,
 ) -> Result<(), ProtocolError> {
+    if file_len > MAX_FILE_SIZE {
+        return Err(ProtocolError::InvalidLayout(
+            "file exceeds MAX_FILE_SIZE (256 MiB)",
+        ));
+    }
+    if header.effective_max_dict_bytes() > MAX_DICT_BYTES {
+        return Err(ProtocolError::InvalidLayout(
+            "max_dict_bytes exceeds MAX_DICT_BYTES (128 MiB)",
+        ));
+    }
+    if header.dict_offset > file_len {
+        return Err(ProtocolError::InvalidLayout(
+            "file shorter than dict_offset",
+        ));
+    }
+
     let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(16);
     intervals.push((0, FILE_HEADER_SIZE as u64));
     intervals.push((
@@ -761,9 +826,17 @@ pub fn validate_file_regions(
         header.lane_dir_offset + LANE_DIR_SIZE as u64,
     ));
 
+    let mut total_ring_bytes: u64 = 0;
     for lane in lanes {
         lane.validate()?;
         if lane.num_spsc_shards > 0 {
+            let spsc_data = lane
+                .spsc_shard_capacity
+                .checked_mul(lane.num_spsc_shards as u64)
+                .ok_or(ProtocolError::InvalidLayout("spsc data size overflow"))?;
+            total_ring_bytes = total_ring_bytes
+                .checked_add(spsc_data)
+                .ok_or(ProtocolError::InvalidLayout("total ring bytes overflow"))?;
             let stride = lane.spsc_shard_stride(header.feature_flags);
             let total = stride
                 .checked_mul(lane.num_spsc_shards as u64)
@@ -772,13 +845,38 @@ pub fn validate_file_regions(
                 .spsc_base_offset
                 .checked_add(total)
                 .ok_or(ProtocolError::InvalidLayout("spsc end overflow"))?;
+            if end > header.dict_offset {
+                return Err(ProtocolError::InvalidLayout(
+                    "SPSC lane extends past dict_offset",
+                ));
+            }
             intervals.push((lane.spsc_base_offset, end));
         }
+        total_ring_bytes = total_ring_bytes
+            .checked_add(lane.mpsc_capacity)
+            .ok_or(ProtocolError::InvalidLayout("total ring bytes overflow"))?;
         let mpsc_end = lane
             .mpsc_offset
             .checked_add(lane.mpsc_total_bytes())
             .ok_or(ProtocolError::InvalidLayout("mpsc end overflow"))?;
+        if mpsc_end > header.dict_offset {
+            return Err(ProtocolError::InvalidLayout(
+                "MPSC lane extends past dict_offset",
+            ));
+        }
         intervals.push((lane.mpsc_offset, mpsc_end));
+    }
+
+    if total_ring_bytes > MAX_RING_BYTES {
+        return Err(ProtocolError::InvalidLayout(
+            "total ring capacity exceeds MAX_RING_BYTES (128 MiB)",
+        ));
+    }
+    // Cap dict_offset to MAX_RING_BYTES + 1 MiB (headers/staging slabs) to reject sparse gaps.
+    if header.dict_offset > MAX_RING_BYTES.saturating_add(1024 * 1024) {
+        return Err(ProtocolError::InvalidLayout(
+            "dict_offset exceeds ring region ceiling",
+        ));
     }
 
     let dict_min_end = header

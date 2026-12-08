@@ -4,25 +4,45 @@ use crate::exporter::OtlpGrpcExporter;
 use crate::logs::EventCollector;
 use crate::metrics::MetricStorage;
 use crate::traces::ActiveSpans;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use otlp_mmap_core::codec01::{decode_log_event, decode_measurement, decode_span_event};
 use otlp_mmap_core::codec02::{decode_logs_batch, decode_metrics_batch, decode_traces_batch};
-use otlp_mmap_core::file::MmapReader;
+use otlp_mmap_core::error::ProtocolError;
+use otlp_mmap_core::file::{MmapReader, peek_file_generation};
 use otlp_mmap_core::layout::{CodecId, SignalKind};
 use otlp_mmap_core::shm::now_unix_nanos;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// Normative synchronous burst drain limit per sweep (ADR-004).
 pub const SYNC_DRAIN_BURST: usize = 256;
 const DRAIN_BATCH_BYTES: usize = 256 * 1024;
+/// Default maximum concurrent `.otlp` file workers watched by one collector (`R-08`).
+pub const DEFAULT_MAX_ACTIVE_FILES: usize = 128;
+
+/// RAII guard ensuring a worker's `done` flag is always published even if the thread panics (`R-02`).
+struct WorkerDoneGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Returns `true` iff `path` is a regular file WITHOUT following symlinks (`R-03`).
+#[inline]
+fn is_regular_file_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
 
 /// Runtime configuration for the OTLP-MMAP collector daemon.
 #[derive(Debug, Clone)]
@@ -36,6 +56,7 @@ pub struct CollectorConfig {
     pub max_inflight_spans: usize,
     pub span_stale_timeout: Duration,
     pub max_retries: usize,
+    pub max_active_files: usize,
 }
 
 impl Default for CollectorConfig {
@@ -50,6 +71,7 @@ impl Default for CollectorConfig {
             max_inflight_spans: 16_384,
             span_stale_timeout: Duration::from_secs(60),
             max_retries: 3,
+            max_active_files: DEFAULT_MAX_ACTIVE_FILES,
         }
     }
 }
@@ -73,6 +95,7 @@ pub struct FileProcessor {
     last_heartbeat: Instant,
     flush_interval: Duration,
     metric_interval: Duration,
+    dropped_exports: u64,
 }
 
 impl FileProcessor {
@@ -108,6 +131,7 @@ impl FileProcessor {
             last_heartbeat: now,
             flush_interval: cfg.flush_interval,
             metric_interval: cfg.metric_interval,
+            dropped_exports: 0,
         })
     }
 
@@ -115,22 +139,32 @@ impl FileProcessor {
         self.reader.file_generation()
     }
 
-    /// Performs one synchronous burst drain across all 3 lanes (`SYNC_DRAIN_BURST = 256`).
-    pub fn drain_burst(&mut self) -> usize {
+    #[inline]
+    pub fn dropped_exports(&self) -> u64 {
+        self.dropped_exports
+    }
+
+    /// Performs one synchronous burst drain across all 3 lanes (`SYNC_DRAIN_BURST = 256`),
+    /// returning fatal `ProtocolError` so the caller can quarantine poisoned files (`R-09`).
+    pub fn drain_burst_checked(&mut self) -> std::result::Result<usize, ProtocolError> {
         let now = Instant::now();
         let dict = Arc::clone(self.reader.dict());
         let metrics = &mut self.metrics;
         let traces = &mut self.traces;
         let logs = &mut self.logs;
 
-        let res = self.reader.drain_all_lanes(
+        self.reader.drain_all_lanes(
             SYNC_DRAIN_BURST,
             DRAIN_BATCH_BYTES,
             |codec, signal, payload| {
                 dispatch_frame(codec, signal, payload, &dict, metrics, traces, logs, now);
             },
-        );
-        match res {
+        )
+    }
+
+    /// Performs one synchronous burst drain across all 3 lanes (`SYNC_DRAIN_BURST = 256`).
+    pub fn drain_burst(&mut self) -> usize {
+        match self.drain_burst_checked() {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(path = %self.reader.path().display(), error = %e, "frame drain error");
@@ -153,27 +187,65 @@ impl FileProcessor {
             .unwrap_or(0)
     }
 
+    fn send_export_bounded(
+        &mut self,
+        tx: &mpsc::Sender<ExportMessage>,
+        mut msg: ExportMessage,
+        force: bool,
+    ) {
+        match tx.try_send(msg) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                msg = returned;
+            }
+        }
+        // Under forced final flush, retry briefly (<= 50 ms) without indefinite blocking (`R-12`).
+        if force {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(5));
+                match tx.try_send(msg) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    Err(mpsc::error::TrySendError::Full(returned)) => {
+                        msg = returned;
+                    }
+                }
+            }
+        }
+        self.dropped_exports = self.dropped_exports.saturating_add(1);
+        if self.dropped_exports == 1 || self.dropped_exports.is_multiple_of(100) {
+            tracing::warn!(
+                path = %self.reader.path().display(),
+                dropped_exports = self.dropped_exports,
+                "export queue full; dropping batch to prevent cross-tenant starvation"
+            );
+        }
+    }
+
     /// Flushes ready traces, logs, and metrics according to configured intervals (or immediately if `force`).
     pub fn flush_exports(&mut self, tx: &mpsc::Sender<ExportMessage>, force: bool) {
         let now = Instant::now();
-        let dict = self.reader.dict();
 
         if force
             || self.logs.is_full()
+            || self.traces.is_completed_full()
             || now.duration_since(self.last_trace_log_flush) >= self.flush_interval
         {
-            if let Some(req) = self.traces.take_completed_otlp(dict) {
-                let _ = tx.blocking_send(ExportMessage::Traces(req));
+            let dict = Arc::clone(self.reader.dict());
+            if let Some(req) = self.traces.take_completed_otlp(&dict) {
+                self.send_export_bounded(tx, ExportMessage::Traces(req), force);
             }
-            if let Some(req) = self.logs.take_batch_otlp(dict) {
-                let _ = tx.blocking_send(ExportMessage::Logs(req));
+            if let Some(req) = self.logs.take_batch_otlp(&dict) {
+                self.send_export_bounded(tx, ExportMessage::Logs(req), force);
             }
             self.last_trace_log_flush = now;
         }
 
         if force || now.duration_since(self.last_metric_flush) >= self.metric_interval {
-            if let Some(req) = self.metrics.export_otlp(dict, now_unix_nanos()) {
-                let _ = tx.blocking_send(ExportMessage::Metrics(req));
+            let dict = Arc::clone(self.reader.dict());
+            if let Some(req) = self.metrics.export_otlp(&dict, now_unix_nanos()) {
+                self.send_export_bounded(tx, ExportMessage::Metrics(req), force);
             }
             self.last_metric_flush = now;
         }
@@ -206,11 +278,11 @@ impl FileProcessor {
     }
 
     pub fn final_drain_and_flush(&mut self, tx: &mpsc::Sender<ExportMessage>) {
-        // Drain until empty + salvage staged blocks
+        // Drain until empty (stopping immediately on fatal ProtocolError) + salvage staged blocks
         for _ in 0..64 {
-            let n = self.drain_burst();
-            if n == 0 {
-                break;
+            match self.drain_burst_checked() {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
         }
         self.salvage_if_dead();
@@ -265,22 +337,12 @@ fn dispatch_frame(
     }
 }
 
-/// Checks a file on disk to read its `file_generation` without taking ownership of its rings.
-fn peek_file_generation(path: &Path) -> Option<u64> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 64];
-    f.read_exact(&mut buf).ok()?;
-    if &buf[0..8] != b"OTLPMMP2" {
-        return None;
-    }
-    let version = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    if version != 2 {
-        return None;
-    }
-    Some(u64::from_le_bytes([
-        buf[48], buf[49], buf[50], buf[51], buf[52], buf[53], buf[54], buf[55],
-    ]))
+/// Joins a worker OS thread off the Tokio runtime executor (`R-12`).
+async fn join_worker_async(handle: std::thread::JoinHandle<()>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = handle.join();
+    })
+    .await;
 }
 
 /// Runs the full collector daemon until `shutdown` is set to `true`.
@@ -288,7 +350,9 @@ fn peek_file_generation(path: &Path) -> Option<u64> {
 /// Supports both single-file (`OTLP_MMAP_FILE`) and multi-file directory watching (`OTLP_MMAP_DIR`)
 /// with automatic `file_generation` rotation and concurrent per-file futex-driven worker threads.
 pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> Result<()> {
-    let exporter = OtlpGrpcExporter::new(&cfg.otlp_endpoint, cfg.max_retries)?;
+    let export_shutdown_notify = Arc::new(Notify::new());
+    let exporter = OtlpGrpcExporter::new(&cfg.otlp_endpoint, cfg.max_retries)?
+        .with_shutdown(Arc::clone(&shutdown), Arc::clone(&export_shutdown_notify));
     let (tx, mut rx) = mpsc::channel::<ExportMessage>(256);
 
     // Async OTLP/gRPC exporter consumer task
@@ -319,9 +383,13 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
         generation: u64,
         stop: Arc<AtomicBool>,
         done: Arc<AtomicBool>,
+        /// True when the worker completed cleanly OR hit a fatal protocol error and should be
+        /// quarantined in `completed_generations` (false when waiting for `ProducerInitializing`).
+        mark_completed: Arc<AtomicBool>,
         handle: std::thread::JoinHandle<()>,
     }
 
+    let max_active_files = cfg.max_active_files.max(1);
     let mut workers: AHashMap<PathBuf, ActiveWorker> = AHashMap::new();
     let mut completed_generations: AHashMap<PathBuf, u64> = AHashMap::new();
     let poll_interval = Duration::from_millis(100);
@@ -332,7 +400,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
     while !shutdown.load(Ordering::Acquire) {
         let mut candidate_paths = Vec::new();
         if let Some(ref file) = cfg.mmap_file {
-            if file.exists() {
+            if is_regular_file_nofollow(file) {
                 candidate_paths.push(file.clone());
             }
         } else if let Some(ref dir) = cfg.mmap_dir
@@ -340,11 +408,17 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
         {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("otlp") && p.is_file() {
+                if p.extension().and_then(|e| e.to_str()) == Some("otlp")
+                    && is_regular_file_nofollow(&p)
+                {
                     candidate_paths.push(p);
                 }
             }
         }
+
+        // Prune `completed_generations` for files that no longer exist on disk (`R-08`).
+        let candidate_set: AHashSet<&PathBuf> = candidate_paths.iter().collect();
+        completed_generations.retain(|k, _| candidate_set.contains(k));
 
         // Reap finished workers so per-file dictionary caches drop promptly
         let finished_keys: Vec<PathBuf> = workers
@@ -354,8 +428,10 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
             .collect();
         for k in finished_keys {
             if let Some(w) = workers.remove(&k) {
-                completed_generations.insert(k, w.generation);
-                let _ = w.handle.join();
+                if w.mark_completed.load(Ordering::Acquire) {
+                    completed_generations.insert(k, w.generation);
+                }
+                join_worker_async(w.handle).await;
             }
         }
 
@@ -376,7 +452,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                     // File was rotated (new file_generation)! Stop old worker and join cleanly.
                     if let Some(old) = workers.remove(&path) {
                         old.stop.store(true, Ordering::Release);
-                        let _ = old.handle.join();
+                        join_worker_async(old.handle).await;
                     }
                     true
                 }
@@ -384,80 +460,153 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
             };
 
             if needs_spawn {
+                if workers.len() >= max_active_files {
+                    tracing::warn!(
+                        path = %path.display(),
+                        active = workers.len(),
+                        limit = max_active_files,
+                        "max_active_files limit reached; deferring file attachment"
+                    );
+                    continue;
+                }
+
                 let stop = Arc::new(AtomicBool::new(false));
                 let done = Arc::new(AtomicBool::new(false));
+                let mark_completed = Arc::new(AtomicBool::new(false));
                 let w_stop = Arc::clone(&stop);
                 let w_done = Arc::clone(&done);
+                let w_mark_completed = Arc::clone(&mark_completed);
                 let w_shutdown = Arc::clone(&shutdown);
                 let w_cfg = cfg.clone();
                 let w_tx = tx.clone();
                 let w_path = path.clone();
 
-                let handle = std::thread::spawn(move || {
-                    match FileProcessor::open(&w_path, &w_cfg) {
-                        Ok(mut proc) => {
-                            tracing::info!(
-                                path = %w_path.display(),
-                                generation = proc.file_generation(),
-                                "attached to OTLP-MMAP v2 file"
-                            );
-                            let mut idle_after_dead = 0u32;
-                            while !w_stop.load(Ordering::Acquire)
-                                && !w_shutdown.load(Ordering::Acquire)
-                            {
-                                let drained = proc.drain_burst();
-                                proc.flush_exports(&w_tx, false);
+                let spawn_res = std::thread::Builder::new()
+                    .name(format!("otlp-mmap-{generation:08x}"))
+                    .spawn(move || {
+                        // RAII guard ensures `w_done` is ALWAYS set even on panic (`R-02`).
+                        let _done_guard = WorkerDoneGuard(w_done);
 
-                                if drained == 0 {
-                                    // Check for file deletion or rotation on disk
-                                    if !w_path.exists() {
-                                        break;
-                                    }
-                                    if let Some(disk_gen) = peek_file_generation(&w_path)
-                                        && disk_gen != proc.file_generation()
-                                    {
-                                        break;
-                                    }
-                                    if proc.is_producer_dead_or_closed() {
-                                        proc.salvage_if_dead();
-                                    }
-                                    if proc.is_producer_closed() {
-                                        idle_after_dead += 1;
-                                        if idle_after_dead >= 2 && !proc.has_any_data() {
+                        match FileProcessor::open(&w_path, &w_cfg) {
+                            Ok(mut proc) => {
+                                tracing::info!(
+                                    path = %w_path.display(),
+                                    generation = proc.file_generation(),
+                                    "attached to OTLP-MMAP v2 file"
+                                );
+                                let mut idle_after_dead = 0u32;
+                                let mut quarantined = false;
+                                while !w_stop.load(Ordering::Acquire)
+                                    && !w_shutdown.load(Ordering::Acquire)
+                                {
+                                    let drained = match proc.drain_burst_checked() {
+                                        Ok(n) => n,
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                path = %w_path.display(),
+                                                generation = proc.file_generation(),
+                                                error = %e,
+                                                "fatal protocol error; quarantining poisoned file generation"
+                                            );
+                                            quarantined = true;
                                             break;
                                         }
-                                        std::thread::sleep(Duration::from_millis(20));
+                                    };
+                                    proc.flush_exports(&w_tx, false);
+
+                                    if drained == 0 {
+                                        // Check for file deletion or rotation on disk (nofollow)
+                                        if !is_regular_file_nofollow(&w_path) {
+                                            break;
+                                        }
+                                        if let Some(disk_gen) = peek_file_generation(&w_path)
+                                            && disk_gen != proc.file_generation()
+                                        {
+                                            break;
+                                        }
+                                        if proc.is_producer_dead_or_closed() {
+                                            proc.salvage_if_dead();
+                                        }
+                                        if proc.is_producer_closed() {
+                                            idle_after_dead += 1;
+                                            if idle_after_dead >= 2 && !proc.has_any_data() {
+                                                break;
+                                            }
+                                            std::thread::sleep(Duration::from_millis(20));
+                                        } else {
+                                            idle_after_dead = 0;
+                                            proc.wait_for_data();
+                                        }
                                     } else {
                                         idle_after_dead = 0;
-                                        proc.wait_for_data();
                                     }
+                                }
+                                if quarantined {
+                                    // Flush any valid telemetry decoded before corruption without
+                                    // re-entering the poisoned ring.
+                                    proc.flush_exports(&w_tx, true);
                                 } else {
-                                    idle_after_dead = 0;
+                                    proc.final_drain_and_flush(&w_tx);
+                                }
+                                w_mark_completed.store(true, Ordering::Release);
+                                tracing::info!(
+                                    path = %w_path.display(),
+                                    generation = proc.file_generation(),
+                                    quarantined,
+                                    "finished draining OTLP-MMAP v2 file"
+                                );
+                            }
+                            Err(e) => {
+                                let is_init = e.downcast_ref::<otlp_mmap_core::error::CoreError>().is_some_and(
+                                    |ce| {
+                                        matches!(
+                                            ce,
+                                            otlp_mmap_core::error::CoreError::Protocol(
+                                                ProtocolError::ProducerInitializing
+                                            )
+                                        )
+                                    },
+                                );
+                                if is_init {
+                                    tracing::debug!(
+                                        path = %w_path.display(),
+                                        error = %e,
+                                        "waiting for file init"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        path = %w_path.display(),
+                                        generation,
+                                        error = %e,
+                                        "quarantining unopenable or invalid OTLP-MMAP file generation"
+                                    );
+                                    w_mark_completed.store(true, Ordering::Release);
                                 }
                             }
-                            proc.final_drain_and_flush(&w_tx);
-                            tracing::info!(
-                                path = %w_path.display(),
-                                generation = proc.file_generation(),
-                                "finished draining OTLP-MMAP v2 file"
-                            );
                         }
-                        Err(e) => {
-                            tracing::debug!(path = %w_path.display(), error = %e, "waiting for file init");
-                        }
-                    }
-                    w_done.store(true, Ordering::Release);
-                });
+                    });
 
-                workers.insert(
-                    path,
-                    ActiveWorker {
-                        generation,
-                        stop,
-                        done,
-                        handle,
-                    },
-                );
+                match spawn_res {
+                    Ok(handle) => {
+                        workers.insert(
+                            path,
+                            ActiveWorker {
+                                generation,
+                                stop,
+                                done,
+                                mark_completed,
+                                handle,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %e,
+                            "failed to spawn file worker thread"
+                        );
+                    }
+                }
             }
         }
 
@@ -469,10 +618,13 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
         tokio::time::sleep_until(next_scan).await;
     }
 
-    // Graceful shutdown: stop and join all active file workers so final flushes finish
+    // Cancel any in-flight exporter retry backoff sleeps (`R-12`).
+    export_shutdown_notify.notify_waiters();
+
+    // Graceful shutdown: stop and join all active file workers off the Tokio runtime (`R-12`).
     for (_, w) in workers {
         w.stop.store(true, Ordering::Release);
-        let _ = w.handle.join();
+        join_worker_async(w.handle).await;
     }
     drop(tx);
     let _ = export_handle.await;

@@ -1,0 +1,656 @@
+//! Dedicated security regression tests for `otlp-mmap-core` covering findings
+//! `R-01`, `R-02`, `R-03`, `R-04`, `R-05`, `R-06` (dict_codec), `R-09` (ring),
+//! `R-10`, `R-15`, and `R-17` (core).
+
+use otlp_mmap_core::dict::DictionaryReader;
+use otlp_mmap_core::dict_codec::{
+    AggregationKind, DictEntryKind, Temporality, decode_metric_ref_payload, frame_dict_entry,
+};
+use otlp_mmap_core::error::{DictError, ProtocolError};
+use otlp_mmap_core::file::{MmapReader, MmapWriter, peek_file_generation};
+use otlp_mmap_core::layout::{
+    CodecId, FILE_HEADER_SIZE, FileConfig, LANE_DIR_OFFSET, MAX_DICT_BYTES, MAX_DICT_ENTRY_BYTES,
+    MAX_FILE_SIZE, MAX_FRAME_SIZE, MAX_HISTOGRAM_BOUNDARIES, MAX_RING_BYTES, MAX_SUMMARY_QUANTILES,
+    SignalKind, checked_align_up, checked_align_up_u64, feature_flags, validate_file_regions,
+};
+use otlp_mmap_core::ring::SpscConsumer;
+use otlp_mmap_core::shm::ShmMapping;
+use otlp_mmap_core::wakeup::{ConsumerWakeup, ProducerWakeup, doorbell_socket_path};
+use std::fs::OpenOptions;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tempfile::tempdir;
+
+/// Helper to create a minimal config with 1 SPSC shard per lane (and optional staging).
+fn spsc_test_config(with_staging: bool) -> FileConfig {
+    let mut cfg = FileConfig::minimal_conformance();
+    cfg.metrics.num_spsc_shards = 1;
+    cfg.metrics.spsc_shard_capacity = 4096;
+    cfg.traces.num_spsc_shards = 1;
+    cfg.traces.spsc_shard_capacity = 4096;
+    cfg.logs.num_spsc_shards = 1;
+    cfg.logs.spsc_shard_capacity = 4096;
+    if with_staging {
+        cfg.feature_flags |= feature_flags::HAS_MMAP_STAGED_SOA;
+    }
+    cfg
+}
+
+#[test]
+fn r01_atomic_snapshot_copy_isolated_from_concurrent_shm_mutation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r01_snapshot.otlp");
+    let cfg = spsc_test_config(false);
+    let writer = MmapWriter::create(&path, cfg).unwrap();
+
+    // Open a raw writable mapping to simulate an adversarial concurrent producer mutating
+    // shared memory pages *while* the consumer callback is inspecting the payload slice.
+    let raw_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let raw_shm =
+        ShmMapping::map_mut_range(&raw_file, 0, writer.header().dict_offset as usize).unwrap();
+
+    // 1. Test `copy_from_shm_relaxed` across all unaligned offsets and lengths, plus OOB.
+    let pattern: Vec<u8> = (0u8..96).collect();
+    let probe_off = writer.lanes()[0].mpsc_offset as usize + 192;
+    raw_shm.write_bytes(probe_off, &pattern);
+    for off_delta in 0..16 {
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64] {
+            let mut dst = vec![0xAAu8; len];
+            raw_shm
+                .copy_from_shm_relaxed(probe_off + off_delta, &mut dst)
+                .unwrap();
+            assert_eq!(&dst[..], &pattern[off_delta..off_delta + len]);
+        }
+    }
+    // Zero back the MPSC region before writing real frames.
+    raw_shm.zero_bytes(probe_off, 96);
+    assert!(
+        raw_shm
+            .copy_from_shm_relaxed(raw_shm.len() - 4, &mut [0u8; 8])
+            .is_err()
+    );
+    assert!(
+        raw_shm
+            .copy_from_shm_relaxed(usize::MAX, &mut [0u8; 4])
+            .is_err()
+    );
+
+    // 2. Write a frame into MPSC, then mutate the live mmap bytes *inside* the drain callback.
+    // Because R-01 copies into a consumer-private scratch buffer before invoking the callback,
+    // mutating `raw_shm` must NOT alter the `payload` slice observed by the callback.
+    let expected_payload = b"immutable-snapshot-payload-1234567890";
+    writer
+        .write_mpsc(
+            SignalKind::Metrics,
+            CodecId::CompactBinary,
+            expected_payload,
+        )
+        .unwrap();
+
+    let mut reader = MmapReader::open(&path).unwrap();
+    let payload_shm_off = writer.lanes()[0].mpsc_offset as usize + 192 + 8;
+    let mut seen = false;
+    reader
+        .drain_lane(SignalKind::Metrics, 16, 4096, |codec, sig, payload| {
+            assert_eq!(codec, CodecId::CompactBinary);
+            assert_eq!(sig, SignalKind::Metrics);
+            assert_eq!(payload, expected_payload);
+            // Adversarial concurrent mutation of live MAP_SHARED bytes!
+            raw_shm.write_bytes(payload_shm_off, &[0xFF; 37]);
+            // Snapshot slice MUST remain untouched!
+            assert_eq!(payload, expected_payload);
+            seen = true;
+        })
+        .unwrap();
+    assert!(seen);
+
+    // 3. Same check for SPSC shard!
+    let mut lease = writer.lease_spsc_shard(SignalKind::Traces).unwrap();
+    lease
+        .try_write_no_spill(CodecId::CompactBinary, expected_payload)
+        .unwrap();
+    let spsc_payload_off = writer.lanes()[1].spsc_base_offset as usize + 128 + 8;
+    let mut spsc_seen = false;
+    reader
+        .drain_lane(SignalKind::Traces, 16, 4096, |_, _, payload| {
+            assert_eq!(payload, expected_payload);
+            raw_shm.write_bytes(spsc_payload_off, &[0xEE; 37]);
+            assert_eq!(payload, expected_payload);
+            spsc_seen = true;
+        })
+        .unwrap();
+    assert!(spsc_seen);
+}
+
+#[test]
+fn r02_unaligned_head_bad_padding_and_u64_wrap_rejected_without_panic() {
+    let dir = tempdir().unwrap();
+
+    // Case 1: Unaligned MPSC_HEAD = 1 must be rejected by MmapReader::open (no assert! panic).
+    {
+        let path = dir.path().join("r02_unaligned_mpsc_head.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let mpsc_head_off = writer.lanes()[0].mpsc_offset as usize + 64;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let shm = ShmMapping::map_mut_range(&f, 0, writer.header().dict_offset as usize).unwrap();
+        shm.atomic_u64(mpsc_head_off).store(1, Ordering::Release);
+        let err = MmapReader::open(&path).err().expect("must reject head=1");
+        assert!(format!("{err}").contains("alignment"));
+    }
+
+    // Case 2: Unaligned SPSC_HEAD = 3 must be rejected by MmapReader::open.
+    {
+        let path = dir.path().join("r02_unaligned_spsc_head.otlp");
+        let writer = MmapWriter::create(&path, spsc_test_config(false)).unwrap();
+        let spsc_head_off = writer.lanes()[0].spsc_base_offset as usize;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let shm = ShmMapping::map_mut_range(&f, 0, writer.header().dict_offset as usize).unwrap();
+        shm.atomic_u64(spsc_head_off).store(3, Ordering::Release);
+        let err = MmapReader::open(&path).err().expect("must reject head=3");
+        assert!(format!("{err}").contains("alignment"));
+    }
+
+    // Case 3: Unaligned Padding frame_len = 9 and non-wraparound Padding frame_len = cap - 4 in MPSC.
+    {
+        let path = dir.path().join("r02_bad_mpsc_padding.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let mut reader = MmapReader::open(&path).unwrap();
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let shm = ShmMapping::map_mut_range(&f, 0, writer.header().dict_offset as usize).unwrap();
+        let data_off = writer.lanes()[0].mpsc_offset as usize + 192;
+
+        // Write Padding frame with frame_len = 9 (misaligned)
+        shm.write_u8(data_off + 4, CodecId::Padding as u8);
+        shm.write_u8(data_off + 5, SignalKind::Padding as u8);
+        shm.write_u16_le(data_off + 6, 0);
+        shm.atomic_i32(data_off).store(9, Ordering::Release);
+
+        let err = reader
+            .drain_lane(SignalKind::Metrics, 16, 4096, |_, _, _| {})
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::InvalidFrameLen { len: 9, .. }));
+
+        // Write Padding frame with frame_len = cap - 8 (aligned, but does NOT reach exact cap)
+        let cap = writer.lanes()[0].mpsc_capacity as i32;
+        shm.atomic_i32(data_off).store(cap - 8, Ordering::Release);
+        let err2 = reader
+            .drain_lane(SignalKind::Metrics, 16, 4096, |_, _, _| {})
+            .unwrap_err();
+        assert!(matches!(err2, ProtocolError::InvalidFrameLen { .. }));
+    }
+
+    // Case 4: Unaligned Padding frame_len = 9 in SPSC.
+    {
+        let path = dir.path().join("r02_bad_spsc_padding.otlp");
+        let writer = MmapWriter::create(&path, spsc_test_config(false)).unwrap();
+        let mut reader = MmapReader::open(&path).unwrap();
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let shm = ShmMapping::map_mut_range(&f, 0, writer.header().dict_offset as usize).unwrap();
+        let shard_off = writer.lanes()[0].spsc_base_offset as usize;
+        let data_off = shard_off + 128;
+
+        shm.write_i32_le(data_off, 9);
+        shm.write_u8(data_off + 4, CodecId::Padding as u8);
+        shm.write_u8(data_off + 5, SignalKind::Padding as u8);
+        shm.write_u16_le(data_off + 6, 0);
+        shm.atomic_u64(shard_off + 64).store(16, Ordering::Release);
+
+        let err = reader
+            .drain_lane(SignalKind::Metrics, 16, 4096, |_, _, _| {})
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::InvalidFrameLen { len: 9, .. }));
+    }
+
+    // Case 5: MPSC_HEAD = u64::MAX - 7 (8-byte aligned!) with an 8-byte frame must NOT wrap u64.
+    {
+        let path = dir.path().join("r02_u64_wrap.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let mpsc_off = writer.lanes()[0].mpsc_offset as usize;
+        let cap = writer.lanes()[0].mpsc_capacity as usize;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let shm = ShmMapping::map_mut_range(&f, 0, writer.header().dict_offset as usize).unwrap();
+
+        let near_max = u64::MAX - 7; // 0xFFFF_FFFF_FFFF_FFF8, 8-byte aligned!
+        assert!(near_max.is_multiple_of(8));
+        shm.atomic_u64(mpsc_off + 64)
+            .store(near_max, Ordering::Release);
+        let slot_off = (near_max & ((cap as u64) - 1)) as usize;
+        let pos = mpsc_off + 192 + slot_off;
+        shm.write_u8(pos + 4, CodecId::CompactBinary as u8);
+        shm.write_u8(pos + 5, SignalKind::Metrics as u8);
+        shm.write_u16_le(pos + 6, 0);
+        shm.atomic_i32(pos).store(8, Ordering::Release);
+
+        let mut reader = MmapReader::open(&path).unwrap();
+        let err = reader
+            .drain_lane(SignalKind::Metrics, 16, 4096, |_, _, _| {})
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::InvalidLayout(_)));
+    }
+
+    // Case 6: Checked ShmMapping helpers return Err instead of panicking on misaligned/OOB offsets.
+    {
+        let path = dir.path().join("r02_checked_shm.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let shm = ShmMapping::map_mut_range(&f, 0, FILE_HEADER_SIZE).unwrap();
+        assert!(shm.try_atomic_u32(1).is_err());
+        assert!(shm.try_atomic_i32(2).is_err());
+        assert!(shm.try_atomic_u64(4).is_err());
+        assert!(shm.try_atomic_u64(FILE_HEADER_SIZE).is_err());
+        assert!(shm.try_read_u8(FILE_HEADER_SIZE).is_err());
+        assert!(shm.try_zero_bytes(FILE_HEADER_SIZE - 2, 8).is_err());
+        drop(writer);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r03_reader_and_peek_reject_symlinks_and_fifos() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempdir().unwrap();
+    let real_path = dir.path().join("real.otlp");
+    let _writer = MmapWriter::create(&real_path, FileConfig::minimal_conformance()).unwrap();
+
+    // 1. Symlink to a valid .otlp file MUST be rejected by both MmapReader and peek_file_generation.
+    let sym_path = dir.path().join("link.otlp");
+    std::os::unix::fs::symlink(&real_path, &sym_path).unwrap();
+    assert!(peek_file_generation(&sym_path).is_none());
+    assert!(MmapReader::open(&sym_path).is_err());
+
+    // 2. FIFO (named pipe) MUST be rejected immediately without blocking!
+    let fifo_path = dir.path().join("pipe.otlp");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo with valid NUL-terminated path and mode 0o600.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+
+    let start = std::time::Instant::now();
+    assert!(peek_file_generation(&fifo_path).is_none());
+    assert!(MmapReader::open(&fifo_path).is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "FIFO open must never block"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r10_r04_atomic_file_creation_0660_no_symlink_clobber_and_no_otrunc_sigbus() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("restricted_dir");
+    let target = sub.join("app.otlp");
+
+    // 1. Verify parent dir created with non-world-accessible permissions and file created with 0o660.
+    let writer1 = MmapWriter::create(&target, FileConfig::minimal_conformance()).unwrap();
+    let file_mode = std::fs::symlink_metadata(&target)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o660, "expected 0o660 file mode");
+    let dir_mode = std::fs::symlink_metadata(&sub)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        dir_mode & 0o007,
+        0,
+        "parent dir must not be world-accessible"
+    );
+
+    // 2. Keep an active reader mapped on writer1's inode, then create writer2 at the SAME path.
+    // Because MmapWriter uses atomic temp-file + rename() (NEVER O_TRUNC), reader1's mapped inode
+    // stays intact (zero SIGBUS!) while `target` now points to writer2's new inode.
+    writer1
+        .write_mpsc(
+            SignalKind::Metrics,
+            CodecId::CompactBinary,
+            b"from-writer-1",
+        )
+        .unwrap();
+    let mut reader1 = MmapReader::open(&target).unwrap();
+    let writer2 = MmapWriter::create(&target, FileConfig::minimal_conformance()).unwrap();
+    assert_ne!(
+        writer1.header().file_generation,
+        writer2.header().file_generation
+    );
+    let mut drained = Vec::new();
+    reader1
+        .drain_lane(SignalKind::Metrics, 8, 4096, |_, _, p| {
+            drained.push(p.to_vec());
+        })
+        .unwrap();
+    assert_eq!(drained, vec![b"from-writer-1".to_vec()]);
+
+    // 3. Symlink planted at target path must be atomically replaced, NEVER followed to clobber victim!
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, b"DO_NOT_OVERWRITE").unwrap();
+    let sym_target = dir.path().join("clobber.otlp");
+    std::os::unix::fs::symlink(&victim, &sym_target).unwrap();
+    let _writer3 = MmapWriter::create(&sym_target, FileConfig::minimal_conformance()).unwrap();
+    assert_eq!(std::fs::read(&victim).unwrap(), b"DO_NOT_OVERWRITE");
+    assert!(
+        std::fs::symlink_metadata(&sym_target)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+}
+
+#[test]
+fn r05_hard_ceilings_and_dict_reader_budgets_enforced() {
+    let dir = tempdir().unwrap();
+
+    // 1. Oversized sparse file (> MAX_FILE_SIZE = 256 MiB) rejected before mapping!
+    {
+        let path = dir.path().join("r05_sparse_huge.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        drop(writer);
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.set_len(MAX_FILE_SIZE + 4096).unwrap();
+        drop(f);
+
+        assert!(peek_file_generation(&path).is_none());
+        let err = MmapReader::open(&path)
+            .err()
+            .expect("must reject > 256 MiB sparse file");
+        assert!(format!("{err}").contains("MAX_FILE_SIZE"));
+    }
+
+    // 2. validate_file_regions rejects excessive max_dict_bytes, max_frame_size, and total ring bytes.
+    {
+        let path = dir.path().join("r05_layout.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let mut hdr = writer.header().clone();
+        let mut lanes = writer.lanes().clone();
+        let valid_len = hdr.dict_offset + 4096;
+        assert!(validate_file_regions(&hdr, &lanes, valid_len).is_ok());
+
+        // Exceeds MAX_DICT_BYTES
+        hdr.max_dict_bytes = MAX_DICT_BYTES + 4096;
+        assert!(validate_file_regions(&hdr, &lanes, valid_len).is_err());
+        hdr.max_dict_bytes = 64 * 1024;
+
+        // Exceeds MAX_FRAME_SIZE
+        lanes[0].mpsc_capacity = MAX_RING_BYTES;
+        lanes[0].max_frame_size = MAX_FRAME_SIZE + 8;
+        assert!(validate_file_regions(&hdr, &lanes, MAX_FILE_SIZE).is_err());
+    }
+
+    // 3. DictionaryReader enforces max_dict_bytes, MAX_DICT_ENTRY_BYTES, cur_cap=u64::MAX safety,
+    //    and per-file cache byte budget.
+    {
+        let path = dir.path().join("r05_dict_budgets.otlp");
+        let mut cfg = FileConfig::minimal_conformance();
+        cfg.initial_dict_capacity = 4096;
+        cfg.max_dict_bytes = 4096;
+        let writer = MmapWriter::create(&path, cfg).unwrap();
+        let s1 = writer.dict().intern_string("alpha-0123456789").unwrap();
+        let s2 = writer.dict().intern_string("beta-0123456789").unwrap();
+        let s3 = writer.dict().intern_string("gamma-0123456789").unwrap();
+
+        let dict_file = OpenOptions::new().read(true).open(&path).unwrap();
+        // Tight cache budget (64 bytes): allows reading all strings while capping cached_bytes!
+        let reader =
+            DictionaryReader::open_with_budgets(dict_file, writer.header().dict_offset, 4096, 64)
+                .unwrap();
+        assert_eq!(reader.get_string(s1).unwrap().as_str(), "alpha-0123456789");
+        assert_eq!(reader.get_string(s2).unwrap().as_str(), "beta-0123456789");
+        assert_eq!(reader.get_string(s3).unwrap().as_str(), "gamma-0123456789");
+        assert!(reader.cached_bytes() <= 64);
+
+        // dict_ref beyond max_dict_bytes (4096) rejected cleanly
+        assert!(matches!(
+            reader.get_string(4096),
+            Err(DictError::InvalidRef(4096))
+        ));
+
+        // Corrupt dict capacity to u64::MAX and entry_len to MAX_DICT_ENTRY_BYTES + 8
+        let rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let file_len = rw.metadata().unwrap().len() as usize;
+        let shm = ShmMapping::map_mut_range(&rw, 0, file_len).unwrap();
+        let dict_off = writer.header().dict_offset as usize;
+        shm.atomic_u64(dict_off + 16)
+            .store(u64::MAX, Ordering::Release);
+        shm.atomic_u32(dict_off + s3 as usize)
+            .store((MAX_DICT_ENTRY_BYTES + 8) as u32, Ordering::Release);
+
+        // Uncached s3 with oversized entry_len MUST be rejected, and cur_cap = u64::MAX must not fail/hang.
+        assert!(matches!(
+            reader.get_string(s3),
+            Err(DictError::InvalidRef(_))
+        ));
+    }
+}
+
+#[test]
+fn r06_dict_codec_caps_histogram_boundaries_and_summary_quantiles() {
+    fn build_metric_ref_payload(kind: AggregationKind, count: u16) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&64u32.to_le_bytes()); // scope_ref
+        p.extend_from_slice(&64u32.to_le_bytes()); // name_ref
+        p.extend_from_slice(&0u32.to_le_bytes()); // description_ref
+        p.extend_from_slice(&0u32.to_le_bytes()); // unit_ref
+        p.extend_from_slice(&0u64.to_le_bytes()); // start_time_unix_nano
+        p.push(kind as u8);
+        p.push(Temporality::Cumulative as u8);
+        p.push(0); // agg_flags
+        p.push(0); // reserved_0
+        p.extend_from_slice(&0u16.to_le_bytes()); // allowed_count
+        p.extend_from_slice(&0u16.to_le_bytes()); // meta_count
+        p.extend_from_slice(&count.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        for i in 0..count {
+            let v = match kind {
+                AggregationKind::ExplicitHistogram => i as f64,
+                AggregationKind::Summary => (i as f64) / (count as f64),
+                _ => unreachable!(),
+            };
+            p.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        p
+    }
+
+    // Boundary cap: 1024 passes, 1025 rejected.
+    let ok_hist = build_metric_ref_payload(
+        AggregationKind::ExplicitHistogram,
+        MAX_HISTOGRAM_BOUNDARIES as u16,
+    );
+    assert!(decode_metric_ref_payload(&ok_hist).is_ok());
+
+    let bad_hist = build_metric_ref_payload(
+        AggregationKind::ExplicitHistogram,
+        (MAX_HISTOGRAM_BOUNDARIES + 1) as u16,
+    );
+    assert!(matches!(
+        decode_metric_ref_payload(&bad_hist),
+        Err(ProtocolError::InvalidLayout(_))
+    ));
+
+    // Quantile cap: 64 passes, 65 rejected.
+    let ok_sum = build_metric_ref_payload(AggregationKind::Summary, MAX_SUMMARY_QUANTILES as u16);
+    assert!(decode_metric_ref_payload(&ok_sum).is_ok());
+
+    let bad_sum =
+        build_metric_ref_payload(AggregationKind::Summary, (MAX_SUMMARY_QUANTILES + 1) as u16);
+    assert!(matches!(
+        decode_metric_ref_payload(&bad_sum),
+        Err(ProtocolError::InvalidLayout(_))
+    ));
+
+    // Sanity check framing helper uses checked alignment.
+    assert!(frame_dict_entry(DictEntryKind::String, b"ok").is_ok());
+}
+
+#[test]
+fn r09_spsc_tail_regressed_below_head_detected_and_does_not_spin() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r09_spsc_backwards_tail.otlp");
+    let writer = MmapWriter::create(&path, spsc_test_config(false)).unwrap();
+    let shard_off = writer.lanes()[0].spsc_base_offset as usize;
+
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let shm = ShmMapping::map_mut_range(&f, 0, writer.header().dict_offset as usize).unwrap();
+    // Set head = 64, tail = 32 (regressed below head!)
+    shm.atomic_u64(shard_off).store(64, Ordering::Release);
+    shm.atomic_u64(shard_off + 64).store(32, Ordering::Release);
+
+    let mut consumer = SpscConsumer::attach(&shm, shard_off, 4096, 512, false).unwrap();
+    // Must report NO data (prevents wait_for_data() busy-spin!)
+    assert!(!consumer.has_data(&shm));
+    // And drain() must return fatal ProtocolError so collector quarantines the file.
+    let err = consumer.drain(&shm, 16, 4096, |_, _, _| {}).unwrap_err();
+    assert!(matches!(err, ProtocolError::InvalidLayout(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn r15_uds_doorbell_hardening_no_unchecked_unlink_0660_rotation_safe_and_drain_flood() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixDatagram;
+
+    let dir = tempdir().unwrap();
+    let mmap_path = dir.path().join("doorbell.otlp");
+    let sock_path = doorbell_socket_path(&mmap_path);
+
+    // 1. Regular file at `<path>.sock` MUST NOT be unlinked!
+    std::fs::write(&sock_path, b"precious").unwrap();
+    let w_refused = ConsumerWakeup::new(&mmap_path, feature_flags::HAS_UDS_DOORBELL, Some(20));
+    assert!(!w_refused.has_uds_socket());
+    assert_eq!(std::fs::read(&sock_path).unwrap(), b"precious");
+    drop(w_refused);
+    assert_eq!(std::fs::read(&sock_path).unwrap(), b"precious");
+    std::fs::remove_file(&sock_path).unwrap();
+
+    // 2. Symlink at `<path>.sock` MUST NOT be unlinked!
+    let victim = dir.path().join("sock_victim");
+    std::fs::write(&victim, b"keep").unwrap();
+    std::os::unix::fs::symlink(&victim, &sock_path).unwrap();
+    let w_sym = ConsumerWakeup::new(&mmap_path, feature_flags::HAS_UDS_DOORBELL, Some(20));
+    assert!(!w_sym.has_uds_socket());
+    assert!(std::fs::symlink_metadata(&sock_path).is_ok());
+    std::fs::remove_file(&sock_path).unwrap();
+
+    // 3. Normal bind sets 0o660 and rotation Drop does NOT unlink the newer worker's socket!
+    let w1 = ConsumerWakeup::new(&mmap_path, feature_flags::HAS_UDS_DOORBELL, Some(20));
+    assert!(w1.has_uds_socket());
+    let mode = std::fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o660);
+
+    let w2 = ConsumerWakeup::new(&mmap_path, feature_flags::HAS_UDS_DOORBELL, Some(20));
+    assert!(w2.has_uds_socket());
+    // Dropping old w1 MUST NOT unlink w2's newer socket inode!
+    drop(w1);
+    assert!(std::fs::symlink_metadata(&sock_path).is_ok());
+
+    // 4. Flood 16 1-byte datagrams into UDS doorbell; one `wait()` drains them all so the next
+    //    `wait()` actually sleeps for timeout instead of spinning on leftover datagrams!
+    let mut cfg = FileConfig::minimal_conformance();
+    cfg.feature_flags = feature_flags::HAS_UDS_DOORBELL; // UDS-only mode (no futex)
+    let writer = MmapWriter::create(&mmap_path, cfg).unwrap();
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&mmap_path)
+        .unwrap();
+    let shm = ShmMapping::map_mut_range(&f, 0, FILE_HEADER_SIZE).unwrap();
+    let sender = UnixDatagram::unbound().unwrap();
+    for _ in 0..16 {
+        let _ = sender.send_to(&[1u8], &sock_path);
+    }
+    w2.wait(&shm, || false);
+    // Second wait with no new datagrams should block for ~timeout (20ms), proving queue was drained!
+    let t0 = std::time::Instant::now();
+    w2.wait(&shm, || false);
+    assert!(t0.elapsed() >= Duration::from_millis(12));
+
+    let _prod = ProducerWakeup::new(&mmap_path, feature_flags::HAS_UDS_DOORBELL);
+    drop(w2);
+    assert!(std::fs::symlink_metadata(&sock_path).is_err());
+    drop(writer);
+}
+
+#[test]
+fn r17_salvage_staging_checks_frame_flags_and_checked_align_up() {
+    // 1. Checked align_up overflow safety
+    assert_eq!(checked_align_up(usize::MAX, 8), None);
+    assert_eq!(checked_align_up(usize::MAX - 6, 8), None);
+    assert_eq!(checked_align_up(0, 8), Some(0));
+    assert_eq!(checked_align_up(9, 8), Some(16));
+    assert_eq!(checked_align_up_u64(u64::MAX, 8), None);
+    assert_eq!(checked_align_up_u64(u64::MAX - 6, 8), None);
+    assert_eq!(checked_align_up_u64(65, 64), Some(128));
+
+    // 2. salvage_staging rejects non-zero frame_flags
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r17_staging_flags.otlp");
+    let writer = MmapWriter::create(&path, spsc_test_config(true)).unwrap();
+    let lease = writer.lease_spsc_shard(SignalKind::Metrics).unwrap();
+
+    // Craft framed bytes with non-zero frame_flags = 0x0001
+    let mut bad_frame = [0u8; 16];
+    bad_frame[0..4].copy_from_slice(&16i32.to_le_bytes());
+    bad_frame[4] = CodecId::ColumnarSoa as u8;
+    bad_frame[5] = SignalKind::Metrics as u8;
+    bad_frame[6..8].copy_from_slice(&1u16.to_le_bytes()); // non-zero flags!
+    assert!(lease.write_staging_snapshot(&bad_frame));
+    drop(lease);
+    writer.close();
+
+    let mut reader = MmapReader::open(&path).unwrap();
+    let err = reader.salvage_staged_blocks(|_, _, _| {}).unwrap_err();
+    assert_eq!(err, ProtocolError::UnknownFlags(1));
+    // Verify LANE_DIR_OFFSET constant sanity
+    assert_eq!(LANE_DIR_OFFSET, 256);
+}

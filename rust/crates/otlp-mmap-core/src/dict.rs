@@ -7,12 +7,15 @@ use crate::dict_codec::{
     encode_resource_entry, encode_scope_entry, encode_string_entry,
 };
 use crate::error::{DictError, ProtocolError};
-use crate::layout::{DICT_FIRST_ENTRY_OFFSET, DICT_HEADER_SIZE, align_up_u64};
+use crate::layout::{
+    DICT_FIRST_ENTRY_OFFSET, DICT_HEADER_SIZE, MAX_DICT_BYTES, MAX_DICT_ENTRY_BYTES, MAX_FILE_SIZE,
+    align_up_u64,
+};
 use crate::shm::{ShmMapping, ShmReadOnlyMapping};
 use ahash::AHashMap;
 use parking_lot::{Mutex, RwLock};
 use std::fs::File;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 // Dictionary header offsets relative to `dict_offset` (64 B total)
@@ -27,11 +30,14 @@ const LOCK_LOCKED: u32 = 1;
 // ============================================================================
 // Two-Tier Immutable Reader Cache (ADR-004):
 //   L1: Direct-mapped wait-free OnceLock<(u32, Arc<T>)> (~20 ns, 0 allocs)
-//   L2: 16 cache-line-aligned RwLock<AHashMap<u32, Arc<T>>> shards (cap 65,536/shard)
+//   L2: 16 cache-line-aligned RwLock<AHashMap<u32, Arc<T>>> shards (bounded entries & byte budget)
 // ============================================================================
 
 const L2_SHARDS: usize = 16;
-const L2_SHARD_CAP: usize = 65_536;
+const L2_SHARD_CAP: usize = 1024;
+/// Maximum total cached dictionary bytes per `DictionaryReader` across all 5 caches (`16 MiB`).
+pub const MAX_DICT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const STACK_DICT_SCRATCH_SIZE: usize = 512;
 
 type L1Slot<T> = OnceLock<(u32, Arc<T>)>;
 
@@ -116,15 +122,33 @@ impl<T, const L1_SIZE: usize> TwoTierCache<T, L1_SIZE> {
         self.l1.get(dict_ref)
     }
 
-    fn insert(&self, dict_ref: u32, val: Arc<T>) -> Arc<T> {
-        self.l1.insert_if_empty(dict_ref, Arc::clone(&val));
+    fn insert_with_budget(
+        &self,
+        dict_ref: u32,
+        val: Arc<T>,
+        entry_bytes: usize,
+        cache_bytes: &AtomicUsize,
+        max_cache_bytes: usize,
+    ) -> Arc<T> {
+        let charge = entry_bytes.max(32);
         let shard = &self.l2[Self::shard_idx(dict_ref)];
         let mut guard = shard.map.write();
         if let Some(existing) = guard.get(&dict_ref) {
+            self.l1.insert_if_empty(dict_ref, Arc::clone(existing));
             return Arc::clone(existing);
         }
-        if guard.len() < L2_SHARD_CAP {
-            guard.insert(dict_ref, Arc::clone(&val));
+        // Enforce both per-shard entry cap and per-file total byte budget.
+        let prev = cache_bytes.load(Ordering::Relaxed);
+        if prev.saturating_add(charge) <= max_cache_bytes {
+            let old = cache_bytes.fetch_add(charge, Ordering::Relaxed);
+            if old.saturating_add(charge) <= max_cache_bytes {
+                self.l1.insert_if_empty(dict_ref, Arc::clone(&val));
+                if guard.len() < L2_SHARD_CAP {
+                    guard.insert(dict_ref, Arc::clone(&val));
+                }
+            } else {
+                cache_bytes.fetch_sub(charge, Ordering::Relaxed);
+            }
         }
         val
     }
@@ -334,11 +358,16 @@ impl DictionaryWriter {
 // Dictionary v2 Reader (Collector side)
 // ============================================================================
 
-/// Thread-safe, sound-remapping Dictionary v2 reader with 2-tier L1 (`OnceLock`) + L2 cache.
+/// Thread-safe, sound-remapping Dictionary v2 reader with 2-tier L1 (`OnceLock`) + L2 cache,
+/// strict byte/entry caps (`R-05`), and zero-UB atomic snapshot decoding (`R-01`).
 pub struct DictionaryReader {
     file: File,
     dict_offset: u64,
+    max_dict_bytes: u64,
+    max_mapped_file_len: u64,
     mapping: RwLock<ShmReadOnlyMapping>,
+    cache_bytes: AtomicUsize,
+    max_cache_bytes: usize,
     strings: TwoTierCache<String, 1024>,
     resources: TwoTierCache<ResourceEntry, 64>,
     scopes: TwoTierCache<ScopeEntry, 128>,
@@ -348,27 +377,72 @@ pub struct DictionaryReader {
 
 impl DictionaryReader {
     pub fn open(file: File, dict_offset: u64) -> Result<Self, DictError> {
+        Self::open_with_limit(file, dict_offset, MAX_DICT_BYTES)
+    }
+
+    pub fn open_with_limit(
+        file: File,
+        dict_offset: u64,
+        max_dict_bytes: u64,
+    ) -> Result<Self, DictError> {
+        Self::open_with_budgets(file, dict_offset, max_dict_bytes, MAX_DICT_CACHE_BYTES)
+    }
+
+    pub fn open_with_budgets(
+        file: File,
+        dict_offset: u64,
+        max_dict_bytes: u64,
+        max_cache_bytes: usize,
+    ) -> Result<Self, DictError> {
+        let clamped_max_dict = max_dict_bytes
+            .max(DICT_HEADER_SIZE as u64)
+            .min(MAX_DICT_BYTES);
+        let max_mapped_file_len = dict_offset
+            .checked_add(clamped_max_dict)
+            .unwrap_or(MAX_FILE_SIZE)
+            .min(MAX_FILE_SIZE);
         let file_len = file
             .metadata()
             .map_err(|e| DictError::Io(e.to_string()))?
             .len();
-        if file_len < dict_offset + DICT_HEADER_SIZE as u64 {
+        let min_len = dict_offset
+            .checked_add(DICT_HEADER_SIZE as u64)
+            .ok_or(DictError::Decode(ProtocolError::InvalidLayout(
+                "dict_offset overflow",
+            )))?;
+        if file_len < min_len {
             return Err(DictError::Decode(ProtocolError::InvalidLayout(
                 "file too small for dictionary header",
             )));
         }
-        let mapping = ShmReadOnlyMapping::map_range(&file, 0, file_len as usize)
+        if file_len > MAX_FILE_SIZE {
+            return Err(DictError::Decode(ProtocolError::InvalidLayout(
+                "file exceeds MAX_FILE_SIZE",
+            )));
+        }
+        let initial_map_len = file_len.min(max_mapped_file_len) as usize;
+        let mapping = ShmReadOnlyMapping::map_range(&file, 0, initial_map_len)
             .map_err(|e| DictError::Io(e.to_string()))?;
         Ok(Self {
             file,
             dict_offset,
+            max_dict_bytes: clamped_max_dict,
+            max_mapped_file_len,
             mapping: RwLock::new(mapping),
+            cache_bytes: AtomicUsize::new(0),
+            max_cache_bytes,
             strings: TwoTierCache::new(),
             resources: TwoTierCache::new(),
             scopes: TwoTierCache::new(),
             metrics: TwoTierCache::new(),
             attr_sets: TwoTierCache::new(),
         })
+    }
+
+    /// Returns the total cached byte budget currently consumed by this reader.
+    #[inline]
+    pub fn cached_bytes(&self) -> usize {
+        self.cache_bytes.load(Ordering::Relaxed)
     }
 
     /// Reads and caches a `String` entry (`ref == 0` returns empty string without touching mmap).
@@ -380,12 +454,18 @@ impl DictionaryReader {
         if let Some(hit) = self.strings.get_arc(dict_ref) {
             return Ok(hit);
         }
-        let s = self.read_and_decode(dict_ref, DictEntryKind::String, |payload| {
+        let (s, bytes) = self.read_and_decode(dict_ref, DictEntryKind::String, |payload| {
             std::str::from_utf8(payload)
                 .map(|s| s.to_owned())
                 .map_err(|_| ProtocolError::InvalidUtf8)
         })?;
-        Ok(self.strings.insert(dict_ref, Arc::new(s)))
+        Ok(self.strings.insert_with_budget(
+            dict_ref,
+            Arc::new(s),
+            bytes,
+            &self.cache_bytes,
+            self.max_cache_bytes,
+        ))
     }
 
     /// Fast zero-alloc borrow of a cached `String` if present in L1.
@@ -402,9 +482,15 @@ impl DictionaryReader {
         if let Some(hit) = self.resources.get_arc(dict_ref) {
             return Ok(hit);
         }
-        let entry =
+        let (entry, bytes) =
             self.read_and_decode(dict_ref, DictEntryKind::Resource, decode_resource_payload)?;
-        Ok(self.resources.insert(dict_ref, Arc::new(entry)))
+        Ok(self.resources.insert_with_budget(
+            dict_ref,
+            Arc::new(entry),
+            bytes,
+            &self.cache_bytes,
+            self.max_cache_bytes,
+        ))
     }
 
     /// Reads and caches an `InstrumentationScope` entry (`entry_kind = 3`).
@@ -412,12 +498,18 @@ impl DictionaryReader {
         if let Some(hit) = self.scopes.get_arc(dict_ref) {
             return Ok(hit);
         }
-        let entry = self.read_and_decode(
+        let (entry, bytes) = self.read_and_decode(
             dict_ref,
             DictEntryKind::InstrumentationScope,
             decode_scope_payload,
         )?;
-        Ok(self.scopes.insert(dict_ref, Arc::new(entry)))
+        Ok(self.scopes.insert_with_budget(
+            dict_ref,
+            Arc::new(entry),
+            bytes,
+            &self.cache_bytes,
+            self.max_cache_bytes,
+        ))
     }
 
     /// Reads and caches a `MetricRef` entry (`entry_kind = 4`).
@@ -425,12 +517,18 @@ impl DictionaryReader {
         if let Some(hit) = self.metrics.get_arc(dict_ref) {
             return Ok(hit);
         }
-        let entry = self.read_and_decode(
+        let (entry, bytes) = self.read_and_decode(
             dict_ref,
             DictEntryKind::MetricRef,
             decode_metric_ref_payload,
         )?;
-        Ok(self.metrics.insert(dict_ref, Arc::new(entry)))
+        Ok(self.metrics.insert_with_budget(
+            dict_ref,
+            Arc::new(entry),
+            bytes,
+            &self.cache_bytes,
+            self.max_cache_bytes,
+        ))
     }
 
     /// Reads and caches an `AttributeSet` entry (`entry_kind = 5`).
@@ -438,62 +536,69 @@ impl DictionaryReader {
         if let Some(hit) = self.attr_sets.get_arc(dict_ref) {
             return Ok(hit);
         }
-        let entry = self.read_and_decode(
+        let (entry, bytes) = self.read_and_decode(
             dict_ref,
             DictEntryKind::AttributeSet,
             decode_attribute_set_payload,
         )?;
-        Ok(self.attr_sets.insert(dict_ref, Arc::new(entry)))
+        Ok(self.attr_sets.insert_with_budget(
+            dict_ref,
+            Arc::new(entry),
+            bytes,
+            &self.cache_bytes,
+            self.max_cache_bytes,
+        ))
     }
 
     /// Decodes any dictionary entry by reference without restricting its kind (useful for tests/tooling).
     pub fn get_any(&self, dict_ref: u32) -> Result<DictEntry, DictError> {
-        self.validate_ref_format(dict_ref)?;
-        self.ensure_mapped_for(dict_ref as u64)?;
-        let map = self.mapping.read();
-        let dict_off = self.dict_offset as usize;
-        let cur_end = map
-            .atomic_u64(dict_off + DICT_END_OFF)
-            .load(Ordering::Acquire);
-        let r = dict_ref as u64;
-        if r + 8 > cur_end {
-            return Err(DictError::InvalidRef(r));
-        }
-        let abs = dict_off + (dict_ref as usize);
-        let entry_len = map.atomic_u32(abs).load(Ordering::Acquire) as usize;
-        if entry_len < 8 || r + (entry_len as u64) > cur_end || abs + entry_len > map.len() {
-            return Err(DictError::InvalidRef(r));
-        }
-        let slice = map.slice(abs, entry_len);
-        let kind = DictEntryKind::from_u8(slice[4])?;
-        if slice[5] != 0 || slice[6] != 0 || slice[7] != 0 {
-            return Err(DictError::Decode(ProtocolError::NonZeroReserved));
-        }
-        crate::dict_codec::decode_dict_payload(kind, &slice[8..entry_len]).map_err(DictError::from)
+        let (entry, _) = self.read_raw_snapshot(dict_ref, |raw| {
+            let kind = DictEntryKind::from_u8(raw[4])?;
+            if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
+                return Err(DictError::Decode(ProtocolError::NonZeroReserved));
+            }
+            crate::dict_codec::decode_dict_payload(kind, &raw[8..]).map_err(DictError::from)
+        })?;
+        Ok(entry)
     }
 
     #[inline]
     fn validate_ref_format(&self, dict_ref: u32) -> Result<(), DictError> {
         let r = dict_ref as u64;
-        if r < DICT_FIRST_ENTRY_OFFSET || !r.is_multiple_of(8) {
+        if r < DICT_FIRST_ENTRY_OFFSET
+            || !r.is_multiple_of(8)
+            || r.checked_add(8).is_none_or(|e| e > self.max_dict_bytes)
+        {
             return Err(DictError::InvalidRef(r));
         }
         Ok(())
     }
 
     fn ensure_mapped_for(&self, dict_ref: u64) -> Result<(), DictError> {
+        let Some(min_entry_end) = dict_ref.checked_add(8) else {
+            return Err(DictError::InvalidRef(dict_ref));
+        };
+        if min_entry_end > self.max_dict_bytes {
+            return Err(DictError::InvalidRef(dict_ref));
+        }
+
         let needs_remap = {
             let map = self.mapping.read();
             let dict_off = self.dict_offset as usize;
             let cur_cap = map
-                .atomic_u64(dict_off + DICT_CAPACITY_OFF)
-                .load(Ordering::Acquire);
+                .try_atomic_u64(dict_off + DICT_CAPACITY_OFF)?
+                .load(Ordering::Acquire)
+                .min(self.max_dict_bytes);
             let cur_end = map
-                .atomic_u64(dict_off + DICT_END_OFF)
-                .load(Ordering::Acquire);
-            let needed_len = self.dict_offset.saturating_add(cur_cap.max(cur_end));
+                .try_atomic_u64(dict_off + DICT_END_OFF)?
+                .load(Ordering::Acquire)
+                .min(self.max_dict_bytes);
+            let target_dict_len = cur_cap.max(cur_end).max(min_entry_end);
+            let needed_len = self
+                .dict_offset
+                .saturating_add(target_dict_len)
+                .min(self.max_mapped_file_len);
             (needed_len as usize) > map.len()
-                || (self.dict_offset.saturating_add(dict_ref + 8) as usize) > map.len()
         };
 
         if needs_remap {
@@ -503,8 +608,9 @@ impl DictionaryReader {
                 .metadata()
                 .map_err(|e| DictError::Io(e.to_string()))?
                 .len();
-            if (file_len as usize) > map.len() {
-                let new_map = ShmReadOnlyMapping::map_range(&self.file, 0, file_len as usize)
+            let capped_len = file_len.min(self.max_mapped_file_len) as usize;
+            if capped_len > map.len() {
+                let new_map = ShmReadOnlyMapping::map_range(&self.file, 0, capped_len)
                     .map_err(|e| DictError::Io(e.to_string()))?;
                 *map = new_map;
             }
@@ -512,14 +618,11 @@ impl DictionaryReader {
         Ok(())
     }
 
-    fn read_and_decode<T, F>(
-        &self,
-        dict_ref: u32,
-        expected_kind: DictEntryKind,
-        decode: F,
-    ) -> Result<T, DictError>
+    /// Validates `dict_ref`, atomically copies the entry bytes into consumer-private memory
+    /// (`R-01`), enforces `MAX_DICT_ENTRY_BYTES` (`R-05`), and invokes `parse` on the private copy.
+    fn read_raw_snapshot<T, F>(&self, dict_ref: u32, parse: F) -> Result<(T, usize), DictError>
     where
-        F: FnOnce(&[u8]) -> Result<T, ProtocolError>,
+        F: FnOnce(&[u8]) -> Result<T, DictError>,
     {
         self.validate_ref_format(dict_ref)?;
         self.ensure_mapped_for(dict_ref as u64)?;
@@ -527,32 +630,65 @@ impl DictionaryReader {
         let map = self.mapping.read();
         let dict_off = self.dict_offset as usize;
         let cur_end = map
-            .atomic_u64(dict_off + DICT_END_OFF)
-            .load(Ordering::Acquire);
+            .try_atomic_u64(dict_off + DICT_END_OFF)?
+            .load(Ordering::Acquire)
+            .min(self.max_dict_bytes);
         let r = dict_ref as u64;
-        if r + 8 > cur_end {
+        if r.checked_add(8).is_none_or(|e| e > cur_end) {
             return Err(DictError::InvalidRef(r));
         }
 
-        let abs = dict_off + (dict_ref as usize);
-        if abs + 8 > map.len() {
+        let abs = dict_off
+            .checked_add(dict_ref as usize)
+            .ok_or(DictError::InvalidRef(r))?;
+        if abs.checked_add(8).is_none_or(|e| e > map.len()) {
             return Err(DictError::InvalidRef(r));
         }
-        let entry_len = map.atomic_u32(abs).load(Ordering::Acquire) as usize;
-        if entry_len < 8 || r + (entry_len as u64) > cur_end || abs + entry_len > map.len() {
+        let entry_len = map.try_atomic_u32(abs)?.load(Ordering::Acquire) as usize;
+        if !(8..=MAX_DICT_ENTRY_BYTES).contains(&entry_len)
+            || r.checked_add(entry_len as u64).is_none_or(|e| e > cur_end)
+            || abs.checked_add(entry_len).is_none_or(|e| e > map.len())
+        {
             return Err(DictError::InvalidRef(r));
         }
-        let raw = map.slice(abs, entry_len);
-        let actual_kind = raw[4];
-        if actual_kind != expected_kind as u8 {
-            return Err(DictError::KindMismatch {
-                expected: expected_kind as u8,
-                actual: actual_kind,
-            });
+
+        // Snapshot into private memory via relaxed atomic loads (never borrow MAP_SHARED!).
+        if entry_len <= STACK_DICT_SCRATCH_SIZE {
+            let mut stack_buf = [0u8; STACK_DICT_SCRATCH_SIZE];
+            map.copy_from_shm_relaxed(abs, &mut stack_buf[..entry_len])?;
+            drop(map);
+            let val = parse(&stack_buf[..entry_len])?;
+            Ok((val, entry_len))
+        } else {
+            let mut heap_buf = vec![0u8; entry_len];
+            map.copy_from_shm_relaxed(abs, &mut heap_buf)?;
+            drop(map);
+            let val = parse(&heap_buf)?;
+            Ok((val, entry_len))
         }
-        if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
-            return Err(DictError::Decode(ProtocolError::NonZeroReserved));
-        }
-        decode(&raw[8..entry_len]).map_err(DictError::from)
+    }
+
+    fn read_and_decode<T, F>(
+        &self,
+        dict_ref: u32,
+        expected_kind: DictEntryKind,
+        decode: F,
+    ) -> Result<(T, usize), DictError>
+    where
+        F: FnOnce(&[u8]) -> Result<T, ProtocolError>,
+    {
+        self.read_raw_snapshot(dict_ref, |raw| {
+            let actual_kind = raw[4];
+            if actual_kind != expected_kind as u8 {
+                return Err(DictError::KindMismatch {
+                    expected: expected_kind as u8,
+                    actual: actual_kind,
+                });
+            }
+            if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
+                return Err(DictError::Decode(ProtocolError::NonZeroReserved));
+            }
+            decode(&raw[8..]).map_err(DictError::from)
+        })
     }
 }

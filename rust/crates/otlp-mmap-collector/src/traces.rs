@@ -15,6 +15,13 @@ use otlp_mmap_core::tlv::TlvAttrIter;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// Hard per-span caps enforcing O(1) bounded memory per in-flight span (`R-07`).
+pub const MAX_ATTRS_PER_SPAN: usize = 128;
+pub const MAX_EVENTS_PER_SPAN: usize = 128;
+pub const MAX_LINKS_PER_SPAN: usize = 128;
+/// Default maximum completed spans buffered before triggering immediate export flush (`R-07`).
+pub const DEFAULT_MAX_COMPLETED_SPANS: usize = 4096;
+
 type SpanKey = ([u8; 16], [u8; 8]);
 
 struct InFlightSpan {
@@ -29,6 +36,9 @@ struct InFlightSpan {
     start_time_unix_nano: u64,
     end_time_unix_nano: u64,
     attributes: Vec<KeyValue>,
+    /// Persistent seeded key->slot index activated once `attributes.len() > 16`
+    /// so repeated `UpdateAttributes` merge in O(1) instead of O(N^2) (`R-07`).
+    attr_index: Option<HashMap<String, usize, RandomState>>,
     dropped_attributes_count: u32,
     events: Vec<Event>,
     dropped_events_count: u32,
@@ -54,6 +64,7 @@ impl InFlightSpan {
             start_time_unix_nano: 0,
             end_time_unix_nano: 0,
             attributes: Vec::new(),
+            attr_index: None,
             dropped_attributes_count: 0,
             events: Vec::new(),
             dropped_events_count: 0,
@@ -66,35 +77,64 @@ impl InFlightSpan {
         }
     }
 
-    /// Merges attributes with last-write-wins semantics (linear scan for <= 32 attrs, fast map otherwise).
+    /// Merges attributes with last-write-wins semantics, capped at `MAX_ATTRS_PER_SPAN` (`128`),
+    /// incrementing `dropped_attributes_count` for dropped keys (`R-07`).
     fn merge_attributes(&mut self, incoming: Vec<KeyValue>) {
-        if self.attributes.is_empty() {
-            self.attributes = incoming;
+        if incoming.is_empty() {
             return;
         }
-        if self.attributes.len() + incoming.len() <= 32 {
-            for kv in incoming {
-                if let Some(existing) = self.attributes.iter_mut().find(|a| a.key == kv.key) {
-                    existing.value = kv.value;
-                } else {
-                    self.attributes.push(kv);
-                }
-            }
-        } else {
-            let mut idx_map: AHashMap<String, usize> =
-                AHashMap::with_capacity(self.attributes.len() + incoming.len());
+        // Promote to persistent O(1) index once total attributes exceed 16.
+        if self.attr_index.is_none() && self.attributes.len() + incoming.len() > 16 {
+            let mut idx_map = HashMap::with_capacity_and_hasher(
+                (self.attributes.len() + incoming.len()).min(MAX_ATTRS_PER_SPAN),
+                RandomState::new(),
+            );
             for (i, kv) in self.attributes.iter().enumerate() {
                 idx_map.insert(kv.key.clone(), i);
             }
+            self.attr_index = Some(idx_map);
+        }
+
+        if let Some(ref mut idx_map) = self.attr_index {
             for kv in incoming {
                 if let Some(&idx) = idx_map.get(&kv.key) {
                     self.attributes[idx].value = kv.value;
-                } else {
+                } else if self.attributes.len() < MAX_ATTRS_PER_SPAN {
                     let idx = self.attributes.len();
                     idx_map.insert(kv.key.clone(), idx);
                     self.attributes.push(kv);
+                } else {
+                    self.dropped_attributes_count = self.dropped_attributes_count.saturating_add(1);
                 }
             }
+        } else {
+            for kv in incoming {
+                if let Some(existing) = self.attributes.iter_mut().find(|a| a.key == kv.key) {
+                    existing.value = kv.value;
+                } else if self.attributes.len() < MAX_ATTRS_PER_SPAN {
+                    self.attributes.push(kv);
+                } else {
+                    self.dropped_attributes_count = self.dropped_attributes_count.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_event(&mut self, event: Event) {
+        if self.events.len() < MAX_EVENTS_PER_SPAN {
+            self.events.push(event);
+        } else {
+            self.dropped_events_count = self.dropped_events_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn push_link(&mut self, link: Link) {
+        if self.links.len() < MAX_LINKS_PER_SPAN {
+            self.links.push(link);
+        } else {
+            self.dropped_links_count = self.dropped_links_count.saturating_add(1);
         }
     }
 
@@ -131,21 +171,34 @@ impl InFlightSpan {
 }
 
 /// Active span assembler supporting all 7 OTLP SpanEvent lifecycle operations across
-/// Codec `0x01` and Codec `0x02`, seeded `AHash`, and O(N) stale-span GC.
+/// Codec `0x01` and Codec `0x02`, seeded `AHash`, strict per-span & table bounds (`R-07`),
+/// and O(N) stale-span GC.
 pub struct ActiveSpans {
     inflight: HashMap<SpanKey, InFlightSpan, RandomState>,
     completed: Vec<(u32, Span)>,
     max_inflight: usize,
+    max_completed: usize,
     stale_timeout: Duration,
+    last_full_gc: Option<Instant>,
+    dropped_inflight_spans: u64,
+    dropped_completed_spans: u64,
 }
 
 impl ActiveSpans {
     pub fn new(max_inflight: usize, stale_timeout: Duration) -> Self {
+        Self::with_limits(max_inflight, DEFAULT_MAX_COMPLETED_SPANS, stale_timeout)
+    }
+
+    pub fn with_limits(max_inflight: usize, max_completed: usize, stale_timeout: Duration) -> Self {
         Self {
             inflight: HashMap::with_capacity_and_hasher(256, RandomState::new()),
             completed: Vec::with_capacity(256),
-            max_inflight,
+            max_inflight: max_inflight.max(1),
+            max_completed: max_completed.max(1),
             stale_timeout,
+            last_full_gc: None,
+            dropped_inflight_spans: 0,
+            dropped_completed_spans: 0,
         }
     }
 
@@ -157,6 +210,64 @@ impl ActiveSpans {
     #[inline]
     pub fn completed_len(&self) -> usize {
         self.completed.len()
+    }
+
+    #[inline]
+    pub fn is_completed_full(&self) -> bool {
+        self.completed.len() >= self.max_completed
+    }
+
+    #[inline]
+    pub fn dropped_inflight_spans(&self) -> u64 {
+        self.dropped_inflight_spans
+    }
+
+    #[inline]
+    pub fn dropped_completed_spans(&self) -> u64 {
+        self.dropped_completed_spans
+    }
+
+    /// Looks up or inserts an in-flight span while strictly enforcing `max_inflight` (`R-07`).
+    /// When full, attempts bounded stale-span GC (throttled to avoid O(N^2) churn under flood);
+    /// if still full, drops the new span and returns `None`.
+    fn get_or_insert_inflight(
+        &mut self,
+        key: SpanKey,
+        scope_ref: u32,
+        now: Instant,
+    ) -> Option<&mut InFlightSpan> {
+        if self.inflight.contains_key(&key) {
+            return self.inflight.get_mut(&key);
+        }
+        if self.inflight.len() >= self.max_inflight {
+            let min_gc_gap = self.stale_timeout.min(Duration::from_millis(100));
+            let should_gc = self
+                .last_full_gc
+                .is_none_or(|prev| now.duration_since(prev) >= min_gc_gap);
+            if should_gc {
+                self.last_full_gc = Some(now);
+                self.gc_stale_spans(now);
+            }
+            if self.inflight.len() >= self.max_inflight {
+                self.dropped_inflight_spans = self.dropped_inflight_spans.saturating_add(1);
+                return None;
+            }
+        }
+        let (trace_id, span_id) = key;
+        Some(
+            self.inflight
+                .entry(key)
+                .or_insert_with(|| InFlightSpan::new(scope_ref, trace_id, span_id, now)),
+        )
+    }
+
+    #[inline]
+    fn push_completed(&mut self, item: (u32, Span)) {
+        if self.completed.len() < self.max_completed {
+            self.completed.push(item);
+        } else {
+            self.dropped_completed_spans = self.dropped_completed_spans.saturating_add(1);
+        }
     }
 
     /// Processes a Codec `0x01` `SpanEventView`.
@@ -173,9 +284,9 @@ impl ActiveSpans {
                 ..
             } => {
                 let attrs = collect_tlv_attrs(ev.body.attrs(), dict);
-                let span = self.inflight.entry(key).or_insert_with(|| {
-                    InFlightSpan::new(ev.scope_ref, ev.trace_id, ev.span_id, now)
-                });
+                let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
+                    return;
+                };
                 span.scope_ref = ev.scope_ref;
                 span.kind = span_kind as i32;
                 span.flags = flags;
@@ -220,12 +331,12 @@ impl ActiveSpans {
                     .saturating_add(dropped_events_count);
                 span.dropped_links_count =
                     span.dropped_links_count.saturating_add(dropped_links_count);
-                self.completed.push(span.into_proto());
+                self.push_completed(span.into_proto());
             }
             SpanEventBodyView::ChangeSpanName { name } => {
-                let span = self.inflight.entry(key).or_insert_with(|| {
-                    InFlightSpan::new(ev.scope_ref, ev.trace_id, ev.span_id, now)
-                });
+                let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
+                    return;
+                };
                 span.name = name.to_owned();
                 span.last_updated = now;
             }
@@ -234,9 +345,9 @@ impl ActiveSpans {
                 ..
             } => {
                 let attrs = collect_tlv_attrs(ev.body.attrs(), dict);
-                let span = self.inflight.entry(key).or_insert_with(|| {
-                    InFlightSpan::new(ev.scope_ref, ev.trace_id, ev.span_id, now)
-                });
+                let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
+                    return;
+                };
                 span.dropped_attributes_count = span
                     .dropped_attributes_count
                     .saturating_add(dropped_attributes_count);
@@ -250,19 +361,21 @@ impl ActiveSpans {
                         links.push(link_view_to_proto(&link, dict));
                     }
                 }
-                let span = self.inflight.entry(key).or_insert_with(|| {
-                    InFlightSpan::new(ev.scope_ref, ev.trace_id, ev.span_id, now)
-                });
-                span.links.extend(links);
+                let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
+                    return;
+                };
+                for link in links {
+                    span.push_link(link);
+                }
                 span.last_updated = now;
             }
             SpanEventBodyView::SetStatus {
                 status_code,
                 status_message,
             } => {
-                let span = self.inflight.entry(key).or_insert_with(|| {
-                    InFlightSpan::new(ev.scope_ref, ev.trace_id, ev.span_id, now)
-                });
+                let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
+                    return;
+                };
                 span.status_code = status_code as i32;
                 span.status_message = status_message.unwrap_or("").to_owned();
                 span.has_status = true;
@@ -274,10 +387,10 @@ impl ActiveSpans {
                 ..
             } => {
                 let attrs = collect_tlv_attrs(ev.body.attrs(), dict);
-                let span = self.inflight.entry(key).or_insert_with(|| {
-                    InFlightSpan::new(ev.scope_ref, ev.trace_id, ev.span_id, now)
-                });
-                span.events.push(Event {
+                let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
+                    return;
+                };
+                span.push_event(Event {
                     time_unix_nano: ev.timestamp_ns,
                     name: name.to_owned(),
                     attributes: attrs,
@@ -324,10 +437,9 @@ impl ActiveSpans {
 
             match kind {
                 SpanEventKind::StartSpan => {
-                    let span = self
-                        .inflight
-                        .entry(key)
-                        .or_insert_with(|| InFlightSpan::new(scope_ref, trace_id, span_id, now));
+                    let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
+                        continue;
+                    };
                     span.scope_ref = scope_ref;
                     span.kind = meta as i32;
                     span.flags = batch.span_flags(row);
@@ -386,21 +498,19 @@ impl ActiveSpans {
                             .dropped_links_count
                             .saturating_add(*dropped_links_count);
                     }
-                    self.completed.push(span.into_proto());
+                    self.push_completed(span.into_proto());
                 }
                 SpanEventKind::ChangeSpanName => {
-                    let span = self
-                        .inflight
-                        .entry(key)
-                        .or_insert_with(|| InFlightSpan::new(scope_ref, trace_id, span_id, now));
+                    let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
+                        continue;
+                    };
                     span.name = name.to_owned();
                     span.last_updated = now;
                 }
                 SpanEventKind::UpdateAttributes => {
-                    let span = self
-                        .inflight
-                        .entry(key)
-                        .or_insert_with(|| InFlightSpan::new(scope_ref, trace_id, span_id, now));
+                    let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
+                        continue;
+                    };
                     if let Some(TraceAuxView::DroppedAttrsAux {
                         dropped_attributes_count,
                         ..
@@ -415,32 +525,30 @@ impl ActiveSpans {
                 }
                 SpanEventKind::AddLink => {
                     if let Some(aux @ TraceAuxView::LinksAux { .. }) = aux_for_row {
-                        let span = self.inflight.entry(key).or_insert_with(|| {
-                            InFlightSpan::new(scope_ref, trace_id, span_id, now)
-                        });
+                        let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
+                            continue;
+                        };
                         if let Some(iter) = aux.links() {
                             for link in iter.flatten() {
-                                span.links.push(link_view_to_proto(&link, dict));
+                                span.push_link(link_view_to_proto(&link, dict));
                             }
                         }
                         span.last_updated = now;
                     }
                 }
                 SpanEventKind::SetStatus => {
-                    let span = self
-                        .inflight
-                        .entry(key)
-                        .or_insert_with(|| InFlightSpan::new(scope_ref, trace_id, span_id, now));
+                    let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
+                        continue;
+                    };
                     span.status_code = meta as i32;
                     span.status_message = name.to_owned();
                     span.has_status = true;
                     span.last_updated = now;
                 }
                 SpanEventKind::AddEvent => {
-                    let span = self
-                        .inflight
-                        .entry(key)
-                        .or_insert_with(|| InFlightSpan::new(scope_ref, trace_id, span_id, now));
+                    let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
+                        continue;
+                    };
                     let dropped = match aux_for_row {
                         Some(TraceAuxView::DroppedAttrsAux {
                             dropped_attributes_count,
@@ -448,7 +556,7 @@ impl ActiveSpans {
                         }) => *dropped_attributes_count,
                         _ => 0,
                     };
-                    span.events.push(Event {
+                    span.push_event(Event {
                         time_unix_nano: ts,
                         name: name.to_owned(),
                         attributes: attrs,

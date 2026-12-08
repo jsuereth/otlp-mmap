@@ -557,10 +557,12 @@ fn metric_storage_all_5_aggregations_and_allowed_key_filtering() {
         let ev = decode_span_event(&buf[..len]).unwrap();
         spans.apply_event(&ev, dict, now + Duration::from_millis(i as u64));
     }
-    assert_eq!(spans.inflight_len(), 5);
-    let evicted = spans.gc_stale_spans(now + Duration::from_secs(1));
-    assert_eq!(evicted, 3);
+    // ActiveSpans enforces max_inflight on insert (R-07) and evicts stale spans on GC
     assert_eq!(spans.inflight_len(), 2);
+    assert_eq!(spans.dropped_inflight_spans(), 3);
+    let evicted = spans.gc_stale_spans(now + Duration::from_secs(61));
+    assert_eq!(evicted, 2);
+    assert_eq!(spans.inflight_len(), 0);
 }
 
 #[tokio::test]

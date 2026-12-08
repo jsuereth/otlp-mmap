@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 
 use crate::error::ProtocolError;
-use crate::layout::align_up;
+use crate::layout::{MAX_HISTOGRAM_BOUNDARIES, MAX_SUMMARY_QUANTILES, checked_align_up};
 use crate::tlv::{OwnedTlvAttr, SliceReader, decode_tlv_attr, encode_owned_tlv_attr};
 
 /// Dictionary v2 entry kind discriminants (Spec Section 9.2).
@@ -202,7 +202,8 @@ pub fn frame_dict_entry(kind: DictEntryKind, payload: &[u8]) -> Result<Vec<u8>, 
         .checked_add(payload.len())
         .and_then(|v| u32::try_from(v).ok())
         .ok_or(ProtocolError::InvalidLayout("dict entry_len overflow"))?;
-    let aligned_len = align_up(entry_len as usize, 8);
+    let aligned_len = checked_align_up(entry_len as usize, 8)
+        .ok_or(ProtocolError::InvalidLayout("dict aligned_len overflow"))?;
     let mut out = vec![0u8; aligned_len];
     out[0..4].copy_from_slice(&entry_len.to_le_bytes());
     out[4] = kind as u8;
@@ -362,7 +363,8 @@ pub fn decode_dict_entry(buf: &[u8]) -> Result<(DictEntry, usize), ProtocolError
     }
     let payload = &buf[8..entry_len];
     let entry = decode_dict_payload(kind, payload)?;
-    let aligned = align_up(entry_len, 8);
+    let aligned = checked_align_up(entry_len, 8)
+        .ok_or(ProtocolError::InvalidLayout("dict aligned_len overflow"))?;
     Ok((entry, aligned))
 }
 
@@ -495,6 +497,11 @@ pub fn decode_metric_ref_payload(payload: &[u8]) -> Result<MetricRefEntry, Proto
             if reserved != 0 {
                 return Err(ProtocolError::NonZeroReserved);
             }
+            if boundary_count > MAX_HISTOGRAM_BOUNDARIES {
+                return Err(ProtocolError::InvalidLayout(
+                    "histogram boundary_count exceeds 1024",
+                ));
+            }
             let mut boundaries = Vec::with_capacity(boundary_count.min(64));
             let mut prev = f64::NEG_INFINITY;
             for _ in 0..boundary_count {
@@ -533,6 +540,11 @@ pub fn decode_metric_ref_payload(payload: &[u8]) -> Result<MetricRefEntry, Proto
             let reserved = r.read_u16()?;
             if reserved != 0 {
                 return Err(ProtocolError::NonZeroReserved);
+            }
+            if quantile_count > MAX_SUMMARY_QUANTILES {
+                return Err(ProtocolError::InvalidLayout(
+                    "summary quantile_count exceeds 64",
+                ));
             }
             let mut quantiles = Vec::with_capacity(quantile_count.min(32));
             let mut prev = -1.0f64;

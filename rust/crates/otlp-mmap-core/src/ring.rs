@@ -3,7 +3,7 @@
 use crate::error::{ProtocolError, RingWriteError};
 use crate::layout::{
     CodecId, FRAME_ENVELOPE_SIZE, MPSC_HEADER_SIZE, SPSC_HEADER_SIZE, SPSC_STAGING_SLAB_SIZE,
-    SignalKind, align_up,
+    SignalKind, align_up, checked_align_up,
 };
 use crate::shm::{ShmMapping, is_pid_alive};
 use std::sync::atomic::Ordering;
@@ -175,7 +175,8 @@ impl SpscProducer {
 }
 
 /// Single-Producer Single-Consumer (SPSC) byte-stream shard consumer.
-/// Zero per-frame atomics, zero `memset(0)`.
+/// Zero per-frame atomics, zero `memset(0)`, zero steady-state heap allocations
+/// (copies each frame payload into a pre-allocated consumer-private scratch buffer).
 pub struct SpscConsumer {
     shard_offset: usize,
     data_offset: usize,
@@ -185,6 +186,8 @@ pub struct SpscConsumer {
     has_staging: bool,
     local_head: u64,
     staging_salvaged: bool,
+    /// Pre-allocated consumer-private snapshot buffer (`R-01`: never borrow `MAP_SHARED`).
+    scratch: Vec<u8>,
 }
 
 impl SpscConsumer {
@@ -194,32 +197,64 @@ impl SpscConsumer {
         capacity: u64,
         max_frame_size: u32,
         has_staging: bool,
-    ) -> Self {
+    ) -> Result<Self, ProtocolError> {
+        if !capacity.is_power_of_two() || capacity < FRAME_ENVELOPE_SIZE as u64 {
+            return Err(ProtocolError::InvalidLayout(
+                "SPSC capacity must be a power of two >= 8",
+            ));
+        }
+        let data_offset = shard_offset
+            .checked_add(SPSC_HEADER_SIZE)
+            .ok_or(ProtocolError::InvalidLayout("SPSC data_offset overflow"))?;
+        let data_end = data_offset
+            .checked_add(capacity as usize)
+            .ok_or(ProtocolError::InvalidLayout("SPSC data_end overflow"))?;
+        let total_end = if has_staging {
+            data_end
+                .checked_add(SPSC_STAGING_SLAB_SIZE)
+                .ok_or(ProtocolError::InvalidLayout("SPSC staging end overflow"))?
+        } else {
+            data_end
+        };
+        if total_end > shm.len() {
+            return Err(ProtocolError::BufferTooShort {
+                expected: total_end,
+                actual: shm.len(),
+            });
+        }
         let local_head = shm
-            .atomic_u64(shard_offset + SPSC_HEAD_OFF)
+            .try_atomic_u64(shard_offset + SPSC_HEAD_OFF)?
             .load(Ordering::Acquire);
-        Self {
+        if !local_head.is_multiple_of(8) {
+            return Err(ProtocolError::InvalidAlignment {
+                offset: local_head,
+                align: 8,
+            });
+        }
+        let scratch_len = (max_frame_size as usize).max(SPSC_STAGING_SLAB_SIZE);
+        Ok(Self {
             shard_offset,
-            data_offset: shard_offset + SPSC_HEADER_SIZE,
+            data_offset,
             capacity,
             mask: capacity - 1,
             max_frame_size,
             has_staging,
             local_head,
             staging_salvaged: false,
-        }
+            scratch: vec![0u8; scratch_len],
+        })
     }
 
     #[inline]
     pub fn has_data(&self, shm: &ShmMapping) -> bool {
-        let tail = shm
-            .atomic_u64(self.shard_offset + SPSC_TAIL_OFF)
-            .load(Ordering::Acquire);
-        tail != self.local_head
+        shm.try_atomic_u64(self.shard_offset + SPSC_TAIL_OFF)
+            .map(|a| a.load(Ordering::Acquire) > self.local_head)
+            .unwrap_or(false)
     }
 
     /// Drains up to `max_frames` frames (or `batch_bytes`) from this SPSC shard,
-    /// invoking `on_frame(codec_id, signal_kind, payload)` with zero heap allocations.
+    /// atomically snapshotting each frame payload into consumer-private memory before
+    /// invoking `on_frame(codec_id, signal_kind, payload)` with zero steady-state heap allocations.
     pub fn drain<F>(
         &mut self,
         shm: &ShmMapping,
@@ -231,19 +266,35 @@ impl SpscConsumer {
         F: FnMut(CodecId, SignalKind, &[u8]),
     {
         let avail_tail = shm
-            .atomic_u64(self.shard_offset + SPSC_TAIL_OFF)
+            .try_atomic_u64(self.shard_offset + SPSC_TAIL_OFF)?
             .load(Ordering::Acquire);
+        if avail_tail < self.local_head {
+            return Err(ProtocolError::InvalidLayout(
+                "SPSC tail regressed below head",
+            ));
+        }
         let start_head = self.local_head;
         let mut cur = start_head;
         let mut frames = 0usize;
+        let cap = self.capacity as usize;
 
         while cur < avail_tail && frames < max_frames && (cur - start_head) < batch_bytes as u64 {
             let off = (cur & self.mask) as usize;
+            if off
+                .checked_add(FRAME_ENVELOPE_SIZE)
+                .is_none_or(|end| end > cap)
+            {
+                return Err(ProtocolError::InvalidLayout(
+                    "SPSC frame envelope crosses shard boundary",
+                ));
+            }
             let pos = self.data_offset + off;
-            let raw_len = shm.read_i32_le(pos);
-            let codec_raw = shm.read_u8(pos + 4);
-            let signal_raw = shm.read_u8(pos + 5);
-            let frame_flags = shm.read_u16_le(pos + 6);
+            let mut env = [0u8; FRAME_ENVELOPE_SIZE];
+            shm.copy_from_shm_relaxed(pos, &mut env)?;
+            let raw_len = i32::from_le_bytes([env[0], env[1], env[2], env[3]]);
+            let codec_raw = env[4];
+            let signal_raw = env[5];
+            let frame_flags = u16::from_le_bytes([env[6], env[7]]);
 
             if frame_flags != 0 {
                 return Err(ProtocolError::UnknownFlags(frame_flags as u32));
@@ -255,21 +306,36 @@ impl SpscConsumer {
                 });
             }
             let frame_len = raw_len as usize;
-            let aligned_len = align_up(frame_len, 8) as u64;
             if codec_raw == CodecId::Padding as u8 {
-                if cur + (frame_len as u64) > avail_tail || off + frame_len > self.capacity as usize
-                {
+                if !frame_len.is_multiple_of(8) || off.checked_add(frame_len) != Some(cap) {
                     return Err(ProtocolError::InvalidFrameLen {
                         len: raw_len,
                         max_frame_size: self.max_frame_size,
                     });
                 }
-                cur += frame_len as u64;
+                let next_cur = cur
+                    .checked_add(frame_len as u64)
+                    .ok_or(ProtocolError::InvalidLayout("SPSC cursor overflow"))?;
+                if next_cur > avail_tail {
+                    return Err(ProtocolError::InvalidFrameLen {
+                        len: raw_len,
+                        max_frame_size: self.max_frame_size,
+                    });
+                }
+                cur = next_cur;
                 continue;
             }
-            if aligned_len > self.max_frame_size as u64
-                || cur + aligned_len > avail_tail
-                || off + frame_len > self.capacity as usize
+            let aligned_len =
+                checked_align_up(frame_len, 8).ok_or(ProtocolError::InvalidFrameLen {
+                    len: raw_len,
+                    max_frame_size: self.max_frame_size,
+                })?;
+            let next_cur = cur
+                .checked_add(aligned_len as u64)
+                .ok_or(ProtocolError::InvalidLayout("SPSC cursor overflow"))?;
+            if aligned_len > self.max_frame_size as usize
+                || next_cur > avail_tail
+                || off.checked_add(aligned_len).is_none_or(|end| end > cap)
             {
                 return Err(ProtocolError::InvalidFrameLen {
                     len: raw_len,
@@ -279,16 +345,17 @@ impl SpscConsumer {
 
             let codec_id = CodecId::from_u8(codec_raw)?;
             let signal_kind = SignalKind::from_u8(signal_raw)?;
-            let payload = shm.slice(pos + FRAME_ENVELOPE_SIZE, frame_len - FRAME_ENVELOPE_SIZE);
-            on_frame(codec_id, signal_kind, payload);
+            let payload_len = frame_len - FRAME_ENVELOPE_SIZE;
+            shm.copy_from_shm_relaxed(pos + FRAME_ENVELOPE_SIZE, &mut self.scratch[..payload_len])?;
+            on_frame(codec_id, signal_kind, &self.scratch[..payload_len]);
             frames += 1;
-            cur += aligned_len;
+            cur = next_cur;
         }
 
         if cur > start_head {
-            shm.atomic_u64(self.shard_offset + SPSC_HEAD_OFF)
+            shm.try_atomic_u64(self.shard_offset + SPSC_HEAD_OFF)?
                 .store(cur, Ordering::Release);
-            shm.atomic_u64(self.shard_offset + SPSC_ACKED_HEAD_OFF)
+            shm.try_atomic_u64(self.shard_offset + SPSC_ACKED_HEAD_OFF)?
                 .store(cur, Ordering::Release);
             self.local_head = cur;
         }
@@ -308,27 +375,36 @@ impl SpscConsumer {
             return Ok(false);
         }
         let len = shm
-            .atomic_u32(self.shard_offset + SPSC_STAGING_BYTES_OFF)
+            .try_atomic_u32(self.shard_offset + SPSC_STAGING_BYTES_OFF)?
             .load(Ordering::Acquire) as usize;
         if !(FRAME_ENVELOPE_SIZE..=SPSC_STAGING_SLAB_SIZE).contains(&len) {
             return Ok(false);
         }
         let slab_off = self.data_offset + (self.capacity as usize);
-        let raw_len = shm.read_i32_le(slab_off);
+        let mut env = [0u8; FRAME_ENVELOPE_SIZE];
+        shm.copy_from_shm_relaxed(slab_off, &mut env)?;
+        let raw_len = i32::from_le_bytes([env[0], env[1], env[2], env[3]]);
+        let codec_raw = env[4];
+        let signal_raw = env[5];
+        let frame_flags = u16::from_le_bytes([env[6], env[7]]);
+        if frame_flags != 0 {
+            return Err(ProtocolError::UnknownFlags(frame_flags as u32));
+        }
         if raw_len < FRAME_ENVELOPE_SIZE as i32 || (raw_len as usize) > len {
             return Err(ProtocolError::InvalidFrameLen {
                 len: raw_len,
                 max_frame_size: SPSC_STAGING_SLAB_SIZE as u32,
             });
         }
-        let codec_id = CodecId::from_u8(shm.read_u8(slab_off + 4))?;
-        let signal_kind = SignalKind::from_u8(shm.read_u8(slab_off + 5))?;
-        let payload = shm.slice(
+        let codec_id = CodecId::from_u8(codec_raw)?;
+        let signal_kind = SignalKind::from_u8(signal_raw)?;
+        let payload_len = (raw_len as usize) - FRAME_ENVELOPE_SIZE;
+        shm.copy_from_shm_relaxed(
             slab_off + FRAME_ENVELOPE_SIZE,
-            (raw_len as usize) - FRAME_ENVELOPE_SIZE,
-        );
-        on_frame(codec_id, signal_kind, payload);
-        shm.atomic_u32(self.shard_offset + SPSC_STAGING_BYTES_OFF)
+            &mut self.scratch[..payload_len],
+        )?;
+        on_frame(codec_id, signal_kind, &self.scratch[..payload_len]);
+        shm.try_atomic_u32(self.shard_offset + SPSC_STAGING_BYTES_OFF)?
             .store(0, Ordering::Release);
         self.staging_salvaged = true;
         Ok(true)
@@ -528,7 +604,8 @@ impl MpscProducer {
     }
 }
 
-/// Aeron-style MPSC shard consumer with HoL-free tombstone skip & L1-hot batch zeroing.
+/// Aeron-style MPSC shard consumer with HoL-free tombstone skip, L1-hot batch zeroing,
+/// and zero-UB atomic snapshot copying into a pre-allocated consumer-private scratch buffer.
 pub struct MpscConsumer {
     shard_offset: usize,
     data_offset: usize,
@@ -540,6 +617,8 @@ pub struct MpscConsumer {
     /// Tracks `(stalled_cursor, first_observed_instant)` for negative-length tombstone timeout.
     stalled_at: Option<(u64, Instant)>,
     tombstones_skipped: u64,
+    /// Pre-allocated consumer-private snapshot buffer (`R-01`: never borrow `MAP_SHARED`).
+    scratch: Vec<u8>,
 }
 
 impl MpscConsumer {
@@ -549,20 +628,43 @@ impl MpscConsumer {
         expected_capacity: u64,
         expected_max_frame_size: u32,
     ) -> Result<Self, ProtocolError> {
-        let cap = shm.read_u64_le(shard_offset + MPSC_CAPACITY_OFF);
-        let mfs = shm.read_u32_le(shard_offset + MPSC_MAX_FRAME_SIZE_OFF);
-        let timeout_ms = shm.read_u32_le(shard_offset + MPSC_TOMBSTONE_TIMEOUT_OFF);
+        let cap = shm.try_read_u64_le(shard_offset + MPSC_CAPACITY_OFF)?;
+        let mfs = shm.try_read_u32_le(shard_offset + MPSC_MAX_FRAME_SIZE_OFF)?;
+        let timeout_ms = shm.try_read_u32_le(shard_offset + MPSC_TOMBSTONE_TIMEOUT_OFF)?;
         if cap != expected_capacity || mfs != expected_max_frame_size {
             return Err(ProtocolError::InvalidLayout(
                 "MPSC shard header does not match LaneDescriptor",
             ));
         }
+        if !cap.is_power_of_two() || cap < FRAME_ENVELOPE_SIZE as u64 {
+            return Err(ProtocolError::InvalidLayout(
+                "MPSC capacity must be a power of two >= 8",
+            ));
+        }
+        let data_offset = shard_offset
+            .checked_add(MPSC_HEADER_SIZE)
+            .ok_or(ProtocolError::InvalidLayout("MPSC data_offset overflow"))?;
+        let data_end = data_offset
+            .checked_add(cap as usize)
+            .ok_or(ProtocolError::InvalidLayout("MPSC data_end overflow"))?;
+        if data_end > shm.len() {
+            return Err(ProtocolError::BufferTooShort {
+                expected: data_end,
+                actual: shm.len(),
+            });
+        }
         let local_head = shm
-            .atomic_u64(shard_offset + MPSC_HEAD_OFF)
+            .try_atomic_u64(shard_offset + MPSC_HEAD_OFF)?
             .load(Ordering::Acquire);
+        if !local_head.is_multiple_of(8) {
+            return Err(ProtocolError::InvalidAlignment {
+                offset: local_head,
+                align: 8,
+            });
+        }
         Ok(Self {
             shard_offset,
-            data_offset: shard_offset + MPSC_HEADER_SIZE,
+            data_offset,
             capacity: cap,
             mask: cap - 1,
             max_frame_size: mfs,
@@ -570,6 +672,7 @@ impl MpscConsumer {
             local_head,
             stalled_at: None,
             tombstones_skipped: 0,
+            scratch: vec![0u8; mfs as usize],
         })
     }
 
@@ -581,9 +684,15 @@ impl MpscConsumer {
     #[inline]
     pub fn has_data(&self, shm: &ShmMapping) -> bool {
         let off = (self.local_head & self.mask) as usize;
-        shm.atomic_i32(self.data_offset + off)
-            .load(Ordering::Acquire)
-            != 0
+        if off
+            .checked_add(4)
+            .is_none_or(|e| e > self.capacity as usize)
+        {
+            return false;
+        }
+        shm.try_atomic_i32(self.data_offset + off)
+            .map(|a| a.load(Ordering::Acquire) != 0)
+            .unwrap_or(false)
     }
 
     /// Drains up to `max_frames` frames (or `batch_bytes`) from this MPSC shard,
@@ -608,11 +717,20 @@ impl MpscConsumer {
         let start_head = self.local_head;
         let mut cur = start_head;
         let mut frames = 0usize;
+        let cap = self.capacity as usize;
 
         while frames < max_frames && (cur - start_head) < batch_bytes as u64 {
             let off = (cur & self.mask) as usize;
+            if off
+                .checked_add(FRAME_ENVELOPE_SIZE)
+                .is_none_or(|end| end > cap)
+            {
+                return Err(ProtocolError::InvalidLayout(
+                    "MPSC frame envelope crosses shard boundary",
+                ));
+            }
             let pos = self.data_offset + off;
-            let raw_len = shm.atomic_i32(pos).load(Ordering::Acquire);
+            let raw_len = shm.try_atomic_i32(pos)?.load(Ordering::Acquire);
 
             if raw_len == 0 {
                 // Empty / pre-Phase-1 slot
@@ -622,9 +740,11 @@ impl MpscConsumer {
             if raw_len > 0 {
                 self.stalled_at = None;
                 let frame_len = raw_len as usize;
-                let codec_raw = shm.read_u8(pos + 4);
-                let signal_raw = shm.read_u8(pos + 5);
-                let frame_flags = shm.read_u16_le(pos + 6);
+                let mut hdr_tail = [0u8; 4];
+                shm.copy_from_shm_relaxed(pos + 4, &mut hdr_tail)?;
+                let codec_raw = hdr_tail[0];
+                let signal_raw = hdr_tail[1];
+                let frame_flags = u16::from_le_bytes([hdr_tail[2], hdr_tail[3]]);
                 if frame_flags != 0 {
                     return Err(ProtocolError::UnknownFlags(frame_flags as u32));
                 }
@@ -635,18 +755,27 @@ impl MpscConsumer {
                     });
                 }
                 if codec_raw == CodecId::Padding as u8 {
-                    if off + frame_len > self.capacity as usize {
+                    if !frame_len.is_multiple_of(8) || off.checked_add(frame_len) != Some(cap) {
                         return Err(ProtocolError::InvalidFrameLen {
                             len: raw_len,
                             max_frame_size: self.max_frame_size,
                         });
                     }
-                    cur += frame_len as u64;
+                    cur = cur
+                        .checked_add(frame_len as u64)
+                        .ok_or(ProtocolError::InvalidLayout("MPSC cursor overflow"))?;
                     continue;
                 }
-                let aligned_len = align_up(frame_len, 8);
+                let aligned_len =
+                    checked_align_up(frame_len, 8).ok_or(ProtocolError::InvalidFrameLen {
+                        len: raw_len,
+                        max_frame_size: self.max_frame_size,
+                    })?;
+                let next_cur = cur
+                    .checked_add(aligned_len as u64)
+                    .ok_or(ProtocolError::InvalidLayout("MPSC cursor overflow"))?;
                 if aligned_len > self.max_frame_size as usize
-                    || off + frame_len > self.capacity as usize
+                    || off.checked_add(aligned_len).is_none_or(|end| end > cap)
                 {
                     return Err(ProtocolError::InvalidFrameLen {
                         len: raw_len,
@@ -655,17 +784,23 @@ impl MpscConsumer {
                 }
                 let codec_id = CodecId::from_u8(codec_raw)?;
                 let signal_kind = SignalKind::from_u8(signal_raw)?;
-                let payload = shm.slice(pos + FRAME_ENVELOPE_SIZE, frame_len - FRAME_ENVELOPE_SIZE);
-                on_frame(codec_id, signal_kind, payload);
+                let payload_len = frame_len - FRAME_ENVELOPE_SIZE;
+                shm.copy_from_shm_relaxed(
+                    pos + FRAME_ENVELOPE_SIZE,
+                    &mut self.scratch[..payload_len],
+                )?;
+                on_frame(codec_id, signal_kind, &self.scratch[..payload_len]);
                 frames += 1;
-                cur += aligned_len as u64;
+                cur = next_cur;
             } else {
                 // raw_len < 0: In-flight Phase-1 reservation
                 let skip_len = raw_len.unsigned_abs() as u64;
                 if skip_len < FRAME_ENVELOPE_SIZE as u64
                     || !skip_len.is_multiple_of(8)
                     || skip_len > self.max_frame_size as u64
-                    || off + (skip_len as usize) > self.capacity as usize
+                    || off
+                        .checked_add(skip_len as usize)
+                        .is_none_or(|end| end > cap)
                 {
                     return Err(ProtocolError::InvalidFrameLen {
                         len: raw_len,
@@ -689,7 +824,11 @@ impl MpscConsumer {
                 if dead {
                     self.stalled_at = None;
                     self.tombstones_skipped += 1;
-                    cur += skip_len;
+                    cur = cur
+                        .checked_add(skip_len)
+                        .ok_or(ProtocolError::InvalidLayout(
+                            "MPSC tombstone cursor overflow",
+                        ))?;
                     continue;
                 }
                 break;
@@ -700,20 +839,19 @@ impl MpscConsumer {
         if cur > start_head {
             let drained = (cur - start_head) as usize;
             let start_off = (start_head & self.mask) as usize;
-            let cap = self.capacity as usize;
             if drained >= cap {
-                shm.zero_bytes(self.data_offset, cap);
+                shm.try_zero_bytes(self.data_offset, cap)?;
             } else if start_off + drained <= cap {
-                shm.zero_bytes(self.data_offset + start_off, drained);
+                shm.try_zero_bytes(self.data_offset + start_off, drained)?;
             } else {
                 let first = cap - start_off;
-                shm.zero_bytes(self.data_offset + start_off, first);
-                shm.zero_bytes(self.data_offset, drained - first);
+                shm.try_zero_bytes(self.data_offset + start_off, first)?;
+                shm.try_zero_bytes(self.data_offset, drained - first)?;
             }
 
-            shm.atomic_u64(self.shard_offset + MPSC_HEAD_OFF)
+            shm.try_atomic_u64(self.shard_offset + MPSC_HEAD_OFF)?
                 .store(cur, Ordering::Release);
-            shm.atomic_u64(self.shard_offset + MPSC_ACKED_HEAD_OFF)
+            shm.try_atomic_u64(self.shard_offset + MPSC_ACKED_HEAD_OFF)?
                 .store(cur, Ordering::Release);
             self.local_head = cur;
         }

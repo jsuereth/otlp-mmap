@@ -2,6 +2,7 @@
 
 use crate::layout::{CONSUMER_SPIN_ITERS, DEFAULT_WAKEUP_TIMEOUT_MS, feature_flags};
 use crate::shm::{ShmMapping, futex_wait_shared, futex_wake_shared};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, fence};
@@ -88,11 +89,23 @@ impl ProducerWakeup {
     }
 }
 
+/// Maximum queued doorbell datagrams drained per wakeup cycle (`R-15`).
+const MAX_UDS_DRAIN_DATAGRAMS: usize = 64;
+
+/// Owned `AF_UNIX` doorbell socket tracked by `(dev, ino)` so `Drop` only unlinks
+/// the exact socket inode it created (preventing rotation-unlink races, `R-15`).
+struct OwnedDoorbellSocket {
+    sock: UnixDatagram,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
 /// Consumer-side wakeup waiter (Spec Section 10).
 pub struct ConsumerWakeup {
     feature_flags: u32,
     timeout_ms: u32,
-    uds_socket: Option<(UnixDatagram, PathBuf)>,
+    uds_socket: Option<OwnedDoorbellSocket>,
 }
 
 impl ConsumerWakeup {
@@ -100,12 +113,40 @@ impl ConsumerWakeup {
         let timeout_ms = timeout_ms.unwrap_or(DEFAULT_WAKEUP_TIMEOUT_MS).max(1);
         let uds_socket = if (flags & feature_flags::HAS_UDS_DOORBELL) != 0 {
             let path = doorbell_socket_path(mmap_path);
-            let _ = std::fs::remove_file(&path);
-            UnixDatagram::bind(&path).ok().and_then(|sock| {
-                sock.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms as u64)))
+            let safe_to_bind = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_socket() {
+                        let _ = std::fs::remove_file(&path);
+                        true
+                    } else {
+                        // Refuse to unlink symlinks, regular files, FIFOs, or directories!
+                        false
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if safe_to_bind {
+                UnixDatagram::bind(&path).ok().and_then(|sock| {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660));
+                    sock.set_read_timeout(Some(std::time::Duration::from_millis(
+                        timeout_ms as u64,
+                    )))
                     .ok()?;
-                Some((sock, path))
-            })
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
+                    if !meta.file_type().is_socket() {
+                        return None;
+                    }
+                    Some(OwnedDoorbellSocket {
+                        sock,
+                        path,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    })
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -116,9 +157,15 @@ impl ConsumerWakeup {
         }
     }
 
+    /// Returns `true` if the `AF_UNIX` doorbell socket was successfully bound.
+    #[inline]
+    pub fn has_uds_socket(&self) -> bool {
+        self.uds_socket.is_some()
+    }
+
     /// Performs adaptive spin (`500` iters) -> Dekker `SeqCst` sleep -> shared `futex` / UDS wait.
     ///
-    /// `has_data` MUST check all active lanes (`SPSC tail != head` or `MPSC frame_len != 0`).
+    /// `has_data` MUST check all active lanes (`SPSC tail > head` or `MPSC frame_len != 0`).
     pub fn wait<F>(&self, header_shm: &ShmMapping, mut has_data: F)
     where
         F: FnMut() -> bool,
@@ -132,7 +179,9 @@ impl ConsumerWakeup {
         }
 
         // 2. Dekker sleep transition
-        let wait_state = header_shm.atomic_u32(WAIT_STATE_OFFSET);
+        let Ok(wait_state) = header_shm.try_atomic_u32(WAIT_STATE_OFFSET) else {
+            return;
+        };
         wait_state.store(WAIT_SLEEPING, Ordering::SeqCst);
         if has_data() {
             wait_state.store(WAIT_RUNNING, Ordering::Relaxed);
@@ -142,9 +191,26 @@ impl ConsumerWakeup {
         // 3. Kernel sleep
         if (self.feature_flags & feature_flags::HAS_FUTEX_WAKEUP) != 0 {
             futex_wait_shared(wait_state, WAIT_SLEEPING, self.timeout_ms);
-        } else if let Some((sock, _)) = &self.uds_socket {
+        } else if let Some(doorbell) = &self.uds_socket {
             let mut buf = [0u8; 64];
-            let _ = sock.recv(&mut buf);
+            if doorbell.sock.recv(&mut buf).is_ok() {
+                // Drain queued datagrams in a bounded non-blocking loop so 1-byte floods
+                // cannot trigger repeated empty wakeups (`R-15`).
+                if doorbell.sock.set_nonblocking(true).is_ok() {
+                    for _ in 0..MAX_UDS_DRAIN_DATAGRAMS {
+                        match doorbell.sock.recv(&mut buf) {
+                            Ok(_) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = doorbell.sock.set_nonblocking(false);
+                    let _ = doorbell
+                        .sock
+                        .set_read_timeout(Some(std::time::Duration::from_millis(
+                            self.timeout_ms as u64,
+                        )));
+                }
+            }
         } else {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.timeout_ms.min(5) as u64
@@ -158,8 +224,13 @@ impl ConsumerWakeup {
 
 impl Drop for ConsumerWakeup {
     fn drop(&mut self) {
-        if let Some((_, path)) = &self.uds_socket {
-            let _ = std::fs::remove_file(path);
+        if let Some(doorbell) = &self.uds_socket
+            && let Ok(meta) = std::fs::symlink_metadata(&doorbell.path)
+            && meta.file_type().is_socket()
+            && meta.dev() == doorbell.dev
+            && meta.ino() == doorbell.ino
+        {
+            let _ = std::fs::remove_file(&doorbell.path);
         }
     }
 }

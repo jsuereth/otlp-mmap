@@ -3,31 +3,48 @@
 use crate::convert::{
     any_value_view_to_proto, resource_entry_to_proto, scope_entry_to_proto, tlv_attr_view_to_proto,
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, RandomState};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use otlp_mmap_core::codec01::LogEventView;
 use otlp_mmap_core::codec02::{LogAuxView, LogsBatchView};
 use otlp_mmap_core::dict::DictionaryReader;
+use std::collections::HashMap;
 
-/// Flat per-scope bucket collector with a single-scope fast path (ADR-004).
+/// Default maximum distinct `scope_ref` buckets buffered per log batch (`R-11`).
+pub const DEFAULT_MAX_SCOPE_BUCKETS: usize = 256;
+const LINEAR_BUCKET_THRESHOLD: usize = 8;
+
+/// Flat per-scope bucket collector with a single-scope fast path (ADR-004),
+/// O(1) indexed lookup above 8 scopes, and strict batch/bucket caps (`R-11`).
 pub struct EventCollector {
     /// `(scope_ref, Vec<LogRecord>)` buckets. Fast path checks `last_scope_idx` first.
     buckets: Vec<(u32, Vec<LogRecord>)>,
+    /// Seeded O(1) scope index activated once `buckets.len() > LINEAR_BUCKET_THRESHOLD`.
+    bucket_index: Option<HashMap<u32, usize, RandomState>>,
     last_scope_ref: u32,
     last_bucket_idx: usize,
     total_records: usize,
     max_batch_size: usize,
+    max_buckets: usize,
+    dropped_records: u64,
 }
 
 impl EventCollector {
     pub fn new(max_batch_size: usize) -> Self {
+        Self::with_limits(max_batch_size, DEFAULT_MAX_SCOPE_BUCKETS)
+    }
+
+    pub fn with_limits(max_batch_size: usize, max_buckets: usize) -> Self {
         Self {
             buckets: Vec::with_capacity(4),
+            bucket_index: None,
             last_scope_ref: 0,
             last_bucket_idx: usize::MAX,
             total_records: 0,
-            max_batch_size,
+            max_batch_size: max_batch_size.max(1),
+            max_buckets: max_buckets.max(1),
+            dropped_records: 0,
         }
     }
 
@@ -47,33 +64,71 @@ impl EventCollector {
     }
 
     #[inline]
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    #[inline]
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    #[inline]
     fn push_record(&mut self, scope_ref: u32, record: LogRecord) {
-        self.total_records += 1;
-        if self.last_bucket_idx < self.buckets.len() && self.last_scope_ref == scope_ref {
-            self.buckets[self.last_bucket_idx].1.push(record);
+        if self.total_records >= self.max_batch_size {
+            self.dropped_records = self.dropped_records.saturating_add(1);
             return;
         }
-        if let Some((idx, (_, vec))) = self
-            .buckets
-            .iter_mut()
-            .enumerate()
-            .find(|(_, (sr, _))| *sr == scope_ref)
-        {
-            vec.push(record);
-            self.last_scope_ref = scope_ref;
-            self.last_bucket_idx = idx;
-        } else {
-            let idx = self.buckets.len();
-            let mut vec = Vec::with_capacity(64);
-            vec.push(record);
-            self.buckets.push((scope_ref, vec));
-            self.last_scope_ref = scope_ref;
-            self.last_bucket_idx = idx;
+        if self.last_bucket_idx < self.buckets.len() && self.last_scope_ref == scope_ref {
+            self.buckets[self.last_bucket_idx].1.push(record);
+            self.total_records += 1;
+            return;
         }
+
+        let found_idx = if let Some(ref index) = self.bucket_index {
+            index.get(&scope_ref).copied()
+        } else {
+            self.buckets.iter().position(|(sr, _)| *sr == scope_ref)
+        };
+
+        if let Some(idx) = found_idx {
+            self.buckets[idx].1.push(record);
+            self.last_scope_ref = scope_ref;
+            self.last_bucket_idx = idx;
+            self.total_records += 1;
+            return;
+        }
+
+        if self.buckets.len() >= self.max_buckets {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return;
+        }
+
+        let idx = self.buckets.len();
+        let mut vec = Vec::with_capacity(4);
+        vec.push(record);
+        self.buckets.push((scope_ref, vec));
+        if let Some(ref mut index) = self.bucket_index {
+            index.insert(scope_ref, idx);
+        } else if self.buckets.len() > LINEAR_BUCKET_THRESHOLD {
+            let mut index =
+                HashMap::with_capacity_and_hasher(self.buckets.len() * 2, RandomState::new());
+            for (i, (sr, _)) in self.buckets.iter().enumerate() {
+                index.insert(*sr, i);
+            }
+            self.bucket_index = Some(index);
+        }
+        self.last_scope_ref = scope_ref;
+        self.last_bucket_idx = idx;
+        self.total_records += 1;
     }
 
     /// Ingests a Codec `0x01` `LogEventView` directly into `ScopeLogBuckets`.
     pub fn record_log_view(&mut self, view: &LogEventView<'_>, dict: &DictionaryReader) {
+        if self.total_records >= self.max_batch_size {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return;
+        }
         let event_name = view
             .event_name_ref
             .and_then(|r| dict.get_string(r).ok())
@@ -108,9 +163,21 @@ impl EventCollector {
 
     /// Ingests a Codec `0x02` `LogsBatchView` directly into `ScopeLogBuckets`.
     pub fn record_logs_batch(&mut self, batch: &LogsBatchView<'_>, dict: &DictionaryReader) {
+        if self.total_records >= self.max_batch_size {
+            self.dropped_records = self
+                .dropped_records
+                .saturating_add(batch.row_count() as u64);
+            return;
+        }
         let aux_entries: Vec<LogAuxView<'_>> = batch.aux_iter().flatten().collect();
 
         for row in 0..batch.row_count() {
+            if self.total_records >= self.max_batch_size {
+                self.dropped_records = self
+                    .dropped_records
+                    .saturating_add((batch.row_count() - row) as u64);
+                break;
+            }
             let scope_ref = batch.scope_ref(row);
             let event_name_ref = batch.event_name_ref(row);
             let event_name = if event_name_ref != 0 {
@@ -185,6 +252,7 @@ impl EventCollector {
             return None;
         }
         let buckets = std::mem::take(&mut self.buckets);
+        self.bucket_index = None;
         self.total_records = 0;
         self.last_scope_ref = 0;
         self.last_bucket_idx = usize::MAX;

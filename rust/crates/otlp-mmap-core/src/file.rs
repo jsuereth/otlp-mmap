@@ -3,19 +3,47 @@
 use crate::dict::{DictionaryReader, DictionaryWriter, init_dict_header};
 use crate::error::{CoreError, ProtocolError, RingWriteError};
 use crate::layout::{
-    CodecId, FILE_HEADER_SIZE, FileConfig, FileHeader, LANE_DESCRIPTOR_SIZE, LANE_DIR_OFFSET,
-    LaneDescriptor, MAGIC, NUM_LANES, PROTOCOL_VERSION, ProducerState, SignalKind, feature_flags,
-    validate_file_regions,
+    CodecId, FILE_HEADER_SIZE, FIRST_LANE_OFFSET, FileConfig, FileHeader, LANE_DESCRIPTOR_SIZE,
+    LANE_DIR_OFFSET, LaneDescriptor, MAGIC, MAX_FILE_SIZE, NUM_LANES, PROTOCOL_VERSION,
+    ProducerState, SignalKind, feature_flags, validate_file_regions,
 };
 use crate::ring::{MpscConsumer, MpscProducer, SpscConsumer, SpscProducer, init_mpsc_header};
 use crate::shm::{ShmMapping, current_tid, is_pid_alive, now_unix_nanos, random_file_generation};
 use crate::wakeup::{ConsumerWakeup, ProducerWakeup};
 use parking_lot::Mutex;
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// RAII cleanup guard that removes an unrenamed temporary `.otlp` file on error.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 // FileHeader CL1 offsets
 const HDR_PRODUCER_HEARTBEAT_OFF: usize = 64;
@@ -84,16 +112,41 @@ impl MmapWriter {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            let mut db = DirBuilder::new();
+            db.recursive(true);
+            #[cfg(unix)]
+            db.mode(0o750);
+            db.create(parent)?;
         }
 
-        // Open/create and truncate cleanly so OS zero-fills all pages (`producer_state = 0 INIT`)
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        // Create a unique temporary file in the target's parent directory using
+        // `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` and mode `0o660`, initialize it to
+        // `ACTIVE`, and atomically `rename()` into place (`R-10`, eliminates accidental
+        // `O_TRUNC` -> `SIGBUS` `R-04` and symlink clobbering).
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("telemetry.otlp");
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent_dir.join(format!(
+            ".{file_name}.tmp.{}.{file_generation:x}.{seq}",
+            std::process::id()
+        ));
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o660)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = opts.open(&tmp_path)?;
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+        #[cfg(unix)]
+        file.set_permissions(std::fs::Permissions::from_mode(0o660))?;
         file.set_len(layout.initial_file_len)?;
 
         // Map `[0 .. initial_file_len)` temporarily to initialize header, lanes, and dict header
@@ -167,6 +220,10 @@ impl MmapWriter {
             config.initial_dict_capacity,
             header.effective_max_dict_bytes(),
         )?);
+
+        // Atomically publish the fully initialized ACTIVE file at `path`.
+        std::fs::rename(&tmp_path, &path)?;
+        tmp_guard.disarm();
 
         let mpsc_writers = std::array::from_fn(|i| {
             let lane = &layout.lanes[i];
@@ -486,6 +543,46 @@ impl Drop for SpscShardLease {
     }
 }
 
+/// Safely peeks a file's `file_generation` without following symlinks, blocking on FIFOs,
+/// or taking ownership of its rings (`R-03`, `R-05`).
+pub fn peek_file_generation(path: &Path) -> Option<u64> {
+    use std::io::Read;
+
+    // Never follow symlinks or open FIFOs/devices.
+    let pre_meta = std::fs::symlink_metadata(path).ok()?;
+    if !pre_meta.file_type().is_file() {
+        return None;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let mut f = opts.open(path).ok()?;
+
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len < FILE_HEADER_SIZE as u64 || len > MAX_FILE_SIZE {
+        return None;
+    }
+
+    let mut buf = [0u8; 64];
+    f.read_exact(&mut buf).ok()?;
+    if buf[0..8] != MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    if version != PROTOCOL_VERSION {
+        return None;
+    }
+    Some(u64::from_le_bytes([
+        buf[48], buf[49], buf[50], buf[51], buf[52], buf[53], buf[54], buf[55],
+    ]))
+}
+
 // ============================================================================
 // MmapReader (Collector side)
 // ============================================================================
@@ -535,15 +632,42 @@ impl MmapReader {
         wakeup_timeout_ms: Option<u32>,
     ) -> Result<Self, CoreError> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        // Reject symlinks and non-regular files (FIFOs, devices, sockets) before opening (`R-03`).
+        let pre_meta = std::fs::symlink_metadata(&path)?;
+        if !pre_meta.file_type().is_file() {
+            return Err(CoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to open symlink or non-regular file",
+            )));
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let file = opts.open(&path)?;
+
+        // Verify the opened file descriptor itself is a regular file via `fstat` (`R-03`).
+        let fd_meta = file.metadata()?;
+        if !fd_meta.file_type().is_file() {
+            return Err(CoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "opened file descriptor is not a regular file",
+            )));
+        }
 
         let deadline = std::time::Instant::now() + init_wait_timeout;
         loop {
             let file_len = file.metadata()?.len();
-            if file_len < FILE_HEADER_SIZE as u64 {
+            if file_len > MAX_FILE_SIZE {
+                return Err(
+                    ProtocolError::InvalidLayout("file exceeds MAX_FILE_SIZE (256 MiB)").into(),
+                );
+            }
+            if file_len < FIRST_LANE_OFFSET {
                 if std::time::Instant::now() >= deadline {
                     return Err(ProtocolError::BufferTooShort {
-                        expected: FILE_HEADER_SIZE,
+                        expected: FIRST_LANE_OFFSET as usize,
                         actual: file_len as usize,
                     }
                     .into());
@@ -552,13 +676,13 @@ impl MmapReader {
                 continue;
             }
 
-            let probe = ShmMapping::map_mut_range(&file, 0, FILE_HEADER_SIZE)?;
-            let mut hdr_bytes = [0u8; FILE_HEADER_SIZE];
-            probe.read_bytes(0, &mut hdr_bytes);
+            // Map only `[0 .. 448)` (FileHeader + LaneDir) to validate BEFORE mapping rings (`R-05`).
+            let probe = ShmMapping::map_mut_range(&file, 0, FIRST_LANE_OFFSET as usize)?;
 
-            // Check magic/version/state before reading lane directory
+            // Load `producer_state` with Acquire ordering BEFORE copying CL0 header bytes
+            // so ARM64/weakly-ordered CPUs never observe stale uninitialized bytes (`R-17`).
             let state = probe
-                .atomic_u32(HDR_PRODUCER_STATE_OFF)
+                .try_atomic_u32(HDR_PRODUCER_STATE_OFF)?
                 .load(Ordering::Acquire);
             if state == ProducerState::Init as u32 {
                 if std::time::Instant::now() >= deadline {
@@ -568,27 +692,29 @@ impl MmapReader {
                 continue;
             }
 
+            let mut hdr_bytes = [0u8; FILE_HEADER_SIZE];
+            probe.copy_from_shm_relaxed(0, &mut hdr_bytes)?;
             let header = FileHeader::decode(&hdr_bytes)?;
-            let ring_len = header.dict_offset as usize;
-            if file_len < header.dict_offset {
-                return Err(ProtocolError::InvalidLayout("file shorter than dict_offset").into());
-            }
 
-            let shm = ShmMapping::map_mut_range(&file, 0, ring_len)?;
             let mut lane_vec = Vec::with_capacity(NUM_LANES);
             for i in 0..NUM_LANES {
                 let mut lbuf = [0u8; LANE_DESCRIPTOR_SIZE];
-                shm.read_bytes(
+                probe.copy_from_shm_relaxed(
                     (LANE_DIR_OFFSET as usize) + i * LANE_DESCRIPTOR_SIZE,
                     &mut lbuf,
-                );
+                )?;
                 lane_vec.push(LaneDescriptor::decode(&lbuf, i)?);
             }
             let lanes: [LaneDescriptor; NUM_LANES] = lane_vec
                 .try_into()
                 .map_err(|_| ProtocolError::InvalidLayout("expected 3 lanes"))?;
 
+            // Validate all bounds, non-overlap, and hard ceilings BEFORE mapping rings (`R-05`).
             validate_file_regions(&header, &lanes, file_len)?;
+            drop(probe);
+
+            let ring_len = header.dict_offset as usize;
+            let shm = ShmMapping::map_mut_range(&file, 0, ring_len)?;
 
             // Attach SPSC and MPSC shard consumers for all 3 lanes
             let has_staging = (header.feature_flags & feature_flags::HAS_MMAP_STAGED_SOA) != 0;
@@ -603,7 +729,7 @@ impl MmapReader {
                         lane.spsc_shard_capacity,
                         lane.max_frame_size,
                         has_staging,
-                    ));
+                    )?);
                 }
                 let mpsc = MpscConsumer::attach(
                     &shm,
@@ -619,10 +745,10 @@ impl MmapReader {
 
             // Detect re-attach (prior collector instance) BEFORE overwriting collector PID & heartbeat
             let prev_collector_pid = shm
-                .atomic_u32(HDR_COLLECTOR_PID_OFF)
+                .try_atomic_u32(HDR_COLLECTOR_PID_OFF)?
                 .load(Ordering::Acquire);
             let prev_collector_heartbeat_ns = shm
-                .atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)
+                .try_atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)?
                 .load(Ordering::Acquire);
             let is_reattached = prev_collector_pid != 0 || prev_collector_heartbeat_ns != 0;
 
@@ -633,13 +759,17 @@ impl MmapReader {
                 && is_pid_alive(header.producer_pid);
 
             // Record collector PID & heartbeat
-            shm.atomic_u32(HDR_COLLECTOR_PID_OFF)
+            shm.try_atomic_u32(HDR_COLLECTOR_PID_OFF)?
                 .store(std::process::id(), Ordering::Relaxed);
-            shm.atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)
+            shm.try_atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)?
                 .store(now_unix_nanos(), Ordering::Relaxed);
 
             let dict_file = file.try_clone()?;
-            let dict = Arc::new(DictionaryReader::open(dict_file, header.dict_offset)?);
+            let dict = Arc::new(DictionaryReader::open_with_limit(
+                dict_file,
+                header.dict_offset,
+                header.effective_max_dict_bytes(),
+            )?);
             let wakeup = ConsumerWakeup::new(&path, header.feature_flags, wakeup_timeout_ms);
 
             return Ok(Self {

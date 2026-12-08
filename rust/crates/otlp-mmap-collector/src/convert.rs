@@ -10,6 +10,17 @@ use otlp_mmap_core::dict::DictionaryReader;
 use otlp_mmap_core::dict_codec::{ResourceEntry, ScopeEntry};
 use otlp_mmap_core::tlv::{AnyValueView, OwnedAnyValue, OwnedTlvAttr, TlvAttrView};
 
+/// Safely resolves a 64-bit TLV dictionary reference, rejecting values `> u32::MAX`
+/// instead of silently truncating via `as u32` (`R-17`).
+#[inline]
+fn resolve_dict_ref64(dict: &DictionaryReader, r: u64) -> String {
+    u32::try_from(r)
+        .ok()
+        .and_then(|r32| dict.get_string(r32).ok())
+        .map(|a| a.as_str().to_owned())
+        .unwrap_or_default()
+}
+
 /// Converts a borrowed `AnyValueView` into an OTLP protobuf `AnyValue`.
 pub fn any_value_view_to_proto(val: &AnyValueView<'_>, dict: &DictionaryReader) -> ProtoAnyValue {
     let inner = match *val {
@@ -19,13 +30,7 @@ pub fn any_value_view_to_proto(val: &AnyValueView<'_>, dict: &DictionaryReader) 
         AnyValueView::Int(i) => Some(ProtoValue::IntValue(i)),
         AnyValueView::Double(d) => Some(ProtoValue::DoubleValue(d)),
         AnyValueView::Bytes(b) => Some(ProtoValue::BytesValue(b.to_vec())),
-        AnyValueView::ValueRef(r) => {
-            let s = dict
-                .get_string(r as u32)
-                .map(|a| a.as_str().to_owned())
-                .unwrap_or_default();
-            Some(ProtoValue::StringValue(s))
-        }
+        AnyValueView::ValueRef(r) => Some(ProtoValue::StringValue(resolve_dict_ref64(dict, r))),
         AnyValueView::Array { .. } => {
             let mut values = Vec::new();
             if let Some(iter) = val.array_iter() {
@@ -50,10 +55,7 @@ pub fn any_value_view_to_proto(val: &AnyValueView<'_>, dict: &DictionaryReader) 
 
 /// Converts a borrowed `TlvAttrView` into an OTLP protobuf `KeyValue`.
 pub fn tlv_attr_view_to_proto(attr: &TlvAttrView<'_>, dict: &DictionaryReader) -> KeyValue {
-    let key = dict
-        .get_string(attr.key_ref as u32)
-        .map(|a| a.as_str().to_owned())
-        .unwrap_or_default();
+    let key = resolve_dict_ref64(dict, attr.key_ref);
     KeyValue {
         key,
         key_strindex: 0,
@@ -70,13 +72,7 @@ pub fn owned_any_value_to_proto(val: &OwnedAnyValue, dict: &DictionaryReader) ->
         OwnedAnyValue::Int(i) => Some(ProtoValue::IntValue(*i)),
         OwnedAnyValue::Double(d) => Some(ProtoValue::DoubleValue(*d)),
         OwnedAnyValue::Bytes(b) => Some(ProtoValue::BytesValue(b.clone())),
-        OwnedAnyValue::ValueRef(r) => {
-            let s = dict
-                .get_string(*r as u32)
-                .map(|a| a.as_str().to_owned())
-                .unwrap_or_default();
-            Some(ProtoValue::StringValue(s))
-        }
+        OwnedAnyValue::ValueRef(r) => Some(ProtoValue::StringValue(resolve_dict_ref64(dict, *r))),
         OwnedAnyValue::Array(items) => Some(ProtoValue::ArrayValue(ArrayValue {
             values: items
                 .iter()
@@ -95,10 +91,7 @@ pub fn owned_any_value_to_proto(val: &OwnedAnyValue, dict: &DictionaryReader) ->
 
 /// Converts an owned `OwnedTlvAttr` into an OTLP protobuf `KeyValue`.
 pub fn owned_tlv_attr_to_proto(attr: &OwnedTlvAttr, dict: &DictionaryReader) -> KeyValue {
-    let key = dict
-        .get_string(attr.key_ref as u32)
-        .map(|a| a.as_str().to_owned())
-        .unwrap_or_default();
+    let key = resolve_dict_ref64(dict, attr.key_ref);
     KeyValue {
         key,
         key_strindex: 0,

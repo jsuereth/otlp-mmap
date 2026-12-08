@@ -1,9 +1,11 @@
 #![deny(unsafe_code)]
 
 use crate::convert::{owned_tlv_attr_to_proto, resource_entry_to_proto, scope_entry_to_proto};
-use ahash::{AHashMap, AHasher};
+use ahash::{AHashMap, AHasher, RandomState};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::common::v1::KeyValue;
+use opentelemetry_proto::tonic::common::v1::{
+    AnyValue as ProtoAnyValue, KeyValue, any_value::Value as ProtoValue,
+};
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge,
     Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
@@ -15,10 +17,14 @@ use otlp_mmap_core::codec02::MetricsBatchView;
 use otlp_mmap_core::dict::DictionaryReader;
 use otlp_mmap_core::dict_codec::{AggregationConfig, MetricRefEntry, Temporality};
 use otlp_mmap_core::tlv::{AnyValueView, OwnedAnyValue, OwnedTlvAttr, SpanContext, TlvAttrView};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 
 const STACK_PROBE_CAP: usize = 16;
+/// Default maximum distinct `MetricRef` tables retained per file (`R-06`).
+pub const DEFAULT_MAX_METRICS: usize = 4096;
+/// Default maximum distinct series per metric before routing to overflow bucket (`R-06`).
+pub const DEFAULT_MAX_SERIES_PER_METRIC: usize = 2000;
 
 #[derive(Debug, Clone, Copy)]
 struct RecordedExemplar {
@@ -62,7 +68,7 @@ enum AggregationState {
     },
     ExplicitHistogram {
         no_min_max: bool,
-        boundaries: Vec<f64>,
+        boundaries: Arc<[f64]>,
         counts: Vec<u64>,
         sum: f64,
         count: u64,
@@ -89,7 +95,7 @@ enum AggregationState {
         exemplar: Option<RecordedExemplar>,
     },
     Summary {
-        quantiles: Vec<f64>,
+        quantiles: Arc<[f64]>,
         count: u64,
         sum: f64,
         samples: Vec<f64>,
@@ -98,7 +104,11 @@ enum AggregationState {
 }
 
 impl AggregationState {
-    fn from_config(cfg: &AggregationConfig) -> Self {
+    fn from_config(
+        cfg: &AggregationConfig,
+        shared_boundaries: &Arc<[f64]>,
+        shared_quantiles: &Arc<[f64]>,
+    ) -> Self {
         match cfg {
             AggregationConfig::Gauge => Self::Gauge {
                 has_value: false,
@@ -114,13 +124,10 @@ impl AggregationState {
                 last_time_unix_nano: 0,
                 exemplar: None,
             },
-            AggregationConfig::ExplicitHistogram {
-                no_min_max,
-                boundaries,
-            } => Self::ExplicitHistogram {
+            AggregationConfig::ExplicitHistogram { no_min_max, .. } => Self::ExplicitHistogram {
                 no_min_max: *no_min_max,
-                boundaries: boundaries.clone(),
-                counts: vec![0u64; boundaries.len() + 1],
+                boundaries: Arc::clone(shared_boundaries),
+                counts: vec![0u64; shared_boundaries.len() + 1],
                 sum: 0.0,
                 count: 0,
                 min: f64::INFINITY,
@@ -150,8 +157,8 @@ impl AggregationState {
                 last_time_unix_nano: 0,
                 exemplar: None,
             },
-            AggregationConfig::Summary { quantiles } => Self::Summary {
-                quantiles: quantiles.clone(),
+            AggregationConfig::Summary { .. } => Self::Summary {
+                quantiles: Arc::clone(shared_quantiles),
                 count: 0,
                 sum: 0.0,
                 samples: Vec::new(),
@@ -297,7 +304,7 @@ impl AggregationState {
                 exemplar,
             } => {
                 let v = value.as_f64();
-                if v.is_nan() {
+                if !v.is_finite() {
                     return;
                 }
                 *last_time_unix_nano = time_unix_nano;
@@ -316,27 +323,36 @@ impl AggregationState {
                 } else {
                     let abs_v = v.abs();
                     let factor = 2.0f64.powi(*scale);
-                    let bucket_idx = (abs_v.log2() * factor).floor() as i32;
-                    let (offset, buckets) = if v > 0.0 {
-                        (pos_offset, pos_buckets)
-                    } else {
-                        (neg_offset, neg_buckets)
-                    };
-                    if buckets.is_empty() {
-                        *offset = bucket_idx;
-                        buckets.push(1);
-                    } else if bucket_idx >= *offset {
-                        let rel = (bucket_idx - *offset) as usize;
-                        if rel < *max_buckets as usize {
-                            if rel >= buckets.len() {
-                                buckets.resize(rel + 1, 0);
+                    let raw_idx = (abs_v.log2() * factor).floor();
+                    if raw_idx.is_finite() {
+                        let bucket_idx = raw_idx.clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                        let (offset, buckets) = if v > 0.0 {
+                            (pos_offset, pos_buckets)
+                        } else {
+                            (neg_offset, neg_buckets)
+                        };
+                        if buckets.is_empty() {
+                            *offset = bucket_idx;
+                            buckets.push(1);
+                        } else {
+                            // Widen to i64 before subtracting to avoid i32 overflow at extreme
+                            // scale=20 dynamic ranges (`R-13`).
+                            let rel_i64 = i64::from(bucket_idx) - i64::from(*offset);
+                            if rel_i64 >= 0 {
+                                if let Ok(rel) = usize::try_from(rel_i64)
+                                    && rel < *max_buckets as usize
+                                {
+                                    if rel >= buckets.len() {
+                                        buckets.resize(rel + 1, 0);
+                                    }
+                                    buckets[rel] += 1;
+                                } else if let Some(last) = buckets.last_mut() {
+                                    *last += 1;
+                                }
+                            } else if let Some(first) = buckets.first_mut() {
+                                *first += 1;
                             }
-                            buckets[rel] += 1;
-                        } else if let Some(last) = buckets.last_mut() {
-                            *last += 1;
                         }
-                    } else if let Some(first) = buckets.first_mut() {
-                        *first += 1;
                     }
                 }
                 if let Some(span_context) = exemplar_ctx {
@@ -355,7 +371,7 @@ impl AggregationState {
                 ..
             } => {
                 let v = value.as_f64();
-                if v.is_nan() {
+                if !v.is_finite() {
                     return;
                 }
                 *last_time_unix_nano = time_unix_nano;
@@ -552,11 +568,19 @@ struct SeriesEntry {
     hash: u64,
     attrs: Vec<OwnedTlvAttr>,
     state: AggregationState,
+    is_overflow: bool,
+    idle_exports: u8,
 }
 
 /// Open-addressed linear-probing table for a single `MetricRef`.
 struct MetricTable {
     meta: Arc<MetricRefEntry>,
+    /// Shared immutable explicit histogram boundaries (`Arc<[f64]>`, zero per-series clone, `R-06`).
+    shared_boundaries: Arc<[f64]>,
+    /// Shared immutable summary quantiles (`Arc<[f64]>`, zero per-series clone, `R-06`).
+    shared_quantiles: Arc<[f64]>,
+    /// Seeded per-storage hasher preventing offline HashDoS (`R-14`).
+    hasher: RandomState,
     /// Allowed attribute key refs (sorted for binary search if non-empty).
     allowed_keys: Vec<u32>,
     /// O(1) direct index from `attr_set_ref` -> `series` slot index (no hashing/sorting!).
@@ -564,23 +588,89 @@ struct MetricTable {
     /// Open-addressed hash table storing slot indices (`u32::MAX` = empty).
     buckets: Vec<u32>,
     series: Vec<SeriesEntry>,
+    /// Maximum distinct regular series before routing new series to `overflow_slot` (`R-06`).
+    max_series: usize,
+    /// Dedicated overflow series slot (`otel.metric.overflow = true`), not indexed in `buckets`.
+    overflow_slot: Option<usize>,
     last_export_ns: u64,
 }
 
 const EMPTY_BUCKET: u32 = u32::MAX;
 
 impl MetricTable {
-    fn new(meta: Arc<MetricRefEntry>, initial_start_ns: u64) -> Self {
+    fn new(
+        meta: Arc<MetricRefEntry>,
+        initial_start_ns: u64,
+        hasher: RandomState,
+        max_series: usize,
+    ) -> Self {
         let mut allowed_keys = meta.allowed_attr_key_refs.clone();
         allowed_keys.sort_unstable();
+        let shared_boundaries: Arc<[f64]> = match &meta.aggregation {
+            AggregationConfig::ExplicitHistogram { boundaries, .. } => {
+                Arc::from(boundaries.as_slice())
+            }
+            _ => Arc::from([] as [f64; 0]),
+        };
+        let shared_quantiles: Arc<[f64]> = match &meta.aggregation {
+            AggregationConfig::Summary { quantiles } => Arc::from(quantiles.as_slice()),
+            _ => Arc::from([] as [f64; 0]),
+        };
         Self {
             meta,
+            shared_boundaries,
+            shared_quantiles,
+            hasher,
             allowed_keys,
             attr_set_index: AHashMap::new(),
             buckets: vec![EMPTY_BUCKET; 16],
             series: Vec::new(),
+            max_series: max_series.max(1),
+            overflow_slot: None,
             last_export_ns: initial_start_ns,
         }
+    }
+
+    #[inline]
+    fn regular_series_count(&self) -> usize {
+        self.series
+            .len()
+            .saturating_sub(usize::from(self.overflow_slot.is_some()))
+    }
+
+    #[inline]
+    fn new_state(&self) -> AggregationState {
+        AggregationState::from_config(
+            &self.meta.aggregation,
+            &self.shared_boundaries,
+            &self.shared_quantiles,
+        )
+    }
+
+    #[inline]
+    fn record_overflow(
+        &mut self,
+        value: MetricValue,
+        time_unix_nano: u64,
+        exemplar: Option<SpanContext>,
+    ) {
+        if let Some(slot) = self.overflow_slot {
+            self.series[slot]
+                .state
+                .record(value, time_unix_nano, exemplar);
+            return;
+        }
+        let slot = self.series.len();
+        let mut state = self.new_state();
+        state.record(value, time_unix_nano, exemplar);
+        self.series.push(SeriesEntry {
+            hash: 0,
+            attrs: Vec::new(),
+            state,
+            is_overflow: true,
+            idle_exports: 0,
+        });
+        self.overflow_slot = Some(slot);
     }
 
     #[inline]
@@ -607,28 +697,42 @@ impl MetricTable {
                 .record(value, time_unix_nano, exemplar);
             return;
         }
-        // Cold miss: materialize AttributeSet from Dictionary v2 once
-        let attrs = dict
-            .get_attribute_set(attr_set_ref)
-            .map(|aset| {
-                aset.attributes
-                    .iter()
-                    .filter(|a| self.key_allowed(a.key_ref as u32))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut h = AHasher::default();
+        // Cold miss: materialize AttributeSet from Dictionary v2 once.
+        // Reject invalid `attr_set_ref` instead of creating phantom series (`R-06`).
+        let Ok(aset) = dict.get_attribute_set(attr_set_ref) else {
+            return;
+        };
+        let attrs: Vec<OwnedTlvAttr> = aset
+            .attributes
+            .iter()
+            .filter(|a| u32::try_from(a.key_ref).is_ok_and(|k| self.key_allowed(k)))
+            .cloned()
+            .collect();
+
+        if self.regular_series_count() >= self.max_series {
+            self.record_overflow(value, time_unix_nano, exemplar);
+            return;
+        }
+
+        let mut h = self.hasher.build_hasher();
         for a in &attrs {
             (a.key_ref as u32).hash(&mut h);
             ProbeVal::from_owned(&a.value).hash_into(&mut h);
         }
         let hash = h.finish();
         let slot = self.series.len();
-        let mut state = AggregationState::from_config(&self.meta.aggregation);
+        let mut state = self.new_state();
         state.record(value, time_unix_nano, exemplar);
-        self.series.push(SeriesEntry { hash, attrs, state });
-        self.attr_set_index.insert(attr_set_ref, slot);
+        self.series.push(SeriesEntry {
+            hash,
+            attrs,
+            state,
+            is_overflow: false,
+            idle_exports: 0,
+        });
+        if self.attr_set_index.len() < self.max_series.saturating_mul(2) {
+            self.attr_set_index.insert(attr_set_ref, slot);
+        }
         self.insert_bucket(slot, hash);
     }
 
@@ -641,7 +745,7 @@ impl MetricTable {
         time_unix_nano: u64,
         exemplar: Option<SpanContext>,
     ) {
-        let mut h = AHasher::default();
+        let mut h = self.hasher.build_hasher();
         for a in probe {
             a.key_ref.hash(&mut h);
             a.value.hash_into(&mut h);
@@ -655,10 +759,11 @@ impl MetricTable {
                 break;
             }
             let entry = &mut self.series[slot as usize];
-            if entry.hash == hash && entry.attrs.len() == probe.len() {
+            if !entry.is_overflow && entry.hash == hash && entry.attrs.len() == probe.len() {
                 let mut matched = true;
                 for (ea, pa) in entry.attrs.iter().zip(probe.iter()) {
-                    if (ea.key_ref as u32) != pa.key_ref || !pa.value.eq_owned(&ea.value) {
+                    if u32::try_from(ea.key_ref) != Ok(pa.key_ref) || !pa.value.eq_owned(&ea.value)
+                    {
                         matched = false;
                         break;
                     }
@@ -671,6 +776,12 @@ impl MetricTable {
             bidx = (bidx + 1) & mask;
         }
 
+        // Enforce per-metric cardinality ceiling via overflow bucket (`R-06`).
+        if self.regular_series_count() >= self.max_series {
+            self.record_overflow(value, time_unix_nano, exemplar);
+            return;
+        }
+
         // Cold miss: allocate OwnedTlvAttr vec once and insert into open-addressed table
         let owned_attrs = probe
             .iter()
@@ -680,12 +791,14 @@ impl MetricTable {
             })
             .collect();
         let slot = self.series.len();
-        let mut state = AggregationState::from_config(&self.meta.aggregation);
+        let mut state = self.new_state();
         state.record(value, time_unix_nano, exemplar);
         self.series.push(SeriesEntry {
             hash,
             attrs: owned_attrs,
             state,
+            is_overflow: false,
+            idle_exports: 0,
         });
         self.insert_bucket(slot, hash);
     }
@@ -704,10 +817,13 @@ impl MetricTable {
     }
 
     fn rehash(&mut self, new_cap: usize) {
-        let cap = new_cap.next_power_of_two();
+        let cap = new_cap.max(16).next_power_of_two();
         self.buckets = vec![EMPTY_BUCKET; cap];
         let mask = cap - 1;
         for (slot, entry) in self.series.iter().enumerate() {
+            if entry.is_overflow {
+                continue;
+            }
             let mut bidx = (entry.hash as usize) & mask;
             while self.buckets[bidx] != EMPTY_BUCKET {
                 bidx = (bidx + 1) & mask;
@@ -715,12 +831,26 @@ impl MetricTable {
             self.buckets[bidx] = slot as u32;
         }
     }
+
+    /// Prunes idle Delta series (those with no samples during the last export cycle)
+    /// and rebuilds the open-addressed index (`R-06`).
+    fn prune_idle_delta(&mut self) {
+        self.series.retain(|s| s.idle_exports == 0);
+        self.attr_set_index.clear();
+        self.overflow_slot = self.series.iter().position(|s| s.is_overflow);
+        let desired_buckets = (self.series.len().saturating_mul(2)).max(16);
+        self.rehash(desired_buckets);
+    }
 }
 
 /// Zero-alloc steady-state metric aggregator supporting Codec `0x01`, Codec `0x02`,
-/// `AttributeSet` O(1) fast paths, and all 5 OTLP aggregation kinds.
+/// `AttributeSet` O(1) fast paths, all 5 OTLP aggregation kinds, seeded hashing (`R-14`),
+/// and bounded metric/series cardinality (`R-06`).
 pub struct MetricStorage {
     tables: AHashMap<u32, MetricTable>,
+    hasher: RandomState,
+    max_metrics: usize,
+    max_series_per_metric: usize,
     file_start_time_ns: u64,
     /// When the collector restarts and re-attaches to an existing mmap file, this records
     /// the fresh Cumulative reset epoch so downstream OTel backends treat post-restart
@@ -730,8 +860,23 @@ pub struct MetricStorage {
 
 impl MetricStorage {
     pub fn new(file_start_time_ns: u64) -> Self {
+        Self::with_limits(
+            file_start_time_ns,
+            DEFAULT_MAX_METRICS,
+            DEFAULT_MAX_SERIES_PER_METRIC,
+        )
+    }
+
+    pub fn with_limits(
+        file_start_time_ns: u64,
+        max_metrics: usize,
+        max_series_per_metric: usize,
+    ) -> Self {
         Self {
             tables: AHashMap::with_capacity(64),
+            hasher: RandomState::new(),
+            max_metrics: max_metrics.max(1),
+            max_series_per_metric: max_series_per_metric.max(1),
             file_start_time_ns,
             reattached_start_time_ns: None,
         }
@@ -743,9 +888,17 @@ impl MetricStorage {
         let epoch = reset_start_time_ns.max(file_start_time_ns.saturating_add(1));
         Self {
             tables: AHashMap::with_capacity(64),
+            hasher: RandomState::new(),
+            max_metrics: DEFAULT_MAX_METRICS,
+            max_series_per_metric: DEFAULT_MAX_SERIES_PER_METRIC,
             file_start_time_ns,
             reattached_start_time_ns: Some(epoch),
         }
+    }
+
+    #[inline]
+    pub fn metric_count(&self) -> usize {
+        self.tables.len()
     }
 
     #[inline]
@@ -786,7 +939,7 @@ impl MetricStorage {
             let attr_set_ref = batch.attr_set_ref(row);
             let exemplar = batch.exemplar_for_row(row);
             let (start, end) = batch.csr.row_attr_range(row);
-            let inline_len = end - start;
+            let inline_len = end.saturating_sub(start);
             self.record_raw(
                 metric_ref,
                 ts,
@@ -816,6 +969,9 @@ impl MetricStorage {
         I: Iterator<Item = Result<TlvAttrView<'a>, otlp_mmap_core::error::ProtocolError>>,
     {
         if !self.tables.contains_key(&metric_ref) {
+            if self.tables.len() >= self.max_metrics {
+                return;
+            }
             let Ok(meta) = dict.get_metric_ref(metric_ref) else {
                 return;
             };
@@ -828,8 +984,10 @@ impl MetricStorage {
                 Some(epoch) => epoch.max(base_start.saturating_add(1)),
                 None => base_start,
             };
-            self.tables
-                .insert(metric_ref, MetricTable::new(meta, start));
+            self.tables.insert(
+                metric_ref,
+                MetricTable::new(meta, start, self.hasher.clone(), self.max_series_per_metric),
+            );
         }
         let table = self.tables.get_mut(&metric_ref).expect("just inserted");
 
@@ -856,9 +1014,14 @@ impl MetricStorage {
             let mut count = 0usize;
             for item in inline_attrs {
                 let Ok(attr) = item else { return };
-                let k = attr.key_ref as u32;
+                let Ok(k) = u32::try_from(attr.key_ref) else {
+                    continue;
+                };
                 if !table.key_allowed(k) {
                     continue;
+                }
+                if count >= STACK_PROBE_CAP {
+                    break;
                 }
                 stack_buf[count] = ProbeAttr {
                     key_ref: k,
@@ -888,15 +1051,23 @@ impl MetricStorage {
             return;
         }
 
-        // General path: > 16 inline attrs OR merging `attr_set_ref` + inline overrides
-        let aset_arc = attr_set_ref.and_then(|r| dict.get_attribute_set(r).ok());
+        // General path: > 16 inline attrs OR merging `attr_set_ref` + inline overrides.
+        // Reject invalid `attr_set_ref` instead of creating phantom series (`R-06`).
+        let aset_arc = match attr_set_ref {
+            Some(r) => match dict.get_attribute_set(r) {
+                Ok(a) => Some(a),
+                Err(_) => return,
+            },
+            None => None,
+        };
         let mut vec_buf: Vec<ProbeAttr<'_>> = Vec::with_capacity(
-            inline_len + aset_arc.as_ref().map(|a| a.attributes.len()).unwrap_or(0),
+            inline_len.saturating_add(aset_arc.as_ref().map(|a| a.attributes.len()).unwrap_or(0)),
         );
         if let Some(ref aset) = aset_arc {
             for attr in &aset.attributes {
-                let k = attr.key_ref as u32;
-                if table.key_allowed(k) {
+                if let Ok(k) = u32::try_from(attr.key_ref)
+                    && table.key_allowed(k)
+                {
                     vec_buf.push(ProbeAttr {
                         key_ref: k,
                         value: ProbeVal::from_owned(&attr.value),
@@ -906,8 +1077,9 @@ impl MetricStorage {
         }
         for item in inline_attrs {
             let Ok(attr) = item else { return };
-            let k = attr.key_ref as u32;
-            if table.key_allowed(k) {
+            if let Ok(k) = u32::try_from(attr.key_ref)
+                && table.key_allowed(k)
+            {
                 vec_buf.push(ProbeAttr {
                     key_ref: k,
                     value: ProbeVal::from_view(&attr.value),
@@ -939,7 +1111,7 @@ impl MetricStorage {
         let mut by_resource_scope: AHashMap<(u32, u32), Vec<Metric>> = AHashMap::new();
 
         for table in self.tables.values_mut() {
-            let meta = &table.meta;
+            let meta = Arc::clone(&table.meta);
             let scope_ref = meta.scope_ref;
             let resource_ref = dict
                 .get_scope(scope_ref)
@@ -967,10 +1139,12 @@ impl MetricStorage {
             };
             let effective_export_ns = export_time_ns.max(start_ts);
 
+            let mut any_idle_delta = false;
             let data = match &meta.aggregation {
                 AggregationConfig::Gauge => {
                     let mut dps = Vec::new();
                     for s in &mut table.series {
+                        let had_data = s.state.has_data();
                         if let AggregationState::Gauge {
                             has_value: true,
                             last_value,
@@ -978,7 +1152,7 @@ impl MetricStorage {
                             exemplar,
                         } = &s.state
                         {
-                            let attrs = materialize_attrs(&s.attrs, dict);
+                            let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                             let val = match *last_value {
                                 MetricValue::Int(i) => number_data_point::Value::AsInt(i),
                                 MetricValue::Double(d) => number_data_point::Value::AsDouble(d),
@@ -993,8 +1167,17 @@ impl MetricStorage {
                             });
                         }
                         if is_delta {
-                            s.state.reset_delta();
+                            if had_data {
+                                s.state.reset_delta();
+                                s.idle_exports = 0;
+                            } else {
+                                s.idle_exports = s.idle_exports.saturating_add(1);
+                                any_idle_delta = true;
+                            }
                         }
+                    }
+                    if is_delta && any_idle_delta {
+                        table.prune_idle_delta();
                     }
                     if dps.is_empty() {
                         continue;
@@ -1004,6 +1187,7 @@ impl MetricStorage {
                 AggregationConfig::Sum { is_monotonic } => {
                     let mut dps = Vec::new();
                     for s in &mut table.series {
+                        let had_data = s.state.has_data();
                         if let AggregationState::Sum {
                             has_value: true,
                             is_double,
@@ -1014,7 +1198,7 @@ impl MetricStorage {
                             ..
                         } = &s.state
                         {
-                            let attrs = materialize_attrs(&s.attrs, dict);
+                            let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                             let val = if *is_double {
                                 number_data_point::Value::AsDouble(*double_sum)
                             } else {
@@ -1030,8 +1214,17 @@ impl MetricStorage {
                             });
                         }
                         if is_delta {
-                            s.state.reset_delta();
+                            if had_data {
+                                s.state.reset_delta();
+                                s.idle_exports = 0;
+                            } else {
+                                s.idle_exports = s.idle_exports.saturating_add(1);
+                                any_idle_delta = true;
+                            }
                         }
+                    }
+                    if is_delta && any_idle_delta {
+                        table.prune_idle_delta();
                     }
                     if dps.is_empty() {
                         continue;
@@ -1045,6 +1238,7 @@ impl MetricStorage {
                 AggregationConfig::ExplicitHistogram { .. } => {
                     let mut dps = Vec::new();
                     for s in &mut table.series {
+                        let had_data = s.state.has_data();
                         if let AggregationState::ExplicitHistogram {
                             no_min_max,
                             boundaries,
@@ -1058,7 +1252,7 @@ impl MetricStorage {
                         } = &s.state
                             && *count > 0
                         {
-                            let attrs = materialize_attrs(&s.attrs, dict);
+                            let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                             let exemplars = bucket_exemplars
                                 .as_ref()
                                 .map(|v| v.iter().flatten().map(|e| e.to_proto()).collect())
@@ -1070,7 +1264,7 @@ impl MetricStorage {
                                 count: *count,
                                 sum: Some(*sum),
                                 bucket_counts: counts.clone(),
-                                explicit_bounds: boundaries.clone(),
+                                explicit_bounds: boundaries.to_vec(),
                                 exemplars,
                                 flags: 0,
                                 min: if *no_min_max { None } else { Some(*min) },
@@ -1078,8 +1272,17 @@ impl MetricStorage {
                             });
                         }
                         if is_delta {
-                            s.state.reset_delta();
+                            if had_data {
+                                s.state.reset_delta();
+                                s.idle_exports = 0;
+                            } else {
+                                s.idle_exports = s.idle_exports.saturating_add(1);
+                                any_idle_delta = true;
+                            }
                         }
+                    }
+                    if is_delta && any_idle_delta {
+                        table.prune_idle_delta();
                     }
                     if dps.is_empty() {
                         continue;
@@ -1092,6 +1295,7 @@ impl MetricStorage {
                 AggregationConfig::ExponentialHistogram { .. } => {
                     let mut dps = Vec::new();
                     for s in &mut table.series {
+                        let had_data = s.state.has_data();
                         if let AggregationState::ExponentialHistogram {
                             no_min_max,
                             scale,
@@ -1111,7 +1315,7 @@ impl MetricStorage {
                         } = &s.state
                             && *count > 0
                         {
-                            let attrs = materialize_attrs(&s.attrs, dict);
+                            let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                             dps.push(ExponentialHistogramDataPoint {
                                 attributes: attrs,
                                 start_time_unix_nano: start_ts,
@@ -1136,8 +1340,17 @@ impl MetricStorage {
                             });
                         }
                         if is_delta {
-                            s.state.reset_delta();
+                            if had_data {
+                                s.state.reset_delta();
+                                s.idle_exports = 0;
+                            } else {
+                                s.idle_exports = s.idle_exports.saturating_add(1);
+                                any_idle_delta = true;
+                            }
                         }
+                    }
+                    if is_delta && any_idle_delta {
+                        table.prune_idle_delta();
                     }
                     if dps.is_empty() {
                         continue;
@@ -1150,6 +1363,7 @@ impl MetricStorage {
                 AggregationConfig::Summary { .. } => {
                     let mut dps = Vec::new();
                     for s in &mut table.series {
+                        let had_data = s.state.has_data();
                         if let AggregationState::Summary {
                             quantiles,
                             count,
@@ -1175,7 +1389,7 @@ impl MetricStorage {
                                     }
                                 })
                                 .collect();
-                            let attrs = materialize_attrs(&s.attrs, dict);
+                            let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                             dps.push(SummaryDataPoint {
                                 attributes: attrs,
                                 start_time_unix_nano: start_ts,
@@ -1187,8 +1401,17 @@ impl MetricStorage {
                             });
                         }
                         if is_delta {
-                            s.state.reset_delta();
+                            if had_data {
+                                s.state.reset_delta();
+                                s.idle_exports = 0;
+                            } else {
+                                s.idle_exports = s.idle_exports.saturating_add(1);
+                                any_idle_delta = true;
+                            }
                         }
+                    }
+                    if is_delta && any_idle_delta {
+                        table.prune_idle_delta();
                     }
                     if dps.is_empty() {
                         continue;
@@ -1278,7 +1501,20 @@ impl MetricStorage {
     }
 }
 
-fn materialize_attrs(attrs: &[OwnedTlvAttr], dict: &DictionaryReader) -> Vec<KeyValue> {
+fn materialize_series_attrs(
+    is_overflow: bool,
+    attrs: &[OwnedTlvAttr],
+    dict: &DictionaryReader,
+) -> Vec<KeyValue> {
+    if is_overflow {
+        return vec![KeyValue {
+            key: "otel.metric.overflow".to_owned(),
+            key_strindex: 0,
+            value: Some(ProtoAnyValue {
+                value: Some(ProtoValue::BoolValue(true)),
+            }),
+        }];
+    }
     attrs
         .iter()
         .map(|a| owned_tlv_attr_to_proto(a, dict))

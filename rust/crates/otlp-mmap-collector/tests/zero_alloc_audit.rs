@@ -252,4 +252,39 @@ fn steady_state_metric_aggregation_and_dict_cache_zero_allocs() {
         (0, 0),
         "warm Codec 0x02 SoA batch aggregation must perform 0 heap allocations"
     );
+
+    // 5. Verify 0.00 allocs on end-to-end ring write + R-01 atomic snapshot copy drain + decode + aggregate!
+    let mut reader_mut = MmapReader::open(&path).unwrap();
+    // Warm up reader_mut's dictionary cache once
+    let _ = reader_mut.dict().get_metric_ref(metric_ref).unwrap();
+    let _ = reader_mut.dict().get_attribute_set(aset_ref).unwrap();
+    reset_allocs();
+    for _ in 0..200 {
+        writer
+            .write_mpsc(
+                otlp_mmap_core::layout::SignalKind::Metrics,
+                otlp_mmap_core::layout::CodecId::CompactBinary,
+                &buf_aset[..len_aset],
+            )
+            .unwrap();
+        let dict_clone = std::sync::Arc::clone(reader_mut.dict());
+        let drained = reader_mut
+            .drain_lane(
+                otlp_mmap_core::layout::SignalKind::Metrics,
+                16,
+                4096,
+                |_, _, payload| {
+                    let view = decode_measurement(payload).unwrap();
+                    storage.record_measurement_view(&view, &dict_clone);
+                },
+            )
+            .unwrap();
+        assert_eq!(drained, 1);
+    }
+    let (drain_allocs, drain_bytes) = read_allocs();
+    assert_eq!(
+        (drain_allocs, drain_bytes),
+        (0, 0),
+        "R-01 atomic snapshot copy ring drain + decode + aggregation must perform 0 heap allocations"
+    );
 }

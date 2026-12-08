@@ -54,12 +54,15 @@ OTLP-MMAP v2 separates telemetry production from collection across two independe
 Implementations **MUST** enforce all of the following hard limits on both write and read paths:
 
 1. **Maximum Frame Size**: Every lane **MUST** enforce:
-   $$64 \le \texttt{max\_frame\_size} \le \left\lfloor \frac{\min(\texttt{active\_shard\_capacities})}{8} \right\rfloor$$
+   $$64 \le \texttt{max\_frame\_size} \le \min\left(65536,\ \left\lfloor \frac{\min(\texttt{active\_shard\_capacities})}{8} \right\rfloor\right)$$
    where `max_frame_size` is a multiple of 8 bytes. Recommended defaults: `4096 B` (`4 KiB`) for single-record lanes and `8192 B` (`8 KiB`) for columnar micro-batch lanes.
 2. **Zero Unbounded Dictionary Spilling**: Oversized telemetry frames **MUST NOT** be spilled into the append-only dictionary. Producers encountering an event exceeding `max_frame_size` **MUST** either split multi-item updates (e.g., `UpdateAttributes`, `AddLink`), truncate attribute values per SDK limits, or drop the frame and atomically increment `lane_dropped_frames`, `dropped_frames`, and `dropped_bytes`.
 3. **Columnar Batch Caps**: Every Codec `0x02` frame **MUST** enforce `1 <= row_count <= 256`, `total_attrs <= 4096`, and `8 + payload_len <= max_frame_size <= 8192`.
 4. **TLV Nesting Depth Cap**: Recursive `AnyValue` decoding (`ARRAY` / `KVLIST`) **MUST** enforce a maximum recursion depth of **`64`**.
-5. **Bounded Dictionary Growth**: Producers **MUST** respect `max_dict_bytes` (default `67,108,864 B` / `64 MiB` when `0`). When an append would exceed `max_dict_bytes`, the producer **SHOULD** initiate file rotation (transitioning `producer_state` to `DRAINING (2)` on the old file and opening a new file with a fresh `file_generation`).
+5. **Bounded File, Ring & Dictionary Growth**: Readers **MUST** enforce collector-side hard ceilings before mapping rings or dictionary regions: `file_len <= 256 MiB`, total ring data bytes across all 3 lanes `<= 128 MiB`, `max_dict_bytes <= 128 MiB` (default `64 MiB` when `0`), and single dictionary entry size `<= 64 KiB`. When an append would exceed `max_dict_bytes`, the producer **SHOULD** initiate file rotation (transitioning `producer_state` to `DRAINING (2)` on the old file and opening a new file with a fresh `file_generation`).
+6. **Histogram & Summary Bounds**: `MetricRef` (`entry_kind = 4`) **MUST** enforce `boundary_count <= 1024` for `ExplicitHistogram` and `quantile_count <= 64` for `Summary`.
+7. **Snapshot-Copy Decoding & File Hygiene**: Collectors treating shared memory as an untrusted boundary **MUST** copy frame payloads and dictionary entries from `MAP_SHARED` pages into consumer-private memory via relaxed atomic loads before validation/decoding (preventing TOCTOU mutation and aliasing UB), open files with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, and verify `S_ISREG` on the opened file descriptor.
+8. **POSIX `SIGBUS` Boundary (`ftruncate` Truncation)**: On POSIX `tmpfs` / regular-file mappings, if a compromised process with write permission shrinks an actively mapped `.otlp` file via `ftruncate()`, the kernel delivers `SIGBUS` to any mapped reader on the next page fault. To eliminate **accidental** truncation, producers **MUST** create new `.otlp` files atomically via a unique temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, mode `0600` or `0660`) initialized to `ACTIVE` and published via `rename()`, **NEVER** calling `O_TRUNC` on an existing path. For **adversarial multi-tenancy**, deployments **SHOULD** isolate each untrusted workload with a dedicated sidecar collector (or use Linux `memfd_create` + `F_SEAL_SHRINK | F_SEAL_SEAL` passed over `SCM_RIGHTS`).
 
 ---
 
@@ -86,10 +89,10 @@ dict_offset .. EOF  Dictionary v2 (64 B Header + Growable Immutable Entries)
 
 To prevent readers from observing half-initialized headers or shards:
 
-1. The producer creates or opens the backing file, extends it with `ftruncate` (zero-filled by OS) to `dict_offset + initial_dict_capacity`, and maps it into memory.
+1. The producer creates a unique temporary backing file in the target directory using `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` with non-world-accessible permissions (`0600` or `0660`), extends it with `ftruncate` (zero-filled by OS) to `dict_offset + initial_dict_capacity`, and maps it into memory.
 2. With `producer_state` initially `0 (INIT)`, the producer writes all immutable File Header CL0 fields (`magic`, `version`, `feature_flags`, `start_time_unix_nano`, `lane_dir_offset`, `dict_offset`, `max_dict_bytes`, `file_generation`, `producer_pid`), all 3 `LaneDescriptor` entries, all shard headers (MPSC CL0 config fields), and the Dictionary v2 header (`end = 64`, `num_entries = 0`, `capacity = initial_dict_capacity`, `write_lock = 0`).
-3. The producer writes `producer_heartbeat_ns` and publishes `producer_state.store(1, Release)` (`ACTIVE`) as the **final initialization step**.
-4. A collector opening the file **MUST** validate `file_len >= 256`, verify `magic == b"OTLPMMP2"` and `version == 2`, and load `producer_state.load(Acquire)`. If `producer_state == 0 (INIT)`, the collector **MUST** wait/retry (with bounded backoff) until `producer_state >= 1` before reading lane descriptors or shards.
+3. The producer writes `producer_heartbeat_ns`, publishes `producer_state.store(1, Release)` (`ACTIVE`), and atomically publishes the file into its final path via `rename()` (eliminating in-place `O_TRUNC` races and collector `SIGBUS`).
+4. A collector opening the file **MUST** open with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verify `S_ISREG` via `fstat`, validate `448 <= file_len <= MAX_FILE_SIZE`, map only `[0..448)` first, and load `producer_state.load(Acquire)` **BEFORE** copying File Header CL0 and Lane Directory bytes (guaranteeing Acquire-Release visibility on weakly-ordered architectures such as ARM64). If `producer_state == 0 (INIT)`, the collector **MUST** wait/retry (with bounded backoff) until `producer_state >= 1`. Only after validating all lane descriptors, non-overlap, and hard ceilings may the collector map `[0..dict_offset)`.
 5. On graceful shutdown or file rotation, the producer sets `producer_state.store(2, Release)` (`DRAINING`), flushes any staged micro-batches, wakes the collector, and sets `producer_state.store(3, Release)` (`CLOSED`) once no further writes will occur.
 
 ---
@@ -224,15 +227,15 @@ Let `cap = spsc_shard_capacity`, `mask = cap - 1`. The single producer thread ma
 
 #### SPSC Consumer Algorithm (Zero Per-Frame Atomics, Zero `memset`)
 
-1. Load `avail_tail = tail.load(Acquire)` once per sweep. Let `cur = local_head`.
-2. While `cur < avail_tail` (up to a configured `batch_bytes` budget):
-   - `off = (cur & mask) as usize`.
-   - Read 8-byte envelope non-atomically (synchronized by `tail.load(Acquire)`).
-   - Validate `frame_len >= 8` and `frame_len <= max_frame_size` and `cur + align_up(frame_len, 8) <= avail_tail`.
-   - If `codec_id == 0xFF`: advance `cur += frame_len as u64` (wraps to offset `0`) and continue.
-   - Otherwise dispatch `payload = &data[off + 8 .. off + frame_len]` to the codec decoder and advance `cur += align_up(frame_len, 8)`.
-3. After draining the batch, publish **one** atomic store: `head.store(cur, Release)`.
-4. Zeroing the drained region is **NOT REQUIRED** on SPSC shards because `avail_tail` strictly bounds every committed byte.
+1. On attach, load `local_head = head.load(Acquire)` and **MUST** validate `local_head % 8 == 0`.
+2. Load `avail_tail = tail.load(Acquire)` once per sweep. If `avail_tail < local_head`, return a fatal protocol error (do not busy-spin). Let `cur = local_head`.
+3. While `cur < avail_tail` (up to a configured `batch_bytes` budget):
+   - `off = (cur & mask) as usize`. **MUST** verify `off + 8 <= cap` before reading the envelope.
+   - Read the 8-byte envelope via relaxed atomic snapshot copy into private memory and verify `frame_flags == 0` and `frame_len >= 8`.
+   - If `codec_id == 0xFF` (wraparound padding): **MUST** validate `frame_len % 8 == 0`, `off + frame_len == cap`, and checked `cur + frame_len <= avail_tail`; advance `cur += frame_len as u64` (wraps to offset `0`) and continue.
+   - Otherwise validate `aligned_len = align_up(frame_len, 8) <= max_frame_size`, `off + aligned_len <= cap`, and checked `cur + aligned_len <= avail_tail` (rejecting `u64` overflow). Copy `payload` into consumer-private scratch memory via relaxed atomic loads, dispatch to the codec decoder, and advance `cur += aligned_len`.
+4. After draining the batch, publish **one** atomic store: `head.store(cur, Release)`.
+5. Zeroing the drained region is **NOT REQUIRED** on SPSC shards because `avail_tail` strictly bounds every committed byte.
 
 ---
 
@@ -291,20 +294,21 @@ Let `cap = mpsc_capacity`, `mask = cap - 1`. Each producer handle maintains a lo
 
 #### MPSC Consumer Algorithm (HoL-Free Recovery & L1-Hot Batch Zeroing)
 
-1. Let `start_head = local_head`, `cur = start_head`.
+1. On attach, load `local_head = head.load(Acquire)` and **MUST** validate `local_head % 8 == 0`. Let `start_head = local_head`, `cur = start_head`.
 2. Loop up to `batch_bytes`:
-   - `off = (cur & mask) as usize`.
+   - `off = (cur & mask) as usize`. **MUST** verify `off + 8 <= cap` before reading the envelope.
    - Load `raw_len = frame_len_word(off).load(Acquire)`.
    - **Case `raw_len > 0` (Committed Frame)**:
-     - Validate `raw_len >= 8` and `raw_len <= max_frame_size as i32`.
-     - Read `codec_id = data[off + 4]`.
-     - If `codec_id == 0xFF` (wraparound padding): advance `cur += raw_len as u64` and continue.
-     - Dispatch `payload = &data[off + 8 .. off + raw_len as usize]`.
-     - Advance `cur += align_up(raw_len as u64, 8)`.
+     - Validate `raw_len >= 8` and `frame_flags == 0`.
+     - Read `codec_id`, `signal_kind`, `frame_flags` via relaxed atomic loads.
+     - If `codec_id == 0xFF` (wraparound padding): **MUST** validate `frame_len % 8 == 0`, `off + frame_len == cap`, and checked `cur.checked_add(frame_len)`; advance `cur += raw_len as u64` and continue.
+     - Otherwise validate `aligned_len = align_up(raw_len, 8) <= max_frame_size`, `off + aligned_len <= cap`, and checked `cur.checked_add(aligned_len)` (rejecting `u64` overflow).
+     - Copy `payload` (`raw_len - 8` bytes) into consumer-private scratch memory via relaxed atomic loads and dispatch to the codec decoder.
+     - Advance `cur += aligned_len`.
    - **Case `raw_len == 0` (Empty / Pre-Phase-1)**:
      - Stop sweep.
    - **Case `raw_len < 0` (In-Flight Reservation)**:
-     - Let `skip_len = (-raw_len) as u64`. Validate `skip_len >= 8`, `skip_len % 8 == 0`, `skip_len <= max_frame_size as u64`.
+     - Let `skip_len = raw_len.unsigned_abs() as u64`. **MUST** validate `skip_len >= 8`, `skip_len % 8 == 0`, `skip_len <= max_frame_size as u64`, `off + skip_len <= cap`, and checked `cur.checked_add(skip_len)`.
      - If `cur` has remained stuck at a negative `raw_len` for longer than `tombstone_timeout_ms`, **OR** the collector verifies the producer process has exited (e.g., `kill(producer_pid, 0) == ESRCH` or `producer_state == CLOSED`):
        - **Tombstone skip**: advance `cur += skip_len` and continue draining all subsequent committed frames!
      - Otherwise stop sweep and retry on next poll/wakeup.
@@ -738,9 +742,9 @@ All offsets below are relative to the start of the entry `payload` (byte `8` of 
 
 Followed immediately at payload offset `32` by **Aggregation-Specific Config**:
 - `agg_kind == 1 (Gauge)` or `2 (Sum)`: `0 B`
-- `agg_kind == 3 (ExplicitHistogram)`: `boundary_count: u16`, `reserved: u16 (0)`, `boundaries: [f64; boundary_count]` (strictly increasing)
+- `agg_kind == 3 (ExplicitHistogram)`: `boundary_count: u16` (**MUST** be `<= 1024`), `reserved: u16 (0)`, `boundaries: [f64; boundary_count]` (strictly increasing, non-NaN)
 - `agg_kind == 4 (ExponentialHistogram)`: `max_buckets: u32`, `max_scale: i32`, `zero_threshold: f64` (`16 B`)
-- `agg_kind == 5 (Summary)`: `quantile_count: u16`, `reserved: u16 (0)`, `quantiles: [f64; quantile_count]` (strictly increasing in `[0.0, 1.0]`)
+- `agg_kind == 5 (Summary)`: `quantile_count: u16` (**MUST** be `<= 64`), `reserved: u16 (0)`, `quantiles: [f64; quantile_count]` (strictly increasing in `[0.0, 1.0]`)
 
 Followed immediately by:
 - `allowed_attr_key_refs: [u32; allowed_attr_key_count]` (`4 × allowed_attr_key_count` bytes)
