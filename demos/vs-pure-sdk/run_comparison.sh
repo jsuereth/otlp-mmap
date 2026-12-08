@@ -629,7 +629,7 @@ PYEOF
 
 print_summary() {
   local host_info docker_ver
-  host_info="Linux $(uname -r) (cgroup v2), $(nproc) vCPU ($(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo || echo unknown)), $(awk '/MemTotal/{printf "%.0f GiB RAM", $2/1048576}' /proc/meminfo)"
+  host_info="Linux $(uname -r | cut -d- -f1) $(uname -m) (cgroup v2), $(nproc) vCPU ($(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo || echo unknown)), $(awk '/MemTotal/{printf "%.0f GiB RAM", $2/1048576}' /proc/meminfo)"
   docker_ver="$(docker version --format 'Docker {{.Server.Version}}' 2>/dev/null || echo Docker)"
 
   python3 - "${RESULTS_JSONL}" "${JSON_OUT}" \
