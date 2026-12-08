@@ -1,11 +1,12 @@
+# syntax=docker/dockerfile:1.7
 # Multi-stage build for pure Java 25 OTLP-MMAP v2 SDK Demo Producer
 FROM maven:3.9-eclipse-temurin-25 AS builder
 
 WORKDIR /build
 COPY pom.xml .
-RUN mvn -B dependency:go-offline
 COPY src ./src
-RUN mvn -B -DskipTests package
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -ntp -DskipTests -Daether.connector.basic.threads=2 package
 
 FROM eclipse-temurin:25-jre
 

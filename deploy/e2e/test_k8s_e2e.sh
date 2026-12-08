@@ -249,9 +249,10 @@ deploy_manifests() {
   # and wait until Service/otel-collector has a Ready endpoint before launching producer Jobs.
   log "Applying Namespace and otel-collector from Kustomize (${K8S_DIR})..."
   kubectl kustomize "${K8S_DIR}" | python3 -c '
-import sys, yaml
-docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") != "Job"]
-yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
+import re, sys
+docs = [d.strip() for d in re.split(r"(?m)^---\s*$", sys.stdin.read()) if d.strip()]
+selected = [d for d in docs if not re.search(r"(?m)^kind:\s*Job\s*$", d)]
+sys.stdout.write("\n---\n".join(selected) + "\n")
 ' | kubectl apply -f -
 
   log "Waiting for otel-collector deployment rollout..."
@@ -284,15 +285,17 @@ yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
   else
     log "Launching filtered language Jobs (${LANGUAGES})..."
     kubectl kustomize "${K8S_DIR}" | python3 -c '
-import sys, yaml
+import re, sys
 wanted = set(sys.argv[1].split())
-docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
-selected = [
-    d for d in docs
-    if d.get("kind") == "Job"
-    and d.get("metadata", {}).get("labels", {}).get("otlp-mmap.io/lang") in wanted
-]
-yaml.safe_dump_all(selected, sys.stdout, sort_keys=False)
+docs = [d.strip() for d in re.split(r"(?m)^---\s*$", sys.stdin.read()) if d.strip()]
+selected = []
+for d in docs:
+    if not re.search(r"(?m)^kind:\s*Job\s*$", d):
+        continue
+    m = re.search(r"(?m)^\s+otlp-mmap\.io/lang:\s*[\"\x27]?([^\s\"\x27]+)", d)
+    if m and m.group(1) in wanted:
+        selected.append(d)
+sys.stdout.write("\n---\n".join(selected) + "\n")
 ' "${LANGUAGES}" | kubectl apply -f -
   fi
 }

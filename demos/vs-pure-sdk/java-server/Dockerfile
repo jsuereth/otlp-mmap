@@ -9,13 +9,14 @@ WORKDIR /build
 # 1. Install local OTLP-MMAP v2 Java SDK into builder Maven repository
 COPY sdk/java/pom.xml /build/sdk/java/pom.xml
 COPY sdk/java/src /build/sdk/java/src
-RUN mvn -B -f /build/sdk/java/pom.xml -DskipTests install
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -ntp -f /build/sdk/java/pom.xml -DskipTests -Daether.connector.basic.threads=2 install
 
 # 2. Build benchmark HTTP server (includes both OTLP-MMAP v2 SDK and official OTel SDK)
 COPY demos/vs-pure-sdk/java-server/pom.xml /build/server/pom.xml
-RUN mvn -B -f /build/server/pom.xml dependency:go-offline
 COPY demos/vs-pure-sdk/java-server/src /build/server/src
-RUN mvn -B -f /build/server/pom.xml -DskipTests package
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -ntp -f /build/server/pom.xml -DskipTests -Daether.connector.basic.threads=2 package
 
 FROM eclipse-temurin:25-jre
 
