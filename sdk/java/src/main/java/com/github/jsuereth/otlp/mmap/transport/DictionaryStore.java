@@ -310,13 +310,18 @@ public final class DictionaryStore implements AutoCloseable {
         if (closing.get() || unmapped.get()) {
             throw new WireException(WireException.Code.DICTIONARY_FULL, "Dictionary is closed");
         }
-        long stamp = lifecycleLock.readLock();
+        // Acquire localLock BEFORE lifecycleLock.readLock() so waiters queued on localLock
+        // do not hold lifecycleLock.readLock() and create a shutdown convoy against MmapFile.close().
+        localLock.lock();
         try {
             if (closing.get() || unmapped.get()) {
                 throw new WireException(WireException.Code.DICTIONARY_FULL, "Dictionary is closed");
             }
-            localLock.lock();
+            long stamp = lifecycleLock.readLock();
             try {
+                if (closing.get() || unmapped.get()) {
+                    throw new WireException(WireException.Code.DICTIONARY_FULL, "Dictionary is closed");
+                }
                 if (!acquireSharedWriteLock()) {
                     throw new WireException(
                             WireException.Code.DICTIONARY_FULL,
@@ -368,10 +373,10 @@ public final class DictionaryStore implements AutoCloseable {
                     releaseSharedWriteLock();
                 }
             } finally {
-                localLock.unlock();
+                lifecycleLock.unlockRead(stamp);
             }
         } finally {
-            lifecycleLock.unlockRead(stamp);
+            localLock.unlock();
         }
     }
 

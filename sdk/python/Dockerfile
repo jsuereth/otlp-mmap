@@ -31,7 +31,8 @@ RUN cd /build/rust/crates/otlp-mmap-pybindings \
 
 FROM python:3.14-alpine AS runtime-base
 
-RUN addgroup -g 10001 -S otlp \
+RUN apk upgrade --no-cache \
+    && addgroup -g 10001 -S otlp \
     && adduser -u 10001 -S -G otlp -H -D otlp \
     && mkdir -p /otlp/export /app/sdk/python \
     && chown 10001:10001 /otlp/export \
@@ -63,6 +64,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 ENTRYPOINT ["python", "-m", "pytest", "-v", "/app/sdk/python/tests"]
 
 FROM runtime-base AS runtime
+
+RUN rm -rf /usr/local/lib/python3.14/site-packages/pip* \
+           /usr/local/lib/python3.14/ensurepip \
+           /usr/local/bin/pip*
 
 USER 10001:10001
 WORKDIR /app

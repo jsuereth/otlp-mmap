@@ -22,7 +22,11 @@ RUN npm prune --omit=dev --ignore-scripts
 # Stage 2: Minimal non-root runtime (UID 10001, readOnlyRootFilesystem compatible)
 FROM node:24-alpine AS runtime
 
-RUN apk add --no-cache libstdc++ libgcc \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache libstdc++ libgcc \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+              /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+              /opt/yarn* /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && addgroup -g 10001 -S otlp \
     && adduser -u 10001 -S -G otlp -H -D otlp \
     && mkdir -p /otlp/export \

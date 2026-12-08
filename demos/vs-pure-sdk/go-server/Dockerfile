@@ -17,7 +17,8 @@ RUN go mod download \
 
 FROM alpine:3.24
 
-RUN addgroup -g 10001 -S appuser \
+RUN apk upgrade --no-cache \
+    && addgroup -g 10001 -S appuser \
     && adduser -u 10001 -S -G appuser -H -D appuser \
     && mkdir -p /otlp/export \
     && chown 10001:10001 /otlp/export \

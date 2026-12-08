@@ -48,8 +48,10 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -121,6 +123,12 @@ class SecurityRegressionTest {
 
                         otel.mmapFile().wakeup().notifyIfSleeping();
                         i++;
+                        // Briefly park virtual threads periodically so ForkJoinPool carriers drain
+                        // externally-unparked virtual threads even on 1-2 vCPU CI runners
+                        // (Thread.yield() alone re-pushes onto the carrier's local LIFO queue).
+                        if ((i & 7) == 0 && Thread.currentThread().isVirtual()) {
+                            LockSupport.parkNanos(100_000L);
+                        }
                     }
                 } catch (Throwable t) {
                     errors.add(t);
@@ -136,7 +144,7 @@ class SecurityRegressionTest {
                 for (int t = 0; t < virtualWorkers; t++) {
                     vtExec.submit(workload);
                 }
-                started.await();
+                assertTrue(started.await(10, TimeUnit.SECONDS), "Timed out waiting for workers to start");
                 Thread.sleep(25L);
                 // Close concurrently while platform threads, virtual threads, heartbeat, batcher, and async metrics run!
                 otel.close();
@@ -144,7 +152,7 @@ class SecurityRegressionTest {
                 otel.close();
                 Thread.sleep(15L);
                 stop.set(true);
-                done.await();
+                assertTrue(done.await(10, TimeUnit.SECONDS), "Timed out waiting for workers to stop");
             }
             asyncGauge.close();
             assertEquals(STATE_CLOSED, otel.mmapFile().producerState());

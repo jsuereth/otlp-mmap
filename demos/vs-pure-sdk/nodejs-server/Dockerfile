@@ -24,7 +24,11 @@ COPY demos/vs-pure-sdk/nodejs-server/server.mjs ./
 
 FROM node:24-alpine AS runtime
 
-RUN apk add --no-cache libstdc++ libgcc \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache libstdc++ libgcc \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+              /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+              /opt/yarn* /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && addgroup -g 10001 -S appuser \
     && adduser -u 10001 -S -G appuser -H -D appuser \
     && mkdir -p /app /otlp/export \

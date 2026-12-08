@@ -55,7 +55,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
         with:
-          go-version-file: sdk/go/go.mod
+          go-version: "1.26"
+          check-latest: true
           cache-dependency-path: sdk/go/go.sum
 
       - name: Install govulncheck
@@ -132,6 +133,7 @@ jobs:
           scan-ref: '.'
           scanners: 'vuln,secret,misconfig'
           severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
           exit-code: '1'
           format: 'sarif'
           output: 'trivy-fs-results.sarif'
@@ -210,6 +212,7 @@ jobs:
         with:
           image-ref: ${{ matrix.dockerfile.name }}:scan
           severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
           exit-code: '1'
           format: 'sarif'
           output: 'trivy-results-${{ matrix.dockerfile.name }}.sarif'

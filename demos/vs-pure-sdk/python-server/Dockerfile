@@ -31,7 +31,8 @@ RUN cd /build/rust/crates/otlp-mmap-pybindings \
 
 FROM python:3.14-alpine
 
-RUN addgroup -g 10001 -S appuser \
+RUN apk upgrade --no-cache \
+    && addgroup -g 10001 -S appuser \
     && adduser -u 10001 -S -G appuser -H -D appuser \
     && mkdir -p /otlp/export /app \
     && chown 10001:10001 /otlp/export \
@@ -44,7 +45,10 @@ COPY demos/vs-pure-sdk/python-server/app.py /app/app.py
 RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
         -r /tmp/requirements.txt \
     && python -m pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
-    && rm -rf /tmp/wheels /tmp/requirements.txt
+    && rm -rf /tmp/wheels /tmp/requirements.txt \
+              /usr/local/lib/python3.14/site-packages/pip* \
+              /usr/local/lib/python3.14/ensurepip \
+              /usr/local/bin/pip*
 
 USER 10001:10001
 WORKDIR /app
