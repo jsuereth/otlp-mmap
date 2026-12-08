@@ -300,6 +300,8 @@ public final class DictionaryCodec {
                 return p + len;
             }
             case ResourceEntry re -> {
+                checkU16Count(re.attributes().size(), "Resource.attributes");
+                checkU16Count(re.entityRefs().size(), "Resource.entityRefs");
                 WireBuffer.checkWritable(p, 12, limit, "Resource.header");
                 WireBuffer.putI32(seg, p, re.schemaUrlRef());
                 WireBuffer.putI32(seg, p + 4, re.droppedAttributesCount());
@@ -312,7 +314,9 @@ public final class DictionaryCodec {
                 for (EntityRef er : re.entityRefs()) {
                     int[] ids = er.idKeyRefs();
                     int[] descs = er.descriptionKeyRefs();
-                    WireBuffer.checkWritable(p, 12L + 4L * (ids.length + descs.length), limit, "EntityRef");
+                    checkU16Count(ids.length, "EntityRef.idKeyRefs");
+                    checkU16Count(descs.length, "EntityRef.descriptionKeyRefs");
+                    WireBuffer.checkWritable(p, 12L + 4L * ((long) ids.length + (long) descs.length), limit, "EntityRef");
                     WireBuffer.putI32(seg, p, er.schemaUrlRef());
                     WireBuffer.putI32(seg, p + 4, er.typeRef());
                     WireBuffer.putU16(seg, p + 8, ids.length);
@@ -330,6 +334,7 @@ public final class DictionaryCodec {
                 return p;
             }
             case ScopeEntry sc -> {
+                checkU16Count(sc.attributes().size(), "Scope.attributes");
                 WireBuffer.checkWritable(p, 24, limit, "Scope.header");
                 WireBuffer.putI32(seg, p, sc.resourceRef());
                 WireBuffer.putI32(seg, p + 4, sc.nameRef());
@@ -346,6 +351,8 @@ public final class DictionaryCodec {
             }
             case MetricRefEntry mr -> {
                 int[] allowed = mr.rawAllowedAttrKeyRefs();
+                checkU16Count(allowed.length, "MetricRef.allowedAttrKeyRefs");
+                checkU16Count(mr.metadataAttrs().size(), "MetricRef.metadataAttrs");
                 WireBuffer.checkWritable(p, 32, limit, "MetricRef.header");
                 WireBuffer.putI32(seg, p, mr.scopeRef());
                 WireBuffer.putI32(seg, p + 4, mr.nameRef());
@@ -365,6 +372,7 @@ public final class DictionaryCodec {
                     }
                     case ExplicitHistogramConfig eh -> {
                         double[] b = eh.rawBoundaries();
+                        checkU16Count(b.length, "ExplicitHistogram.boundaries");
                         WireBuffer.checkWritable(p, 4L + 8L * b.length, limit, "MetricRef.ExplicitHistogram");
                         WireBuffer.putU16(seg, p, b.length);
                         WireBuffer.putU16(seg, p + 2, 0);
@@ -383,6 +391,7 @@ public final class DictionaryCodec {
                     }
                     case SummaryConfig su -> {
                         double[] q = su.rawQuantiles();
+                        checkU16Count(q.length, "Summary.quantiles");
                         WireBuffer.checkWritable(p, 4L + 8L * q.length, limit, "MetricRef.Summary");
                         WireBuffer.putU16(seg, p, q.length);
                         WireBuffer.putU16(seg, p + 2, 0);
@@ -404,6 +413,7 @@ public final class DictionaryCodec {
                 return p;
             }
             case AttributeSetEntry as -> {
+                checkU16Count(as.attributes().size(), "AttributeSet.attributes");
                 WireBuffer.checkWritable(p, 4, limit, "AttributeSet.header");
                 WireBuffer.putU16(seg, p, as.attributes().size());
                 WireBuffer.putU16(seg, p + 2, 0);
@@ -594,50 +604,81 @@ public final class DictionaryCodec {
         return result;
     }
 
+    private static void checkU16Count(int count, String what) {
+        if (count < 0 || count > 0xFFFF) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, what + " count exceeds 65535: " + count);
+        }
+    }
+
     /**
      * Computes exact unpadded payload size in bytes for pre-checking capacity.
      */
     public static int estimatePayloadSize(Entry entry) {
-        return switch (entry) {
-            case StringEntry se -> WireBuffer.utf8Length(se.value());
-            case ResourceEntry re -> {
-                int s = 12;
-                for (AnyValue.TlvAttr a : re.attributes()) {
-                    s += TlvCodec.encodedSize(a);
+        try {
+            return switch (entry) {
+                case StringEntry se -> WireBuffer.utf8Length(se.value());
+                case ResourceEntry re -> {
+                    checkU16Count(re.attributes().size(), "Resource.attributes");
+                    checkU16Count(re.entityRefs().size(), "Resource.entityRefs");
+                    int s = 12;
+                    for (AnyValue.TlvAttr a : re.attributes()) {
+                        s = Math.addExact(s, TlvCodec.encodedSize(a));
+                    }
+                    for (EntityRef er : re.entityRefs()) {
+                        int[] ids = er.idKeyRefs();
+                        int[] descs = er.descriptionKeyRefs();
+                        checkU16Count(ids.length, "EntityRef.idKeyRefs");
+                        checkU16Count(descs.length, "EntityRef.descriptionKeyRefs");
+                        int keysBytes = Math.multiplyExact(4, Math.addExact(ids.length, descs.length));
+                        s = Math.addExact(s, Math.addExact(12, keysBytes));
+                    }
+                    yield s;
                 }
-                for (EntityRef er : re.entityRefs()) {
-                    s += 12 + 4 * (er.idKeyRefs().length + er.descriptionKeyRefs().length);
+                case ScopeEntry sc -> {
+                    checkU16Count(sc.attributes().size(), "Scope.attributes");
+                    int s = 24;
+                    for (AnyValue.TlvAttr a : sc.attributes()) {
+                        s = Math.addExact(s, TlvCodec.encodedSize(a));
+                    }
+                    yield s;
                 }
-                yield s;
-            }
-            case ScopeEntry sc -> {
-                int s = 24;
-                for (AnyValue.TlvAttr a : sc.attributes()) {
-                    s += TlvCodec.encodedSize(a);
+                case MetricRefEntry mr -> {
+                    int[] allowed = mr.rawAllowedAttrKeyRefs();
+                    checkU16Count(allowed.length, "MetricRef.allowedAttrKeyRefs");
+                    checkU16Count(mr.metadataAttrs().size(), "MetricRef.metadataAttrs");
+                    int s = 32;
+                    int aggBytes = switch (mr.aggConfig()) {
+                        case GaugeConfig _, SumConfig _ -> 0;
+                        case ExplicitHistogramConfig eh -> {
+                            int len = eh.rawBoundaries().length;
+                            checkU16Count(len, "ExplicitHistogram.boundaries");
+                            yield Math.addExact(4, Math.multiplyExact(8, len));
+                        }
+                        case ExponentialHistogramConfig _ -> 16;
+                        case SummaryConfig su -> {
+                            int len = su.rawQuantiles().length;
+                            checkU16Count(len, "Summary.quantiles");
+                            yield Math.addExact(4, Math.multiplyExact(8, len));
+                        }
+                    };
+                    s = Math.addExact(s, aggBytes);
+                    s = Math.addExact(s, Math.multiplyExact(4, allowed.length));
+                    for (AnyValue.TlvAttr a : mr.metadataAttrs()) {
+                        s = Math.addExact(s, TlvCodec.encodedSize(a));
+                    }
+                    yield s;
                 }
-                yield s;
-            }
-            case MetricRefEntry mr -> {
-                int s = 32;
-                s += switch (mr.aggConfig()) {
-                    case GaugeConfig _, SumConfig _ -> 0;
-                    case ExplicitHistogramConfig eh -> 4 + 8 * eh.rawBoundaries().length;
-                    case ExponentialHistogramConfig _ -> 16;
-                    case SummaryConfig su -> 4 + 8 * su.rawQuantiles().length;
-                };
-                s += 4 * mr.rawAllowedAttrKeyRefs().length;
-                for (AnyValue.TlvAttr a : mr.metadataAttrs()) {
-                    s += TlvCodec.encodedSize(a);
+                case AttributeSetEntry as -> {
+                    checkU16Count(as.attributes().size(), "AttributeSet.attributes");
+                    int s = 4;
+                    for (AnyValue.TlvAttr a : as.attributes()) {
+                        s = Math.addExact(s, TlvCodec.encodedSize(a));
+                    }
+                    yield s;
                 }
-                yield s;
-            }
-            case AttributeSetEntry as -> {
-                int s = 4;
-                for (AnyValue.TlvAttr a : as.attributes()) {
-                    s += TlvCodec.encodedSize(a);
-                }
-                yield s;
-            }
-        };
+            };
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Dictionary payload size overflow");
+        }
     }
 }

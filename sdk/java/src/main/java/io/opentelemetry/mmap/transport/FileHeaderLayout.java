@@ -55,28 +55,37 @@ public final class FileHeaderLayout {
      * Computes tightly packed 64-byte aligned offsets for all 3 lanes and Dictionary v2.
      */
     public static FileLayout computeLayout(MmapConfig cfg) {
-        long cursor = FIRST_LANE_OFFSET; // 448 (0x1C0)
-        int s = cfg.numSpscShards();
-        int staging = 0; // HAS_MMAP_STAGED_SOA not enabled by default
+        try {
+            long cursor = FIRST_LANE_OFFSET; // 448 (0x1C0)
+            int s = cfg.numSpscShards();
+            int staging = 0; // HAS_MMAP_STAGED_SOA not enabled by default
 
-        LaneDescriptorData metrics = layoutLane(
-                SIGNAL_METRICS, s, cursor, cfg.metricsSpscCap(), cfg.metricsMpscCap(),
-                cfg.metricsMaxFrameSize(), cfg.columnarMetrics() ? CODEC_COLUMNAR_SOA : CODEC_BINARY, staging);
-        cursor = laneEndOffset(metrics, staging);
+            LaneDescriptorData metrics = layoutLane(
+                    SIGNAL_METRICS, s, cursor, cfg.metricsSpscCap(), cfg.metricsMpscCap(),
+                    cfg.metricsMaxFrameSize(), cfg.columnarMetrics() ? CODEC_COLUMNAR_SOA : CODEC_BINARY, staging);
+            cursor = laneEndOffset(metrics, staging);
 
-        LaneDescriptorData traces = layoutLane(
-                SIGNAL_TRACES, s, cursor, cfg.tracesSpscCap(), cfg.tracesMpscCap(),
-                cfg.tracesMaxFrameSize(), CODEC_BINARY, staging);
-        cursor = laneEndOffset(traces, staging);
+            LaneDescriptorData traces = layoutLane(
+                    SIGNAL_TRACES, s, cursor, cfg.tracesSpscCap(), cfg.tracesMpscCap(),
+                    cfg.tracesMaxFrameSize(), CODEC_BINARY, staging);
+            cursor = laneEndOffset(traces, staging);
 
-        LaneDescriptorData logs = layoutLane(
-                SIGNAL_LOGS, s, cursor, cfg.logsSpscCap(), cfg.logsMpscCap(),
-                cfg.logsMaxFrameSize(), CODEC_BINARY, staging);
-        cursor = laneEndOffset(logs, staging);
+            LaneDescriptorData logs = layoutLane(
+                    SIGNAL_LOGS, s, cursor, cfg.logsSpscCap(), cfg.logsMpscCap(),
+                    cfg.logsMaxFrameSize(), CODEC_BINARY, staging);
+            cursor = laneEndOffset(logs, staging);
 
-        long dictOffset = alignUp(cursor, CACHE_LINE_SIZE);
-        long initialFileSize = dictOffset + cfg.initialDictCapacity();
-        return new FileLayout(metrics, traces, logs, dictOffset, initialFileSize);
+            long dictOffset = alignUpExact(cursor, CACHE_LINE_SIZE);
+            long initialFileSize = Math.addExact(dictOffset, cfg.initialDictCapacity());
+            return new FileLayout(metrics, traces, logs, dictOffset, initialFileSize);
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.INVALID_CONFIG, "File layout arithmetic overflow", overflow);
+        }
+    }
+
+    private static long alignUpExact(long value, long alignment) {
+        long added = Math.addExact(value, alignment - 1L);
+        return added & ~(alignment - 1L);
     }
 
     private static LaneDescriptorData layoutLane(
@@ -88,14 +97,15 @@ public final class FileHeaderLayout {
             int maxFrameSize,
             int defaultCodec,
             int stagingSlabBytes) {
-        long cursor = alignUp(startCursor, CACHE_LINE_SIZE);
+        long cursor = alignUpExact(startCursor, CACHE_LINE_SIZE);
         long spscBase = 0L;
         long effectiveSpscCap = 0L;
         if (numSpscShards > 0) {
             spscBase = cursor;
             effectiveSpscCap = spscCap;
-            long stride = SPSC_HEADER_SIZE + spscCap + stagingSlabBytes;
-            cursor = alignUp(cursor + numSpscShards * stride, CACHE_LINE_SIZE);
+            long stride = Math.addExact(Math.addExact((long) SPSC_HEADER_SIZE, spscCap), (long) stagingSlabBytes);
+            long totalSpsc = Math.multiplyExact((long) numSpscShards, stride);
+            cursor = alignUpExact(Math.addExact(cursor, totalSpsc), CACHE_LINE_SIZE);
         }
         long mpscOffset = cursor;
         return new LaneDescriptorData(
@@ -104,8 +114,8 @@ public final class FileHeaderLayout {
     }
 
     private static long laneEndOffset(LaneDescriptorData lane, int stagingSlabBytes) {
-        long end = lane.mpscOffset() + MPSC_HEADER_SIZE + lane.mpscCapacity();
-        return alignUp(end, CACHE_LINE_SIZE);
+        long end = Math.addExact(Math.addExact(lane.mpscOffset(), (long) MPSC_HEADER_SIZE), lane.mpscCapacity());
+        return alignUpExact(end, CACHE_LINE_SIZE);
     }
 
     /**

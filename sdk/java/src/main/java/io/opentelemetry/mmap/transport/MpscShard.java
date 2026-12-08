@@ -61,6 +61,35 @@ public final class MpscShard {
             int payloadLen,
             long[] cachedHeadHolder,
             WakeupNotifier wakeup) {
+        return tryWriteInternal(codecId, signalKind, payloadSrc, payloadOffset, payloadLen, cachedHeadHolder, wakeup, false);
+    }
+
+    /**
+     * Package-private variant called by {@link LaneWriter} while already holding the lifecycle read lock.
+     */
+    SpscShard.WriteResult tryWriteLocked(
+            int codecId,
+            int signalKind,
+            MemorySegment payloadSrc,
+            long payloadOffset,
+            int payloadLen,
+            long[] cachedHeadHolder,
+            WakeupNotifier wakeup) {
+        return tryWriteInternal(codecId, signalKind, payloadSrc, payloadOffset, payloadLen, cachedHeadHolder, wakeup, true);
+    }
+
+    private SpscShard.WriteResult tryWriteInternal(
+            int codecId,
+            int signalKind,
+            MemorySegment payloadSrc,
+            long payloadOffset,
+            int payloadLen,
+            long[] cachedHeadHolder,
+            WakeupNotifier wakeup,
+            boolean callerHoldsLifecycleLock) {
+        if (payloadLen < 0 || payloadLen > maxFrameSize - FRAME_ENVELOPE_SIZE) {
+            return SpscShard.WriteResult.MESSAGE_TOO_LARGE;
+        }
         int frameLen = FRAME_ENVELOPE_SIZE + payloadLen;
         int alignedLen = alignUp(frameLen, 8);
         if (alignedLen > maxFrameSize) {
@@ -91,15 +120,17 @@ public final class MpscShard {
                 needed = padBytes + alignedLen;
             }
 
-            // Overflow-safe unsigned capacity check: cur + needed > cachedHead + capacity
-            if (Long.compareUnsigned(cur + needed, cachedHead + capacity) > 0) {
+            // Wraparound-safe unsigned capacity check: free = capacity - (cur - cachedHead) < needed
+            long used = cur - cachedHead;
+            if (Long.compareUnsigned(used, capacity) > 0 || Long.compareUnsigned(capacity - used, needed) < 0) {
                 cachedHead = Atomics.getLongAcquire(header, MPSC_HEAD_OFF);
                 if (cachedHeadHolder != null) {
                     cachedHeadHolder[0] = cachedHead;
                 } else {
                     sharedCachedHead = cachedHead;
                 }
-                if (Long.compareUnsigned(cur + needed, cachedHead + capacity) > 0) {
+                used = cur - cachedHead;
+                if (Long.compareUnsigned(used, capacity) > 0 || Long.compareUnsigned(capacity - used, needed) < 0) {
                     return SpscShard.WriteResult.FULL;
                 }
             }
@@ -135,7 +166,11 @@ public final class MpscShard {
 
         // Empty-transition wakeup guard
         if (wakeup != null && Long.compareUnsigned((cur + needed) - cachedHead, needed) <= 0) {
-            wakeup.notifyIfSleeping();
+            if (callerHoldsLifecycleLock) {
+                wakeup.notifyIfSleepingLocked();
+            } else {
+                wakeup.notifyIfSleeping();
+            }
         }
         return SpscShard.WriteResult.OK;
     }
@@ -171,7 +206,7 @@ public final class MpscShard {
             long cur = startHead;
             int frames = 0;
 
-            while ((cur - startHead) < maxBytes) {
+            while (Long.compareUnsigned(cur - startHead, maxBytes) < 0) {
                 long off = cur & mask;
                 int rawLen = Atomics.getIntAcquire(data, off);
                 if (rawLen > 0) {
@@ -221,11 +256,11 @@ public final class MpscShard {
             }
 
             // Mandatory L1-hot batch zeroing BEFORE advancing head
-            if (cur > startHead) {
+            if (cur != startHead) {
                 long drained = cur - startHead;
                 long startOff = startHead & mask;
                 long endOff = cur & mask;
-                if (drained >= capacity) {
+                if (Long.compareUnsigned(drained, capacity) >= 0) {
                     data.fill((byte) 0);
                 } else if (startOff < endOff) {
                     data.asSlice(startOff, endOff - startOff).fill((byte) 0);

@@ -66,6 +66,33 @@ public final class SpscShard {
             long payloadOffset,
             int payloadLen,
             WakeupNotifier wakeup) {
+        return tryWriteInternal(codecId, signalKind, payloadSrc, payloadOffset, payloadLen, wakeup, false);
+    }
+
+    /**
+     * Package-private variant called by {@link LaneWriter} while already holding the lifecycle read lock.
+     */
+    WriteResult tryWriteLocked(
+            int codecId,
+            int signalKind,
+            MemorySegment payloadSrc,
+            long payloadOffset,
+            int payloadLen,
+            WakeupNotifier wakeup) {
+        return tryWriteInternal(codecId, signalKind, payloadSrc, payloadOffset, payloadLen, wakeup, true);
+    }
+
+    private WriteResult tryWriteInternal(
+            int codecId,
+            int signalKind,
+            MemorySegment payloadSrc,
+            long payloadOffset,
+            int payloadLen,
+            WakeupNotifier wakeup,
+            boolean callerHoldsLifecycleLock) {
+        if (payloadLen < 0 || payloadLen > maxFrameSize - FRAME_ENVELOPE_SIZE) {
+            return WriteResult.MESSAGE_TOO_LARGE;
+        }
         int frameLen = FRAME_ENVELOPE_SIZE + payloadLen;
         int alignedLen = alignUp(frameLen, 8);
         if (alignedLen > maxFrameSize) {
@@ -87,10 +114,12 @@ public final class SpscShard {
             needed = padBytes + alignedLen;
         }
 
-        // Overflow-safe unsigned capacity check: localTail + needed > cachedHead + capacity
-        if (Long.compareUnsigned(localTail + needed, cachedHead + capacity) > 0) {
+        // Wraparound-safe unsigned capacity check: free = capacity - (localTail - cachedHead) < needed
+        long used = localTail - cachedHead;
+        if (Long.compareUnsigned(used, capacity) > 0 || Long.compareUnsigned(capacity - used, needed) < 0) {
             cachedHead = Atomics.getLongAcquire(header, SPSC_HEAD_OFF);
-            if (Long.compareUnsigned(localTail + needed, cachedHead + capacity) > 0) {
+            used = localTail - cachedHead;
+            if (Long.compareUnsigned(used, capacity) > 0 || Long.compareUnsigned(capacity - used, needed) < 0) {
                 return WriteResult.FULL;
             }
         }
@@ -121,7 +150,11 @@ public final class SpscShard {
 
         // Empty-transition wakeup guard
         if (wakeup != null && Long.compareUnsigned(localTail - cachedHead, needed) <= 0) {
-            wakeup.notifyIfSleeping();
+            if (callerHoldsLifecycleLock) {
+                wakeup.notifyIfSleepingLocked();
+            } else {
+                wakeup.notifyIfSleeping();
+            }
         }
         return WriteResult.OK;
     }
@@ -160,7 +193,7 @@ public final class SpscShard {
             long start = cur;
             int frames = 0;
 
-            while (Long.compareUnsigned(cur, availTail) < 0 && (cur - start) < maxBytes) {
+            while (cur != availTail && Long.compareUnsigned(cur - start, maxBytes) < 0) {
                 long off = cur & mask;
                 int frameLen = WireBuffer.getI32(data, off);
                 if (frameLen < FRAME_ENVELOPE_SIZE || frameLen > maxFrameSize) {
@@ -180,7 +213,7 @@ public final class SpscShard {
                     continue;
                 }
                 long alignedLen = alignUp(frameLen, 8);
-                if (Long.compareUnsigned(cur + alignedLen, availTail) > 0) {
+                if (Long.compareUnsigned(availTail - cur, alignedLen) < 0) {
                     throw new WireException(WireException.Code.TRUNCATED, "SPSC frame exceeds avail_tail");
                 }
                 handler.onFrame(codecId, signalKind, data.asSlice(off + FRAME_ENVELOPE_SIZE, frameLen - FRAME_ENVELOPE_SIZE));

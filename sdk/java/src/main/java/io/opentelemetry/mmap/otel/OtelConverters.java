@@ -11,8 +11,11 @@ import io.opentelemetry.mmap.transport.DictionaryStore;
 import io.opentelemetry.mmap.wire.AnyValue;
 import io.opentelemetry.mmap.wire.ProtocolConstants;
 import io.opentelemetry.mmap.wire.SpanContextData;
+import io.opentelemetry.mmap.wire.TlvCodec;
+import io.opentelemetry.mmap.wire.WireException;
 
 import java.nio.ByteBuffer;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
@@ -107,15 +110,36 @@ final class OtelConverters {
 
     static byte[] fromHex(String hex, int expectedLen) {
         if (hex == null || hex.length() != expectedLen * 2) {
-            return new byte[expectedLen];
+            throw new IllegalArgumentException(
+                    "Invalid hex string length: expected " + (expectedLen * 2)
+                            + ", got " + (hex == null ? "null" : hex.length()));
         }
         byte[] out = new byte[expectedLen];
         for (int i = 0; i < expectedLen; i++) {
             int hi = Character.digit(hex.charAt(i * 2), 16);
             int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) {
+                throw new IllegalArgumentException("Invalid hex character at byte index " + i);
+            }
             out[i] = (byte) ((hi << 4) | lo);
         }
         return out;
+    }
+
+    /**
+     * Converts an {@link Instant} to signed epoch nanoseconds with saturation clamping on overflow.
+     */
+    static long instantToEpochNanos(Instant instant) {
+        long sec = instant.getEpochSecond();
+        int nano = instant.getNano();
+        if (sec >= -9_223_372_036L && sec <= 9_223_372_035L) {
+            return sec * 1_000_000_000L + nano;
+        }
+        try {
+            return Math.addExact(Math.multiplyExact(sec, 1_000_000_000L), (long) nano);
+        } catch (ArithmeticException overflow) {
+            return sec >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
+        }
     }
 
     static SpanContextData toSpanContextData(SpanContext ctx) {
@@ -248,6 +272,88 @@ final class OtelConverters {
                 yield new AnyValue.KvList(out);
             }
         };
+    }
+
+    static int estimateAttributeSize(AttributeKey<?> key, Object val) {
+        return switch (key.getType()) {
+            case STRING -> TlvCodec.encodedInlineAttrSize(TlvCodec.INLINE_STRING, (String) val, 0L);
+            case BOOLEAN -> 5;
+            case LONG -> TlvCodec.encodedInlineAttrSize(TlvCodec.INLINE_LONG, null, ((Long) val).longValue());
+            case DOUBLE -> 13;
+            default -> TlvCodec.encodedAttrSizeKeyRef32(attributeToAnyValue(key, val));
+        };
+    }
+
+    static int estimateTlvAttrsSize(Attributes attributes) {
+        if (attributes == null || attributes.isEmpty()) {
+            return 0;
+        }
+        int[] total = {0};
+        attributes.forEach((key, val) -> {
+            if (key != null && !key.getKey().isEmpty() && val != null) {
+                int sz = estimateAttributeSize(key, val);
+                try {
+                    total[0] = Math.addExact(total[0], sz);
+                } catch (ArithmeticException overflow) {
+                    throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Attributes size overflow");
+                }
+            }
+        });
+        return total[0];
+    }
+
+    static int estimateValueSize(Value<?> value) {
+        return estimateValueSize(value, 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int estimateValueSize(Value<?> value, int depth) {
+        if (value == null) {
+            return 1;
+        }
+        if (depth > ProtocolConstants.MAX_TLV_DEPTH) {
+            return TlvCodec.encodedStringAnyValueSize(value.asString());
+        }
+        try {
+            return switch (value.getType()) {
+                case STRING -> TlvCodec.encodedStringAnyValueSize((String) value.getValue());
+                case BOOLEAN -> 1;
+                case LONG -> {
+                    long v = ((Long) value.getValue()).longValue();
+                    yield (v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE) ? 5 : 9;
+                }
+                case DOUBLE -> 9;
+                case BYTES -> {
+                    int len = ((ByteBuffer) value.getValue()).remaining();
+                    yield Math.addExact(len <= 255 ? 2 : 3, len);
+                }
+                case ARRAY -> {
+                    List<Value<?>> src = (List<Value<?>>) value.getValue();
+                    if (src.size() > 0xFFFF) {
+                        throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Array count > 65535");
+                    }
+                    int sum = 3;
+                    for (Value<?> elem : src) {
+                        sum = Math.addExact(sum, estimateValueSize(elem, depth + 1));
+                    }
+                    yield sum;
+                }
+                case KEY_VALUE_LIST -> {
+                    List<KeyValue> src = (List<KeyValue>) value.getValue();
+                    if (src.size() > 0xFFFF) {
+                        throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "KvList count > 65535");
+                    }
+                    int sum = 3;
+                    for (KeyValue kv : src) {
+                        // TlvAttr = 1(tag) + 4(keyRef32) + payload = 4 + AnyValueSize
+                        sum = Math.addExact(sum, Math.addExact(4, estimateValueSize(kv.getValue(), depth + 1)));
+                    }
+                    yield sum;
+                }
+            };
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Value size overflow");
+        }
     }
 
     static String formatTraceState(io.opentelemetry.api.trace.TraceState ts) {

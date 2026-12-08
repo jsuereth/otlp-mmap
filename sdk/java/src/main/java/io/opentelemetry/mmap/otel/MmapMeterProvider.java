@@ -39,14 +39,18 @@ import io.opentelemetry.mmap.wire.AnyValue;
 import io.opentelemetry.mmap.wire.Codec02;
 import io.opentelemetry.mmap.wire.DictionaryCodec;
 import io.opentelemetry.mmap.wire.SpanContextData;
+import io.opentelemetry.mmap.wire.WireException;
 
+import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static io.opentelemetry.mmap.wire.ProtocolConstants.*;
@@ -59,6 +63,8 @@ import static io.opentelemetry.mmap.wire.ProtocolConstants.*;
  */
 public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
+    public static final int MAX_SCOPES = 4_096;
+
     private static final double[] DEFAULT_HISTOGRAM_BOUNDARIES = {
         0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0
     };
@@ -70,17 +76,27 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
     private final boolean attrSetDict;
     private final int maxInternedAttrSets;
     private final ConcurrentHashMap<ScopeKey, MmapMeter> meters = new ConcurrentHashMap<>();
+    private final AtomicInteger metersSize = new AtomicInteger(0);
     private final ConcurrentHashMap<Attributes, Integer> attrSetCache = new ConcurrentHashMap<>();
-    private final ThreadLocal<AttrCache> localAttrCache = ThreadLocal.withInitial(AttrCache::new);
+    private final AtomicInteger attrSetCacheSize = new AtomicInteger(0);
+    private final Set<AttrCache> activeAttrCaches = ConcurrentHashMap.newKeySet();
+    private final ThreadLocal<WeakReference<AttrCache>> localAttrCache = new ThreadLocal<>();
     private final CopyOnWriteArrayList<Runnable> asyncCallbacks = new CopyOnWriteArrayList<>();
+    private final Object schedulerLock = new Object();
     private final AtomicBoolean schedulerStarted = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile ScheduledExecutorService asyncScheduler;
 
     private static final class AttrCache {
+        final WeakReference<Thread> owner;
         Attributes a0;
         int r0;
         Attributes a1;
         int r1;
+
+        AttrCache(Thread owner) {
+            this.owner = new WeakReference<>(owner);
+        }
     }
 
     MmapMeterProvider(MmapFile mmapFile, int resourceRef, long asyncCollectIntervalMs) {
@@ -89,7 +105,11 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         this.asyncCollectIntervalMs = Math.max(50L, asyncCollectIntervalMs);
         this.columnarMetrics = mmapFile.config().columnarMetrics();
         this.attrSetDict = mmapFile.config().attrSetDict();
-        this.maxInternedAttrSets = mmapFile.config().maxInternedAttrSets();
+        this.maxInternedAttrSets = Math.max(0, mmapFile.config().maxInternedAttrSets());
+    }
+
+    public int cachedScopeCount() {
+        return meters.size();
     }
 
     @Override
@@ -109,37 +129,73 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
      * Triggers an immediate collection pass of all registered async observable callbacks.
      */
     public void collectAsyncInstruments() {
+        if (mmapFile.isClosed()) {
+            return;
+        }
         for (Runnable cb : asyncCallbacks) {
             try {
                 cb.run();
-            } catch (Throwable ignored) {
+            } catch (Exception ignored) {
                 // Keep collecting remaining callbacks
             }
         }
     }
 
     private void registerAsyncCallback(Runnable callback) {
+        if (callback == null || closed.get()) {
+            return;
+        }
         asyncCallbacks.add(callback);
-        if (schedulerStarted.compareAndSet(false, true)) {
-            ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r ->
-                    Thread.ofPlatform().daemon().name("otlp-mmap-async-metrics").unstarted(r));
-            this.asyncScheduler = exec;
-            exec.scheduleAtFixedRate(
-                    this::collectAsyncInstruments,
-                    asyncCollectIntervalMs,
-                    asyncCollectIntervalMs,
-                    TimeUnit.MILLISECONDS);
+        if (!schedulerStarted.get()) {
+            synchronized (schedulerLock) {
+                if (!closed.get() && schedulerStarted.compareAndSet(false, true)) {
+                    ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r ->
+                            Thread.ofPlatform().daemon().name("otlp-mmap-async-metrics").unstarted(r));
+                    this.asyncScheduler = exec;
+                    exec.scheduleAtFixedRate(
+                            this::collectAsyncInstruments,
+                            asyncCollectIntervalMs,
+                            asyncCollectIntervalMs,
+                            TimeUnit.MILLISECONDS);
+                }
+            }
         }
     }
 
     @Override
     public void close() {
-        collectAsyncInstruments();
-        ScheduledExecutorService exec = this.asyncScheduler;
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        ScheduledExecutorService exec;
+        synchronized (schedulerLock) {
+            exec = this.asyncScheduler;
+        }
         if (exec != null) {
-            exec.shutdownNow();
+            exec.shutdown();
+            try {
+                if (!exec.awaitTermination(2L, TimeUnit.SECONDS)) {
+                    exec.shutdownNow();
+                    exec.awaitTermination(2L, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                exec.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (!mmapFile.isClosed()) {
+            collectAsyncInstruments();
         }
         asyncCallbacks.clear();
+        for (AttrCache ac : activeAttrCaches) {
+            ac.a0 = null;
+            ac.a1 = null;
+        }
+        activeAttrCaches.clear();
+        attrSetCache.clear();
+        attrSetCacheSize.set(0);
+        meters.clear();
+        metersSize.set(0);
     }
 
     private int internMetric(
@@ -150,13 +206,21 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
             int temporality,
             int aggFlags,
             DictionaryCodec.AggConfig aggConfig) {
-        DictionaryStore dict = mmapFile.dictionary();
-        int nameRef = dict.internString(name);
-        int descRef = dict.internString(description);
-        int unitRef = dict.internString(unit);
-        return dict.internMetric(new DictionaryCodec.MetricRefEntry(
-                scopeRef, nameRef, descRef, unitRef, 0L,
-                temporality, aggFlags, aggConfig, new int[0], List.of()));
+        if (scopeRef == 0 || closed.get() || mmapFile.isClosed()) {
+            return 0;
+        }
+        try {
+            DictionaryStore dict = mmapFile.dictionary();
+            int nameRef = dict.internString(name);
+            int descRef = dict.internString(description);
+            int unitRef = dict.internString(unit);
+            return dict.internMetric(new DictionaryCodec.MetricRefEntry(
+                    scopeRef, nameRef, descRef, unitRef, 0L,
+                    temporality, aggFlags, aggConfig, new int[0], List.of()));
+        } catch (WireException | IllegalStateException e) {
+            mmapFile.metricsLane().recordDrop(0);
+            return 0;
+        }
     }
 
     private void recordLong(int metricRef, long value, Attributes attributes, Context context) {
@@ -168,45 +232,95 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
     }
 
     private void recordRaw(int metricRef, boolean isDouble, long valueBits, Attributes attributes, Context context) {
-        long nowNs = MmapConfig.currentEpochNanos();
-        SpanContextData exemplar = extractExemplar(context);
-
-        int attrSetRef = 0;
-        List<AnyValue.TlvAttr> inlineAttrs = List.of();
-        if (attributes != null && !attributes.isEmpty()) {
-            if (attrSetDict) {
-                attrSetRef = lookupOrInternAttrSet(attributes);
-            }
-            if (attrSetRef == 0) {
-                inlineAttrs = OtelConverters.toTlvAttrs(mmapFile.dictionary(), attributes);
-            }
+        if (closed.get() || mmapFile.isClosed()) {
+            return;
         }
+        if (metricRef == 0) {
+            mmapFile.metricsLane().recordDrop(0);
+            return;
+        }
+        try {
+            long nowNs = MmapConfig.currentEpochNanos();
+            SpanContextData exemplar = extractExemplar(context);
+            int maxPayload = mmapFile.metricsLane().maxPayloadSize();
 
-        if (columnarMetrics) {
-            if (exemplar == null && inlineAttrs.isEmpty()) {
-                mmapFile.recordMeasurementFast(metricRef, nowNs, isDouble, valueBits, false, attrSetRef);
+            int attrSetRef = 0;
+            List<AnyValue.TlvAttr> inlineAttrs = List.of();
+            if (attributes != null && !attributes.isEmpty()) {
+                if (attrSetDict) {
+                    attrSetRef = lookupOrInternAttrSet(attributes);
+                }
+                if (attrSetRef == 0) {
+                    int estAttrs = OtelConverters.estimateTlvAttrsSize(attributes);
+                    int baseBytes = 24 + (exemplar != null ? SpanContextData.WIRE_SIZE : 0);
+                    int estTotal = baseBytes + estAttrs;
+                    if (estTotal > maxPayload || (!columnarMetrics && attributes.size() > 255)
+                            || attributes.size() > MAX_SOA_TOTAL_ATTRS) {
+                        // Drop BEFORE interning attribute keys (zero pre-drop dictionary spilling)
+                        mmapFile.metricsLane().recordDrop(estTotal);
+                        return;
+                    }
+                    inlineAttrs = OtelConverters.toTlvAttrs(mmapFile.dictionary(), attributes);
+                }
+            }
+
+            if (columnarMetrics) {
+                if (exemplar == null && inlineAttrs.isEmpty()) {
+                    mmapFile.recordMeasurementFast(metricRef, nowNs, isDouble, valueBits, false, attrSetRef);
+                } else {
+                    mmapFile.recordMeasurement(new Codec02.MetricRow(
+                            metricRef, nowNs, isDouble, valueBits, false, attrSetRef, exemplar, inlineAttrs));
+                }
+            } else if (inlineAttrs.isEmpty()) {
+                mmapFile.writeMeasurement01Fast(metricRef, nowNs, isDouble, valueBits, attrSetRef, exemplar);
             } else {
-                mmapFile.recordMeasurement(new Codec02.MetricRow(
+                mmapFile.writeMeasurement01(new io.opentelemetry.mmap.wire.Codec01.Measurement(
                         metricRef, nowNs, isDouble, valueBits, false, attrSetRef, exemplar, inlineAttrs));
             }
-        } else if (inlineAttrs.isEmpty()) {
-            mmapFile.writeMeasurement01Fast(metricRef, nowNs, isDouble, valueBits, attrSetRef, exemplar);
-        } else {
-            mmapFile.writeMeasurement01(new io.opentelemetry.mmap.wire.Codec01.Measurement(
-                    metricRef, nowNs, isDouble, valueBits, false, attrSetRef, exemplar, inlineAttrs));
+        } catch (WireException | IllegalStateException e) {
+            mmapFile.metricsLane().recordDrop(0);
         }
+    }
+
+    private AttrCache getOrCreateLocalAttrCache() {
+        WeakReference<AttrCache> ref = localAttrCache.get();
+        AttrCache ac = ref != null ? ref.get() : null;
+        if (ac != null) {
+            return ac;
+        }
+        if (closed.get()) {
+            return null;
+        }
+        if (activeAttrCaches.size() >= 64) {
+            for (AttrCache existing : activeAttrCaches) {
+                Thread owner = existing.owner.get();
+                if (owner == null || !owner.isAlive()) {
+                    activeAttrCaches.remove(existing);
+                }
+            }
+        }
+        ac = new AttrCache(Thread.currentThread());
+        activeAttrCaches.add(ac);
+        if (closed.get()) {
+            activeAttrCaches.remove(ac);
+            return null;
+        }
+        localAttrCache.set(new WeakReference<>(ac));
+        return ac;
     }
 
     private int lookupOrInternAttrSet(Attributes attributes) {
         boolean isPlatform = !Thread.currentThread().isVirtual();
         AttrCache local = null;
         if (isPlatform) {
-            local = localAttrCache.get();
-            if (local.a0 == attributes) {
-                return local.r0;
-            }
-            if (local.a1 == attributes) {
-                return local.r1;
+            local = getOrCreateLocalAttrCache();
+            if (local != null) {
+                if (local.a0 == attributes) {
+                    return local.r0;
+                }
+                if (local.a1 == attributes) {
+                    return local.r1;
+                }
             }
         }
 
@@ -221,15 +335,25 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
             }
             return ref;
         }
-        if (attrSetCache.size() >= maxInternedAttrSets) {
+        if (attrSetCacheSize.get() >= maxInternedAttrSets) {
+            return 0;
+        }
+        // Check attribute set bounds before interning keys into Dictionary v2
+        int estSize = OtelConverters.estimateTlvAttrsSize(attributes);
+        long maxDict = mmapFile.config().maxDictBytes() == 0L ? DEFAULT_MAX_DICT_BYTES : mmapFile.config().maxDictBytes();
+        if (attributes.size() > 0xFFFF || estSize + 12L > maxDict) {
             return 0;
         }
         List<AnyValue.TlvAttr> attrs = OtelConverters.toTlvAttrs(mmapFile.dictionary(), attributes);
         int ref = mmapFile.dictionary().internAttributeSet(attrs);
         if (ref != 0) {
-            Integer existing = attrSetCache.putIfAbsent(attributes, ref);
-            if (existing != null) {
-                ref = existing;
+            if (attrSetCacheSize.get() < maxInternedAttrSets) {
+                Integer existing = attrSetCache.putIfAbsent(attributes, ref);
+                if (existing != null) {
+                    ref = existing;
+                } else {
+                    attrSetCacheSize.incrementAndGet();
+                }
             }
             if (local != null) {
                 local.a1 = local.a0;
@@ -286,15 +410,33 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public Meter build() {
             ScopeKey key = new ScopeKey(name, version, schemaUrl);
-            return meters.computeIfAbsent(key, k -> {
+            MmapMeter cached = meters.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            if (metersSize.get() >= MAX_SCOPES || closed.get() || mmapFile.isClosed()) {
+                return MeterProvider.noop().get(name);
+            }
+            try {
                 DictionaryStore dict = mmapFile.dictionary();
-                int nameRef = dict.internString(k.name());
-                int verRef = dict.internString(k.version());
-                int schemaRef = dict.internString(k.schemaUrl());
+                int nameRef = dict.internString(key.name());
+                int verRef = dict.internString(key.version());
+                int schemaRef = dict.internString(key.schemaUrl());
                 int scopeRef = dict.internScope(
                         new DictionaryCodec.ScopeEntry(resourceRef, nameRef, verRef, schemaRef, 0, List.of()));
-                return new MmapMeter(scopeRef);
-            });
+                MmapMeter created = new MmapMeter(scopeRef);
+                if (metersSize.get() < MAX_SCOPES) {
+                    MmapMeter existing = meters.putIfAbsent(key, created);
+                    if (existing != null) {
+                        return existing;
+                    }
+                    metersSize.incrementAndGet();
+                }
+                return created;
+            } catch (WireException | IllegalStateException e) {
+                mmapFile.metricsLane().recordDrop(0);
+                return MeterProvider.noop().get(name);
+            }
         }
     }
 
@@ -365,9 +507,9 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         public LongCounter build() {
             int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_DELTA, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
             return new LongCounter() {
-                @Override public void add(long value) { recordLong(ref, value, Attributes.empty(), null); }
-                @Override public void add(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }
-                @Override public void add(long value, Attributes attributes, Context context) { recordLong(ref, value, attributes, context); }
+                @Override public void add(long value) { if (value >= 0L) recordLong(ref, value, Attributes.empty(), null); }
+                @Override public void add(long value, Attributes attributes) { if (value >= 0L) recordLong(ref, value, attributes, null); }
+                @Override public void add(long value, Attributes attributes, Context context) { if (value >= 0L) recordLong(ref, value, attributes, context); }
             };
         }
 
@@ -411,9 +553,9 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         public DoubleCounter build() {
             int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_DELTA, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
             return new DoubleCounter() {
-                @Override public void add(double value) { recordDouble(ref, value, Attributes.empty(), null); }
-                @Override public void add(double value, Attributes attributes) { recordDouble(ref, value, attributes, null); }
-                @Override public void add(double value, Attributes attributes, Context context) { recordDouble(ref, value, attributes, context); }
+                @Override public void add(double value) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, Attributes.empty(), null); }
+                @Override public void add(double value, Attributes attributes) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, attributes, null); }
+                @Override public void add(double value, Attributes attributes, Context context) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, attributes, context); }
             };
         }
 
@@ -554,11 +696,14 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public DoubleHistogramBuilder setExplicitBucketBoundariesAdvice(List<Double> bucketBoundaries) {
             if (bucketBoundaries != null) {
-                double[] b = new double[bucketBoundaries.size()];
-                for (int i = 0; i < b.length; i++) {
-                    b[i] = bucketBoundaries.get(i);
+                double[] tmp = new double[bucketBoundaries.size()];
+                int count = 0;
+                for (Double v : bucketBoundaries) {
+                    if (v != null && Double.isFinite(v.doubleValue())) {
+                        tmp[count++] = v.doubleValue();
+                    }
                 }
-                this.boundaries = b;
+                this.boundaries = count == tmp.length ? tmp : java.util.Arrays.copyOf(tmp, count);
             }
             return this;
         }
@@ -574,9 +719,9 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                     scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0,
                     new DictionaryCodec.ExplicitHistogramConfig(boundaries));
             return new DoubleHistogram() {
-                @Override public void record(double value) { recordDouble(ref, value, Attributes.empty(), null); }
-                @Override public void record(double value, Attributes attributes) { recordDouble(ref, value, attributes, null); }
-                @Override public void record(double value, Attributes attributes, Context context) { recordDouble(ref, value, attributes, context); }
+                @Override public void record(double value) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, Attributes.empty(), null); }
+                @Override public void record(double value, Attributes attributes) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, attributes, null); }
+                @Override public void record(double value, Attributes attributes, Context context) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, attributes, context); }
             };
         }
     }
@@ -602,11 +747,14 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public LongHistogramBuilder setExplicitBucketBoundariesAdvice(List<Long> bucketBoundaries) {
             if (bucketBoundaries != null) {
-                double[] b = new double[bucketBoundaries.size()];
-                for (int i = 0; i < b.length; i++) {
-                    b[i] = bucketBoundaries.get(i).doubleValue();
+                double[] tmp = new double[bucketBoundaries.size()];
+                int count = 0;
+                for (Long v : bucketBoundaries) {
+                    if (v != null) {
+                        tmp[count++] = v.doubleValue();
+                    }
                 }
-                this.boundaries = b;
+                this.boundaries = count == tmp.length ? tmp : java.util.Arrays.copyOf(tmp, count);
             }
             return this;
         }
@@ -617,9 +765,9 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                     scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0,
                     new DictionaryCodec.ExplicitHistogramConfig(boundaries));
             return new LongHistogram() {
-                @Override public void record(long value) { recordLong(ref, value, Attributes.empty(), null); }
-                @Override public void record(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }
-                @Override public void record(long value, Attributes attributes, Context context) { recordLong(ref, value, attributes, context); }
+                @Override public void record(long value) { if (value >= 0L) recordLong(ref, value, Attributes.empty(), null); }
+                @Override public void record(long value, Attributes attributes) { if (value >= 0L) recordLong(ref, value, attributes, null); }
+                @Override public void record(long value, Attributes attributes, Context context) { if (value >= 0L) recordLong(ref, value, attributes, context); }
             };
         }
     }

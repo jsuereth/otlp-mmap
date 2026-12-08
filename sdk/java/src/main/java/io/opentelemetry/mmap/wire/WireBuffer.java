@@ -164,21 +164,24 @@ public final class WireBuffer {
      */
     public static int utf8Length(String s) {
         int len = s.length();
-        int bytes = 0;
+        long bytes = 0L;
         for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
             if (c < 0x80) {
-                bytes += 1;
+                bytes += 1L;
             } else if (c < 0x800) {
-                bytes += 2;
+                bytes += 2L;
             } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
-                bytes += 4;
+                bytes += 4L;
                 i++;
             } else {
-                bytes += 3;
+                bytes += 3L;
             }
         }
-        return bytes;
+        if (bytes > Integer.MAX_VALUE) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "UTF-8 byte length overflows int: " + bytes);
+        }
+        return (int) bytes;
     }
 
     /**

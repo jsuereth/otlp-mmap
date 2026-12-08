@@ -76,6 +76,8 @@ public final class MmapOpenTelemetry implements OpenTelemetry, AutoCloseable {
     @Override
     public void close() {
         meterProvider.close();
+        tracerProvider.clearCaches();
+        loggerProvider.clearCaches();
         mmapFile.close();
     }
 

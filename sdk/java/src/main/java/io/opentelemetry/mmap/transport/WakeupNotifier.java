@@ -4,7 +4,9 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.StructLayout;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
@@ -15,6 +17,8 @@ import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.StampedLock;
 
 import static io.opentelemetry.mmap.wire.ProtocolConstants.*;
 
@@ -29,13 +33,18 @@ import static io.opentelemetry.mmap.wire.ProtocolConstants.*;
 public final class WakeupNotifier implements AutoCloseable {
 
     private static final int FUTEX_WAKE = 1; // Without FUTEX_PRIVATE_FLAG for cross-process shared futex
+    private static final int ERRNO_EPERM = 1;
+    private static final int ERRNO_ENOSYS = 38;
     private static final long SYS_FUTEX = detectLinuxSysFutex();
+    private static final StructLayout CAPTURED_STATE_LAYOUT = Linker.Option.captureStateLayout();
+    private static final VarHandle ERRNO_HANDLE = resolveErrnoHandle();
     private static final MethodHandle SYSCALL_FUTEX = resolveFutexDowncall();
 
     // Optional native AF_UNIX SOCK_DGRAM fallback when JDK DatagramChannel does not support UNIX domain datagrams
     private static final int AF_UNIX = 1;
     private static final int SOCK_DGRAM = 2;
     private static final int SOCK_NONBLOCK = 0x800; // Linux O_NONBLOCK
+    private static final int SOCK_CLOEXEC = 0x80000; // Linux O_CLOEXEC
     private static final int MSG_DONTWAIT = 0x40;
     private static final MethodHandle SOCKET_MH = resolveSocketDowncall();
     private static final MethodHandle SENDTO_MH = resolveSendtoDowncall();
@@ -43,11 +52,15 @@ public final class WakeupNotifier implements AutoCloseable {
 
     private final MemorySegment fileSegment;
     private final MemorySegment waitStateAddr;
-    private final boolean futexEnabled;
+    private final StampedLock lifecycleLock;
+    private final AtomicBoolean unmapped;
+    private volatile boolean futexEnabled;
     private final boolean udsEnabled;
     private final Path udsSocketPath;
 
-    // Lazy UDS resources
+    // Lazy UDS resources guarded by udsLock + closed
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final StampedLock udsLock = new StampedLock();
     private final DatagramChannel nioDatagramChannel;
     private final UnixDomainSocketAddress nioTargetAddr;
     private final int nativeUdsFd;
@@ -57,8 +70,20 @@ public final class WakeupNotifier implements AutoCloseable {
     private final MemorySegment nativeOneByte;
 
     public WakeupNotifier(MemorySegment fileSegment, Path mmapPath, boolean futexEnabled, boolean udsEnabled) {
+        this(fileSegment, mmapPath, futexEnabled, udsEnabled, new StampedLock(), new AtomicBoolean(false));
+    }
+
+    WakeupNotifier(
+            MemorySegment fileSegment,
+            Path mmapPath,
+            boolean futexEnabled,
+            boolean udsEnabled,
+            StampedLock lifecycleLock,
+            AtomicBoolean unmapped) {
         this.fileSegment = fileSegment;
         this.waitStateAddr = fileSegment.asSlice(HDR_WAIT_STATE_OFF, 4);
+        this.lifecycleLock = lifecycleLock;
+        this.unmapped = unmapped;
         this.futexEnabled = futexEnabled && SYSCALL_FUTEX != null && SYS_FUTEX > 0;
         this.udsEnabled = udsEnabled && mmapPath != null;
         this.udsSocketPath = mmapPath != null ? Path.of(mmapPath.toString() + ".sock") : null;
@@ -86,7 +111,7 @@ public final class WakeupNotifier implements AutoCloseable {
                     byte[] pathBytes = this.udsSocketPath.toString().getBytes(StandardCharsets.UTF_8);
                     if (pathBytes.length < 107) {
                         try {
-                            fd = (int) SOCKET_MH.invokeExact(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+                            fd = (int) SOCKET_MH.invokeExact(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
                             if (fd >= 0) {
                                 udsArena = Arena.ofShared();
                                 sockAddr = udsArena.allocate(110);
@@ -97,8 +122,27 @@ public final class WakeupNotifier implements AutoCloseable {
                                 oneByte = udsArena.allocate(1);
                                 oneByte.set(ValueLayout.JAVA_BYTE, 0, (byte) 1);
                             }
-                        } catch (Throwable ignored3) {
-                            fd = -1;
+                        } catch (Throwable t) {
+                            if (fd >= 0) {
+                                try {
+                                    int ignoredClose = (int) CLOSE_MH.invokeExact(fd);
+                                } catch (Error err) {
+                                    throw err;
+                                } catch (Throwable ignoredClose2) {}
+                                fd = -1;
+                            }
+                            if (udsArena != null) {
+                                try {
+                                    udsArena.close();
+                                } catch (Exception ignoredArena) {}
+                                udsArena = null;
+                            }
+                            sockAddr = null;
+                            sockAddrLen = 0;
+                            oneByte = null;
+                            if (t instanceof Error err) {
+                                throw err;
+                            }
                         }
                     }
                 }
@@ -117,11 +161,36 @@ public final class WakeupNotifier implements AutoCloseable {
         return SYSCALL_FUTEX != null && SYS_FUTEX > 0;
     }
 
+    public boolean isFutexEnabled() {
+        return futexEnabled;
+    }
+
     /**
      * Producer notify path (Spec Section 10.1): executes {@code SeqCst} fence, checks {@code wait_state == 1},
      * increments {@code wake_epoch}, claims {@code 1 -> 0} transition, and fires futex/UDS wakeup.
      */
     public void notifyIfSleeping() {
+        if (closed.get() || unmapped.get()) {
+            return;
+        }
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (closed.get() || unmapped.get()) {
+                return;
+            }
+            notifyIfSleepingLocked();
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
+    }
+
+    /**
+     * Called when the caller already holds {@link #lifecycleLock} read lock (e.g., from {@link LaneWriter}).
+     */
+    void notifyIfSleepingLocked() {
+        if (closed.get()) {
+            return;
+        }
         VarHandle.fullFence();
         if (Atomics.getIntOpaque(fileSegment, HDR_WAIT_STATE_OFF) == WAIT_STATE_SLEEPING) {
             Atomics.addInt(fileSegment, HDR_WAKE_EPOCH_OFF, 1);
@@ -135,16 +204,29 @@ public final class WakeupNotifier implements AutoCloseable {
      * Unconditional wakeup used during flush / DRAINING / CLOSED lifecycle transitions.
      */
     public void forceNotify() {
-        VarHandle.fullFence();
-        Atomics.addInt(fileSegment, HDR_WAKE_EPOCH_OFF, 1);
-        Atomics.casInt(fileSegment, HDR_WAIT_STATE_OFF, WAIT_STATE_SLEEPING, WAIT_STATE_RUNNING);
-        fireKernelWakeup();
+        if (closed.get() || unmapped.get()) {
+            return;
+        }
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (closed.get() || unmapped.get()) {
+                return;
+            }
+            VarHandle.fullFence();
+            Atomics.addInt(fileSegment, HDR_WAKE_EPOCH_OFF, 1);
+            Atomics.casInt(fileSegment, HDR_WAIT_STATE_OFF, WAIT_STATE_SLEEPING, WAIT_STATE_RUNNING);
+            fireKernelWakeup();
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
     }
 
     private void fireKernelWakeup() {
         if (futexEnabled && waitStateAddr.isNative()) {
-            try {
-                long ignored = (long) SYSCALL_FUTEX.invokeExact(
+            try (Arena csArena = Arena.ofConfined()) {
+                MemorySegment capturedState = csArena.allocate(CAPTURED_STATE_LAYOUT);
+                long rc = (long) SYSCALL_FUTEX.invokeExact(
+                        capturedState,
                         SYS_FUTEX,
                         waitStateAddr,
                         FUTEX_WAKE,
@@ -152,6 +234,14 @@ public final class WakeupNotifier implements AutoCloseable {
                         MemorySegment.NULL,
                         MemorySegment.NULL,
                         0);
+                if (rc < 0L && ERRNO_HANDLE != null) {
+                    int errno = (int) ERRNO_HANDLE.get(capturedState, 0L);
+                    if (errno == ERRNO_ENOSYS || errno == ERRNO_EPERM) {
+                        futexEnabled = false;
+                    }
+                }
+            } catch (Error err) {
+                throw err;
             } catch (Throwable ignored) {
                 // Non-fatal: collector has bounded 250 ms safety timeout
             }
@@ -162,38 +252,69 @@ public final class WakeupNotifier implements AutoCloseable {
     }
 
     private void sendUdsDoorbell() {
-        if (nioDatagramChannel != null && nioTargetAddr != null) {
-            try {
-                nioDatagramChannel.send(ByteBuffer.wrap(new byte[] {1}), nioTargetAddr);
-            } catch (IOException ignored) {
-                // Ignore EAGAIN / ENOENT / ECONNREFUSED per spec Section 10.2
+        if (closed.get()) {
+            return;
+        }
+        long stamp = udsLock.readLock();
+        try {
+            if (closed.get()) {
+                return;
             }
-        } else if (nativeUdsFd >= 0 && SENDTO_MH != null) {
-            try {
-                long ignored = (long) SENDTO_MH.invokeExact(
-                        nativeUdsFd, nativeOneByte, 1L, MSG_DONTWAIT, nativeSockAddrUn, nativeSockAddrLen);
-            } catch (Throwable ignored) {
-                // Best-effort non-blocking doorbell
+            if (nioDatagramChannel != null && nioTargetAddr != null) {
+                try {
+                    nioDatagramChannel.send(ByteBuffer.wrap(new byte[] {1}), nioTargetAddr);
+                } catch (IOException ignored) {
+                    // Ignore EAGAIN / ENOENT / ECONNREFUSED per spec Section 10.2
+                }
+            } else if (nativeUdsFd >= 0 && SENDTO_MH != null) {
+                try {
+                    long ignored = (long) SENDTO_MH.invokeExact(
+                            nativeUdsFd, nativeOneByte, 1L, MSG_DONTWAIT, nativeSockAddrUn, nativeSockAddrLen);
+                } catch (Error err) {
+                    throw err;
+                } catch (Throwable ignored) {
+                    // Best-effort non-blocking doorbell
+                }
             }
+        } finally {
+            udsLock.unlockRead(stamp);
         }
     }
 
     @Override
     public void close() {
-        if (nioDatagramChannel != null) {
-            try {
-                nioDatagramChannel.close();
-            } catch (IOException ignored) {}
+        if (!closed.compareAndSet(false, true)) {
+            return;
         }
-        if (nativeUdsFd >= 0 && CLOSE_MH != null) {
-            try {
-                int ignored = (int) CLOSE_MH.invokeExact(nativeUdsFd);
-            } catch (Throwable ignored) {}
+        long stamp = udsLock.writeLock();
+        try {
+            if (nioDatagramChannel != null) {
+                try {
+                    nioDatagramChannel.close();
+                } catch (IOException ignored) {}
+            }
+            if (nativeUdsFd >= 0 && CLOSE_MH != null) {
+                try {
+                    int ignored = (int) CLOSE_MH.invokeExact(nativeUdsFd);
+                } catch (Error err) {
+                    throw err;
+                } catch (Throwable ignored) {}
+            }
+            if (nativeUdsArena != null) {
+                try {
+                    nativeUdsArena.close();
+                } catch (Exception ignored) {}
+            }
+        } finally {
+            udsLock.unlockWrite(stamp);
         }
-        if (nativeUdsArena != null) {
-            try {
-                nativeUdsArena.close();
-            } catch (Throwable ignored) {}
+    }
+
+    private static VarHandle resolveErrnoHandle() {
+        try {
+            return CAPTURED_STATE_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("errno"));
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -234,8 +355,12 @@ public final class WakeupNotifier implements AutoCloseable {
                     ValueLayout.ADDRESS,
                     ValueLayout.ADDRESS,
                     ValueLayout.JAVA_INT);
-            return linker.downcallHandle(sym.get(), desc, Linker.Option.firstVariadicArg(1));
-        } catch (Throwable ignored) {
+            return linker.downcallHandle(
+                    sym.get(),
+                    desc,
+                    Linker.Option.firstVariadicArg(1),
+                    Linker.Option.captureCallState("errno"));
+        } catch (Exception ignored) {
             return null;
         }
     }
@@ -249,7 +374,7 @@ public final class WakeupNotifier implements AutoCloseable {
             if (sym.isEmpty()) return null;
             return linker.downcallHandle(sym.get(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             return null;
         }
     }
@@ -270,7 +395,7 @@ public final class WakeupNotifier implements AutoCloseable {
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
                             ValueLayout.JAVA_INT));
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             return null;
         }
     }
@@ -284,7 +409,7 @@ public final class WakeupNotifier implements AutoCloseable {
             if (sym.isEmpty()) return null;
             return linker.downcallHandle(sym.get(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             return null;
         }
     }

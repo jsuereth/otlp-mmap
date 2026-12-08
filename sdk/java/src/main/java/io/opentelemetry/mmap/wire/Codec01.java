@@ -738,6 +738,12 @@ public final class Codec01 {
         }
     }
 
+    private static void checkU16Count(int count, String what) {
+        if (count < 0 || count > 0xFFFF) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, what + " count exceeds 65535: " + count);
+        }
+    }
+
     private static void writeSpanCommonHeader(
             MemorySegment seg,
             long start,
@@ -749,6 +755,7 @@ public final class Codec01 {
             byte[] traceId,
             byte[] spanId,
             long timestampNs) {
+        checkU16Count(itemCount, "SpanEvent.item_count");
         WireBuffer.checkWritable(start, 40, limit, "SpanEvent.header");
         WireBuffer.putU8(seg, start, eventKind);
         WireBuffer.putU8(seg, start + 1, presenceMask);
@@ -771,6 +778,7 @@ public final class Codec01 {
             long traceIdLo,
             long spanId,
             long timestampNs) {
+        checkU16Count(itemCount, "SpanEvent.item_count");
         WireBuffer.checkWritable(start, 40, limit, "SpanEvent.header");
         WireBuffer.putI32(seg, start, (eventKind & 0xFF) | ((presenceMask & 0xFF) << 8) | ((itemCount & 0xFFFF) << 16));
         WireBuffer.putI32(seg, start + 4, scopeRef);
@@ -1079,6 +1087,7 @@ public final class Codec01 {
         if (hasSpanCtx) mask |= LOG_HAS_SPAN_CTX;
         if (bodyString != null) mask |= LOG_HAS_BODY;
 
+        checkU16Count(attrCount, "LogEvent.attr_count");
         WireBuffer.checkWritable(payloadStart, 24, limit, "LogEvent.header");
         WireBuffer.putI32(seg, payloadStart, (mask & 0xFF) | ((severityNumber & 0xFF) << 8) | ((attrCount & 0xFFFF) << 16));
         WireBuffer.putI32(seg, payloadStart + 4, scopeRef);
@@ -1207,6 +1216,7 @@ public final class Codec01 {
                         seg, payloadStart, limit, SPAN_EVENT_ADD_LINK, 0, a.links().size(),
                         a.scopeRef(), a.rawTraceId(), a.rawSpanId(), 0L);
                 for (LinkRecord lr : a.links()) {
+                    checkU16Count(lr.attributes().size(), "LinkRecord.attributes");
                     int tsLen = WireBuffer.utf8Length(lr.traceState());
                     if (tsLen > 0xFFFF) {
                         throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Link traceState > 65535 B");
@@ -1442,6 +1452,7 @@ public final class Codec01 {
         if (log.body() != null) mask |= LOG_HAS_BODY;
         if (log.droppedAttributesCount() != 0) mask |= LOG_HAS_DROPPED_ATTRS;
 
+        checkU16Count(log.attributes().size(), "LogEvent.attributes");
         WireBuffer.checkWritable(payloadStart, 16, limit, "LogEvent.header");
         WireBuffer.putU8(seg, payloadStart, mask);
         WireBuffer.putU8(seg, payloadStart + 1, log.severityNumber());
@@ -1545,6 +1556,9 @@ public final class Codec01 {
 
     public static int writeFrameEnvelopeAndPad(
             MemorySegment seg, long frameStart, long limit, int codecId, int signalKind, int payloadLen) {
+        if (payloadLen < 0 || payloadLen > Integer.MAX_VALUE - FRAME_ENVELOPE_SIZE - 7) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Invalid payloadLen: " + payloadLen);
+        }
         int frameLen = FRAME_ENVELOPE_SIZE + payloadLen;
         int alignedLen = alignUp(frameLen, 8);
         WireBuffer.checkWritable(frameStart, alignedLen, limit, "Frame.envelope");

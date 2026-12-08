@@ -6,6 +6,7 @@ import io.opentelemetry.mmap.wire.Codec02;
 import io.opentelemetry.mmap.wire.WireException;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -34,9 +35,10 @@ public final class MetricsBatcher implements AutoCloseable {
     private final int maxFrameSize;
     private final int fastBatchCap;
 
-    // Fast path: per-platform-thread primitive columnar staging buffers
+    // Fast path: strong refs in activeBuffers (cleared on close()); ThreadLocal holds WeakReference
+    // so closed MetricsBatcher staging buffers are immediately GC-able in thread pools.
     private final Set<ThreadBuffer> activeBuffers = ConcurrentHashMap.newKeySet();
-    private final ThreadLocal<ThreadBuffer> threadBuffer;
+    private final ThreadLocal<WeakReference<ThreadBuffer>> threadBuffer = new ThreadLocal<>();
 
     // Fallback path: inline-attribute, exemplar, and virtual-thread rows
     private final ReentrantLock fallbackLock = new ReentrantLock();
@@ -62,12 +64,6 @@ public final class MetricsBatcher implements AutoCloseable {
         this.fastBatchCap = Math.min(DEFAULT_FAST_BATCH_CAP, maxSafeRows);
         this.fallbackScratch = MemorySegment.ofArray(new byte[this.maxFrameSize]);
 
-        this.threadBuffer = ThreadLocal.withInitial(() -> {
-            ThreadBuffer tb = new ThreadBuffer(Thread.currentThread(), fastBatchCap, maxFrameSize);
-            activeBuffers.add(tb);
-            return tb;
-        });
-
         this.flushTask = daemonScheduler.scheduleAtFixedRate(
                 this::flushFromDaemonQuietly,
                 flushIntervalMs,
@@ -81,6 +77,44 @@ public final class MetricsBatcher implements AutoCloseable {
             Runtime.getRuntime().addShutdownHook(shutdownHook);
         } catch (IllegalStateException ignored) {
             // JVM already shutting down
+        }
+    }
+
+    private ThreadBuffer getOrCreateThreadBuffer() {
+        WeakReference<ThreadBuffer> ref = threadBuffer.get();
+        ThreadBuffer buf = ref != null ? ref.get() : null;
+        if (buf != null && !buf.released) {
+            return buf;
+        }
+        if (closed) {
+            return null;
+        }
+        if (activeBuffers.size() >= 64) {
+            pruneDeadBuffers();
+        }
+        ThreadBuffer tb = new ThreadBuffer(Thread.currentThread(), fastBatchCap, maxFrameSize);
+        activeBuffers.add(tb);
+        if (closed) {
+            activeBuffers.remove(tb);
+            tb.released = true;
+            return null;
+        }
+        threadBuffer.set(new WeakReference<>(tb));
+        return tb;
+    }
+
+    private void pruneDeadBuffers() {
+        for (ThreadBuffer b : activeBuffers) {
+            Thread owner = b.owner.get();
+            if ((owner == null || !owner.isAlive()) && b.bufLock.tryLock()) {
+                try {
+                    if (b.count == 0) {
+                        activeBuffers.remove(b);
+                    }
+                } finally {
+                    b.bufLock.unlock();
+                }
+            }
         }
     }
 
@@ -108,10 +142,13 @@ public final class MetricsBatcher implements AutoCloseable {
         if (noRecordedValue) rf |= SOA_METRIC_ROW_NO_RECORDED_VALUE;
         if (attrSetRef != 0) rf |= SOA_METRIC_ROW_USES_ATTR_SET;
 
-        ThreadBuffer buf = threadBuffer.get();
+        ThreadBuffer buf = getOrCreateThreadBuffer();
+        if (buf == null) {
+            return false;
+        }
         buf.bufLock.lock();
         try {
-            if (closed) {
+            if (closed || buf.released) {
                 return false;
             }
             int idx = buf.count;
@@ -192,10 +229,11 @@ public final class MetricsBatcher implements AutoCloseable {
         for (ThreadBuffer buf : activeBuffers) {
             buf.bufLock.lock();
             try {
+                Thread owner = buf.owner.get();
                 if (buf.count > 0) {
-                    flushThreadBufferLocked(buf, buf.owner == current);
+                    flushThreadBufferLocked(buf, owner == current);
                 }
-                if (!buf.owner.isAlive() && buf.count == 0) {
+                if ((owner == null || !owner.isAlive()) && buf.count == 0) {
                     activeBuffers.remove(buf);
                 }
             } finally {
@@ -208,7 +246,8 @@ public final class MetricsBatcher implements AutoCloseable {
         try {
             for (ThreadBuffer buf : activeBuffers) {
                 if (!buf.hasPending) {
-                    if (!buf.owner.isAlive() && buf.bufLock.tryLock()) {
+                    Thread owner = buf.owner.get();
+                    if ((owner == null || !owner.isAlive()) && buf.bufLock.tryLock()) {
                         try {
                             if (buf.count == 0) {
                                 activeBuffers.remove(buf);
@@ -231,7 +270,7 @@ public final class MetricsBatcher implements AutoCloseable {
                 }
             }
             flushFallback(true);
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             // Never kill the daemon scheduler thread
         }
     }
@@ -239,7 +278,7 @@ public final class MetricsBatcher implements AutoCloseable {
     private void flushQuietly() {
         try {
             flush();
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             // Never fail shutdown hook
         }
     }
@@ -365,12 +404,20 @@ public final class MetricsBatcher implements AutoCloseable {
             // JVM already shutting down
         }
         flush();
+        for (ThreadBuffer buf : activeBuffers) {
+            buf.bufLock.lock();
+            try {
+                buf.released = true;
+            } finally {
+                buf.bufLock.unlock();
+            }
+        }
         activeBuffers.clear();
     }
 
     private static final class ThreadBuffer {
         final ReentrantLock bufLock = new ReentrantLock();
-        final Thread owner;
+        final WeakReference<Thread> owner;
         final int[] metricRefs;
         final long[] timestamps;
         final long[] valueBits;
@@ -379,9 +426,10 @@ public final class MetricsBatcher implements AutoCloseable {
         final MemorySegment scratch;
         int count;
         volatile boolean hasPending;
+        volatile boolean released;
 
         ThreadBuffer(Thread owner, int cap, int maxFrameSize) {
-            this.owner = owner;
+            this.owner = new WeakReference<>(owner);
             this.metricRefs = new int[cap];
             this.timestamps = new long[cap];
             this.valueBits = new long[cap];

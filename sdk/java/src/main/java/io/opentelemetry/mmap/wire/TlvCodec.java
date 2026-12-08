@@ -56,7 +56,11 @@ public final class TlvCodec {
 
     public static int encodedStringAnyValueSize(String value) {
         int len = WireBuffer.utf8Length(value);
-        return (len <= 255 ? 2 : 3) + len;
+        try {
+            return Math.addExact(len <= 255 ? 2 : 3, len);
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Encoded string size overflow");
+        }
     }
 
     /**
@@ -66,7 +70,11 @@ public final class TlvCodec {
         return switch (attrType) {
             case INLINE_STRING -> {
                 int len = WireBuffer.utf8Length(strVal);
-                yield 5 + (len <= 255 ? 1 : 2) + len;
+                try {
+                    yield Math.addExact(5 + (len <= 255 ? 1 : 2), len);
+                } catch (ArithmeticException overflow) {
+                    throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Encoded inline attr size overflow");
+                }
             }
             case INLINE_LONG -> (longVal >= Integer.MIN_VALUE && longVal <= Integer.MAX_VALUE) ? 9 : 13;
             case INLINE_DOUBLE -> 13;
@@ -611,41 +619,82 @@ public final class TlvCodec {
             throw new WireException(WireException.Code.MAX_DEPTH_EXCEEDED, "TlvAttr depth exceeds " + MAX_TLV_DEPTH);
         }
         int keyBytes = (attr.keyRef() < 0 || attr.keyRef() > 0xFFFF_FFFFL) ? 8 : 4;
-        return 1 + keyBytes + encodedPayloadSize(attr.value(), depth);
+        try {
+            return Math.addExact(1 + keyBytes, encodedPayloadSize(attr.value(), depth));
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "TlvAttr encoded size overflow");
+        }
     }
 
     public static int encodedSize(AnyValue value) {
-        return 1 + encodedPayloadSize(value, 0);
+        try {
+            return Math.addExact(1, encodedPayloadSize(value, 0));
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "AnyValue encoded size overflow");
+        }
+    }
+
+    /**
+     * Exact wire byte size of a {@code TlvAttr} with a 32-bit dictionary key reference and the given value,
+     * without requiring the key string to be interned yet.
+     */
+    public static int encodedAttrSizeKeyRef32(AnyValue value) {
+        try {
+            return Math.addExact(5, encodedPayloadSize(value, 0));
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "TlvAttr encoded size overflow");
+        }
     }
 
     private static int encodedPayloadSize(AnyValue value, int depth) {
-        return switch (value) {
-            case AnyValue.Empty _, AnyValue.Bool _ -> 0;
-            case AnyValue.Str s -> {
-                int len = WireBuffer.utf8Length(s.value());
-                yield (len <= 255 ? 1 : 2) + len;
-            }
-            case AnyValue.Int iv -> (iv.value() >= Integer.MIN_VALUE && iv.value() <= Integer.MAX_VALUE) ? 4 : 8;
-            case AnyValue.DoubleVal _ -> 8;
-            case AnyValue.Bytes b -> {
-                int len = b.rawBytes().length;
-                yield (len <= 255 ? 1 : 2) + len;
-            }
-            case AnyValue.ValueRef vr -> (vr.dictOffset() >= 0 && vr.dictOffset() <= 0xFFFF_FFFFL) ? 4 : 8;
-            case AnyValue.Array arr -> {
-                int sum = 2;
-                for (AnyValue e : arr.values()) {
-                    sum += 1 + encodedPayloadSize(e, depth + 1);
+        if (depth > MAX_TLV_DEPTH) {
+            throw new WireException(WireException.Code.MAX_DEPTH_EXCEEDED, "AnyValue depth exceeds " + MAX_TLV_DEPTH);
+        }
+        try {
+            return switch (value) {
+                case AnyValue.Empty _, AnyValue.Bool _ -> 0;
+                case AnyValue.Str s -> {
+                    int len = WireBuffer.utf8Length(s.value());
+                    yield Math.addExact(len <= 255 ? 1 : 2, len);
                 }
-                yield sum;
-            }
-            case AnyValue.KvList kv -> {
-                int sum = 2;
-                for (AnyValue.TlvAttr a : kv.attributes()) {
-                    sum += encodedSize(a, depth + 1);
+                case AnyValue.Int iv -> (iv.value() >= Integer.MIN_VALUE && iv.value() <= Integer.MAX_VALUE) ? 4 : 8;
+                case AnyValue.DoubleVal _ -> 8;
+                case AnyValue.Bytes b -> {
+                    int len = b.rawBytes().length;
+                    yield Math.addExact(len <= 255 ? 1 : 2, len);
                 }
-                yield sum;
-            }
-        };
+                case AnyValue.ValueRef vr -> (vr.dictOffset() >= 0 && vr.dictOffset() <= 0xFFFF_FFFFL) ? 4 : 8;
+                case AnyValue.Array arr -> {
+                    if (depth + 1 > MAX_TLV_DEPTH) {
+                        throw new WireException(WireException.Code.MAX_DEPTH_EXCEEDED, "Array depth exceeds " + MAX_TLV_DEPTH);
+                    }
+                    List<AnyValue> elems = arr.values();
+                    if (elems.size() > 0xFFFF) {
+                        throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Array count > 65535");
+                    }
+                    int sum = 2;
+                    for (AnyValue e : elems) {
+                        sum = Math.addExact(sum, Math.addExact(1, encodedPayloadSize(e, depth + 1)));
+                    }
+                    yield sum;
+                }
+                case AnyValue.KvList kv -> {
+                    if (depth + 1 > MAX_TLV_DEPTH) {
+                        throw new WireException(WireException.Code.MAX_DEPTH_EXCEEDED, "KvList depth exceeds " + MAX_TLV_DEPTH);
+                    }
+                    List<AnyValue.TlvAttr> attrs = kv.attributes();
+                    if (attrs.size() > 0xFFFF) {
+                        throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "KvList count > 65535");
+                    }
+                    int sum = 2;
+                    for (AnyValue.TlvAttr a : attrs) {
+                        sum = Math.addExact(sum, encodedSize(a, depth + 1));
+                    }
+                    yield sum;
+                }
+            };
+        } catch (ArithmeticException overflow) {
+            throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "AnyValue payload size overflow");
+        }
     }
 }

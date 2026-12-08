@@ -4,7 +4,12 @@ import io.opentelemetry.mmap.wire.Codec01;
 import io.opentelemetry.mmap.wire.SpanContextData;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.WeakReference;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.locks.StampedLock;
 
 import static io.opentelemetry.mmap.wire.ProtocolConstants.*;
 
@@ -27,8 +32,13 @@ public final class LaneWriter implements AutoCloseable {
     private final SpscShard[] spscShards;
     private final MpscShard mpscShard;
     private final WakeupNotifier wakeup;
+    private final StampedLock lifecycleLock;
+    private final AtomicBoolean unmapped;
 
-    private final ThreadLocal<PlatformThreadState> platformState;
+    // Strong references live in activePlatformStates (cleared on close()); ThreadLocal holds only WeakReference
+    // so closed MmapFile buffers and SPSC shards are immediately GC-able in long-lived thread pools.
+    private final Set<PlatformThreadState> activePlatformStates = ConcurrentHashMap.newKeySet();
+    private final ThreadLocal<WeakReference<PlatformThreadState>> platformState = new ThreadLocal<>();
     private final AtomicReferenceArray<MemorySegment> virtualScratchSlots =
             new AtomicReferenceArray<>(MAX_POOLED_VIRTUAL_SCRATCH * VIRTUAL_SCRATCH_STRIDE);
 
@@ -45,12 +55,24 @@ public final class LaneWriter implements AutoCloseable {
             FileHeaderLayout.LaneDescriptorData desc,
             int tombstoneTimeoutMs,
             WakeupNotifier wakeup) {
+        this(fileSegment, desc, tombstoneTimeoutMs, wakeup, new StampedLock(), new AtomicBoolean(false));
+    }
+
+    LaneWriter(
+            MemorySegment fileSegment,
+            FileHeaderLayout.LaneDescriptorData desc,
+            int tombstoneTimeoutMs,
+            WakeupNotifier wakeup,
+            StampedLock lifecycleLock,
+            AtomicBoolean unmapped) {
         this.fileSegment = fileSegment;
         this.laneDescOffset = FileHeaderLayout.laneDescriptorOffset(desc.signalKind());
         this.signalKind = desc.signalKind();
         this.maxFrameSize = desc.maxFrameSize();
         this.maxPayloadSize = maxFrameSize - FRAME_ENVELOPE_SIZE;
         this.wakeup = wakeup;
+        this.lifecycleLock = lifecycleLock;
+        this.unmapped = unmapped;
 
         int numSpsc = desc.numSpscShards();
         this.spscShards = new SpscShard[numSpsc];
@@ -61,8 +83,6 @@ public final class LaneWriter implements AutoCloseable {
         }
         this.mpscShard = new MpscShard(
                 fileSegment, desc.mpscOffset(), desc.mpscCapacity(), maxFrameSize, tombstoneTimeoutMs);
-
-        this.platformState = ThreadLocal.withInitial(this::initPlatformThreadState);
     }
 
     public int signalKind() {
@@ -89,6 +109,19 @@ public final class LaneWriter implements AutoCloseable {
         return spscShards[idx];
     }
 
+    private PlatformThreadState getPlatformState() {
+        WeakReference<PlatformThreadState> ref = platformState.get();
+        PlatformThreadState state = ref != null ? ref.get() : null;
+        if (state != null) {
+            return state;
+        }
+        state = initPlatformThreadState();
+        if (state != null) {
+            platformState.set(new WeakReference<>(state));
+        }
+        return state;
+    }
+
     private MemorySegment acquireVirtualScratch() {
         int slot = ((int) (Thread.currentThread().threadId() & (MAX_POOLED_VIRTUAL_SCRATCH - 1))) * VIRTUAL_SCRATCH_STRIDE;
         MemorySegment scratch = virtualScratchSlots.getAndSet(slot, null);
@@ -96,6 +129,9 @@ public final class LaneWriter implements AutoCloseable {
     }
 
     private void releaseVirtualScratch(MemorySegment scratch) {
+        if (unmapped.get()) {
+            return;
+        }
         int slot = ((int) (Thread.currentThread().threadId() & (MAX_POOLED_VIRTUAL_SCRATCH - 1))) * VIRTUAL_SCRATCH_STRIDE;
         virtualScratchSlots.setRelease(slot, scratch);
     }
@@ -103,9 +139,12 @@ public final class LaneWriter implements AutoCloseable {
     /**
      * Encodes into a zero-GC reusable scratch segment and commits to this lane.
      *
-     * @return {@code true} if committed, {@code false} if dropped (full or oversized)
+     * @return {@code true} if committed, {@code false} if dropped (full, oversized, or closed)
      */
     public boolean writeFrame(int codecId, PayloadEncoder encoder) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -115,7 +154,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = encoder.encode(state.scratch, maxPayloadSize);
             return writeEncodedPlatform(state, codecId, state.scratch, 0L, payloadLen);
         }
@@ -133,6 +175,9 @@ public final class LaneWriter implements AutoCloseable {
             boolean noRecordedValue,
             int attrSetRef,
             SpanContextData spanContext) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -144,7 +189,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeMeasurementFast(
                     state.scratch, 0L, maxPayloadSize, metricRef, timeUnixNano,
                     isDouble, valueBits, noRecordedValue, attrSetRef, spanContext);
@@ -167,6 +215,9 @@ public final class LaneWriter implements AutoCloseable {
             long parentSpanId,
             String name,
             String traceState) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -178,7 +229,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeStartSpanNoAttrsFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, traceIdHi, traceIdLo, spanId,
                     startTimeUnixNano, spanKind, flags, hasParentSpanId, parentSpanId, name, traceState);
@@ -206,6 +260,9 @@ public final class LaneWriter implements AutoCloseable {
             int k1, byte t1, String o1, long v1,
             int k2, byte t2, String o2, long v2,
             int k3, byte t3, String o3, long v3) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -218,7 +275,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeStartSpanInlineFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, traceIdHi, traceIdLo, spanId,
                     startTimeUnixNano, spanKind, flags, hasParentSpanId, parentSpanId, name, traceState,
@@ -238,6 +298,9 @@ public final class LaneWriter implements AutoCloseable {
             long endTimeUnixNano,
             int statusCode,
             String statusMessage) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -249,7 +312,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeEndSpanFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, traceIdHi, traceIdLo, spanId,
                     endTimeUnixNano, statusCode, statusMessage);
@@ -267,6 +333,9 @@ public final class LaneWriter implements AutoCloseable {
             long spanId,
             int statusCode,
             String statusMessage) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -278,7 +347,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeSetStatusFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, traceIdHi, traceIdLo, spanId,
                     statusCode, statusMessage);
@@ -296,6 +368,9 @@ public final class LaneWriter implements AutoCloseable {
             long spanId,
             long timeUnixNano,
             String name) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -306,7 +381,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeAddEventEmptyFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, traceIdHi, traceIdLo, spanId, timeUnixNano, name);
             return writeEncodedPlatform(state, CODEC_BINARY, state.scratch, 0L, payloadLen);
@@ -325,6 +403,9 @@ public final class LaneWriter implements AutoCloseable {
             byte attrType,
             String strVal,
             long longVal) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -336,7 +417,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeUpdateSingleAttrFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, traceIdHi, traceIdLo, spanId,
                     keyRef, attrType, strVal, longVal);
@@ -353,6 +437,9 @@ public final class LaneWriter implements AutoCloseable {
             long traceIdLo,
             long spanId,
             String name) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -363,7 +450,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeChangeSpanNameFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, traceIdHi, traceIdLo, spanId, name);
             return writeEncodedPlatform(state, CODEC_BINARY, state.scratch, 0L, payloadLen);
@@ -386,6 +476,9 @@ public final class LaneWriter implements AutoCloseable {
             int spanFlags,
             String severityText,
             String bodyString) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -398,7 +491,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeLogEventNoAttrsFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, timeUnixNano, severityNumber,
                     observedTimeUnixNano, eventNameRef, hasSpanCtx, traceIdHi, traceIdLo, spanId, spanFlags,
@@ -428,6 +524,9 @@ public final class LaneWriter implements AutoCloseable {
             int k1, byte t1, String o1, long v1,
             int k2, byte t2, String o2, long v2,
             int k3, byte t3, String o3, long v3) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             MemorySegment scratch = acquireVirtualScratch();
             try {
@@ -441,7 +540,10 @@ public final class LaneWriter implements AutoCloseable {
                 releaseVirtualScratch(scratch);
             }
         } else {
-            PlatformThreadState state = platformState.get();
+            PlatformThreadState state = getPlatformState();
+            if (state == null) {
+                return false;
+            }
             int payloadLen = Codec01.encodeLogEventInlineFast(
                     state.scratch, 0L, maxPayloadSize, scopeRef, timeUnixNano, severityNumber,
                     observedTimeUnixNano, eventNameRef, hasSpanCtx, traceIdHi, traceIdLo, spanId, spanFlags,
@@ -455,10 +557,16 @@ public final class LaneWriter implements AutoCloseable {
      * Writes an already-encoded payload slice into this lane (routing via the current platform thread's SPSC shard if leased).
      */
     public boolean writeEncoded(int codecId, MemorySegment payloadSrc, long payloadOffset, int payloadLen) {
+        if (unmapped.get()) {
+            return false;
+        }
         if (Thread.currentThread().isVirtual()) {
             return writeEncodedVirtual(codecId, payloadSrc, payloadOffset, payloadLen);
         }
-        PlatformThreadState state = platformState.get();
+        PlatformThreadState state = getPlatformState();
+        if (state == null) {
+            return false;
+        }
         return writeEncodedPlatform(state, codecId, payloadSrc, payloadOffset, payloadLen);
     }
 
@@ -471,51 +579,104 @@ public final class LaneWriter implements AutoCloseable {
     }
 
     private boolean writeEncodedVirtual(int codecId, MemorySegment payloadSrc, long payloadOffset, int payloadLen) {
-        // Virtual threads ALWAYS route directly to the Aeron MPSC overflow shard (never lease SPSC shards)
-        SpscShard.WriteResult res = mpscShard.tryWrite(
-                codecId, signalKind, payloadSrc, payloadOffset, payloadLen, null, wakeup);
-        if (res == SpscShard.WriteResult.OK) {
-            return true;
+        if (unmapped.get()) {
+            return false;
         }
-        recordDrop(payloadLen);
-        return false;
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return false;
+            }
+            // Virtual threads ALWAYS route directly to the Aeron MPSC overflow shard (never lease SPSC shards)
+            SpscShard.WriteResult res = mpscShard.tryWriteLocked(
+                    codecId, signalKind, payloadSrc, payloadOffset, payloadLen, null, wakeup);
+            if (res == SpscShard.WriteResult.OK) {
+                return true;
+            }
+            recordDropLocked(payloadLen);
+            return false;
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
     }
 
     private boolean writeEncodedPlatform(
             PlatformThreadState state, int codecId, MemorySegment payloadSrc, long payloadOffset, int payloadLen) {
-        if (state.leasedShard != null) {
-            SpscShard.WriteResult res = state.leasedShard.tryWrite(
-                    codecId, signalKind, payloadSrc, payloadOffset, payloadLen, wakeup);
+        if (unmapped.get()) {
+            return false;
+        }
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return false;
+            }
+            if (state.leasedShard != null) {
+                SpscShard.WriteResult res = state.leasedShard.tryWriteLocked(
+                        codecId, signalKind, payloadSrc, payloadOffset, payloadLen, wakeup);
+                if (res == SpscShard.WriteResult.OK) {
+                    return true;
+                }
+                if (res == SpscShard.WriteResult.MESSAGE_TOO_LARGE) {
+                    recordDropLocked(payloadLen);
+                    return false;
+                }
+                // Full-shard overflow spill to MPSC (Spec Section 5.2)
+            }
+            SpscShard.WriteResult res = mpscShard.tryWriteLocked(
+                    codecId, signalKind, payloadSrc, payloadOffset, payloadLen, state.mpscCachedHead, wakeup);
             if (res == SpscShard.WriteResult.OK) {
                 return true;
             }
-            if (res == SpscShard.WriteResult.MESSAGE_TOO_LARGE) {
-                recordDrop(payloadLen);
-                return false;
-            }
-            // Full-shard overflow spill to MPSC (Spec Section 5.2)
+            recordDropLocked(payloadLen);
+            return false;
+        } finally {
+            lifecycleLock.unlockRead(stamp);
         }
-        SpscShard.WriteResult res = mpscShard.tryWrite(
-                codecId, signalKind, payloadSrc, payloadOffset, payloadLen, state.mpscCachedHead, wakeup);
-        if (res == SpscShard.WriteResult.OK) {
-            return true;
-        }
-        recordDrop(payloadLen);
-        return false;
     }
 
-    public void recordDrop(int payloadBytes) {
+    private void recordDropLocked(int payloadBytes) {
         Atomics.addLong(fileSegment, laneDescOffset + LANE_DROPPED_FRAMES_OFF, 1L);
         Atomics.addLong(fileSegment, HDR_DROPPED_FRAMES_OFF, 1L);
         Atomics.addLong(fileSegment, HDR_DROPPED_BYTES_OFF, Math.max(0, payloadBytes));
     }
 
+    public void recordDrop(int payloadBytes) {
+        if (unmapped.get()) {
+            return;
+        }
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return;
+            }
+            recordDropLocked(payloadBytes);
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
+    }
+
     public long laneDroppedFrames() {
-        return Atomics.getLongOpaque(fileSegment, laneDescOffset + LANE_DROPPED_FRAMES_OFF);
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return 0L;
+            }
+            return Atomics.getLongOpaque(fileSegment, laneDescOffset + LANE_DROPPED_FRAMES_OFF);
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
     }
 
     public long claimedSpscMask() {
-        return Atomics.getLongAcquire(fileSegment, laneDescOffset + LANE_CLAIMED_SPSC_MASK_OFF);
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return 0L;
+            }
+            return Atomics.getLongAcquire(fileSegment, laneDescOffset + LANE_CLAIMED_SPSC_MASK_OFF);
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
     }
 
     /**
@@ -525,29 +686,67 @@ public final class LaneWriter implements AutoCloseable {
         if (Thread.currentThread().isVirtual()) {
             return;
         }
-        PlatformThreadState state = platformState.get();
+        WeakReference<PlatformThreadState> ref = platformState.get();
+        PlatformThreadState state = ref != null ? ref.get() : null;
+        platformState.remove();
+        if (state == null) {
+            return;
+        }
+        activePlatformStates.remove(state);
         if (state.shardIndex >= 0) {
-            int idx = state.shardIndex;
-            spscShards[idx].setOwnerTid(0L);
-            Atomics.andLongRelease(fileSegment, laneDescOffset + LANE_CLAIMED_SPSC_MASK_OFF, ~(1L << idx));
+            long stamp = lifecycleLock.readLock();
+            try {
+                if (!unmapped.get()) {
+                    int idx = state.shardIndex;
+                    spscShards[idx].setOwnerTid(0L);
+                    Atomics.andLongRelease(fileSegment, laneDescOffset + LANE_CLAIMED_SPSC_MASK_OFF, ~(1L << idx));
+                }
+            } finally {
+                lifecycleLock.unlockRead(stamp);
+            }
             state.shardIndex = -1;
             state.leasedShard = null;
         }
-        platformState.remove();
     }
 
     private PlatformThreadState initPlatformThreadState() {
-        int leasedIdx = tryLeaseSpscShard();
-        SpscShard shard = leasedIdx >= 0 ? spscShards[leasedIdx] : null;
-        if (shard != null) {
-            shard.syncOnAcquire();
-            shard.setOwnerTid(Thread.currentThread().threadId());
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return null;
+            }
+            int leasedIdx = tryLeaseSpscShardLocked();
+            SpscShard shard = leasedIdx >= 0 ? spscShards[leasedIdx] : null;
+            if (shard != null) {
+                shard.syncOnAcquire();
+                shard.setOwnerTid(Thread.currentThread().threadId());
+            }
+            PlatformThreadState state = new PlatformThreadState(
+                    Thread.currentThread(),
+                    leasedIdx,
+                    shard,
+                    MemorySegment.ofArray(new byte[maxPayloadSize]),
+                    new long[] {0L});
+            if (activePlatformStates.size() >= 64) {
+                pruneDeadPlatformStates();
+            }
+            activePlatformStates.add(state);
+            return state;
+        } finally {
+            lifecycleLock.unlockRead(stamp);
         }
-        return new PlatformThreadState(
-                leasedIdx, shard, MemorySegment.ofArray(new byte[maxPayloadSize]), new long[] {0L});
     }
 
-    private int tryLeaseSpscShard() {
+    private void pruneDeadPlatformStates() {
+        for (PlatformThreadState st : activePlatformStates) {
+            Thread owner = st.owner.get();
+            if (owner == null || !owner.isAlive()) {
+                activePlatformStates.remove(st);
+            }
+        }
+    }
+
+    private int tryLeaseSpscShardLocked() {
         int n = spscShards.length;
         if (n == 0) {
             return -1;
@@ -571,24 +770,54 @@ public final class LaneWriter implements AutoCloseable {
         }
     }
 
-    @Override
-    public void close() {
-        for (int i = 0; i < spscShards.length; i++) {
-            spscShards[i].setOwnerTid(0L);
+    /**
+     * Clears SPSC ownership headers while the file mapping is still live (called by {@link MmapFile#close()}
+     * prior to acquiring the exclusive unmap write lock).
+     */
+    void clearSpscOwnershipHeaders() {
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return;
+            }
+            for (int i = 0; i < spscShards.length; i++) {
+                spscShards[i].setOwnerTid(0L);
+            }
+            Atomics.setLongRelease(fileSegment, laneDescOffset + LANE_CLAIMED_SPSC_MASK_OFF, 0L);
+        } finally {
+            lifecycleLock.unlockRead(stamp);
         }
-        Atomics.setLongRelease(fileSegment, laneDescOffset + LANE_CLAIMED_SPSC_MASK_OFF, 0L);
+    }
+
+    /**
+     * Releases all strong references to thread-local buffers so closed lanes are GC-able in thread pools.
+     */
+    void clearPooledBuffers() {
+        activePlatformStates.clear();
         for (int i = 0; i < virtualScratchSlots.length(); i += VIRTUAL_SCRATCH_STRIDE) {
             virtualScratchSlots.setOpaque(i, null);
         }
     }
 
+    @Override
+    public void close() {
+        clearSpscOwnershipHeaders();
+        clearPooledBuffers();
+    }
+
+    public int activePlatformStateCount() {
+        return activePlatformStates.size();
+    }
+
     private static final class PlatformThreadState {
+        final WeakReference<Thread> owner;
         int shardIndex;
         SpscShard leasedShard;
         final MemorySegment scratch;
         final long[] mpscCachedHead;
 
-        PlatformThreadState(int shardIndex, SpscShard leasedShard, MemorySegment scratch, long[] mpscCachedHead) {
+        PlatformThreadState(Thread owner, int shardIndex, SpscShard leasedShard, MemorySegment scratch, long[] mpscCachedHead) {
+            this.owner = new WeakReference<>(owner);
             this.shardIndex = shardIndex;
             this.leasedShard = leasedShard;
             this.scratch = scratch;
