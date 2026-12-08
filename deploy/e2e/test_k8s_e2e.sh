@@ -154,7 +154,7 @@ start_cluster() {
         --tmpfs /var/run \
         -p "127.0.0.1:0:6443" \
         -e K3S_KUBECONFIG_OUTPUT=/output/kubeconfig.yaml \
-        -e K3S_KUBECONFIG_MODE=644 \
+        -e K3S_KUBECONFIG_MODE=600 \
         -v "${kube_dir}:/output" \
         "${K3S_IMAGE}" server \
         --disable=traefik \
@@ -168,7 +168,7 @@ start_cluster() {
       log "k3s API server listening on ${k3s_addr}"
 
       local deadline=$((SECONDS + 90))
-      until [[ -s "${kube_dir}/kubeconfig.yaml" ]]; do
+      until docker exec "${K3S_CONTAINER}" test -s /output/kubeconfig.yaml >/dev/null 2>&1; do
         if (( SECONDS >= deadline )); then
           echo "ERROR: k3s did not write kubeconfig within 90s" >&2
           docker logs "${K3S_CONTAINER}" >&2 || true
@@ -177,8 +177,11 @@ start_cluster() {
         sleep 1
       done
 
-      sed "s|https://127.0.0.1:6443|https://${k3s_addr}|g" \
-        "${kube_dir}/kubeconfig.yaml" > "${TMP_WORKDIR}/kubeconfig"
+      (
+        umask 077
+        docker exec "${K3S_CONTAINER}" cat /output/kubeconfig.yaml \
+          | sed "s|https://127.0.0.1:6443|https://${k3s_addr}|g" > "${TMP_WORKDIR}/kubeconfig"
+      )
       chmod 600 "${TMP_WORKDIR}/kubeconfig"
       export KUBECONFIG="${TMP_WORKDIR}/kubeconfig"
 

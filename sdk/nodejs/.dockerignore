@@ -1,6 +1,9 @@
-node_modules
-build
-dist
-package-lock.json
+.git/
+node_modules/
+build/
+dist/
 *.otlp
 *.sock
+.env
+.env.*
+*.log

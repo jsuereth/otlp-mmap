@@ -3,6 +3,7 @@ kind: Kustomization
 
 resources:
   - namespace.yaml
+  - network-policy.yaml
   - otel-collector.yaml
   - polyglot-sidecar-pods.yaml
 

@@ -12,11 +12,12 @@ FROM eclipse-temurin:25-jre
 RUN groupadd -g 10001 appuser && \
     useradd -u 10001 -g 10001 -M -s /sbin/nologin appuser && \
     mkdir -p /app/lib /otlp/export && \
-    chown -R 10001:10001 /app /otlp
+    chown 10001:10001 /otlp/export && \
+    chmod 0770 /otlp/export
 
 WORKDIR /app
-COPY --from=builder --chown=10001:10001 /build/target/otlp-mmap-sdk.jar /app/otlp-mmap-sdk.jar
-COPY --from=builder --chown=10001:10001 /build/target/lib /app/lib
+COPY --from=builder /build/target/otlp-mmap-sdk.jar /app/otlp-mmap-sdk.jar
+COPY --from=builder /build/target/lib /app/lib
 
 USER 10001:10001
 

@@ -22,9 +22,12 @@ jobs:
   infra-lint:
     name: Infra, Manifest & Supply-Chain Lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -34,18 +37,19 @@ jobs:
       - name: Validate shell scripts & Python verifier
         run: |
           bash -n demos/bench-compare.sh
+          bash -n demos/vs-pure-sdk/run_comparison.sh
           bash -n deploy/e2e/test_docker_e2e.sh
           bash -n deploy/e2e/test_k8s_e2e.sh
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
 
       - name: Validate YAML, JSON & pinned GitHub Action commit SHAs
         run: |
-          python3 -m pip install --quiet pyyaml
+          python3 -m pip install --quiet --only-binary=:all: pyyaml==6.0.4
           python3 - <<'PYEOF'
           import glob, json, re, yaml
           yaml_files = sorted(
-              glob.glob("demos/*.yaml")
-              + glob.glob("demos/*.yml")
+              glob.glob("demos/**/*.yaml", recursive=True)
+              + glob.glob("demos/**/*.yml", recursive=True)
               + glob.glob("deploy/**/*.yaml", recursive=True)
               + glob.glob("deploy/**/*.yml", recursive=True)
               + glob.glob(".github/workflows/*.yml")
@@ -56,9 +60,14 @@ jobs:
                   list(yaml.safe_load_all(fh))
               print(f"YAML OK: {path}")
 
-          with open(".github/renovate.json", "r", encoding="utf-8") as fh:
-              json.load(fh)
-          print("JSON OK: .github/renovate.json")
+          for json_path in [
+              ".github/renovate.json",
+              "sdk/nodejs/package-lock.json",
+              "demos/vs-pure-sdk/nodejs-server/package-lock.json",
+          ]:
+              with open(json_path, "r", encoding="utf-8") as fh:
+                  json.load(fh)
+              print(f"JSON OK: {json_path}")
 
           pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
           sha_re = re.compile(r"@([0-9a-f]{40})$")
@@ -79,9 +88,12 @@ jobs:
   rust-tests:
     name: Rust Core, Collector & SDK
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
@@ -105,9 +117,12 @@ jobs:
   java-tests:
     name: Java 25 FFM SDK
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Temurin JDK 25
         uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
@@ -123,9 +138,12 @@ jobs:
   go-tests:
     name: Go Native SDK
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
@@ -143,22 +161,28 @@ jobs:
   python-tests:
     name: Python PyO3 SDK
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Build Python PyO3 container & run pytest
+      - name: Build Python PyO3 test target & run pytest
         run: |
-          docker build -f sdk/python/Dockerfile -t otlp-mmap-demo-python:v2 .
-          docker run --rm --entrypoint python otlp-mmap-demo-python:v2 \
+          docker build --target test -f sdk/python/Dockerfile -t otlp-mmap-demo-python:test .
+          docker run --rm --entrypoint python otlp-mmap-demo-python:test \
             -m pytest -v /app/sdk/python/tests
 
   nodejs-tests:
     name: Node.js N-API & TypeScript SDK
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -168,7 +192,7 @@ jobs:
       - name: Install, Build & Test
         working-directory: sdk/nodejs
         run: |
-          npm install
+          npm ci --ignore-scripts
           npm run build
           npm test
 
@@ -180,6 +204,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -197,6 +223,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0

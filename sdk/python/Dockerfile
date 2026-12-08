@@ -15,31 +15,54 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:${PATH}"
 
-RUN python -m pip install --no-cache-dir --upgrade pip maturin
+COPY sdk/python/requirements-build.txt /tmp/requirements-build.txt
+RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements-build.txt \
+    && rm -f /tmp/requirements-build.txt
 
 WORKDIR /build
 COPY rust/Cargo.toml rust/Cargo.lock ./rust/
 COPY rust/crates ./rust/crates
+COPY sdk/python/pyproject.toml ./sdk/python/pyproject.toml
+COPY sdk/python/src ./sdk/python/src
 
 RUN cd /build/rust/crates/otlp-mmap-pybindings \
-    && maturin build --release --locked --out /wheels
+    && maturin build --release --locked --out /wheels \
+    && python -m pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /wheels /build/sdk/python
 
-FROM python:3.14-alpine
+FROM python:3.14-alpine AS runtime-base
 
 RUN addgroup -g 10001 -S otlp \
     && adduser -u 10001 -S -G otlp -H -D otlp \
     && mkdir -p /otlp/export /app/sdk/python \
-    && chown 10001:10001 /otlp/export
+    && chown 10001:10001 /otlp/export \
+    && chmod 0770 /otlp/export
 
 COPY --from=builder /wheels/*.whl /tmp/wheels/
-COPY sdk/python /app/sdk/python
+COPY sdk/python/requirements.txt /tmp/requirements.txt
+COPY sdk/python/demo.py /app/sdk/python/demo.py
 
-RUN python -m pip install --no-cache-dir \
-        opentelemetry-api \
-        pytest \
-        /tmp/wheels/*.whl \
-    && python -m pip install --no-cache-dir --no-deps /app/sdk/python \
-    && rm -rf /tmp/wheels
+RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.txt \
+    && python -m pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
+    && rm -rf /tmp/wheels /tmp/requirements.txt
+
+FROM runtime-base AS test
+
+COPY sdk/python/requirements-test.txt /tmp/requirements-test.txt
+COPY sdk/python/pyproject.toml /app/sdk/python/pyproject.toml
+COPY sdk/python/tests /app/sdk/python/tests
+
+RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements-test.txt \
+    && rm -f /tmp/requirements-test.txt
+
+USER 10001:10001
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+ENTRYPOINT ["python", "-m", "pytest", "-v", "/app/sdk/python/tests"]
+
+FROM runtime-base AS runtime
 
 USER 10001:10001
 WORKDIR /app

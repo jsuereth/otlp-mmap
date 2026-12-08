@@ -78,7 +78,7 @@ run_docker_compare() {
     --driver local \
     --opt type=tmpfs \
     --opt device=tmpfs \
-    --opt o=size=256m,mode=1777 \
+    --opt o=size=256m,uid=10001,gid=10001,mode=0770 \
     "${vol_name}" >/dev/null
 
   # Start collector draining the shared tmpfs volume (no downstream needed to measure ring drain,

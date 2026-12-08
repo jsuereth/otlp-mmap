@@ -1,6 +1,5 @@
 node_modules/
 build/
 dist/
-package-lock.json
 *.otlp
 *.sock

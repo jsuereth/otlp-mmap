@@ -45,6 +45,15 @@ data:
           processors: [batch]
           exporters: [file, debug]
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-collector
+  namespace: otlp-mmap-e2e
+  labels:
+    app.kubernetes.io/name: otel-collector
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -62,6 +71,8 @@ spec:
       labels:
         app.kubernetes.io/name: otel-collector
     spec:
+      serviceAccountName: otel-collector
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -101,9 +112,11 @@ spec:
             requests:
               cpu: 100m
               memory: 128Mi
+              ephemeral-storage: 32Mi
             limits:
               cpu: 500m
               memory: 512Mi
+              ephemeral-storage: 128Mi
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -128,9 +141,11 @@ spec:
             requests:
               cpu: 10m
               memory: 16Mi
+              ephemeral-storage: 16Mi
             limits:
               cpu: 100m
               memory: 64Mi
+              ephemeral-storage: 64Mi
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -171,8 +186,4 @@ spec:
     - name: otlp-http
       port: 4318
       targetPort: otlp-http
-      protocol: TCP
-    - name: health
-      port: 13133
-      targetPort: health
       protocol: TCP

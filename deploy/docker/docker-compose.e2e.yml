@@ -8,10 +8,23 @@
 #   docker compose -f deploy/docker/docker-compose.e2e.yml up --build --abort-on-container-exit
 #   docker compose -f deploy/docker/docker-compose.e2e.yml down -v
 
+x-hardened-common: &hardened-common
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+x-hardened-with-tmp: &hardened-with-tmp
+  <<: *hardened-common
+  tmpfs:
+    - /tmp:size=16m,uid=10001,gid=10001,mode=0700
+
 services:
   otel-collector:
+    <<: *hardened-common
     image: otel/opentelemetry-collector-contrib:0.161.0
-    user: "10001:10001"
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
     volumes:
       - ../../demos/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
@@ -20,11 +33,11 @@ services:
       - e2e-net
 
   otlp-mmap-collector:
+    <<: *hardened-common
     build:
       context: ../../rust
       dockerfile: collector.Dockerfile
     image: otlp-mmap-collector:v2
-    user: "10001:10001"
     depends_on:
       - otel-collector
     environment:
@@ -38,11 +51,11 @@ services:
       - e2e-net
 
   demo-rust:
+    <<: *hardened-with-tmp
     build:
       context: ../../rust
       dockerfile: sdk-demo.Dockerfile
     image: otlp-mmap-demo-rust:v2
-    user: "10001:10001"
     depends_on:
       - otlp-mmap-collector
     environment:
@@ -58,11 +71,11 @@ services:
       - e2e-net
 
   demo-java:
+    <<: *hardened-with-tmp
     build:
       context: ../../sdk/java
       dockerfile: Dockerfile
     image: otlp-mmap-demo-java:v2
-    user: "10001:10001"
     depends_on:
       - otlp-mmap-collector
     environment:
@@ -78,11 +91,11 @@ services:
       - e2e-net
 
   demo-go:
+    <<: *hardened-with-tmp
     build:
       context: ../../sdk/go
       dockerfile: Dockerfile
     image: otlp-mmap-demo-go:v2
-    user: "10001:10001"
     depends_on:
       - otlp-mmap-collector
     environment:
@@ -98,11 +111,11 @@ services:
       - e2e-net
 
   demo-python:
+    <<: *hardened-with-tmp
     build:
       context: ../..
       dockerfile: sdk/python/Dockerfile
     image: otlp-mmap-demo-python:v2
-    user: "10001:10001"
     depends_on:
       - otlp-mmap-collector
     environment:
@@ -118,11 +131,11 @@ services:
       - e2e-net
 
   demo-nodejs:
+    <<: *hardened-with-tmp
     build:
       context: ../../sdk/nodejs
       dockerfile: Dockerfile
     image: otlp-mmap-demo-nodejs:v2
-    user: "10001:10001"
     depends_on:
       - otlp-mmap-collector
     environment:
@@ -138,8 +151,10 @@ services:
       - e2e-net
 
   verifier:
+    <<: *hardened-with-tmp
     image: python:3.13-alpine
-    user: "10001:10001"
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
     depends_on:
       demo-rust:
         condition: service_completed_successfully
@@ -188,10 +203,10 @@ volumes:
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: "size=256m,mode=1777"
+      o: "size=256m,uid=10001,gid=10001,mode=0770"
   otel-output:
     driver: local
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: "size=128m,mode=1777"
+      o: "size=128m,uid=10001,gid=10001,mode=0750"

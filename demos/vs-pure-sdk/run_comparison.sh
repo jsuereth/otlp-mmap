@@ -32,6 +32,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+CURL_IMAGE="curlimages/curl:8.21.0"
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
 WARMUP_SECS="${WARMUP_SECS:-5}"
@@ -239,7 +240,7 @@ wait_http_ready() {
   local url="$2"
   local max_tries="${3:-60}"
   for ((i=0; i<max_tries; i++)); do
-    if docker run --rm --network "${net}" curlimages/curl:latest -sf "${url}" >/dev/null 2>&1; then
+    if docker run --rm --user 10001:10001 --network "${net}" "${CURL_IMAGE}" -sf "${url}" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.5
@@ -250,7 +251,7 @@ wait_http_ready() {
 scrape_otelcol_counts() {
   local net="$1"
   local metrics_text
-  metrics_text="$(docker run --rm --network "${net}" curlimages/curl:latest -sf "http://${RUN_ID}-otelcol:8888/metrics" 2>/dev/null || true)"
+  metrics_text="$(docker run --rm --user 10001:10001 --network "${net}" "${CURL_IMAGE}" -sf "http://${RUN_ID}-otelcol:8888/metrics" 2>/dev/null || true)"
   python3 -c '
 import sys, json
 txt = sys.stdin.read()
@@ -343,7 +344,7 @@ run_single_trial() {
     --driver local \
     --opt type=tmpfs \
     --opt device=tmpfs \
-    --opt o=size=256m,mode=1777 \
+    --opt o=size=256m,uid=10001,gid=10001,mode=0770 \
     "${vol}" >/dev/null
 
   log "=== [${lang} | ${mode} | ${case_name} | c=${concurrency}] Starting downstream OTel Collector ==="
@@ -410,7 +411,7 @@ run_single_trial() {
   #    Capture warmup JSON so we know exact expected_spans / expected_logs across warmup + measured!
   log "  warmup (${warmup_s}s)..."
   local warmup_json_file="${TMP_DIR}/warmup_${trial_tag}.json"
-  docker run --rm --network "${net}" --cpus=2 --memory=512m \
+  docker run --rm --user 10001:10001 --network "${net}" --cpus=2 --memory=512m \
     otlp-mmap-bench-loadgen:v2 \
     "${loadgen_args[@]}" -warmup 0s -duration "${warmup_s}s" \
     >"${warmup_json_file}" 2>/dev/null
@@ -455,7 +456,7 @@ run_single_trial() {
     log "  measuring (${dur_s}s, mode=${case_name}, concurrency=${concurrency})..."
   fi
   local load_json_file="${TMP_DIR}/load_${trial_tag}.json"
-  docker run --rm --network "${net}" --cpus=2 --memory=512m \
+  docker run --rm --user 10001:10001 --network "${net}" --cpus=2 --memory=512m \
     otlp-mmap-bench-loadgen:v2 \
     "${loadgen_args[@]}" -warmup 0s -duration "${dur_s}s" \
     >"${load_json_file}" 2>/dev/null
@@ -476,7 +477,7 @@ run_single_trial() {
   wait "${sampler_pid}" 2>/dev/null || true
 
   # 6. Flush & verify downstream OTel Collector actually received spans, metrics, and logs
-  docker run --rm --network "${net}" curlimages/curl:latest -sf "http://${app}:8080/flush" >/dev/null 2>&1 || true
+  docker run --rm --user 10001:10001 --network "${net}" "${CURL_IMAGE}" -sf "http://${app}:8080/flush" >/dev/null 2>&1 || true
   sleep 2.5
   local otelcol_counts
   otelcol_counts="$(scrape_otelcol_counts "${net}")"

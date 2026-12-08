@@ -22,11 +22,12 @@ FROM eclipse-temurin:25-jre
 RUN groupadd -g 10001 appuser && \
     useradd -u 10001 -g 10001 -M -s /sbin/nologin appuser && \
     mkdir -p /app/lib /otlp/export && \
-    chown -R 10001:10001 /app /otlp
+    chown 10001:10001 /otlp/export && \
+    chmod 0770 /otlp/export
 
 WORKDIR /app
-COPY --from=builder --chown=10001:10001 /build/server/target/bench-java-server.jar /app/bench-java-server.jar
-COPY --from=builder --chown=10001:10001 /build/server/target/lib /app/lib
+COPY --from=builder /build/server/target/bench-java-server.jar /app/bench-java-server.jar
+COPY --from=builder /build/server/target/lib /app/lib
 
 USER 10001:10001
 EXPOSE 8080

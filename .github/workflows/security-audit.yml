@@ -14,22 +14,29 @@ on:
     - cron: '0 0 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   cargo-audit:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     name: Cargo Audit (Rust Dependencies)
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
 
       - name: Install cargo-audit
-        run: cargo install --locked cargo-audit
+        run: cargo install --locked cargo-audit --version 0.23.0
 
       - name: Run cargo audit
         working-directory: ./rust
@@ -37,10 +44,13 @@ jobs:
 
   go-vulncheck:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     name: Go Vulnerability Check (govulncheck)
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
@@ -51,30 +61,60 @@ jobs:
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
 
-      - name: Run govulncheck
-        working-directory: ./sdk/go
-        run: govulncheck ./...
+      - name: Run govulncheck across SDK and demo modules
+        run: |
+          (cd sdk/go && govulncheck ./...)
+          (cd demos/vs-pure-sdk/go-server && govulncheck ./...)
+          (cd demos/vs-pure-sdk/loadgen && govulncheck ./...)
 
   nodejs-audit:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     name: Node.js Dependency Audit (npm audit)
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
 
-      - name: Generate lockfile safely and run npm audit
-        working-directory: ./sdk/nodejs
+      - name: Audit committed package-lock.json files
         run: |
-          npm install --package-lock-only --ignore-scripts
-          npm audit --audit-level=high
+          (cd sdk/nodejs && npm audit --audit-level=high)
+          (cd demos/vs-pure-sdk/nodejs-server && npm audit --audit-level=high)
+
+  python-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    name: Python Dependency Audit (pip-audit)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install pip-audit
+        run: python3 -m pip install --quiet pip-audit==2.10.1
+
+      - name: Audit pinned Python requirements files
+        run: |
+          pip-audit --no-deps --disable-pip -r sdk/python/requirements-build.txt
+          pip-audit --no-deps --disable-pip -r sdk/python/requirements.txt
+          pip-audit --no-deps --disable-pip -r sdk/python/requirements-test.txt
+          pip-audit --no-deps --disable-pip -r demos/vs-pure-sdk/python-server/requirements.txt
 
   filesystem-security-scan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     name: Trivy Repository Scan (Rust, Java, Go, Python, Node.js, K8s)
     permissions:
       contents: read
@@ -82,6 +122,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run Trivy filesystem vulnerability, secret & misconfig scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -89,18 +131,21 @@ jobs:
           scan-type: 'fs'
           scan-ref: '.'
           scanners: 'vuln,secret,misconfig'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
           format: 'sarif'
           output: 'trivy-fs-results.sarif'
 
       - name: Upload Trivy filesystem results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
-        if: always()
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
           sarif_file: 'trivy-fs-results.sarif'
           category: 'trivy-fs'
 
   docker-security-scan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     name: Docker Image Security Scan
     permissions:
       contents: read
@@ -127,9 +172,26 @@ jobs:
           - path: ./sdk/nodejs/Dockerfile
             context: ./sdk/nodejs
             name: otlp-mmap-demo-nodejs
+          - path: ./demos/vs-pure-sdk/go-server/Dockerfile
+            context: .
+            name: otlp-mmap-vs-pure-go
+          - path: ./demos/vs-pure-sdk/java-server/Dockerfile
+            context: .
+            name: otlp-mmap-vs-pure-java
+          - path: ./demos/vs-pure-sdk/python-server/Dockerfile
+            context: .
+            name: otlp-mmap-vs-pure-python
+          - path: ./demos/vs-pure-sdk/nodejs-server/Dockerfile
+            context: .
+            name: otlp-mmap-vs-pure-nodejs
+          - path: ./demos/vs-pure-sdk/loadgen/Dockerfile
+            context: ./demos/vs-pure-sdk/loadgen
+            name: otlp-mmap-bench-loadgen
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -147,12 +209,14 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ matrix.dockerfile.name }}:scan
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
           format: 'sarif'
           output: 'trivy-results-${{ matrix.dockerfile.name }}.sarif'
 
       - name: Upload Trivy results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
-        if: always()
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
           sarif_file: 'trivy-results-${{ matrix.dockerfile.name }}.sarif'
           category: 'trivy-image-${{ matrix.dockerfile.name }}'

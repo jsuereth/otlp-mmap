@@ -130,12 +130,12 @@ start_stack() {
   ACTIVE_NETWORKS+=("${SC_NET}")
 
   docker volume create --driver local \
-    --opt type=tmpfs --opt device=tmpfs --opt o=size=256m,mode=1777 \
+    --opt type=tmpfs --opt device=tmpfs --opt o=size=256m,uid=10001,gid=10001,mode=0770 \
     "${SC_MMAP_VOL}" >/dev/null
   ACTIVE_VOLUMES+=("${SC_MMAP_VOL}")
 
   docker volume create --driver local \
-    --opt type=tmpfs --opt device=tmpfs --opt o=size=128m,mode=1777 \
+    --opt type=tmpfs --opt device=tmpfs --opt o=size=128m,uid=10001,gid=10001,mode=0750 \
     "${SC_OUT_VOL}" >/dev/null
   ACTIVE_VOLUMES+=("${SC_OUT_VOL}")
 
@@ -149,7 +149,7 @@ start_stack() {
 
   # Wait until otel-collector health_check (:13133) is ready
   local deadline=$((SECONDS + 30))
-  until docker run --rm --network "${SC_NET}" alpine:3.24 \
+  until docker run --rm --user 10001:10001 --network "${SC_NET}" alpine:3.24 \
     wget -qO- http://otel-collector:13133/ >/dev/null 2>&1; do
     if (( SECONDS >= deadline )); then
       echo "ERROR: otel-collector failed to become healthy" >&2

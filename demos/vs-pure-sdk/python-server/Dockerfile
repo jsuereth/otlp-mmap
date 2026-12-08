@@ -15,34 +15,36 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:${PATH}"
 
-RUN python -m pip install --no-cache-dir --upgrade pip maturin
+COPY sdk/python/requirements-build.txt /tmp/requirements-build.txt
+RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements-build.txt \
+    && rm -f /tmp/requirements-build.txt
 
 WORKDIR /build
 COPY rust/Cargo.toml rust/Cargo.lock ./rust/
 COPY rust/crates ./rust/crates
+COPY sdk/python/pyproject.toml ./sdk/python/pyproject.toml
+COPY sdk/python/src ./sdk/python/src
 
 RUN cd /build/rust/crates/otlp-mmap-pybindings \
-    && maturin build --release --locked --out /wheels
+    && maturin build --release --locked --out /wheels \
+    && python -m pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /wheels /build/sdk/python
 
 FROM python:3.14-alpine
 
 RUN addgroup -g 10001 -S appuser \
     && adduser -u 10001 -S -G appuser -H -D appuser \
-    && mkdir -p /otlp/export /app/sdk/python \
-    && chown -R 10001:10001 /otlp/export /app
+    && mkdir -p /otlp/export /app \
+    && chown 10001:10001 /otlp/export \
+    && chmod 0770 /otlp/export
 
 COPY --from=builder /wheels/*.whl /tmp/wheels/
-COPY sdk/python /app/sdk/python
+COPY demos/vs-pure-sdk/python-server/requirements.txt /tmp/requirements.txt
 COPY demos/vs-pure-sdk/python-server/app.py /app/app.py
 
-RUN python -m pip install --no-cache-dir --only-binary=:all: \
-        flask \
-        waitress \
-        opentelemetry-api \
-        opentelemetry-sdk \
-        opentelemetry-exporter-otlp-proto-grpc \
-    && python -m pip install --no-cache-dir --no-deps /tmp/wheels/*.whl /app/sdk/python \
-    && rm -rf /tmp/wheels
+RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
+        -r /tmp/requirements.txt \
+    && python -m pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
+    && rm -rf /tmp/wheels /tmp/requirements.txt
 
 USER 10001:10001
 WORKDIR /app

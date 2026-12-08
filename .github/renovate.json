@@ -2,18 +2,76 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
-    "helpers:pinGitHubActionDigests"
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
   ],
-  "description": "Renovate configuration for otlp-mmap v2: groups dependency updates into a single PR across Cargo, Maven, Go modules, Python (PEP 621), npm, Docker, Kubernetes, and GitHub Actions",
+  "description": "Renovate configuration for otlp-mmap v2: pins container and GitHub Action digests, enforces a 3-day release cooldown, groups updates per ecosystem, and isolates urgent vulnerability alerts",
+  "minimumReleaseAge": "3 days",
   "separateMajorMinor": false,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "groupName": null,
+    "minimumReleaseAge": null
+  },
   "packageRules": [
     {
-      "description": "Group all dependency updates into a single PR",
-      "matchPackageNames": [
-        "*"
+      "description": "Group Rust Cargo updates",
+      "matchManagers": [
+        "cargo"
       ],
-      "groupName": "all dependencies",
-      "groupSlug": "all-dependencies"
+      "groupName": "rust cargo dependencies",
+      "groupSlug": "rust-cargo"
+    },
+    {
+      "description": "Group Java Maven updates",
+      "matchManagers": [
+        "maven"
+      ],
+      "groupName": "java maven dependencies",
+      "groupSlug": "java-maven"
+    },
+    {
+      "description": "Group Go module updates",
+      "matchManagers": [
+        "gomod"
+      ],
+      "groupName": "go module dependencies",
+      "groupSlug": "go-modules"
+    },
+    {
+      "description": "Group Python dependency updates",
+      "matchManagers": [
+        "pep621",
+        "pip_requirements"
+      ],
+      "groupName": "python dependencies",
+      "groupSlug": "python"
+    },
+    {
+      "description": "Group Node.js npm updates",
+      "matchManagers": [
+        "npm"
+      ],
+      "groupName": "nodejs npm dependencies",
+      "groupSlug": "nodejs-npm"
+    },
+    {
+      "description": "Group container and Kubernetes image updates",
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose",
+        "kubernetes"
+      ],
+      "groupName": "container images",
+      "groupSlug": "container-images"
+    },
+    {
+      "description": "Group GitHub Actions updates",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github actions",
+      "groupSlug": "github-actions"
     },
     {
       "description": "Ignore local monorepo packages from external registry lookups",
