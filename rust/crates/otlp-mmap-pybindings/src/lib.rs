@@ -16,7 +16,22 @@ use otlp_mmap_core::shm::now_unix_nanos;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use reader::TestReader;
-use writer::{MmapWriter, standalone_next_span_id, standalone_next_trace_id};
+use writer::{
+    MmapWriter, bump_fork_epoch, fork_epoch, standalone_next_span_id, standalone_next_trace_id,
+};
+
+/// Internal hook registered via `os.register_at_fork(after_in_child=...)` so fork detection
+/// on the hot path is a single atomic load with zero `getpid()` syscalls.
+#[pyfunction]
+fn _on_after_fork() {
+    bump_fork_epoch();
+}
+
+/// Returns the current process fork generation counter.
+#[pyfunction]
+fn _fork_epoch() -> u64 {
+    fork_epoch()
+}
 
 /// Generates a non-zero 128-bit W3C Trace ID as an unsigned Python `int`.
 #[pyfunction]
@@ -57,6 +72,20 @@ fn otlp_mmap_pybindings(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(next_trace_id_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(next_span_id_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(now_unix_nano, m)?)?;
+    m.add_function(wrap_pyfunction!(_on_after_fork, m)?)?;
+    m.add_function(wrap_pyfunction!(_fork_epoch, m)?)?;
+
+    // Automatically register the post-fork epoch bump with Python's `os.register_at_fork`
+    // on POSIX platforms so even direct users of `otlp_mmap_pybindings` get zero-syscall
+    // fork safety without calling `getpid()` on every telemetry write.
+    if let Ok(os_mod) = m.py().import("os")
+        && let Ok(reg) = os_mod.getattr("register_at_fork")
+        && let Ok(cb) = m.getattr("_on_after_fork")
+    {
+        let kwargs = pyo3::types::PyDict::new(m.py());
+        let _ = kwargs.set_item("after_in_child", cb);
+        let _ = reg.call((), Some(&kwargs));
+    }
 
     // Protocol & Signal constants
     m.add("SIGNAL_METRICS", 1u8)?;

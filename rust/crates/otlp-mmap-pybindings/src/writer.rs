@@ -222,9 +222,23 @@ impl MetricsBatchState {
     }
 }
 
+static FORK_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Called by Python's `os.register_at_fork(after_in_child=...)` so hot-path fork
+/// checks need only a single atomic load (zero `getpid()` syscalls).
+pub fn bump_fork_epoch() {
+    FORK_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub fn fork_epoch() -> u64 {
+    FORK_EPOCH.load(Ordering::Acquire)
+}
+
 struct WriterInner {
     instance_id: u64,
     creator_pid: u32,
+    creator_fork_epoch: u64,
     writer: Arc<CoreMmapWriter>,
     resource_ref: u32,
     use_columnar_metrics: bool,
@@ -247,7 +261,8 @@ impl Drop for WriterInner {
 impl WriterInner {
     #[inline]
     fn is_usable(&self) -> bool {
-        !self.shutdown.load(Ordering::Acquire) && std::process::id() == self.creator_pid
+        !self.shutdown.load(Ordering::Acquire)
+            && FORK_EPOCH.load(Ordering::Acquire) == self.creator_fork_epoch
     }
 
     fn shutdown_internal(&self, join_thread: bool) {
@@ -742,6 +757,7 @@ impl MmapWriter {
                     Ok(Arc::new(WriterInner {
                         instance_id,
                         creator_pid,
+                        creator_fork_epoch: fork_epoch(),
                         writer,
                         resource_ref,
                         use_columnar_metrics,
@@ -801,6 +817,7 @@ impl MmapWriter {
                     Ok(Arc::new(WriterInner {
                         instance_id,
                         creator_pid,
+                        creator_fork_epoch: fork_epoch(),
                         writer,
                         resource_ref: 0,
                         use_columnar_metrics,

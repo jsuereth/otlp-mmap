@@ -723,3 +723,103 @@ async fn r03_r08_r09_collector_ignores_symlink_fifo_caps_files_and_quarantines_p
         "collector must never follow symlinks"
     );
 }
+
+#[test]
+fn r11_mid_burst_log_flush_delivers_all_records_without_dropping() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("burst_logs.otlp");
+    let writer = MmapWriter::create(
+        &path,
+        FileConfig::from_preset(otlp_mmap_core::layout::SizingPreset::Standard8MiB),
+    )
+    .unwrap();
+    let d = writer.dict();
+    let scope_name = d.intern_string("burst").unwrap();
+    let res_ref = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope_ref = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res_ref,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+
+    // Emit 2,000 logs exceeding max_log_batch_size (512) inside a single drain burst.
+    let total_logs = 2_000usize;
+    let mut buf = [0u8; 256];
+    let mut lease = writer.lease_spsc_shard(SignalKind::Logs);
+    for i in 0..total_logs {
+        let body_str = format!("msg-{i}");
+        let ev = otlp_mmap_core::LogEventWrite {
+            scope_ref,
+            time_unix_nano: 1_700_000_000_000_000_000 + i as u64,
+            observed_time_unix_nano: Some(1_700_000_000_000_000_000 + i as u64),
+            severity_number: 9,
+            severity_text: Some("INFO"),
+            event_name_ref: None,
+            dropped_attributes_count: None,
+            span_context: None,
+            body: Some(otlp_mmap_core::tlv::AnyValueRef::String(&body_str)),
+            attrs: &[],
+        };
+        let len = otlp_mmap_core::codec01::encode_log_event(&mut buf, &ev).unwrap();
+        let wrote = lease.as_mut().is_some_and(|l| {
+            l.try_write_no_spill(CodecId::CompactBinary, &buf[..len])
+                .is_ok()
+        });
+        if !wrote {
+            writer
+                .write_mpsc(SignalKind::Logs, CodecId::CompactBinary, &buf[..len])
+                .unwrap();
+        }
+    }
+    drop(lease);
+    writer.close();
+
+    let cfg = CollectorConfig {
+        mmap_file: Some(path.clone()),
+        max_log_batch_size: 512,
+        ..CollectorConfig::default()
+    };
+    let mut proc = FileProcessor::open(&path, &cfg).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    proc.final_drain_and_flush(&tx);
+    drop(tx);
+
+    let mut received_logs = 0usize;
+    let mut batch_count = 0usize;
+    while let Ok(msg) = rx.try_recv() {
+        if let otlp_mmap_collector::ExportMessage::Logs(req) = msg {
+            batch_count += 1;
+            let count: usize = req
+                .resource_logs
+                .iter()
+                .flat_map(|rl| rl.scope_logs.iter())
+                .map(|sl| sl.log_records.len())
+                .sum();
+            assert!(
+                count <= 512,
+                "each flushed batch must respect max_log_batch_size=512 (got {count})"
+            );
+            received_logs += count;
+        }
+    }
+    assert_eq!(
+        received_logs, total_logs,
+        "all 2,000 logs must be delivered"
+    );
+    assert!(
+        batch_count >= 4,
+        "2,000 logs at 512/batch must flush in >= 4 bounded batches"
+    );
+}

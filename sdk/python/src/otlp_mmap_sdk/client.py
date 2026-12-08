@@ -14,6 +14,18 @@ _SCALAR_TYPES = (str, bool, int, float, bytes)
 _CANONICAL_NAN_BYTES = struct.pack(">d", float("nan"))
 
 
+_FORK_EPOCH = 0
+
+
+def _bump_python_fork_epoch() -> None:
+    global _FORK_EPOCH
+    _FORK_EPOCH += 1
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_bump_python_fork_epoch)
+
+
 def _canonical_attr_key(
     attributes: Mapping[str, Any] | None,
 ) -> tuple[tuple[str, type, Any], ...] | None:
@@ -81,7 +93,7 @@ class OtlpMmapClient:
             max_dict_bytes=max_dict_bytes,
         )
         self._path = path
-        self._creator_pid = os.getpid()
+        self._creator_fork_epoch = _FORK_EPOCH
         self._max_cached_attr_sets = max(0, max_cached_attr_sets)
         self._attr_set_cache: dict[tuple[tuple[str, type, Any], ...], int] = {}
         self._lock = threading.Lock()
@@ -98,7 +110,7 @@ class OtlpMmapClient:
 
     @property
     def is_shutdown(self) -> bool:
-        return self._shutdown or os.getpid() != self._creator_pid
+        return self._shutdown or _FORK_EPOCH != self._creator_fork_epoch
 
     @property
     def resource_ref(self) -> int:
@@ -223,7 +235,7 @@ class OtlpMmapClient:
 
     def shutdown(self) -> None:
         # Fork safety: avoid acquiring potentially poisoned locks in forked children.
-        if os.getpid() != self._creator_pid:
+        if _FORK_EPOCH != self._creator_fork_epoch:
             self._shutdown = True
             return
         with self._lock:

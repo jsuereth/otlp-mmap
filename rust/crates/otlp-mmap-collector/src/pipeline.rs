@@ -145,6 +145,76 @@ impl FileProcessor {
     }
 
     /// Performs one synchronous burst drain across all 3 lanes (`SYNC_DRAIN_BURST = 256`),
+    /// flushing log and completed-span batches mid-burst whenever their bounded batch caps
+    /// are reached so high-rate traffic never loses records while preserving strict `R-07`/`R-11`
+    /// memory ceilings.
+    pub fn drain_burst_and_flush(
+        &mut self,
+        tx: &mpsc::Sender<ExportMessage>,
+        force: bool,
+    ) -> std::result::Result<usize, ProtocolError> {
+        let now = Instant::now();
+        let dict = Arc::clone(self.reader.dict());
+        let path = self.reader.path().to_path_buf();
+        let metrics = &mut self.metrics;
+        let traces = &mut self.traces;
+        let logs = &mut self.logs;
+        let dropped_exports = &mut self.dropped_exports;
+        let last_trace_log_flush = &mut self.last_trace_log_flush;
+
+        self.reader.drain_all_lanes(
+            SYNC_DRAIN_BURST,
+            DRAIN_BATCH_BYTES,
+            |codec, signal, payload| {
+                // Before ingesting a columnar batch (up to 256 rows), flush any partial log batch
+                // that wouldn't fit a full 256-row block so legitimate bursts drop zero records.
+                if signal == SignalKind::Logs
+                    && codec == CodecId::ColumnarSoa
+                    && !logs.is_empty()
+                    && logs.remaining_capacity() < 256
+                    && let Some(req) = logs.take_batch_otlp(&dict)
+                {
+                    send_export_bounded_raw(
+                        tx,
+                        &path,
+                        dropped_exports,
+                        ExportMessage::Logs(req),
+                        force,
+                    );
+                    *last_trace_log_flush = now;
+                }
+
+                dispatch_frame(codec, signal, payload, &dict, metrics, traces, logs, now);
+
+                if logs.is_full()
+                    && let Some(req) = logs.take_batch_otlp(&dict)
+                {
+                    send_export_bounded_raw(
+                        tx,
+                        &path,
+                        dropped_exports,
+                        ExportMessage::Logs(req),
+                        force,
+                    );
+                    *last_trace_log_flush = now;
+                }
+                if traces.is_completed_full()
+                    && let Some(req) = traces.take_completed_otlp(&dict)
+                {
+                    send_export_bounded_raw(
+                        tx,
+                        &path,
+                        dropped_exports,
+                        ExportMessage::Traces(req),
+                        force,
+                    );
+                    *last_trace_log_flush = now;
+                }
+            },
+        )
+    }
+
+    /// Performs one synchronous burst drain across all 3 lanes (`SYNC_DRAIN_BURST = 256`),
     /// returning fatal `ProtocolError` so the caller can quarantine poisoned files (`R-09`).
     pub fn drain_burst_checked(&mut self) -> std::result::Result<usize, ProtocolError> {
         let now = Instant::now();
@@ -190,37 +260,16 @@ impl FileProcessor {
     fn send_export_bounded(
         &mut self,
         tx: &mpsc::Sender<ExportMessage>,
-        mut msg: ExportMessage,
+        msg: ExportMessage,
         force: bool,
     ) {
-        match tx.try_send(msg) {
-            Ok(()) => return,
-            Err(mpsc::error::TrySendError::Closed(_)) => return,
-            Err(mpsc::error::TrySendError::Full(returned)) => {
-                msg = returned;
-            }
-        }
-        // Under forced final flush, retry briefly (<= 50 ms) without indefinite blocking (`R-12`).
-        if force {
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(5));
-                match tx.try_send(msg) {
-                    Ok(()) => return,
-                    Err(mpsc::error::TrySendError::Closed(_)) => return,
-                    Err(mpsc::error::TrySendError::Full(returned)) => {
-                        msg = returned;
-                    }
-                }
-            }
-        }
-        self.dropped_exports = self.dropped_exports.saturating_add(1);
-        if self.dropped_exports == 1 || self.dropped_exports.is_multiple_of(100) {
-            tracing::warn!(
-                path = %self.reader.path().display(),
-                dropped_exports = self.dropped_exports,
-                "export queue full; dropping batch to prevent cross-tenant starvation"
-            );
-        }
+        send_export_bounded_raw(
+            tx,
+            self.reader.path(),
+            &mut self.dropped_exports,
+            msg,
+            force,
+        );
     }
 
     /// Flushes ready traces, logs, and metrics according to configured intervals (or immediately if `force`).
@@ -278,9 +327,10 @@ impl FileProcessor {
     }
 
     pub fn final_drain_and_flush(&mut self, tx: &mpsc::Sender<ExportMessage>) {
-        // Drain until empty (stopping immediately on fatal ProtocolError) + salvage staged blocks
-        for _ in 0..64 {
-            match self.drain_burst_checked() {
+        // Drain until empty (stopping immediately on fatal ProtocolError) + salvage staged blocks,
+        // flushing bounded batches mid-drain so large shutdown drains lose zero records.
+        for _ in 0..256 {
+            match self.drain_burst_and_flush(tx, true) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
@@ -288,6 +338,43 @@ impl FileProcessor {
         self.salvage_if_dead();
         self.traces.flush_inflight_on_shutdown();
         self.flush_exports(tx, true);
+    }
+}
+
+fn send_export_bounded_raw(
+    tx: &mpsc::Sender<ExportMessage>,
+    path: &Path,
+    dropped_exports: &mut u64,
+    mut msg: ExportMessage,
+    force: bool,
+) {
+    match tx.try_send(msg) {
+        Ok(()) => return,
+        Err(mpsc::error::TrySendError::Closed(_)) => return,
+        Err(mpsc::error::TrySendError::Full(returned)) => {
+            msg = returned;
+        }
+    }
+    // Under forced final flush, retry briefly (<= 50 ms) without indefinite blocking (`R-12`).
+    if force {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(5));
+            match tx.try_send(msg) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    msg = returned;
+                }
+            }
+        }
+    }
+    *dropped_exports = dropped_exports.saturating_add(1);
+    if *dropped_exports == 1 || dropped_exports.is_multiple_of(100) {
+        tracing::warn!(
+            path = %path.display(),
+            dropped_exports = *dropped_exports,
+            "export queue full; dropping batch to prevent cross-tenant starvation"
+        );
     }
 }
 
@@ -499,7 +586,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                 while !w_stop.load(Ordering::Acquire)
                                     && !w_shutdown.load(Ordering::Acquire)
                                 {
-                                    let drained = match proc.drain_burst_checked() {
+                                    let drained = match proc.drain_burst_and_flush(&w_tx, false) {
                                         Ok(n) => n,
                                         Err(e) => {
                                             tracing::warn!(

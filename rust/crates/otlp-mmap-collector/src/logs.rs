@@ -64,6 +64,11 @@ impl EventCollector {
     }
 
     #[inline]
+    pub fn remaining_capacity(&self) -> usize {
+        self.max_batch_size.saturating_sub(self.total_records)
+    }
+
+    #[inline]
     pub fn bucket_count(&self) -> usize {
         self.buckets.len()
     }
