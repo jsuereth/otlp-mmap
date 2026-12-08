@@ -4,13 +4,15 @@ The Rust SDK writes traces, metrics, and logs directly into shared memory with z
 
 ## Add the Dependencies
 
-Add `otlp-mmap-sdk` and `otlp-mmap-core` to your `Cargo.toml` (using path or git dependencies while developing):
+Add `otlp-mmap-sdk` and `otlp-mmap-core` directly from GitHub in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-otlp-mmap-core = { path = "rust/crates/otlp-mmap-core" }
-otlp-mmap-sdk = { path = "rust/crates/otlp-mmap-sdk" }
+otlp-mmap-core = { git = "https://github.com/jsuereth/otlp-mmap.git", branch = "main" }
+otlp-mmap-sdk = { git = "https://github.com/jsuereth/otlp-mmap.git", branch = "main" }
 ```
+
+*(Pin to `tag = "v0.2.0"` or a specific `rev = "..."` for reproducible builds.)*
 
 ## Initialize and Instrument Your Service
 

@@ -8,10 +8,23 @@ The Node.js SDK implements the `@opentelemetry/api` and `@opentelemetry/api-logs
 
 ## Build / Install Locally
 
+> **Note: This package is not published to a registry yet.** Until release tarballs are published on GitHub Releases, build from a checkout of `https://github.com/jsuereth/otlp-mmap` and install via a local `file:` dependency:
+
 ```bash
-cd sdk/nodejs
+git clone https://github.com/jsuereth/otlp-mmap.git
+cd otlp-mmap/sdk/nodejs
 npm ci --ignore-scripts
 npm run build
+```
+
+Then reference it in your service's `package.json`:
+
+```json
+{
+  "dependencies": {
+    "@jsuereth/otlp-mmap": "file:../otlp-mmap/sdk/nodejs"
+  }
+}
 ```
 
 ## Initialize and Instrument Your Service
@@ -21,7 +34,7 @@ Call `initOtlpMmap` once at startup and `shutdown()` when your process exits:
 ```ts
 import { SpanKind, SpanStatusCode, ValueType } from '@opentelemetry/api';
 import { SeverityNumber } from '@opentelemetry/api-logs';
-import { initOtlpMmap } from '@opentelemetry/otlp-mmap-sdk';
+import { initOtlpMmap } from '@jsuereth/otlp-mmap';
 
 const sdk = initOtlpMmap({
   path: process.env.OTLP_MMAP_FILE || '/otlp/export/my-node-service.otlp',

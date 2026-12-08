@@ -1,4 +1,4 @@
-# OTLP-MMAP v2 Node.js SDK (`@opentelemetry/otlp-mmap`)
+# OTLP-MMAP v2 Node.js SDK (`@jsuereth/otlp-mmap`)
 
 High-performance Node.js SDK for the **OTLP-MMAP v2** shared-memory binary telemetry protocol (`magic = "OTLPMMP2"`, `version = 2`), built with a zero-protobuf **C++20 N-API** native addon and a strict **TypeScript** OpenTelemetry API wrapper.
 

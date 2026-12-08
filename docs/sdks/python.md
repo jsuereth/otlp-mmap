@@ -2,10 +2,19 @@
 
 The Python SDK provides OpenTelemetry-compatible tracing, metrics, and logging backed by a native Rust extension that releases the Python GIL during shared-memory writes. This removes protobuf serialization, metric aggregation, and `grpcio` networking overhead from your Python application.
 
-## Requirements
+## Requirements & Installation
+
+> **Note: Prebuilt wheels are not published yet.** Until wheels are published on GitHub Releases, build the native extension and Python package from a checkout of `https://github.com/jsuereth/otlp-mmap` (see `sdk/python/Dockerfile` for a complete multi-stage container build):
 
 - **Python 3.13 or 3.14**
-- Built native extension (`otlp-mmap-pybindings`) and the `otlp_mmap_sdk` package (see `sdk/python/Dockerfile` for a complete container build example)
+- Rust toolchain + `maturin` (only needed when building from source)
+
+```bash
+git clone https://github.com/jsuereth/otlp-mmap.git
+cd otlp-mmap
+maturin build --release -m rust/crates/otlp-mmap-pybindings/Cargo.toml --out dist
+pip install dist/otlp_mmap_pybindings-*.whl ./sdk/python
+```
 
 ## Initialize and Instrument Your Service
 

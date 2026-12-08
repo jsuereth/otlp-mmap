@@ -9,11 +9,13 @@ The Go SDK is pure Go (`CGO_ENABLED=0` friendly) and implements the standard `go
 
 ## Add the Module
 
-Reference `github.com/jsuereth/otlp-mmap/sdk/go` in your `go.mod` (or point to your local checkout with a `replace` directive while testing):
+Fetch the module directly from GitHub:
 
 ```bash
-go get github.com/jsuereth/otlp-mmap/sdk/go
+go get github.com/jsuereth/otlp-mmap/sdk/go@main
 ```
+
+*(Once version tags such as `sdk/go/v0.2.0` are cut, pin directly with `go get github.com/jsuereth/otlp-mmap/sdk/go@v0.2.0`.)*
 
 ## Initialize and Instrument Your Service
 

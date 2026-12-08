@@ -162,7 +162,7 @@ async function initPureOtel({
 }
 
 async function initMmapOtel({ serviceName, instanceId, mmapFile, preset }) {
-  const { initOtlpMmap } = await import('@opentelemetry/otlp-mmap');
+  const { initOtlpMmap } = await import('@jsuereth/otlp-mmap');
   const sdk = initOtlpMmap({
     path: mmapFile,
     preset: normalizePreset(preset),

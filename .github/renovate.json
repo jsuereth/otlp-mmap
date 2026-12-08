@@ -80,7 +80,7 @@
         "otlp-mmap-collector",
         "otlp-mmap-sdk",
         "otlp-mmap-pybindings",
-        "@opentelemetry/otlp-mmap"
+        "@jsuereth/otlp-mmap"
       ],
       "enabled": false
     }
