@@ -140,6 +140,9 @@ func (s *spscShard) drain(maxBytes uint64, fn func(Frame) error) (int, error) {
 
 	for cur < availTail && (maxBytes == 0 || cur-startHead < maxBytes) {
 		off := int(cur & s.mask)
+		if off%8 != 0 || off+FrameEnvelopeSize > len(s.data) {
+			return count, ErrInvalidFrame
+		}
 		rawLen := int32(binary.LittleEndian.Uint32(s.data[off : off+4]))
 		if rawLen < FrameEnvelopeSize || uint32(rawLen) > s.maxFrameSize {
 			return count, ErrInvalidFrame
@@ -149,7 +152,7 @@ func (s *spscShard) drain(maxBytes uint64, fn func(Frame) error) (int, error) {
 		flags := binary.LittleEndian.Uint16(s.data[off+6 : off+8])
 
 		if codecID == CodecPadding {
-			if uint64(rawLen)%8 != 0 || cur+uint64(rawLen) > availTail {
+			if uint64(rawLen)%8 != 0 || cur+uint64(rawLen) > availTail || off+int(rawLen) > len(s.data) {
 				return count, ErrInvalidFrame
 			}
 			cur += uint64(rawLen)
@@ -157,7 +160,7 @@ func (s *spscShard) drain(maxBytes uint64, fn func(Frame) error) (int, error) {
 		}
 
 		aligned := AlignUp(uint64(rawLen), 8)
-		if cur+aligned > availTail || off+int(rawLen) > len(s.data) {
+		if cur+aligned > availTail || off+int(rawLen) > len(s.data) || off+int(aligned) > len(s.data) {
 			return count, ErrInvalidFrame
 		}
 		frame := Frame{
@@ -329,13 +332,17 @@ func (m *mpscShard) drain(maxBytes uint64, producerDead bool, fn func(Frame) err
 				break
 			}
 			off := int(cur & m.mask)
+			if off%8 != 0 || off+FrameEnvelopeSize > len(m.data) {
+				m.zeroAndAdvance(startHead, cur)
+				return totalCount, ErrInvalidFrame
+			}
 			rawLen := atomicI32At(m.data, off).Load()
 			if rawLen == 0 {
 				break
 			}
 			if rawLen < 0 {
-				skipLen := uint64(-rawLen)
-				if skipLen < FrameEnvelopeSize || skipLen%8 != 0 || skipLen > uint64(m.maxFrameSize) {
+				skipLen := uint64(-int64(rawLen))
+				if skipLen < FrameEnvelopeSize || skipLen%8 != 0 || skipLen > uint64(m.maxFrameSize) || off+int(skipLen) > len(m.data) {
 					m.zeroAndAdvance(startHead, cur)
 					return totalCount, ErrInvalidFrame
 				}
@@ -369,7 +376,7 @@ func (m *mpscShard) drain(maxBytes uint64, producerDead bool, fn func(Frame) err
 			flags := binary.LittleEndian.Uint16(m.data[off+6 : off+8])
 
 			if codecID == CodecPadding {
-				if uint64(rawLen)%8 != 0 {
+				if uint64(rawLen)%8 != 0 || off+int(rawLen) > len(m.data) {
 					m.zeroAndAdvance(startHead, cur)
 					return totalCount, ErrInvalidFrame
 				}
@@ -378,7 +385,7 @@ func (m *mpscShard) drain(maxBytes uint64, producerDead bool, fn func(Frame) err
 			}
 
 			aligned := AlignUp(uint64(rawLen), 8)
-			if off+int(rawLen) > len(m.data) {
+			if off+int(rawLen) > len(m.data) || off+int(aligned) > len(m.data) {
 				m.zeroAndAdvance(startHead, cur)
 				return totalCount, ErrInvalidFrame
 			}

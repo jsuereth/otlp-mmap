@@ -38,6 +38,9 @@ func AppendLpStr(dst []byte, s string) ([]byte, error) {
 	if len(s) > math.MaxUint16 {
 		return dst, ErrStringTooLong
 	}
+	if !utf8.ValidString(s) {
+		return dst, ErrInvalidUTF8
+	}
 	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(s)))
 	dst = append(dst, s...)
 	return dst, nil
@@ -159,6 +162,9 @@ func valueTagAndFlags(v AnyValue, extraFlags uint8) (uint8, error) {
 	case ValKindString:
 		if len(v.StringVal) > math.MaxUint16 {
 			return 0, ErrStringTooLong
+		}
+		if !utf8.ValidString(v.StringVal) {
+			return 0, ErrInvalidUTF8
 		}
 		tag := ValKindString | extraFlags
 		if len(v.StringVal) <= 255 {

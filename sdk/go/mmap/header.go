@@ -2,6 +2,7 @@ package mmap
 
 import (
 	"encoding/binary"
+	"math"
 	"sync/atomic"
 	"unsafe"
 )
@@ -147,7 +148,11 @@ func (d *LaneDescriptor) Validate(expectedSignal uint32) error {
 	if d.NumSPSCShards > 0 && d.SPSCShardCapacity < minCap {
 		minCap = d.SPSCShardCapacity
 	}
-	maxAllowed := uint32(minCap / 8)
+	maxAllowed64 := minCap / 8
+	if maxAllowed64 > math.MaxUint32 {
+		maxAllowed64 = math.MaxUint32
+	}
+	maxAllowed := uint32(maxAllowed64)
 	if d.MaxFrameSize < MinMaxFrameSize || d.MaxFrameSize%8 != 0 || d.MaxFrameSize > maxAllowed {
 		return ErrInvalidLane
 	}

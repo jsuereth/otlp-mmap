@@ -59,15 +59,15 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 
 	ts := record.Timestamp()
 	if !ts.IsZero() {
-		ev.TimeUnixNano = uint64(ts.UnixNano())
+		ev.TimeUnixNano = safeUnixNano(ts)
 	} else {
-		ev.TimeUnixNano = uint64(time.Now().UnixNano())
+		ev.TimeUnixNano = safeUnixNano(time.Now())
 	}
 
 	obsTS := record.ObservedTimestamp()
 	if !obsTS.IsZero() {
 		ev.HasObservedTS = true
-		ev.ObservedTimeUnixNano = uint64(obsTS.UnixNano())
+		ev.ObservedTimeUnixNano = safeUnixNano(obsTS)
 	}
 
 	sev := int(record.Severity())
@@ -104,14 +104,24 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 
 	if n := record.AttributesLen(); n > 0 {
 		attrs := make([]mmap.Attr, 0, n)
+		var dropped uint32
 		record.WalkAttributes(func(kv attribute.KeyValue) bool {
 			if a, err := convertKeyValue(dict, kv); err == nil {
 				attrs = append(attrs, a)
+			} else {
+				dropped++
 			}
 			return true
 		})
 		ev.Attributes = attrs
+		if dropped > 0 {
+			ev.HasDroppedAttrs = true
+			ev.DroppedAttributesCount = dropped
+		}
 	}
 
+	if l.provider.closed.Load() {
+		return
+	}
 	_ = l.provider.writer.WriteLogEvent(&ev)
 }

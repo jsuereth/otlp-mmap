@@ -346,6 +346,9 @@ func AppendSpanEvent(dst []byte, ev *SpanEvent) ([]byte, error) {
 			if len(lk.Attributes) > math.MaxUint16 || len(lk.TraceState) > math.MaxUint16 {
 				return dst, ErrInvalidFrame
 			}
+			if !utf8.ValidString(lk.TraceState) {
+				return dst, ErrInvalidUTF8
+			}
 			dst = append(dst, lk.TraceID[:]...)
 			dst = append(dst, lk.SpanID[:]...)
 			dst = binary.LittleEndian.AppendUint32(dst, lk.Flags)

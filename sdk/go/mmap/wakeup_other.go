@@ -3,6 +3,7 @@
 package mmap
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -12,6 +13,8 @@ type notifier struct {
 	waitState  *atomic.Uint32
 	wakeEpoch  *atomic.Uint32
 	useUDS     bool
+	closed     atomic.Bool
+	udsMu      sync.Mutex
 	udsFD      int
 	udsAddr    *unix.SockaddrUnix
 	oneByteBuf [1]byte
@@ -28,6 +31,7 @@ func newNotifier(hdr headerAtomics, mmapPath string, featureFlags uint32) *notif
 	if n.useUDS && mmapPath != "" {
 		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
 		if err == nil {
+			unix.CloseOnExec(fd)
 			_ = unix.SetNonblock(fd, true)
 			n.udsFD = fd
 			n.udsAddr = &unix.SockaddrUnix{Name: mmapPath + ".sock"}
@@ -37,21 +41,31 @@ func newNotifier(hdr headerAtomics, mmapPath string, featureFlags uint32) *notif
 }
 
 func (n *notifier) Notify() {
-	if n == nil || n.waitState == nil {
+	if n == nil || n.closed.Load() || n.waitState == nil {
 		return
 	}
 	if !n.waitState.CompareAndSwap(WaitStateSleeping, WaitStateRunning) {
 		return
 	}
 	n.wakeEpoch.Add(1)
-	if n.useUDS && n.udsFD >= 0 && n.udsAddr != nil {
-		_ = unix.Sendto(n.udsFD, n.oneByteBuf[:], unix.MSG_DONTWAIT, n.udsAddr)
+	if n.useUDS {
+		n.udsMu.Lock()
+		if n.udsFD >= 0 && n.udsAddr != nil {
+			_ = unix.Sendto(n.udsFD, n.oneByteBuf[:], unix.MSG_DONTWAIT, n.udsAddr)
+		}
+		n.udsMu.Unlock()
 	}
 }
 
 func (n *notifier) Close() {
-	if n != nil && n.udsFD >= 0 {
+	if n == nil {
+		return
+	}
+	n.closed.Store(true)
+	n.udsMu.Lock()
+	if n.udsFD >= 0 {
 		_ = unix.Close(n.udsFD)
 		n.udsFD = -1
 	}
+	n.udsMu.Unlock()
 }

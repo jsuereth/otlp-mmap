@@ -1,7 +1,10 @@
 package otel
 
 import (
+	"math"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -9,23 +12,37 @@ import (
 	"github.com/jsuereth/otlp-mmap/sdk/go/mmap"
 )
 
+func safeUnixNano(t time.Time) uint64 {
+	ns := t.UnixNano()
+	if ns < 0 {
+		return 0
+	}
+	return uint64(ns)
+}
+
 // attrSetCache maps OTel attribute.Distinct keys to Dictionary v2 AttributeSet refs
 // so warm metric measurements resolve attr_set_ref in O(1) with zero heap allocations.
 type attrSetCache struct {
-	dict *mmap.Dictionary
-	mu   sync.RWMutex
-	refs map[attribute.Distinct]uint32
+	dict       *mmap.Dictionary
+	maxEntries int
+	mu         sync.RWMutex
+	refs       map[attribute.Distinct]uint32
 }
 
-func newAttrSetCache(dict *mmap.Dictionary) *attrSetCache {
+func newAttrSetCache(dict *mmap.Dictionary, maxEntries int) *attrSetCache {
+	if maxEntries <= 0 {
+		maxEntries = mmap.DefaultMaxAttrSetCache
+	}
 	return &attrSetCache{
-		dict: dict,
-		refs: make(map[attribute.Distinct]uint32, 128),
+		dict:       dict,
+		maxEntries: maxEntries,
+		refs:       make(map[attribute.Distinct]uint32, 128),
 	}
 }
 
 // InternSet resolves or interns an attribute.Set as a Dictionary v2 Kind 5 AttributeSet.
 // Returns 0 for an empty set. Warm lookups take an RLock and perform zero heap allocations.
+// When the cache reaches maxEntries, returns mmap.ErrDictFull so callers fall back to inline attributes.
 func (c *attrSetCache) InternSet(set attribute.Set) (uint32, error) {
 	if set.Len() == 0 {
 		return 0, nil
@@ -35,6 +52,10 @@ func (c *attrSetCache) InternSet(set attribute.Set) (uint32, error) {
 	if ref, ok := c.refs[eq]; ok {
 		c.mu.RUnlock()
 		return ref, nil
+	}
+	if len(c.refs) >= c.maxEntries {
+		c.mu.RUnlock()
+		return 0, mmap.ErrDictFull
 	}
 	c.mu.RUnlock()
 
@@ -48,7 +69,13 @@ func (c *attrSetCache) InternSet(set attribute.Set) (uint32, error) {
 	}
 
 	c.mu.Lock()
-	c.refs[eq] = ref
+	if existing, ok := c.refs[eq]; ok {
+		c.mu.Unlock()
+		return existing, nil
+	}
+	if len(c.refs) < c.maxEntries {
+		c.refs[eq] = ref
+	}
 	c.mu.Unlock()
 	return ref, nil
 }
@@ -71,6 +98,29 @@ func convertAttrSet(dict *mmap.Dictionary, set attribute.Set) ([]mmap.Attr, erro
 	return out, nil
 }
 
+func convertAttrSetWithDrops(dict *mmap.Dictionary, set attribute.Set) ([]mmap.Attr, uint32) {
+	n := set.Len()
+	if n == 0 {
+		return nil, 0
+	}
+	var out []mmap.Attr
+	var dropped uint32
+	iter := set.Iter()
+	for iter.Next() {
+		kv := iter.Attribute()
+		a, err := convertKeyValue(dict, kv)
+		if err != nil {
+			dropped++
+			continue
+		}
+		if out == nil {
+			out = make([]mmap.Attr, 0, n-int(dropped))
+		}
+		out = append(out, a)
+	}
+	return out, dropped
+}
+
 func convertKeyValues(dict *mmap.Dictionary, kvs []attribute.KeyValue) ([]mmap.Attr, error) {
 	if len(kvs) == 0 {
 		return nil, nil
@@ -84,6 +134,26 @@ func convertKeyValues(dict *mmap.Dictionary, kvs []attribute.KeyValue) ([]mmap.A
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+func convertKeyValuesWithDrops(dict *mmap.Dictionary, kvs []attribute.KeyValue) ([]mmap.Attr, uint32) {
+	if len(kvs) == 0 {
+		return nil, 0
+	}
+	var out []mmap.Attr
+	var dropped uint32
+	for i := range kvs {
+		a, err := convertKeyValue(dict, kvs[i])
+		if err != nil {
+			dropped++
+			continue
+		}
+		if out == nil {
+			out = make([]mmap.Attr, 0, len(kvs)-int(dropped))
+		}
+		out = append(out, a)
+	}
+	return out, dropped
 }
 
 func convertKeyValue(dict *mmap.Dictionary, kv attribute.KeyValue) (mmap.Attr, error) {
@@ -112,34 +182,75 @@ func convertValue(dict *mmap.Dictionary, v attribute.Value, depth int) (mmap.Any
 	case attribute.FLOAT64:
 		return mmap.DoubleValue(v.AsFloat64()), nil
 	case attribute.STRING:
-		return mmap.StringValue(v.AsString()), nil
+		s := v.AsString()
+		if len(s) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrStringTooLong
+		}
+		if !utf8.ValidString(s) {
+			return mmap.AnyValue{}, mmap.ErrInvalidUTF8
+		}
+		return mmap.StringValue(s), nil
 	case attribute.BYTESLICE:
-		return mmap.BytesValue(v.AsByteSlice()), nil
+		b := v.AsByteSlice()
+		if len(b) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrStringTooLong
+		}
+		return mmap.BytesValue(b), nil
 	case attribute.BOOLSLICE:
+		if depth+1 > mmap.MaxTLVDepth {
+			return mmap.AnyValue{}, mmap.ErrMaxDepthExceeded
+		}
 		bs := v.AsBoolSlice()
+		if len(bs) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrInvalidValueTag
+		}
 		items := make([]mmap.AnyValue, len(bs))
 		for i, b := range bs {
 			items[i] = mmap.BoolValue(b)
 		}
 		return mmap.ArrayValue(items), nil
 	case attribute.INT64SLICE:
+		if depth+1 > mmap.MaxTLVDepth {
+			return mmap.AnyValue{}, mmap.ErrMaxDepthExceeded
+		}
 		is := v.AsInt64Slice()
+		if len(is) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrInvalidValueTag
+		}
 		items := make([]mmap.AnyValue, len(is))
 		for i, n := range is {
 			items[i] = mmap.IntValue(n)
 		}
 		return mmap.ArrayValue(items), nil
 	case attribute.FLOAT64SLICE:
+		if depth+1 > mmap.MaxTLVDepth {
+			return mmap.AnyValue{}, mmap.ErrMaxDepthExceeded
+		}
 		fs := v.AsFloat64Slice()
+		if len(fs) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrInvalidValueTag
+		}
 		items := make([]mmap.AnyValue, len(fs))
 		for i, f := range fs {
 			items[i] = mmap.DoubleValue(f)
 		}
 		return mmap.ArrayValue(items), nil
 	case attribute.STRINGSLICE:
+		if depth+1 > mmap.MaxTLVDepth {
+			return mmap.AnyValue{}, mmap.ErrMaxDepthExceeded
+		}
 		ss := v.AsStringSlice()
+		if len(ss) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrInvalidValueTag
+		}
 		items := make([]mmap.AnyValue, len(ss))
 		for i, s := range ss {
+			if len(s) > math.MaxUint16 {
+				return mmap.AnyValue{}, mmap.ErrStringTooLong
+			}
+			if !utf8.ValidString(s) {
+				return mmap.AnyValue{}, mmap.ErrInvalidUTF8
+			}
 			items[i] = mmap.StringValue(s)
 		}
 		return mmap.ArrayValue(items), nil
@@ -148,6 +259,9 @@ func convertValue(dict *mmap.Dictionary, v attribute.Value, depth int) (mmap.Any
 			return mmap.AnyValue{}, mmap.ErrMaxDepthExceeded
 		}
 		vs := v.AsSlice()
+		if len(vs) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrInvalidValueTag
+		}
 		items := make([]mmap.AnyValue, len(vs))
 		var err error
 		for i := range vs {
@@ -162,6 +276,9 @@ func convertValue(dict *mmap.Dictionary, v attribute.Value, depth int) (mmap.Any
 			return mmap.AnyValue{}, mmap.ErrMaxDepthExceeded
 		}
 		kvs := v.AsMap()
+		if len(kvs) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrInvalidValueTag
+		}
 		attrs := make([]mmap.Attr, len(kvs))
 		for i := range kvs {
 			keyRef, err := dict.InternString(string(kvs[i].Key))
@@ -176,7 +293,14 @@ func convertValue(dict *mmap.Dictionary, v attribute.Value, depth int) (mmap.Any
 		}
 		return mmap.KVListValue(attrs), nil
 	default:
-		return mmap.StringValue(v.Emit()), nil
+		s := v.Emit()
+		if len(s) > math.MaxUint16 {
+			return mmap.AnyValue{}, mmap.ErrStringTooLong
+		}
+		if !utf8.ValidString(s) {
+			return mmap.AnyValue{}, mmap.ErrInvalidUTF8
+		}
+		return mmap.StringValue(s), nil
 	}
 }
 

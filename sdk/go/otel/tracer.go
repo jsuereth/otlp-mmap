@@ -94,6 +94,9 @@ type tracer struct {
 }
 
 func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg := trace.NewSpanStartConfig(opts...)
 
 	var traceID trace.TraceID
@@ -135,23 +138,25 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 		recording: !t.tp.provider.closed.Load(),
 	}
 
-	if s.recording {
+	if s.recording && !t.tp.provider.closed.Load() {
 		dict := t.tp.provider.writer.Dict()
-		attrs, _ := convertKeyValues(dict, cfg.Attributes())
+		attrs, dropped := convertKeyValuesWithDrops(dict, cfg.Attributes())
 
 		tsStr := traceState.String()
 		ev := mmap.SpanEvent{
-			EventKind:       mmap.SpanEventStart,
-			ScopeRef:        t.scopeRef,
-			TimestampNs:     uint64(startTime.UnixNano()),
-			SpanKind:        mapSpanKind(cfg.SpanKind()),
-			Flags:           uint32(sc.TraceFlags()) | 0x100, // HAS_IS_REMOTE=1, IS_REMOTE=0
-			HasParentSpanID: hasParent,
-			ParentSpanID:    parentSpanID,
-			HasTraceState:   tsStr != "",
-			TraceState:      tsStr,
-			Name:            spanName,
-			Attributes:      attrs,
+			EventKind:              mmap.SpanEventStart,
+			ScopeRef:               t.scopeRef,
+			TimestampNs:            safeUnixNano(startTime),
+			SpanKind:               mapSpanKind(cfg.SpanKind()),
+			Flags:                  uint32(sc.TraceFlags()) | 0x100, // HAS_IS_REMOTE=1, IS_REMOTE=0
+			HasParentSpanID:        hasParent,
+			ParentSpanID:           parentSpanID,
+			HasTraceState:          tsStr != "",
+			TraceState:             tsStr,
+			HasDroppedAttrs:        dropped > 0,
+			DroppedAttributesCount: dropped,
+			Name:                   spanName,
+			Attributes:             attrs,
 		}
 		copy(ev.TraceID[:], traceID[:])
 		copy(ev.SpanID[:], spanID[:])
@@ -205,6 +210,9 @@ type span struct {
 }
 
 func (s *span) IsRecording() bool {
+	if s.tracer.tp.provider.closed.Load() {
+		return false
+	}
 	s.mu.Lock()
 	r := s.recording
 	s.mu.Unlock()
@@ -216,6 +224,9 @@ func (s *span) SpanContext() trace.SpanContext { return s.sc }
 func (s *span) TracerProvider() trace.TracerProvider { return s.tracer.tp }
 
 func (s *span) SetName(name string) {
+	if s.tracer.tp.provider.closed.Load() {
+		return
+	}
 	s.mu.Lock()
 	if !s.recording {
 		s.mu.Unlock()
@@ -236,7 +247,7 @@ func (s *span) SetName(name string) {
 }
 
 func (s *span) SetAttributes(kv ...attribute.KeyValue) {
-	if len(kv) == 0 {
+	if len(kv) == 0 || s.tracer.tp.provider.closed.Load() {
 		return
 	}
 	s.mu.Lock()
@@ -246,14 +257,19 @@ func (s *span) SetAttributes(kv ...attribute.KeyValue) {
 	}
 	s.mu.Unlock()
 
-	attrs, err := convertKeyValues(s.tracer.tp.provider.writer.Dict(), kv)
-	if err != nil {
+	attrs, dropped := convertKeyValuesWithDrops(s.tracer.tp.provider.writer.Dict(), kv)
+	if len(attrs) == 0 && dropped == 0 {
+		return
+	}
+	if s.tracer.tp.provider.closed.Load() {
 		return
 	}
 	ev := mmap.SpanEvent{
-		EventKind:  mmap.SpanEventUpdateAttributes,
-		ScopeRef:   s.tracer.scopeRef,
-		Attributes: attrs,
+		EventKind:              mmap.SpanEventUpdateAttributes,
+		ScopeRef:               s.tracer.scopeRef,
+		HasDroppedAttrs:        dropped > 0,
+		DroppedAttributesCount: dropped,
+		Attributes:             attrs,
 	}
 	tid := s.sc.TraceID()
 	sid := s.sc.SpanID()
@@ -263,6 +279,9 @@ func (s *span) SetAttributes(kv ...attribute.KeyValue) {
 }
 
 func (s *span) SetStatus(code codes.Code, description string) {
+	if s.tracer.tp.provider.closed.Load() {
+		return
+	}
 	s.mu.Lock()
 	if !s.recording {
 		s.mu.Unlock()
@@ -302,6 +321,9 @@ func (s *span) SetStatus(code codes.Code, description string) {
 }
 
 func (s *span) AddEvent(name string, options ...trace.EventOption) {
+	if s.tracer.tp.provider.closed.Load() {
+		return
+	}
 	s.mu.Lock()
 	if !s.recording {
 		s.mu.Unlock()
@@ -314,13 +336,18 @@ func (s *span) AddEvent(name string, options ...trace.EventOption) {
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	attrs, _ := convertKeyValues(s.tracer.tp.provider.writer.Dict(), cfg.Attributes())
+	attrs, dropped := convertKeyValuesWithDrops(s.tracer.tp.provider.writer.Dict(), cfg.Attributes())
+	if s.tracer.tp.provider.closed.Load() {
+		return
+	}
 	ev := mmap.SpanEvent{
-		EventKind:   mmap.SpanEventAddEvent,
-		ScopeRef:    s.tracer.scopeRef,
-		TimestampNs: uint64(ts.UnixNano()),
-		Name:        name,
-		Attributes:  attrs,
+		EventKind:              mmap.SpanEventAddEvent,
+		ScopeRef:               s.tracer.scopeRef,
+		TimestampNs:            safeUnixNano(ts),
+		HasDroppedAttrs:        dropped > 0,
+		DroppedAttributesCount: dropped,
+		Name:                   name,
+		Attributes:             attrs,
 	}
 	tid := s.sc.TraceID()
 	sid := s.sc.SpanID()
@@ -330,7 +357,7 @@ func (s *span) AddEvent(name string, options ...trace.EventOption) {
 }
 
 func (s *span) RecordError(err error, options ...trace.EventOption) {
-	if err == nil {
+	if err == nil || s.tracer.tp.provider.closed.Load() {
 		return
 	}
 	s.mu.Lock()
@@ -350,6 +377,9 @@ func (s *span) RecordError(err error, options ...trace.EventOption) {
 }
 
 func (s *span) AddLink(link trace.Link) {
+	if s.tracer.tp.provider.closed.Load() {
+		return
+	}
 	s.mu.Lock()
 	if !s.recording {
 		s.mu.Unlock()
@@ -361,17 +391,21 @@ func (s *span) AddLink(link trace.Link) {
 }
 
 func (s *span) emitLinks(links []trace.Link) {
+	if s.tracer.tp.provider.closed.Load() {
+		return
+	}
 	dict := s.tracer.tp.provider.writer.Dict()
 	recs := make([]mmap.LinkRecord, 0, len(links))
 	for _, lk := range links {
 		if !lk.SpanContext.IsValid() {
 			continue
 		}
-		attrs, _ := convertKeyValues(dict, lk.Attributes)
+		attrs, dropped := convertKeyValuesWithDrops(dict, lk.Attributes)
 		rec := mmap.LinkRecord{
-			Flags:      uint32(lk.SpanContext.TraceFlags()) | 0x100,
-			TraceState: lk.SpanContext.TraceState().String(),
-			Attributes: attrs,
+			Flags:                  uint32(lk.SpanContext.TraceFlags()) | 0x100,
+			DroppedAttributesCount: dropped,
+			TraceState:             lk.SpanContext.TraceState().String(),
+			Attributes:             attrs,
 		}
 		if lk.SpanContext.IsRemote() {
 			rec.Flags |= 0x200
@@ -382,7 +416,7 @@ func (s *span) emitLinks(links []trace.Link) {
 		copy(rec.SpanID[:], lsid[:])
 		recs = append(recs, rec)
 	}
-	if len(recs) == 0 {
+	if len(recs) == 0 || s.tracer.tp.provider.closed.Load() {
 		return
 	}
 	ev := mmap.SpanEvent{
@@ -408,6 +442,10 @@ func (s *span) End(options ...trace.SpanEndOption) {
 	wireDesc := s.statusDesc
 	s.mu.Unlock()
 
+	if s.tracer.tp.provider.closed.Load() {
+		return
+	}
+
 	cfg := trace.NewSpanEndConfig(options...)
 	endTime := cfg.Timestamp()
 	if endTime.IsZero() {
@@ -417,7 +455,7 @@ func (s *span) End(options ...trace.SpanEndOption) {
 	ev := mmap.SpanEvent{
 		EventKind:        mmap.SpanEventEnd,
 		ScopeRef:         s.tracer.scopeRef,
-		TimestampNs:      uint64(endTime.UnixNano()),
+		TimestampNs:      safeUnixNano(endTime),
 		StatusCode:       wireCode,
 		HasStatusMessage: wireDesc != "",
 		StatusMessage:    wireDesc,

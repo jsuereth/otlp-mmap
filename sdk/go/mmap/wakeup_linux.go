@@ -3,6 +3,7 @@
 package mmap
 
 import (
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -24,6 +25,8 @@ type notifier struct {
 	wakeEpoch  *atomic.Uint32
 	useFutex   bool
 	useUDS     bool
+	closed     atomic.Bool
+	udsMu      sync.Mutex
 	udsFD      int
 	udsAddr    *unix.SockaddrUnix
 	oneByteBuf [1]byte
@@ -52,7 +55,7 @@ func newNotifier(hdr headerAtomics, mmapPath string, featureFlags uint32) *notif
 // CompareAndSwap(WaitStateSleeping, WaitStateRunning) provides full SeqCst ordering on x86_64/arm64
 // so it cannot reorder before the preceding ring tail/frame_len Release store.
 func (n *notifier) Notify() {
-	if n == nil || n.waitState == nil {
+	if n == nil || n.closed.Load() || n.waitState == nil {
 		return
 	}
 	if !n.waitState.CompareAndSwap(WaitStateSleeping, WaitStateRunning) {
@@ -70,15 +73,25 @@ func (n *notifier) Notify() {
 			0,
 		)
 	}
-	if n.useUDS && n.udsFD >= 0 && n.udsAddr != nil {
-		_ = unix.Sendto(n.udsFD, n.oneByteBuf[:], unix.MSG_DONTWAIT, n.udsAddr)
+	if n.useUDS {
+		n.udsMu.Lock()
+		if n.udsFD >= 0 && n.udsAddr != nil {
+			_ = unix.Sendto(n.udsFD, n.oneByteBuf[:], unix.MSG_DONTWAIT, n.udsAddr)
+		}
+		n.udsMu.Unlock()
 	}
 }
 
 // Close releases the optional UDS socket descriptor.
 func (n *notifier) Close() {
-	if n != nil && n.udsFD >= 0 {
+	if n == nil {
+		return
+	}
+	n.closed.Store(true)
+	n.udsMu.Lock()
+	if n.udsFD >= 0 {
 		_ = unix.Close(n.udsFD)
 		n.udsFD = -1
 	}
+	n.udsMu.Unlock()
 }

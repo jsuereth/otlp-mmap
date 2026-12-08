@@ -138,7 +138,7 @@ func NewProvider(path string, opts ...Option) (*Provider, error) {
 	p := &Provider{
 		writer:      w,
 		resourceRef: resRef,
-		attrSets:    newAttrSetCache(dict),
+		attrSets:    newAttrSetCache(dict, cfg.MaxAttrSetCache),
 		scopes:      make(map[scopeKey]uint32, 16),
 	}
 	p.tracerProvider = newTracerProvider(p)
@@ -147,7 +147,12 @@ func NewProvider(path string, opts ...Option) (*Provider, error) {
 	return p, nil
 }
 
+const maxScopeCache = 4096
+
 func (p *Provider) internScope(name, version, schemaURL string, attrs attribute.Set) uint32 {
+	if p.closed.Load() {
+		return 0
+	}
 	k := scopeKey{
 		name:      name,
 		version:   version,
@@ -163,6 +168,9 @@ func (p *Provider) internScope(name, version, schemaURL string, attrs attribute.
 
 	p.scopeMu.Lock()
 	defer p.scopeMu.Unlock()
+	if p.closed.Load() {
+		return 0
+	}
 	if ref, ok := p.scopes[k]; ok {
 		return ref
 	}
@@ -171,18 +179,21 @@ func (p *Provider) internScope(name, version, schemaURL string, attrs attribute.
 	nameRef, _ := dict.InternString(name)
 	verRef, _ := dict.InternString(version)
 	schemaRef, _ := dict.InternString(schemaURL)
-	scopeAttrs, _ := convertAttrSet(dict, attrs)
+	scopeAttrs, dropped := convertAttrSetWithDrops(dict, attrs)
 	ref, err := dict.WriteScope(mmap.ScopeEntry{
-		ResourceRef:  p.resourceRef,
-		NameRef:      nameRef,
-		VersionRef:   verRef,
-		SchemaURLRef: schemaRef,
-		Attributes:   scopeAttrs,
+		ResourceRef:            p.resourceRef,
+		NameRef:                nameRef,
+		VersionRef:             verRef,
+		SchemaURLRef:           schemaRef,
+		DroppedAttributesCount: dropped,
+		Attributes:             scopeAttrs,
 	})
 	if err != nil {
 		return 0
 	}
-	p.scopes[k] = ref
+	if len(p.scopes) < maxScopeCache {
+		p.scopes[k] = ref
+	}
 	return ref
 }
 

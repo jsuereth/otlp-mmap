@@ -76,7 +76,7 @@ func (mp *MeterProvider) stop(ctx context.Context) {
 }
 
 func (mp *MeterProvider) registerCallback(fn metric.Callback, instruments ...metric.Observable) (metric.Registration, error) {
-	if fn == nil || len(instruments) == 0 {
+	if mp.provider.closed.Load() || fn == nil || len(instruments) == 0 {
 		return &callbackRegistration{}, nil
 	}
 	allowed := make(map[metric.Observable]struct{}, len(instruments))
@@ -98,9 +98,19 @@ func (mp *MeterProvider) registerCallback(fn metric.Callback, instruments ...met
 	return &callbackRegistration{mp: mp, id: id}, nil
 }
 
+func invokeCallbackSafely(ctx context.Context, fn metric.Callback, obs metric.Observer) {
+	defer func() {
+		_ = recover()
+	}()
+	_ = fn(ctx, obs)
+}
+
 func (mp *MeterProvider) collectCallbacks(ctx context.Context) {
 	if mp.provider.closed.Load() {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	mp.cbMu.Lock()
 	if len(mp.cbs) == 0 {
@@ -118,7 +128,7 @@ func (mp *MeterProvider) collectCallbacks(ctx context.Context) {
 			provider: mp.provider,
 			allowed:  e.instruments,
 		}
-		_ = e.fn(ctx, obs)
+		invokeCallbackSafely(ctx, e.fn, obs)
 	}
 }
 
@@ -160,6 +170,9 @@ type meter struct {
 }
 
 func (m *meter) registerMetric(name, desc, unit string, aggKind, temporality, aggFlags uint8, boundaries []float64) (uint32, error) {
+	if m.mp.provider.closed.Load() {
+		return 0, mmap.ErrClosed
+	}
 	dict := m.mp.provider.writer.Dict()
 	nameRef, err := dict.InternString(name)
 	if err != nil {
@@ -193,7 +206,7 @@ func (p *Provider) recordInt64(ctx context.Context, metricRef uint32, val int64,
 	}
 	meas := mmap.Measurement{
 		MetricRef:    metricRef,
-		TimeUnixNano: uint64(time.Now().UnixNano()),
+		TimeUnixNano: safeUnixNano(time.Now()),
 		IsDouble:     false,
 		IntValue:     val,
 	}
@@ -201,6 +214,10 @@ func (p *Provider) recordInt64(ctx context.Context, metricRef uint32, val int64,
 		if attrRef, err := p.attrSets.InternSet(set); err == nil && attrRef != 0 {
 			meas.HasAttrSetRef = true
 			meas.AttrSetRef = attrRef
+		} else if !p.closed.Load() {
+			if inlineAttrs, _ := convertAttrSetWithDrops(p.writer.Dict(), set); len(inlineAttrs) > 0 {
+				meas.Attributes = inlineAttrs
+			}
 		}
 	}
 	if ctx != nil {
@@ -218,7 +235,7 @@ func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val floa
 	}
 	meas := mmap.Measurement{
 		MetricRef:    metricRef,
-		TimeUnixNano: uint64(time.Now().UnixNano()),
+		TimeUnixNano: safeUnixNano(time.Now()),
 		IsDouble:     true,
 		DoubleValue:  val,
 	}
@@ -226,6 +243,10 @@ func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val floa
 		if attrRef, err := p.attrSets.InternSet(set); err == nil && attrRef != 0 {
 			meas.HasAttrSetRef = true
 			meas.AttrSetRef = attrRef
+		} else if !p.closed.Load() {
+			if inlineAttrs, _ := convertAttrSetWithDrops(p.writer.Dict(), set); len(inlineAttrs) > 0 {
+				meas.Attributes = inlineAttrs
+			}
 		}
 	}
 	if ctx != nil {

@@ -88,6 +88,9 @@ func EncodeColumnarMetrics(dst []byte, rows []Measurement, maxFrameSize uint32) 
 		strIndex := make(map[string]uint32, 16)
 
 		internArenaString := func(s string) (uint32, error) {
+			if !utf8.ValidString(s) {
+				return 0, ErrInvalidUTF8
+			}
 			if packed, ok := strIndex[s]; ok {
 				return packed, nil
 			}
@@ -388,6 +391,11 @@ func DecodeColumnarMetrics(payload []byte) (ColumnarMetricsBatch, error) {
 		next := alignUpInt(cur, a)
 		if next > len(payload) {
 			return ErrTruncated
+		}
+		for i := cur; i < next; i++ {
+			if payload[i] != 0 {
+				return ErrInvalidFrame
+			}
 		}
 		cur = next
 		return nil
@@ -827,10 +835,13 @@ func (b *MetricBatcher) Add(m Measurement) error {
 		var err error
 		b.scratchBuf, err = AppendMeasurement(b.scratchBuf, &m)
 		if err != nil {
+			b.trimScratchLocked()
 			b.lane.recordDrop(rowEst)
 			return err
 		}
-		return b.lane.WriteFrame(CodecCompactBinary, b.scratchBuf)
+		err = b.lane.WriteFrame(CodecCompactBinary, b.scratchBuf)
+		b.trimScratchLocked()
+		return err
 	}
 
 	b.rows = append(b.rows, m)
@@ -882,11 +893,21 @@ func (b *MetricBatcher) emitRowsLocked(rows []Measurement) error {
 	b.scratchBuf = b.scratchBuf[:0]
 	encoded, err = AppendMeasurement(b.scratchBuf, &rows[0])
 	if err != nil {
+		b.scratchBuf = encoded
+		b.trimScratchLocked()
 		b.lane.recordDrop(0)
 		return err
 	}
 	b.scratchBuf = encoded
-	return b.lane.WriteFrame(CodecCompactBinary, b.scratchBuf)
+	err = b.lane.WriteFrame(CodecCompactBinary, b.scratchBuf)
+	b.trimScratchLocked()
+	return err
+}
+
+func (b *MetricBatcher) trimScratchLocked() {
+	if cap(b.scratchBuf) > 2*int(b.maxFrameSize) {
+		b.scratchBuf = make([]byte, 0, b.maxFrameSize)
+	}
 }
 
 // Close stops the background flush timer and flushes all remaining buffered metrics.

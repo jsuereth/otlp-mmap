@@ -3,10 +3,14 @@ package mmap
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -76,22 +80,75 @@ type DictEntry struct {
 
 // --- Pure binary encoders & decoders for all 5 Dictionary v2 entry kinds ---
 
-func wrapDictEntry(dst []byte, kind uint8, payload []byte) []byte {
-	entryLen := DictEntryEnvelopeSize + len(payload)
-	alignedLen := alignUpInt(entryLen, 8)
+func wrapDictEntry(dst []byte, kind uint8, payload []byte) ([]byte, error) {
+	if uint64(len(payload)) > math.MaxUint32-DictEntryEnvelopeSize {
+		return dst, ErrInvalidDictEntry
+	}
+	entryLen := uint64(DictEntryEnvelopeSize) + uint64(len(payload))
+	alignedLen, ok := checkedAlignUp(entryLen, 8)
+	if !ok || alignedLen > uint64(math.MaxInt) {
+		return dst, ErrInvalidDictEntry
+	}
 	start := len(dst)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(entryLen))
 	dst = append(dst, kind, 0, 0, 0)
 	dst = append(dst, payload...)
-	for len(dst)-start < alignedLen {
+	for uint64(len(dst)-start) < alignedLen {
 		dst = append(dst, 0)
 	}
-	return dst
+	return dst, nil
 }
 
 // EncodeDictString encodes a Dictionary v2 Kind 1 (String) entry with 8-byte alignment.
+// Invalid UTF-8 sequences are sanitized to U+FFFD so shared memory never contains invalid UTF-8.
 func EncodeDictString(dst []byte, s string) []byte {
-	return wrapDictEntry(dst, DictKindString, []byte(s))
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	const maxStrLen = math.MaxUint32 - DictEntryEnvelopeSize
+	if uint64(len(s)) > maxStrLen {
+		s = s[:maxStrLen]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	out, _ := wrapDictEntry(dst, DictKindString, []byte(s))
+	return out
+}
+
+func validateMetricRef(m *MetricRefEntry) error {
+	if m.AggKind < AggKindGauge || m.AggKind > AggKindSummary {
+		return ErrInvalidDictEntry
+	}
+	if m.Temporality > TemporalityCumulative {
+		return ErrInvalidDictEntry
+	}
+	if m.AggFlags&^0x03 != 0 {
+		return ErrInvalidDictEntry
+	}
+	switch m.AggKind {
+	case AggKindExplicitHistogram:
+		prev := math.Inf(-1)
+		for _, b := range m.ExplicitBoundaries {
+			if math.IsNaN(b) || b <= prev {
+				return ErrInvalidDictEntry
+			}
+			prev = b
+		}
+	case AggKindExponentialHistogram:
+		if math.IsNaN(m.ExpZeroThreshold) || m.ExpZeroThreshold < 0.0 {
+			return ErrInvalidDictEntry
+		}
+	case AggKindSummary:
+		prev := -1.0
+		for _, q := range m.SummaryQuantiles {
+			if math.IsNaN(q) || q < 0.0 || q > 1.0 || q <= prev {
+				return ErrInvalidDictEntry
+			}
+			prev = q
+		}
+	}
+	return nil
 }
 
 // EncodeDictResource encodes a Dictionary v2 Kind 2 (Resource) entry with 8-byte alignment.
@@ -126,7 +183,7 @@ func EncodeDictResource(dst []byte, r ResourceEntry) ([]byte, error) {
 			payload = binary.LittleEndian.AppendUint32(payload, k)
 		}
 	}
-	return wrapDictEntry(dst, DictKindResource, payload), nil
+	return wrapDictEntry(dst, DictKindResource, payload)
 }
 
 // EncodeDictScope encodes a Dictionary v2 Kind 3 (InstrumentationScope) entry with 8-byte alignment.
@@ -149,13 +206,13 @@ func EncodeDictScope(dst []byte, sc ScopeEntry) ([]byte, error) {
 			return dst, err
 		}
 	}
-	return wrapDictEntry(dst, DictKindScope, payload), nil
+	return wrapDictEntry(dst, DictKindScope, payload)
 }
 
 // EncodeDictMetricRef encodes a Dictionary v2 Kind 4 (MetricRef) entry with 8-byte alignment.
 func EncodeDictMetricRef(dst []byte, m MetricRefEntry) ([]byte, error) {
-	if m.AggKind < AggKindGauge || m.AggKind > AggKindSummary {
-		return dst, ErrInvalidDictEntry
+	if err := validateMetricRef(&m); err != nil {
+		return dst, err
 	}
 	if len(m.AllowedAttrKeyRefs) > math.MaxUint16 || len(m.MetadataAttrs) > math.MaxUint16 {
 		return dst, ErrInvalidDictEntry
@@ -207,7 +264,7 @@ func EncodeDictMetricRef(dst []byte, m MetricRefEntry) ([]byte, error) {
 			return dst, err
 		}
 	}
-	return wrapDictEntry(dst, DictKindMetricRef, payload), nil
+	return wrapDictEntry(dst, DictKindMetricRef, payload)
 }
 
 // EncodeDictAttributeSet encodes a Dictionary v2 Kind 5 (AttributeSet) entry with 8-byte alignment.
@@ -225,7 +282,7 @@ func EncodeDictAttributeSet(dst []byte, as AttributeSetEntry) ([]byte, error) {
 			return dst, err
 		}
 	}
-	return wrapDictEntry(dst, DictKindAttributeSet, payload), nil
+	return wrapDictEntry(dst, DictKindAttributeSet, payload)
 }
 
 // DecodeDictEntry decodes a single Dictionary v2 entry (starting with its 8-byte envelope)
@@ -456,6 +513,9 @@ func DecodeDictEntry(src []byte) (DictEntry, int, error) {
 		if off != len(payload) {
 			return e, 0, ErrInvalidDictEntry
 		}
+		if err := validateMetricRef(&m); err != nil {
+			return e, 0, err
+		}
 		e.MetricRef = m
 		return e, alignedLen, nil
 
@@ -498,13 +558,17 @@ func DecodeDictEntry(src []byte) (DictEntry, int, error) {
 // Dictionary manages the append-only Dictionary v2 slab with concurrent interning
 // caches and dynamic ftruncate growth up to maxDictBytes (Spec §9).
 type Dictionary struct {
-	fd           int
-	dictOffset   uint64
-	maxDictBytes uint64
-	pageSize     uint64
+	fd               int
+	dictOffset       uint64
+	maxDictBytes     uint64
+	pageSize         uint64
+	writeLockTimeout time.Duration
+	maxStringCache   int
+	maxAttrSetCache  int
 
-	// mu serializes dictionary appends and mmap remaps.
+	// mu serializes dictionary appends, reads, closes, and mmap remaps.
 	mu       sync.Mutex
+	closed   atomic.Bool
 	ownMap   []byte // non-nil only when grown beyond the initial file mmap
 	buf      []byte // active slice starting at dict_offset, len == capacity
 	capacity uint64
@@ -519,9 +583,15 @@ type Dictionary struct {
 }
 
 // newDictionary binds and initializes the Dictionary v2 header on an already-mapped file slice.
-func newDictionary(fd int, initialMap []byte, dictOffset, initialCap, maxDictBytes uint64) *Dictionary {
+func newDictionary(fd int, initialMap []byte, dictOffset, initialCap, maxDictBytes uint64, maxStringCache, maxAttrSetCache int) *Dictionary {
 	if maxDictBytes == 0 {
 		maxDictBytes = DefaultMaxDictBytes
+	}
+	if maxStringCache <= 0 {
+		maxStringCache = DefaultMaxStringCache
+	}
+	if maxAttrSetCache <= 0 {
+		maxAttrSetCache = DefaultMaxAttrSetCache
 	}
 	slab := initialMap[dictOffset : dictOffset+initialCap]
 	clear(slab[:DictHeaderSize])
@@ -531,57 +601,105 @@ func newDictionary(fd int, initialMap []byte, dictOffset, initialCap, maxDictByt
 	atomicU32At(slab, 24).Store(0)                   // write_lock = UNLOCKED
 
 	return &Dictionary{
-		fd:           fd,
-		dictOffset:   dictOffset,
-		maxDictBytes: maxDictBytes,
-		pageSize:     uint64(os.Getpagesize()),
-		buf:          slab,
-		capacity:     initialCap,
-		strToRef:     make(map[string]uint32, 256),
-		refToStr:     make(map[uint32]string, 256),
-		attrSetRef:   make(map[string]uint32, 256),
+		fd:               fd,
+		dictOffset:       dictOffset,
+		maxDictBytes:     maxDictBytes,
+		pageSize:         uint64(os.Getpagesize()),
+		writeLockTimeout: DefaultDictLockTimeout,
+		maxStringCache:   maxStringCache,
+		maxAttrSetCache:  maxAttrSetCache,
+		buf:              slab,
+		capacity:         initialCap,
+		strToRef:         make(map[string]uint32, 256),
+		refToStr:         make(map[uint32]string, 256),
+		attrSetRef:       make(map[string]uint32, 256),
 	}
 }
 
-func (d *Dictionary) acquireWriteLock() {
+func (d *Dictionary) acquireWriteLock() error {
+	if d.closed.Load() || d.buf == nil {
+		return ErrClosed
+	}
 	lockWord := atomicU32At(d.buf, 24)
-	for !lockWord.CompareAndSwap(0, 1) {
-		runtime.Gosched()
+	if lockWord.CompareAndSwap(0, 1) {
+		return nil
+	}
+	timeout := d.writeLockTimeout
+	if timeout <= 0 {
+		timeout = DefaultDictLockTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for spins := 0; ; spins++ {
+		if d.closed.Load() || d.buf == nil {
+			return ErrClosed
+		}
+		if lockWord.CompareAndSwap(0, 1) {
+			return nil
+		}
+		if spins&63 == 63 {
+			if time.Now().After(deadline) {
+				return ErrDictLockTimeout
+			}
+			time.Sleep(100 * time.Microsecond)
+		} else {
+			runtime.Gosched()
+		}
 	}
 }
 
 func (d *Dictionary) releaseWriteLock() {
-	atomicU32At(d.buf, 24).Store(0)
+	if d.buf != nil {
+		atomicU32At(d.buf, 24).Store(0)
+	}
 }
 
 func (d *Dictionary) growLocked(neededEnd uint64) error {
+	if d.closed.Load() || d.buf == nil || d.fd < 0 {
+		return ErrClosed
+	}
 	if neededEnd > d.maxDictBytes {
 		return ErrDictFull
 	}
-	newCap := d.capacity * 2
+	newCap := d.capacity
+	if newCap == 0 {
+		newCap = d.pageSize
+	}
 	for newCap < neededEnd {
-		newCap *= 2
+		hi, doubled := bits.Mul64(newCap, 2)
+		if hi != 0 || doubled >= d.maxDictBytes {
+			newCap = d.maxDictBytes
+			break
+		}
+		newCap = doubled
 	}
 	if newCap > d.maxDictBytes {
 		newCap = d.maxDictBytes
 	}
-	newCap = AlignUp(newCap, d.pageSize)
-	if newCap > d.maxDictBytes {
-		newCap = AlignUp(neededEnd, 8)
-		if newCap > d.maxDictBytes {
+	aligned, ok := checkedAlignUp(newCap, d.pageSize)
+	if !ok || aligned > d.maxDictBytes {
+		aligned, ok = checkedAlignUp(neededEnd, 8)
+		if !ok || aligned > d.maxDictBytes {
 			return ErrDictFull
 		}
 	}
+	newCap = aligned
 
-	newFileLen := int64(d.dictOffset + newCap)
-	if err := unix.Ftruncate(d.fd, newFileLen); err != nil {
+	newFileLenU64, carry := bits.Add64(d.dictOffset, newCap, 0)
+	if carry != 0 || newFileLenU64 > uint64(math.MaxInt64) {
+		return ErrDictFull
+	}
+	pageStart := d.dictOffset &^ (d.pageSize - 1)
+	delta := d.dictOffset - pageStart
+	mapLenU64, carry := bits.Add64(delta, newCap, 0)
+	if carry != 0 || mapLenU64 > uint64(math.MaxInt) {
+		return ErrDictFull
+	}
+
+	if err := unix.Ftruncate(d.fd, int64(newFileLenU64)); err != nil {
 		return err
 	}
 
-	pageStart := d.dictOffset &^ (d.pageSize - 1)
-	delta := d.dictOffset - pageStart
-	mapLen := int(delta + newCap)
-	mapped, err := unix.Mmap(d.fd, int64(pageStart), mapLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	mapped, err := unix.Mmap(d.fd, int64(pageStart), int(mapLenU64), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
 		return err
 	}
@@ -601,6 +719,9 @@ func (d *Dictionary) growLocked(neededEnd uint64) error {
 // appendRaw appends a pre-encoded entry (envelope + payload + pad, 8-byte aligned)
 // following Spec §9.1 Writer Protocol, returning its dict-relative ref offset.
 func (d *Dictionary) appendRaw(encoded []byte) (uint32, error) {
+	if d.closed.Load() {
+		return 0, ErrClosed
+	}
 	if len(encoded) < DictEntryEnvelopeSize || len(encoded)%8 != 0 {
 		return 0, ErrInvalidDictEntry
 	}
@@ -609,18 +730,30 @@ func (d *Dictionary) appendRaw(encoded []byte) (uint32, error) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed.Load() || d.buf == nil {
+		return 0, ErrClosed
+	}
 
-	d.acquireWriteLock()
+	if err := d.acquireWriteLock(); err != nil {
+		return 0, err
+	}
 	defer d.releaseWriteLock()
 
 	curEnd := atomicU64At(d.buf, 0).Load()
-	if curEnd+alignedLen > d.capacity {
-		if err := d.growLocked(curEnd + alignedLen); err != nil {
-			return 0, err
-		}
+	if curEnd < DictFirstEntryOffset || curEnd > d.capacity {
+		return 0, ErrInvalidDictEntry
 	}
 	if curEnd > math.MaxUint32 {
 		return 0, ErrDictFull
+	}
+	neededEnd, carry := bits.Add64(curEnd, alignedLen, 0)
+	if carry != 0 {
+		return 0, ErrDictFull
+	}
+	if neededEnd > d.capacity {
+		if err := d.growLocked(neededEnd); err != nil {
+			return 0, err
+		}
 	}
 
 	// Write bytes 4..alignedLen first (kind, flags, reserved, payload, pad),
@@ -629,7 +762,7 @@ func (d *Dictionary) appendRaw(encoded []byte) (uint32, error) {
 	copy(d.buf[off+4:off+len(encoded)], encoded[4:])
 	atomicU32At(d.buf, off).Store(entryLen)
 	atomicU64At(d.buf, 8).Add(1)
-	atomicU64At(d.buf, 0).Store(curEnd + alignedLen)
+	atomicU64At(d.buf, 0).Store(neededEnd)
 
 	return uint32(curEnd), nil
 }
@@ -637,6 +770,9 @@ func (d *Dictionary) appendRaw(encoded []byte) (uint32, error) {
 // InternString interns s in Dictionary v2, returning 0 for empty string.
 // Cache hits take only a read lock and perform zero heap allocations.
 func (d *Dictionary) InternString(s string) (uint32, error) {
+	if d.closed.Load() {
+		return 0, ErrClosed
+	}
 	if s == "" {
 		return 0, nil
 	}
@@ -647,9 +783,19 @@ func (d *Dictionary) InternString(s string) (uint32, error) {
 	}
 	d.strMu.RUnlock()
 
-	encoded := EncodeDictString(nil, s)
+	if !utf8.ValidString(s) {
+		return 0, ErrInvalidUTF8
+	}
+	encoded, err := wrapDictEntry(nil, DictKindString, []byte(s))
+	if err != nil {
+		return 0, err
+	}
 
 	d.strMu.Lock()
+	if d.closed.Load() {
+		d.strMu.Unlock()
+		return 0, ErrClosed
+	}
 	if ref, ok := d.strToRef[s]; ok {
 		d.strMu.Unlock()
 		return ref, nil
@@ -659,8 +805,10 @@ func (d *Dictionary) InternString(s string) (uint32, error) {
 		d.strMu.Unlock()
 		return 0, err
 	}
-	d.strToRef[s] = ref
-	d.refToStr[ref] = s
+	if len(d.strToRef) < d.maxStringCache {
+		d.strToRef[s] = ref
+		d.refToStr[ref] = s
+	}
 	d.strMu.Unlock()
 	return ref, nil
 }
@@ -678,6 +826,9 @@ func (d *Dictionary) LookupString(ref uint32) (string, bool) {
 
 // WriteResource appends a Kind 2 Resource entry and returns its dict ref.
 func (d *Dictionary) WriteResource(r ResourceEntry) (uint32, error) {
+	if d.closed.Load() {
+		return 0, ErrClosed
+	}
 	encoded, err := EncodeDictResource(nil, r)
 	if err != nil {
 		return 0, err
@@ -687,6 +838,9 @@ func (d *Dictionary) WriteResource(r ResourceEntry) (uint32, error) {
 
 // WriteScope appends a Kind 3 InstrumentationScope entry and returns its dict ref.
 func (d *Dictionary) WriteScope(sc ScopeEntry) (uint32, error) {
+	if d.closed.Load() {
+		return 0, ErrClosed
+	}
 	encoded, err := EncodeDictScope(nil, sc)
 	if err != nil {
 		return 0, err
@@ -696,6 +850,9 @@ func (d *Dictionary) WriteScope(sc ScopeEntry) (uint32, error) {
 
 // WriteMetricRef appends a Kind 4 MetricRef entry and returns its dict ref.
 func (d *Dictionary) WriteMetricRef(m MetricRefEntry) (uint32, error) {
+	if d.closed.Load() {
+		return 0, ErrClosed
+	}
 	encoded, err := EncodeDictMetricRef(nil, m)
 	if err != nil {
 		return 0, err
@@ -706,6 +863,9 @@ func (d *Dictionary) WriteMetricRef(m MetricRefEntry) (uint32, error) {
 // InternAttributeSet canonicalizes (sorts by UTF-8 key bytes, deduplicating last-write-wins),
 // encodes as Kind 5 AttributeSet, and interns it in Dictionary v2. Returns 0 for empty set.
 func (d *Dictionary) InternAttributeSet(attrs []Attr) (uint32, error) {
+	if d.closed.Load() {
+		return 0, ErrClosed
+	}
 	if len(attrs) == 0 {
 		return 0, nil
 	}
@@ -745,12 +905,24 @@ func (d *Dictionary) InternAttributeSet(attrs []Attr) (uint32, error) {
 		d.attrSetMu.RUnlock()
 		return ref, nil
 	}
+	if len(d.attrSetRef) >= d.maxAttrSetCache {
+		d.attrSetMu.RUnlock()
+		return 0, ErrDictFull
+	}
 	d.attrSetMu.RUnlock()
 
 	d.attrSetMu.Lock()
+	if d.closed.Load() {
+		d.attrSetMu.Unlock()
+		return 0, ErrClosed
+	}
 	if ref, ok := d.attrSetRef[cacheKey]; ok {
 		d.attrSetMu.Unlock()
 		return ref, nil
+	}
+	if len(d.attrSetRef) >= d.maxAttrSetCache {
+		d.attrSetMu.Unlock()
+		return 0, ErrDictFull
 	}
 	ref, err := d.appendRaw(encoded)
 	if err != nil {
@@ -769,8 +941,11 @@ func (d *Dictionary) ReadEntry(ref uint32) (DictEntry, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed.Load() || d.buf == nil {
+		return DictEntry{}, ErrClosed
+	}
 	curEnd := atomicU64At(d.buf, 0).Load()
-	if uint64(ref)+DictEntryEnvelopeSize > curEnd || uint64(ref) >= uint64(len(d.buf)) {
+	if curEnd > uint64(len(d.buf)) || uint64(ref)+DictEntryEnvelopeSize > curEnd || uint64(ref) >= uint64(len(d.buf)) {
 		return DictEntry{}, ErrInvalidDictRef
 	}
 	entryLen := atomicU32At(d.buf, int(ref)).Load()
@@ -785,6 +960,9 @@ func (d *Dictionary) ReadEntry(ref uint32) (DictEntry, error) {
 func (d *Dictionary) End() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed.Load() || d.buf == nil {
+		return 0
+	}
 	return atomicU64At(d.buf, 0).Load()
 }
 
@@ -792,6 +970,9 @@ func (d *Dictionary) End() uint64 {
 func (d *Dictionary) NumEntries() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed.Load() || d.buf == nil {
+		return 0
+	}
 	return atomicU64At(d.buf, 8).Load()
 }
 
@@ -799,7 +980,13 @@ func (d *Dictionary) NumEntries() uint64 {
 func (d *Dictionary) RawBytes() []byte {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed.Load() || d.buf == nil {
+		return nil
+	}
 	end := atomicU64At(d.buf, 0).Load()
+	if end > uint64(len(d.buf)) {
+		return nil
+	}
 	out := make([]byte, end)
 	copy(out, d.buf[:end])
 	return out
@@ -808,9 +995,11 @@ func (d *Dictionary) RawBytes() []byte {
 func (d *Dictionary) close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.closed.Store(true)
 	if d.ownMap != nil {
 		_ = unix.Munmap(d.ownMap)
 		d.ownMap = nil
 	}
 	d.buf = nil
+	d.fd = -1
 }

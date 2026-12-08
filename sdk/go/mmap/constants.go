@@ -4,7 +4,11 @@
 // without cgo or protobuf dependencies.
 package mmap
 
-import "errors"
+import (
+	"errors"
+	"math/bits"
+	"time"
+)
 
 // Protocol identity and structural constants defined in spec/OTLP_MMAP_SPEC.md.
 const (
@@ -30,6 +34,9 @@ const (
 	DefaultMaxDictBytes        = uint64(64 * 1024 * 1024) // 64 MiB
 	DefaultInitialDictCapacity = uint64(256 * 1024)       // 256 KiB
 	DefaultTombstoneTimeoutMs  = uint32(50)
+	DefaultMaxStringCache      = 16384
+	DefaultMaxAttrSetCache     = 16384
+	DefaultDictLockTimeout     = 100 * time.Millisecond
 
 	MinShardCapacity = uint64(4096)
 	MinMaxFrameSize  = uint32(64)
@@ -227,11 +234,31 @@ var (
 	ErrBatchLimitExceeded = errors.New("otlp-mmap: columnar batch limit exceeded")
 	ErrClosed             = errors.New("otlp-mmap: writer is closed")
 	ErrStringTooLong      = errors.New("otlp-mmap: string or bytes length exceeds uint16 max")
+	ErrDictLockTimeout    = errors.New("otlp-mmap: dictionary write lock acquisition timed out")
 )
 
 // AlignUp rounds x up to the next multiple of a (a must be a power of two).
 func AlignUp(x, a uint64) uint64 {
 	return (x + a - 1) &^ (a - 1)
+}
+
+func checkedAlignUp(x, a uint64) (uint64, bool) {
+	if !isPowerOfTwo(a) {
+		return 0, false
+	}
+	sum, carry := bits.Add64(x, a-1, 0)
+	if carry != 0 {
+		return 0, false
+	}
+	return sum &^ (a - 1), true
+}
+
+func safeUnixNano(t time.Time) uint64 {
+	ns := t.UnixNano()
+	if ns < 0 {
+		return 0
+	}
+	return uint64(ns)
 }
 
 func alignUpInt(x, a int) int {
