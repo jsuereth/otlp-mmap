@@ -72,13 +72,23 @@ class OtlpMmapSdk:
         )
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
-        self.meter_provider.force_flush(timeout_millis=timeout_millis)
-        self.client.flush()
-        return True
+        try:
+            self.meter_provider.force_flush(timeout_millis=timeout_millis)
+            self.client.flush()
+            return True
+        except Exception:
+            return False
 
     def shutdown(self) -> None:
-        self.meter_provider.shutdown()
-        self.client.shutdown()
+        try:
+            self.meter_provider.shutdown()
+        except Exception:
+            pass
+        finally:
+            try:
+                self.client.shutdown()
+            except Exception:
+                pass
 
     def __enter__(self) -> OtlpMmapSdk:
         return self

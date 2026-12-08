@@ -1,7 +1,8 @@
 use crate::convert::{
-    CanonicalVal, RawValue, core_err_to_py, dict_err_to_py, encoded_attrs_size, intern_attrs,
-    py_extract_span_context, py_extract_span_id, py_extract_trace_id, py_to_raw_attrs,
-    py_to_raw_value, with_tlv_refs,
+    CanonicalVal, ExtractError, ExtractionBudget, RawValue, core_err_to_py, dict_err_to_py,
+    encoded_attrs_size, intern_attrs, py_extract_i64_clamped, py_extract_span_context,
+    py_extract_span_id, py_extract_trace_id, py_extract_u64_clamped, py_to_raw_attrs,
+    py_to_raw_attrs_dict, py_to_raw_value, with_tlv_refs,
 };
 use ahash::AHashMap;
 use otlp_mmap_core::codec01::{
@@ -21,68 +22,47 @@ use otlp_mmap_core::shm::now_unix_nanos;
 use otlp_mmap_core::tlv::{OwnedTlvAttr, SpanContext};
 use otlp_mmap_sdk::{SpanKind, SpanStatus};
 use parking_lot::Mutex;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList};
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+// Bounded in-process cache limits (P-02)
+const MAX_ATTR_SET_CACHE_ENTRIES: usize = 16_384;
+const MAX_SCOPE_CACHE_ENTRIES: usize = 4_096;
+const MAX_TL_WRITERS: usize = 16;
+const MAX_TL_SLOTS_PER_WRITER: usize = 1_024;
+const MAX_LINKS_PER_CALL: usize = 256;
+const MAX_HISTOGRAM_BOUNDARIES: usize = 1_024;
+const MAX_SUMMARY_QUANTILES: usize = 256;
+
+/// Monotonic per-writer instance ID so `TL_STATE` never collides across writers
+/// even when two writers share an identical `file_generation` (e.g. `create_conformance`).
+static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+
+type ScopeCacheKey = (String, String, String, u32, Vec<(String, CanonicalVal)>);
+type LeaseSlot = Arc<Mutex<Option<WriterLeases>>>;
 
 // ============================================================================
 // Thread-Local SPSC Leases & Fast xorshift64* PRNG (Zero OS Syscalls per Span)
 // ============================================================================
 
-struct ThreadLocalState {
-    generation: u64,
+struct WriterLeases {
     metrics: Option<SpscShardLease>,
     traces: Option<SpscShardLease>,
     logs: Option<SpscShardLease>,
-    rng_state: u64,
 }
 
-impl ThreadLocalState {
-    fn new(generation: u64, writer: &CoreMmapWriter) -> Self {
-        let seed = mix_seed(generation);
+impl WriterLeases {
+    fn new(writer: &CoreMmapWriter) -> Self {
         Self {
-            generation,
             metrics: writer.lease_spsc_shard(SignalKind::Metrics),
             traces: writer.lease_spsc_shard(SignalKind::Traces),
             logs: writer.lease_spsc_shard(SignalKind::Logs),
-            rng_state: seed,
         }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    #[inline]
-    fn next_trace_id(&mut self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        let a = self.next_u64();
-        let b = self.next_u64();
-        out[0..8].copy_from_slice(&a.to_le_bytes());
-        out[8..16].copy_from_slice(&b.to_le_bytes());
-        if out == [0u8; 16] {
-            out[15] = 1;
-        }
-        out
-    }
-
-    #[inline]
-    fn next_span_id(&mut self) -> [u8; 8] {
-        let mut a = self.next_u64();
-        if a == 0 {
-            a = 1;
-        }
-        a.to_le_bytes()
     }
 }
 
@@ -100,23 +80,60 @@ fn mix_seed(salt: u64) -> u64 {
 }
 
 thread_local! {
-    static TL_STATE: RefCell<Option<ThreadLocalState>> = const { RefCell::new(None) };
+    /// Bounded per-thread map of `(writer_instance_id, Weak<LeaseSlot>)`.
+    /// Because the strong `Arc` lives in `WriterInner::tl_leases`, closing or dropping
+    /// a writer immediately releases all `SpscShardLease`s across every worker thread
+    /// without pinning `Arc<ShmMapping>` forever.
+    static TL_STATE: RefCell<Vec<(u64, Weak<Mutex<Option<WriterLeases>>>)>> =
+        const { RefCell::new(Vec::new()) };
     static TL_STANDALONE_RNG: RefCell<u64> = RefCell::new(mix_seed(0x517C_C1B7_2722_0A95));
 }
 
-fn with_tl<R>(writer: &CoreMmapWriter, f: impl FnOnce(&mut ThreadLocalState) -> R) -> R {
-    let generation = writer.header().file_generation;
-    TL_STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let needs_init = match guard.as_ref() {
-            Some(s) => s.generation != generation,
-            None => true,
-        };
-        if needs_init {
-            *guard = Some(ThreadLocalState::new(generation, writer));
+fn with_tl<R>(inner: &WriterInner, f: impl FnOnce(Option<&mut WriterLeases>) -> R) -> R {
+    if !inner.is_usable() {
+        return f(None);
+    }
+    let instance_id = inner.instance_id;
+    let slot_opt: Option<LeaseSlot> = TL_STATE.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        // Fast path: look up existing live slot for this writer instance.
+        if let Some(pos) = entries.iter().position(|(id, _)| *id == instance_id) {
+            if let Some(arc) = entries[pos].1.upgrade() {
+                return Some(arc);
+            }
+            entries.swap_remove(pos);
         }
-        f(guard.as_mut().expect("thread-local state initialized"))
-    })
+
+        // Reclaim dead entries from previously closed/dropped writers.
+        entries.retain(|(_, w)| w.strong_count() > 0);
+        if entries.len() >= MAX_TL_WRITERS {
+            // Bounded table full: fall back cleanly to MPSC overflow without thrashing leases.
+            return None;
+        }
+
+        let mut writer_slots = inner.tl_leases.lock();
+        if !inner.is_usable() {
+            return None;
+        }
+        // Reclaim leases belonging to threads that have exited (Weak dropped).
+        writer_slots.retain(|s| Arc::weak_count(s) > 0);
+        if writer_slots.len() >= MAX_TL_SLOTS_PER_WRITER {
+            return None;
+        }
+
+        let slot = Arc::new(Mutex::new(Some(WriterLeases::new(&inner.writer))));
+        let weak = Arc::downgrade(&slot);
+        writer_slots.push(Arc::clone(&slot));
+        entries.push((instance_id, weak));
+        Some(slot)
+    });
+
+    if let Some(slot) = slot_opt {
+        let mut guard = slot.lock();
+        f(guard.as_mut())
+    } else {
+        f(None)
+    }
 }
 
 pub(crate) fn standalone_next_u64() -> u64 {
@@ -156,15 +173,25 @@ struct MetricsBatchState {
     builder: MetricsBatchBuilder,
     scratch: Vec<u8>,
     batch_rows: usize,
+    metrics_lease: Option<SpscShardLease>,
 }
 
 impl MetricsBatchState {
-    fn new(max_frame_size: usize, batch_rows: usize) -> Self {
+    fn new(
+        max_frame_size: usize,
+        batch_rows: usize,
+        metrics_lease: Option<SpscShardLease>,
+    ) -> Self {
         Self {
             builder: MetricsBatchBuilder::new(max_frame_size),
             scratch: vec![0u8; max_frame_size],
             batch_rows: batch_rows.clamp(1, 256),
+            metrics_lease,
         }
+    }
+
+    fn release_lease(&mut self) {
+        self.metrics_lease = None;
     }
 
     fn flush(&mut self, writer: &CoreMmapWriter) -> Result<(), RingWriteError> {
@@ -173,14 +200,12 @@ impl MetricsBatchState {
         }
         let res = match self.builder.finish(&mut self.scratch) {
             Ok(len) => {
-                let r = with_tl(writer, |tl| {
-                    writer.write_hybrid(
-                        tl.metrics.as_mut(),
-                        SignalKind::Metrics,
-                        CodecId::ColumnarSoa,
-                        &self.scratch[..len],
-                    )
-                });
+                let r = writer.write_hybrid(
+                    self.metrics_lease.as_mut(),
+                    SignalKind::Metrics,
+                    CodecId::ColumnarSoa,
+                    &self.scratch[..len],
+                );
                 writer.notify_collector();
                 r
             }
@@ -198,36 +223,94 @@ impl MetricsBatchState {
 }
 
 struct WriterInner {
+    instance_id: u64,
+    creator_pid: u32,
     writer: Arc<CoreMmapWriter>,
     resource_ref: u32,
     use_columnar_metrics: bool,
     metrics_batch: Arc<Mutex<MetricsBatchState>>,
     attr_set_cache: Mutex<AHashMap<Vec<(String, CanonicalVal)>, u32>>,
-    scope_cache: Mutex<AHashMap<(String, String, String), u32>>,
+    scope_cache: Mutex<AHashMap<ScopeCacheKey, u32>>,
+    tl_leases: Mutex<Vec<LeaseSlot>>,
     shutdown: Arc<AtomicBool>,
     flush_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for WriterInner {
     fn drop(&mut self) {
-        self.shutdown_internal();
+        // Never block on `handle.join()` in Drop because Drop may execute while
+        // holding the Python GIL during garbage collection!
+        self.shutdown_internal(false);
     }
 }
 
 impl WriterInner {
-    fn shutdown_internal(&self) {
+    #[inline]
+    fn is_usable(&self) -> bool {
+        !self.shutdown.load(Ordering::Acquire) && std::process::id() == self.creator_pid
+    }
+
+    fn shutdown_internal(&self, join_thread: bool) {
+        // Fork safety (P-04): a forked child process must NEVER acquire inherited mutexes
+        // or mutate the parent's shared-memory producer_state.
+        if std::process::id() != self.creator_pid {
+            self.shutdown.store(true, Ordering::Release);
+            return;
+        }
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(handle) = self.flush_thread.lock().take() {
-            let _ = handle.join();
+
+        if join_thread {
+            if let Some(handle) = self.flush_thread.lock().take() {
+                let _ = handle.join();
+            }
+            self.writer.mark_draining();
+            {
+                let mut mb = self.metrics_batch.lock();
+                let _ = mb.flush(&self.writer);
+                mb.release_lease();
+            }
+            self.writer.close();
+            let slots = std::mem::take(&mut *self.tl_leases.lock());
+            for slot in slots {
+                *slot.lock() = None;
+            }
+            self.attr_set_cache.lock().clear();
+            self.scope_cache.lock().clear();
+        } else {
+            // Non-blocking teardown path for Drop (may hold GIL):
+            // Signal is already set, so flush thread will exit within <= 2 ms.
+            if let Some(mut ft) = self.flush_thread.try_lock() {
+                let _ = ft.take();
+            }
+            self.writer.mark_draining();
+            if let Some(mut mb) = self.metrics_batch.try_lock() {
+                let _ = mb.flush(&self.writer);
+                mb.release_lease();
+            }
+            self.writer.close();
+            if let Some(mut tl) = self.tl_leases.try_lock() {
+                let slots = std::mem::take(&mut *tl);
+                for slot in slots {
+                    if let Some(mut g) = slot.try_lock() {
+                        *g = None;
+                    }
+                }
+            }
+            if let Some(mut c) = self.attr_set_cache.try_lock() {
+                c.clear();
+            }
+            if let Some(mut c) = self.scope_cache.try_lock() {
+                c.clear();
+            }
         }
-        self.writer.mark_draining();
-        let _ = self.metrics_batch.lock().flush(&self.writer);
-        self.writer.close();
     }
 
     fn flush_internal(&self) {
+        if !self.is_usable() {
+            return;
+        }
         let _ = self.metrics_batch.lock().flush(&self.writer);
         self.writer.notify_collector();
     }
@@ -235,6 +318,10 @@ impl WriterInner {
     #[inline]
     fn check_payload_fits(&self, signal: SignalKind, payload_len: usize) -> bool {
         let max_frame = self.writer.max_frame_size(signal) as usize;
+        if payload_len > max_frame {
+            self.writer.record_drop(signal, payload_len);
+            return false;
+        }
         let framed = align_up(FRAME_ENVELOPE_SIZE.saturating_add(payload_len), 8);
         if framed > max_frame {
             self.writer.record_drop(signal, payload_len);
@@ -244,25 +331,25 @@ impl WriterInner {
     }
 
     fn write_trace_frame(&self, payload: &[u8]) -> bool {
-        with_tl(&self.writer, |tl| {
-            self.writer.write_hybrid(
-                tl.traces.as_mut(),
-                SignalKind::Traces,
-                CodecId::CompactBinary,
-                payload,
-            )
+        if !self.is_usable() {
+            return false;
+        }
+        with_tl(self, |tl| {
+            let lease = tl.and_then(|l| l.traces.as_mut());
+            self.writer
+                .write_hybrid(lease, SignalKind::Traces, CodecId::CompactBinary, payload)
         })
         .is_ok()
     }
 
     fn write_log_frame(&self, payload: &[u8]) -> bool {
-        with_tl(&self.writer, |tl| {
-            self.writer.write_hybrid(
-                tl.logs.as_mut(),
-                SignalKind::Logs,
-                CodecId::CompactBinary,
-                payload,
-            )
+        if !self.is_usable() {
+            return false;
+        }
+        with_tl(self, |tl| {
+            let lease = tl.and_then(|l| l.logs.as_mut());
+            self.writer
+                .write_hybrid(lease, SignalKind::Logs, CodecId::CompactBinary, payload)
         })
         .is_ok()
     }
@@ -271,6 +358,9 @@ impl WriterInner {
         &self,
         attrs: &[(String, RawValue)],
     ) -> Result<u32, otlp_mmap_core::error::DictError> {
+        if !self.is_usable() {
+            return Ok(0);
+        }
         let mut sorted: Vec<(&str, &RawValue)> =
             attrs.iter().map(|(k, v)| (k.as_str(), v)).collect();
         sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -297,7 +387,10 @@ impl WriterInner {
             });
         }
         let r = d.write_attribute_set(&AttributeSetEntry { attributes: owned })?;
-        self.attr_set_cache.lock().insert(cache_key, r);
+        let mut cache = self.attr_set_cache.lock();
+        if cache.len() < MAX_ATTR_SET_CACHE_ENTRIES {
+            cache.insert(cache_key, r);
+        }
         Ok(r)
     }
 
@@ -311,23 +404,36 @@ impl WriterInner {
         attrs: &[(String, RawValue)],
         span_context: Option<SpanContext>,
         no_recorded_value: bool,
-    ) -> Result<bool, otlp_mmap_core::error::DictError> {
+    ) -> bool {
+        if !self.is_usable() {
+            return false;
+        }
         // Exact pre-interning size check: ZERO dictionary spilling for oversized frames!
-        let est_payload = 24
-            + if attr_set_ref.is_some() { 4 } else { 0 }
-            + if span_context.is_some() { 28 } else { 0 }
-            + encoded_attrs_size(attrs);
+        let est_payload = 24usize
+            .saturating_add(if attr_set_ref.is_some() { 4 } else { 0 })
+            .saturating_add(if span_context.is_some() { 28 } else { 0 })
+            .saturating_add(encoded_attrs_size(attrs));
         if !self.check_payload_fits(SignalKind::Metrics, est_payload) {
-            return Ok(false);
+            return false;
         }
 
-        let owned_attrs = intern_attrs(attrs, self.writer.dict())?;
+        let owned_attrs = match intern_attrs(attrs, self.writer.dict()) {
+            Ok(a) => a,
+            Err(_) => {
+                // DictionaryFull or dict error: record drop and never throw (P-01).
+                self.writer.record_drop(SignalKind::Metrics, est_payload);
+                return false;
+            }
+        };
         let mut written = false;
         let max_len = self.writer.max_frame_size(SignalKind::Metrics) as usize;
 
         with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
             if self.use_columnar_metrics {
                 let mut batch = self.metrics_batch.lock();
+                if !self.is_usable() {
+                    return;
+                }
                 match batch.builder.try_push(
                     metric_ref,
                     time_unix_nano,
@@ -383,9 +489,10 @@ impl WriterInner {
                 },
             ) {
                 Ok(len) => {
-                    written = with_tl(&self.writer, |tl| {
+                    written = with_tl(self, |tl| {
+                        let lease = tl.and_then(|l| l.metrics.as_mut());
                         self.writer.write_hybrid(
-                            tl.metrics.as_mut(),
+                            lease,
                             SignalKind::Metrics,
                             CodecId::CompactBinary,
                             &buf[..len],
@@ -400,7 +507,7 @@ impl WriterInner {
             }
         });
 
-        Ok(written)
+        written
     }
 }
 
@@ -474,6 +581,7 @@ fn spawn_flush_thread(
     writer: &Arc<CoreMmapWriter>,
     metrics_batch: &Arc<Mutex<MetricsBatchState>>,
     shutdown: &Arc<AtomicBool>,
+    creator_pid: u32,
     flush_interval_ms: f64,
     use_columnar_metrics: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -489,12 +597,18 @@ fn spawn_flush_thread(
     let hb_ticks = ((1_000_000 / clamped_us).max(1)) as u32;
     Some(std::thread::spawn(move || {
         let mut ticks = 0u32;
-        while !sd.load(Ordering::Acquire) {
+        while !sd.load(Ordering::Acquire) && std::process::id() == creator_pid {
             std::thread::sleep(interval);
-            if sd.load(Ordering::Acquire) {
+            if sd.load(Ordering::Acquire) || std::process::id() != creator_pid {
                 break;
             }
-            let _ = mb.lock().flush(&w);
+            {
+                let mut batch = mb.lock();
+                if sd.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = batch.flush(&w);
+            }
             ticks += 1;
             if ticks >= hb_ticks {
                 w.update_heartbeat();
@@ -502,6 +616,13 @@ fn spawn_flush_thread(
             }
         }
     }))
+}
+
+fn extract_opt_u64_clamped(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    match obj {
+        Some(o) if !o.is_none() => Ok(Some(py_extract_u64_clamped(o)?)),
+        _ => Ok(None),
+    }
 }
 
 /// High-performance OTLP-MMAP v2 shared-memory producer writer for Python.
@@ -543,15 +664,23 @@ impl MmapWriter {
     ) -> PyResult<Self> {
         let mut cfg = parse_preset(preset)?;
         if let Some(mdb) = max_dict_bytes {
+            // P-05: reject invalid max_dict_bytes in 1..64 (0 means spec default 64 MiB).
+            if (1..64).contains(&mdb) {
+                return Err(PyValueError::new_err(format!(
+                    "max_dict_bytes must be 0 (default 64 MiB) or >= 64, got {mdb}"
+                )));
+            }
             cfg.max_dict_bytes = mdb;
-            if cfg.initial_dict_capacity > mdb && mdb >= 64 {
+            if mdb >= 64 && cfg.initial_dict_capacity > mdb {
                 cfg.initial_dict_capacity = mdb;
             }
         }
-        let extra_attrs = py_to_raw_attrs(resource_attributes)?;
+        let extra_attrs = py_to_raw_attrs_dict(resource_attributes)?;
         let path_owned = path.to_owned();
         let svc_owned = service_name.to_owned();
         let schema_owned = schema_url.to_owned();
+        let instance_id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
+        let creator_pid = std::process::id();
 
         let inner = py
             .detach(
@@ -590,26 +719,36 @@ impl MmapWriter {
                     })?;
 
                     let metrics_max_frame = writer.max_frame_size(SignalKind::Metrics) as usize;
+                    let metrics_lease = if use_columnar_metrics {
+                        writer.lease_spsc_shard(SignalKind::Metrics)
+                    } else {
+                        None
+                    };
                     let metrics_batch = Arc::new(Mutex::new(MetricsBatchState::new(
                         metrics_max_frame,
                         metrics_batch_rows,
+                        metrics_lease,
                     )));
                     let shutdown = Arc::new(AtomicBool::new(false));
                     let flush_thread = spawn_flush_thread(
                         &writer,
                         &metrics_batch,
                         &shutdown,
+                        creator_pid,
                         metrics_flush_interval_ms,
                         use_columnar_metrics,
                     );
 
                     Ok(Arc::new(WriterInner {
+                        instance_id,
+                        creator_pid,
                         writer,
                         resource_ref,
                         use_columnar_metrics,
                         metrics_batch,
                         attr_set_cache: Mutex::new(AHashMap::with_capacity(64)),
                         scope_cache: Mutex::new(AHashMap::with_capacity(16)),
+                        tl_leases: Mutex::new(Vec::new()),
                         shutdown,
                         flush_thread: Mutex::new(flush_thread),
                     }))
@@ -640,6 +779,8 @@ impl MmapWriter {
         use_columnar_metrics: bool,
     ) -> PyResult<Self> {
         let path_owned = path.to_owned();
+        let instance_id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
+        let creator_pid = std::process::id();
         let inner = py
             .detach(
                 move || -> Result<Arc<WriterInner>, otlp_mmap_core::error::CoreError> {
@@ -652,15 +793,21 @@ impl MmapWriter {
                         producer_pid,
                     )?);
                     let metrics_max_frame = writer.max_frame_size(SignalKind::Metrics) as usize;
-                    let metrics_batch =
-                        Arc::new(Mutex::new(MetricsBatchState::new(metrics_max_frame, 16)));
+                    let metrics_batch = Arc::new(Mutex::new(MetricsBatchState::new(
+                        metrics_max_frame,
+                        16,
+                        None,
+                    )));
                     Ok(Arc::new(WriterInner {
+                        instance_id,
+                        creator_pid,
                         writer,
                         resource_ref: 0,
                         use_columnar_metrics,
                         metrics_batch,
                         attr_set_cache: Mutex::new(AHashMap::new()),
                         scope_cache: Mutex::new(AHashMap::new()),
+                        tl_leases: Mutex::new(Vec::new()),
                         shutdown: Arc::new(AtomicBool::new(false)),
                         flush_thread: Mutex::new(None),
                     }))
@@ -681,6 +828,16 @@ impl MmapWriter {
     fn max_frame_size(&self, signal_kind: u8) -> PyResult<u32> {
         let sig = parse_signal_kind(signal_kind)?;
         Ok(self.inner.writer.max_frame_size(sig))
+    }
+
+    /// Records an SDK-side dropped telemetry event in the shared-memory header counters.
+    #[pyo3(signature = (signal_kind, dropped_bytes=0))]
+    fn record_drop(&self, signal_kind: u8, dropped_bytes: usize) -> PyResult<()> {
+        let sig = parse_signal_kind(signal_kind)?;
+        if self.inner.is_usable() {
+            self.inner.writer.record_drop(sig, dropped_bytes);
+        }
+        Ok(())
     }
 
     /// Returns the current Dictionary v2 committed end offset (relative to `dict_offset`).
@@ -743,10 +900,18 @@ impl MmapWriter {
 
     /// Interns a UTF-8 string (`entry_kind = 1`) into Dictionary v2.
     fn intern_string(&self, py: Python<'_>, value: &str) -> PyResult<u32> {
+        if !self.inner.is_usable() {
+            return Ok(0);
+        }
         let inner = Arc::clone(&self.inner);
         let owned = value.to_owned();
-        py.detach(move || inner.writer.dict().intern_string(&owned))
-            .map_err(dict_err_to_py)
+        py.detach(move || {
+            if !inner.is_usable() {
+                return Ok(0);
+            }
+            inner.writer.dict().intern_string(&owned)
+        })
+        .map_err(dict_err_to_py)
     }
 
     /// Writes a custom `Resource` (`entry_kind = 2`) into Dictionary v2.
@@ -758,10 +923,16 @@ impl MmapWriter {
         schema_url: &str,
         dropped_attributes_count: u32,
     ) -> PyResult<u32> {
-        let raw_attrs = py_to_raw_attrs(attributes)?;
+        if !self.inner.is_usable() {
+            return Ok(0);
+        }
+        let raw_attrs = py_to_raw_attrs_dict(attributes)?;
         let schema_owned = schema_url.to_owned();
         let inner = Arc::clone(&self.inner);
         py.detach(move || {
+            if !inner.is_usable() {
+                return Ok(0);
+            }
             let d = inner.writer.dict();
             let schema_url_ref = d.intern_string(&schema_owned)?;
             let attrs = intern_attrs(&raw_attrs, d)?;
@@ -775,7 +946,8 @@ impl MmapWriter {
         .map_err(dict_err_to_py)
     }
 
-    /// Registers an `InstrumentationScope` (`entry_kind = 3`) in Dictionary v2 (cached when attribute-free).
+    /// Registers an `InstrumentationScope` (`entry_kind = 3`) in Dictionary v2
+    /// with a bounded in-process cache deduplicating identical scopes (including attributes).
     #[pyo3(signature = (name, version="", *, schema_url="", attributes=None, resource_ref=None))]
     fn register_scope(
         &self,
@@ -786,16 +958,33 @@ impl MmapWriter {
         attributes: Option<&Bound<'_, PyAny>>,
         resource_ref: Option<u32>,
     ) -> PyResult<u32> {
-        let raw_attrs = py_to_raw_attrs(attributes)?;
+        if !self.inner.is_usable() {
+            return Ok(0);
+        }
+        let raw_attrs = py_to_raw_attrs_dict(attributes)?;
         let name_owned = name.to_owned();
         let ver_owned = version.to_owned();
         let schema_owned = schema_url.to_owned();
         let inner = Arc::clone(&self.inner);
 
         py.detach(move || {
-            let use_cache = raw_attrs.is_empty() && resource_ref.is_none();
-            let key = (name_owned.clone(), ver_owned.clone(), schema_owned.clone());
-            if use_cache && let Some(&existing) = inner.scope_cache.lock().get(&key) {
+            if !inner.is_usable() {
+                return Ok(0);
+            }
+            let effective_res_ref = resource_ref.unwrap_or(inner.resource_ref);
+            let mut canonical_attrs: Vec<(String, CanonicalVal)> = raw_attrs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_canonical()))
+                .collect();
+            canonical_attrs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            let key: ScopeCacheKey = (
+                name_owned.clone(),
+                ver_owned.clone(),
+                schema_owned.clone(),
+                effective_res_ref,
+                canonical_attrs,
+            );
+            if let Some(&existing) = inner.scope_cache.lock().get(&key) {
                 return Ok(existing);
             }
             let d = inner.writer.dict();
@@ -804,15 +993,16 @@ impl MmapWriter {
             let schema_url_ref = d.intern_string(&schema_owned)?;
             let attrs = intern_attrs(&raw_attrs, d)?;
             let r = d.write_scope(&ScopeEntry {
-                resource_ref: resource_ref.unwrap_or(inner.resource_ref),
+                resource_ref: effective_res_ref,
                 name_ref,
                 version_ref,
                 schema_url_ref,
                 dropped_attributes_count: 0,
                 attributes: attrs,
             })?;
-            if use_cache {
-                inner.scope_cache.lock().insert(key, r);
+            let mut cache = inner.scope_cache.lock();
+            if cache.len() < MAX_SCOPE_CACHE_ENTRIES {
+                cache.insert(key, r);
             }
             Ok(r)
         })
@@ -835,7 +1025,7 @@ impl MmapWriter {
         max_scale = 20,
         zero_threshold = 0.0,
         quantiles = None,
-        start_time_unix_nano = 0,
+        start_time_unix_nano = None,
         allowed_attr_keys = None,
         metadata_attrs = None
     ))]
@@ -856,7 +1046,7 @@ impl MmapWriter {
         max_scale: i32,
         zero_threshold: f64,
         quantiles: Option<Vec<f64>>,
-        start_time_unix_nano: u64,
+        start_time_unix_nano: Option<&Bound<'_, PyAny>>,
         allowed_attr_keys: Option<Vec<String>>,
         metadata_attrs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u32> {
@@ -864,24 +1054,75 @@ impl MmapWriter {
         let aggregation = match agg_kind.to_ascii_lowercase().as_str() {
             "gauge" => AggregationConfig::Gauge,
             "sum" => AggregationConfig::Sum { is_monotonic },
-            "explicit_histogram" | "histogram" => AggregationConfig::ExplicitHistogram {
-                no_min_max,
-                boundaries: boundaries.unwrap_or_else(|| {
+            "explicit_histogram" | "histogram" => {
+                let bounds = boundaries.unwrap_or_else(|| {
                     vec![
                         0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0,
                         2500.0, 5000.0, 7500.0, 10000.0,
                     ]
-                }),
-            },
-            "exponential_histogram" => AggregationConfig::ExponentialHistogram {
-                no_min_max,
-                max_buckets,
-                max_scale,
-                zero_threshold,
-            },
-            "summary" => AggregationConfig::Summary {
-                quantiles: quantiles.unwrap_or_else(|| vec![0.5, 0.9, 0.99]),
-            },
+                });
+                if bounds.len() > MAX_HISTOGRAM_BOUNDARIES {
+                    return Err(PyValueError::new_err(format!(
+                        "histogram boundaries count {} exceeds maximum ({MAX_HISTOGRAM_BOUNDARIES})",
+                        bounds.len()
+                    )));
+                }
+                for &b in &bounds {
+                    if !b.is_finite() {
+                        return Err(PyValueError::new_err(
+                            "histogram boundaries must all be finite numbers (no NaN/Inf)",
+                        ));
+                    }
+                }
+                for pair in bounds.windows(2) {
+                    if pair[1] <= pair[0] {
+                        return Err(PyValueError::new_err(
+                            "histogram boundaries must be strictly ascending",
+                        ));
+                    }
+                }
+                AggregationConfig::ExplicitHistogram {
+                    no_min_max,
+                    boundaries: bounds,
+                }
+            }
+            "exponential_histogram" => {
+                if !zero_threshold.is_finite() || zero_threshold < 0.0 {
+                    return Err(PyValueError::new_err(
+                        "zero_threshold must be a finite non-negative number",
+                    ));
+                }
+                AggregationConfig::ExponentialHistogram {
+                    no_min_max,
+                    max_buckets,
+                    max_scale,
+                    zero_threshold,
+                }
+            }
+            "summary" => {
+                let qs = quantiles.unwrap_or_else(|| vec![0.5, 0.9, 0.99]);
+                if qs.len() > MAX_SUMMARY_QUANTILES {
+                    return Err(PyValueError::new_err(format!(
+                        "summary quantiles count {} exceeds maximum ({MAX_SUMMARY_QUANTILES})",
+                        qs.len()
+                    )));
+                }
+                for &q in &qs {
+                    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                        return Err(PyValueError::new_err(
+                            "summary quantiles must be finite numbers in [0.0, 1.0]",
+                        ));
+                    }
+                }
+                for pair in qs.windows(2) {
+                    if pair[1] < pair[0] {
+                        return Err(PyValueError::new_err(
+                            "summary quantiles must be sorted in non-decreasing order",
+                        ));
+                    }
+                }
+                AggregationConfig::Summary { quantiles: qs }
+            }
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown agg_kind '{other}' (expected gauge, sum, explicit_histogram, exponential_histogram, or summary)"
@@ -889,7 +1130,11 @@ impl MmapWriter {
             }
         };
 
-        let raw_meta = py_to_raw_attrs(metadata_attrs)?;
+        let start_ts = extract_opt_u64_clamped(start_time_unix_nano)?.unwrap_or(0);
+        if !self.inner.is_usable() {
+            return Ok(0);
+        }
+        let raw_meta = py_to_raw_attrs_dict(metadata_attrs)?;
         let name_owned = name.to_owned();
         let desc_owned = description.to_owned();
         let unit_owned = unit.to_owned();
@@ -897,6 +1142,9 @@ impl MmapWriter {
         let inner = Arc::clone(&self.inner);
 
         py.detach(move || {
+            if !inner.is_usable() {
+                return Ok(0);
+            }
             let d = inner.writer.dict();
             let name_ref = d.intern_string(&name_owned)?;
             let description_ref = d.intern_string(&desc_owned)?;
@@ -911,7 +1159,7 @@ impl MmapWriter {
                 name_ref,
                 description_ref,
                 unit_ref,
-                start_time_unix_nano,
+                start_time_unix_nano: start_ts,
                 temporality: temp,
                 aggregation,
                 allowed_attr_key_refs,
@@ -924,7 +1172,10 @@ impl MmapWriter {
     /// Interns a canonical sorted `AttributeSet` (`entry_kind = 5`) in Dictionary v2,
     /// returning its `attr_set_ref` for O(1) steady-state metric recording.
     fn intern_attribute_set(&self, py: Python<'_>, attributes: &Bound<'_, PyAny>) -> PyResult<u32> {
-        let raw_attrs = py_to_raw_attrs(Some(attributes))?;
+        if !self.inner.is_usable() {
+            return Ok(0);
+        }
+        let raw_attrs = py_to_raw_attrs_dict(Some(attributes))?;
         let inner = Arc::clone(&self.inner);
         py.detach(move || inner.intern_attribute_set_raw(&raw_attrs))
             .map_err(dict_err_to_py)
@@ -950,32 +1201,43 @@ impl MmapWriter {
         py: Python<'_>,
         metric_ref: u32,
         value: &Bound<'_, PyAny>,
-        time_unix_nano: Option<u64>,
+        time_unix_nano: Option<&Bound<'_, PyAny>>,
         attr_set_ref: Option<u32>,
         attrs: Option<&Bound<'_, PyAny>>,
         span_context: Option<&Bound<'_, PyAny>>,
         no_recorded_value: bool,
     ) -> PyResult<bool> {
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
         let metric_val = if value.is_instance_of::<PyBool>() {
-            return Err(PyTypeError::new_err(
-                "measurement value must be int or float, not bool",
-            ));
+            // P-01: handle bool metric values cleanly (drop without raising TypeError).
+            self.inner.writer.record_drop(SignalKind::Metrics, 0);
+            return Ok(false);
         } else if value.is_instance_of::<PyInt>() {
-            MetricValue::Int(value.extract::<i64>()?)
+            MetricValue::Int(py_extract_i64_clamped(value)?)
         } else if value.is_instance_of::<PyFloat>() {
             MetricValue::Double(value.extract::<f64>()?)
         } else {
-            return Err(PyTypeError::new_err(
-                "measurement value must be int or float",
-            ));
+            self.inner.writer.record_drop(SignalKind::Metrics, 0);
+            return Ok(false);
         };
 
-        let raw_attrs = py_to_raw_attrs(attrs)?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Metrics) as usize;
+        let mut budget = ExtractionBudget::for_frame(max_frame);
+        let raw_attrs = match py_to_raw_attrs(attrs, &mut budget) {
+            Ok(a) => a,
+            Err(ExtractError::BudgetExceeded(est)) => {
+                self.inner.writer.record_drop(SignalKind::Metrics, est);
+                return Ok(false);
+            }
+            Err(ExtractError::Py(e)) => return Err(e),
+        };
         let span_ctx = py_extract_span_context(span_context)?;
-        let ts = time_unix_nano.unwrap_or_else(now_unix_nanos);
+        let ts = extract_opt_u64_clamped(time_unix_nano)?.unwrap_or_else(now_unix_nanos);
         let inner = Arc::clone(&self.inner);
 
-        py.detach(move || {
+        Ok(py.detach(move || {
             inner.record_measurement_internal(
                 metric_ref,
                 metric_val,
@@ -985,8 +1247,7 @@ impl MmapWriter {
                 span_ctx,
                 no_recorded_value,
             )
-        })
-        .map_err(dict_err_to_py)
+        }))
     }
 
     /// Ultra-fast steady-state metric recording path for integer values with a pre-interned `attr_set_ref`.
@@ -995,24 +1256,31 @@ impl MmapWriter {
         &self,
         py: Python<'_>,
         metric_ref: u32,
-        value: i64,
+        value: &Bound<'_, PyAny>,
         attr_set_ref: Option<u32>,
-        time_unix_nano: Option<u64>,
+        time_unix_nano: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        let ts = time_unix_nano.unwrap_or_else(now_unix_nanos);
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
+        if value.is_instance_of::<PyBool>() {
+            self.inner.writer.record_drop(SignalKind::Metrics, 0);
+            return Ok(false);
+        }
+        let iv = py_extract_i64_clamped(value)?;
+        let ts = extract_opt_u64_clamped(time_unix_nano)?.unwrap_or_else(now_unix_nanos);
         let inner = Arc::clone(&self.inner);
-        py.detach(move || {
+        Ok(py.detach(move || {
             inner.record_measurement_internal(
                 metric_ref,
-                MetricValue::Int(value),
+                MetricValue::Int(iv),
                 ts,
                 attr_set_ref,
                 &[],
                 None,
                 false,
             )
-        })
-        .map_err(dict_err_to_py)
+        }))
     }
 
     /// Ultra-fast steady-state metric recording path for float values with a pre-interned `attr_set_ref`.
@@ -1023,11 +1291,14 @@ impl MmapWriter {
         metric_ref: u32,
         value: f64,
         attr_set_ref: Option<u32>,
-        time_unix_nano: Option<u64>,
+        time_unix_nano: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        let ts = time_unix_nano.unwrap_or_else(now_unix_nanos);
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
+        let ts = extract_opt_u64_clamped(time_unix_nano)?.unwrap_or_else(now_unix_nanos);
         let inner = Arc::clone(&self.inner);
-        py.detach(move || {
+        Ok(py.detach(move || {
             inner.record_measurement_internal(
                 metric_ref,
                 MetricValue::Double(value),
@@ -1037,8 +1308,7 @@ impl MmapWriter {
                 None,
                 false,
             )
-        })
-        .map_err(dict_err_to_py)
+        }))
     }
 
     /// Starts a span and immediately commits `StartSpan` (Codec `0x01`) to the Traces lane.
@@ -1071,7 +1341,7 @@ impl MmapWriter {
         parent_span_id: Option<&Bound<'_, PyAny>>,
         flags: u32,
         trace_state: Option<&str>,
-        timestamp_ns: Option<u64>,
+        timestamp_ns: Option<&Bound<'_, PyAny>>,
         attrs: Option<&Bound<'_, PyAny>>,
         dropped_attributes_count: Option<u32>,
     ) -> PyResult<(u128, u64, bool)> {
@@ -1083,45 +1353,77 @@ impl MmapWriter {
             Some(o) if !o.is_none() => Some(py_extract_span_id(o)?),
             _ => None,
         };
+        let tid = opt_tid.unwrap_or_else(standalone_next_trace_id);
+        let sid = opt_sid.unwrap_or_else(standalone_next_span_id);
+        let tid_int = u128::from_be_bytes(tid);
+        let sid_int = u64::from_be_bytes(sid);
+
+        if !self.inner.is_usable() {
+            return Ok((tid_int, sid_int, false));
+        }
+
         let opt_psid = match parent_span_id {
             Some(o) if !o.is_none() => Some(py_extract_span_id(o)?),
             _ => None,
         };
-        let raw_attrs = py_to_raw_attrs(attrs)?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
+        let base_est = 48usize
+            .saturating_add(if opt_psid.is_some() { 8 } else { 0 })
+            .saturating_add(if dropped_attributes_count.is_some() {
+                4
+            } else {
+                0
+            })
+            .saturating_add(2)
+            .saturating_add(name.len())
+            .saturating_add(
+                trace_state
+                    .map(|s| 2usize.saturating_add(s.len()))
+                    .unwrap_or(0),
+            );
+        if base_est > max_frame {
+            self.inner.writer.record_drop(SignalKind::Traces, base_est);
+            return Ok((tid_int, sid_int, false));
+        }
+
+        let mut budget = ExtractionBudget::for_frame(max_frame);
+        let raw_attrs = match py_to_raw_attrs(attrs, &mut budget) {
+            Ok(a) => a,
+            Err(ExtractError::BudgetExceeded(est)) => {
+                self.inner
+                    .writer
+                    .record_drop(SignalKind::Traces, base_est.saturating_add(est));
+                return Ok((tid_int, sid_int, false));
+            }
+            Err(ExtractError::Py(e)) => return Err(e),
+        };
+        let ts_opt = extract_opt_u64_clamped(timestamp_ns)?;
         let name_owned = name.to_owned();
         let ts_owned = trace_state.map(str::to_owned);
         let sk = validate_span_kind(span_kind);
         let inner = Arc::clone(&self.inner);
 
-        py.detach(move || {
-            let (tid, sid) = with_tl(&inner.writer, |tl| {
-                let t = opt_tid.unwrap_or_else(|| tl.next_trace_id());
-                let s = opt_sid.unwrap_or_else(|| tl.next_span_id());
-                (t, s)
-            });
-            let tid_int = u128::from_be_bytes(tid);
-            let sid_int = u64::from_be_bytes(sid);
-
-            // Exact pre-interning size check: ZERO dictionary spilling!
-            let est_payload = 48
-                + if opt_psid.is_some() { 8 } else { 0 }
-                + if dropped_attributes_count.is_some() {
-                    4
-                } else {
-                    0
-                }
-                + 2
-                + name_owned.len()
-                + ts_owned.as_ref().map(|s| 2 + s.len()).unwrap_or(0)
-                + encoded_attrs_size(&raw_attrs);
-            if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
-                return Ok((tid_int, sid_int, false));
+        Ok(py.detach(move || {
+            if !inner.is_usable() {
+                return (tid_int, sid_int, false);
             }
 
-            let owned_attrs = intern_attrs(&raw_attrs, inner.writer.dict())?;
+            // Exact pre-interning size check: ZERO dictionary spilling!
+            let est_payload = base_est.saturating_add(encoded_attrs_size(&raw_attrs));
+            if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
+                return (tid_int, sid_int, false);
+            }
+
+            let owned_attrs = match intern_attrs(&raw_attrs, inner.writer.dict()) {
+                Ok(a) => a,
+                Err(_) => {
+                    inner.writer.record_drop(SignalKind::Traces, est_payload);
+                    return (tid_int, sid_int, false);
+                }
+            };
             let max_len = inner.writer.max_frame_size(SignalKind::Traces) as usize;
             let mut buf = vec![0u8; max_len];
-            let ts = timestamp_ns.unwrap_or_else(now_unix_nanos);
+            let ts = ts_opt.unwrap_or_else(now_unix_nanos);
 
             let ok = with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
                 match encode_span_event(
@@ -1150,9 +1452,8 @@ impl MmapWriter {
                 }
             });
 
-            Ok((tid_int, sid_int, ok))
-        })
-        .map_err(dict_err_to_py)
+            (tid_int, sid_int, ok)
+        }))
     }
 
     /// Commits `EndSpan` (Codec `0x01`) immediately to the Traces lane.
@@ -1175,25 +1476,43 @@ impl MmapWriter {
         span_id: &Bound<'_, PyAny>,
         status_code: u8,
         status_message: Option<&str>,
-        timestamp_ns: Option<u64>,
+        timestamp_ns: Option<&Bound<'_, PyAny>>,
         dropped_counts: Option<(u32, u32, u32)>,
     ) -> PyResult<bool> {
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
         let tid = py_extract_trace_id(trace_id)?;
         let sid = py_extract_span_id(span_id)?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
+        let est_payload = 44usize
+            .saturating_add(if dropped_counts.is_some() { 12 } else { 0 })
+            .saturating_add(
+                status_message
+                    .map(|s| 2usize.saturating_add(s.len()))
+                    .unwrap_or(0),
+            );
+        if est_payload > max_frame {
+            self.inner
+                .writer
+                .record_drop(SignalKind::Traces, est_payload);
+            return Ok(false);
+        }
+        let ts_opt = extract_opt_u64_clamped(timestamp_ns)?;
         let msg_owned = status_message.map(str::to_owned);
         let sc = validate_status_code(status_code);
         let inner = Arc::clone(&self.inner);
 
         Ok(py.detach(move || {
-            let est_payload = 44
-                + if dropped_counts.is_some() { 12 } else { 0 }
-                + msg_owned.as_ref().map(|s| 2 + s.len()).unwrap_or(0);
+            if !inner.is_usable() {
+                return false;
+            }
             if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
                 return false;
             }
             let max_len = inner.writer.max_frame_size(SignalKind::Traces) as usize;
             let mut buf = vec![0u8; max_len];
-            let ts = timestamp_ns.unwrap_or_else(now_unix_nanos);
+            let ts = ts_opt.unwrap_or_else(now_unix_nanos);
             match encode_span_event(
                 &mut buf,
                 &SpanEventWrite {
@@ -1226,13 +1545,26 @@ impl MmapWriter {
         span_id: &Bound<'_, PyAny>,
         name: &str,
     ) -> PyResult<bool> {
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
         let tid = py_extract_trace_id(trace_id)?;
         let sid = py_extract_span_id(span_id)?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
+        let est_payload = 42usize.saturating_add(name.len());
+        if est_payload > max_frame {
+            self.inner
+                .writer
+                .record_drop(SignalKind::Traces, est_payload);
+            return Ok(false);
+        }
         let name_owned = name.to_owned();
         let inner = Arc::clone(&self.inner);
 
         Ok(py.detach(move || {
-            let est_payload = 40 + 2 + name_owned.len();
+            if !inner.is_usable() {
+                return false;
+            }
             if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
                 return false;
             }
@@ -1268,26 +1600,48 @@ impl MmapWriter {
         attrs: &Bound<'_, PyAny>,
         dropped_attributes_count: Option<u32>,
     ) -> PyResult<bool> {
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
         let tid = py_extract_trace_id(trace_id)?;
         let sid = py_extract_span_id(span_id)?;
-        let raw_attrs = py_to_raw_attrs(Some(attrs))?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
+        let mut budget = ExtractionBudget::for_frame(max_frame);
+        let raw_attrs = match py_to_raw_attrs(Some(attrs), &mut budget) {
+            Ok(a) => a,
+            Err(ExtractError::BudgetExceeded(est)) => {
+                self.inner.writer.record_drop(SignalKind::Traces, est);
+                return Ok(false);
+            }
+            Err(ExtractError::Py(e)) => return Err(e),
+        };
         let inner = Arc::clone(&self.inner);
 
-        py.detach(move || {
-            let est_payload =
-                40 + if dropped_attributes_count.is_some() {
+        Ok(py.detach(move || {
+            if !inner.is_usable() {
+                return false;
+            }
+            let est_payload = 40usize
+                .saturating_add(if dropped_attributes_count.is_some() {
                     4
                 } else {
                     0
-                } + encoded_attrs_size(&raw_attrs);
+                })
+                .saturating_add(encoded_attrs_size(&raw_attrs));
             if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
-                return Ok(false);
+                return false;
             }
-            let owned_attrs = intern_attrs(&raw_attrs, inner.writer.dict())?;
+            let owned_attrs = match intern_attrs(&raw_attrs, inner.writer.dict()) {
+                Ok(a) => a,
+                Err(_) => {
+                    inner.writer.record_drop(SignalKind::Traces, est_payload);
+                    return false;
+                }
+            };
             let max_len = inner.writer.max_frame_size(SignalKind::Traces) as usize;
             let mut buf = vec![0u8; max_len];
 
-            let ok = with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
+            with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
                 match encode_span_event(
                     &mut buf,
                     &SpanEventWrite {
@@ -1307,10 +1661,8 @@ impl MmapWriter {
                         false
                     }
                 }
-            });
-            Ok(ok)
-        })
-        .map_err(dict_err_to_py)
+            })
+        }))
     }
 
     /// Commits `AddLink` (Codec `0x01`) immediately to the Traces lane.
@@ -1325,15 +1677,26 @@ impl MmapWriter {
         span_id: &Bound<'_, PyAny>,
         links: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
         let tid = py_extract_trace_id(trace_id)?;
         let sid = py_extract_span_id(span_id)?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
 
         let mut extracted = Vec::new();
-        for item in links.try_iter()? {
+        let mut all_extracted_ok = true;
+        for (idx, item) in links.try_iter()?.enumerate() {
+            if idx >= MAX_LINKS_PER_CALL {
+                self.inner.writer.record_drop(SignalKind::Traces, 0);
+                all_extracted_ok = false;
+                break;
+            }
             let item = item?;
             let seq = item.cast::<PyList>().ok();
             let tup = item.cast::<pyo3::types::PyTuple>().ok();
-            let (ltid, lsid, flags, ts, attrs, dropped) = if let Some(t) = tup {
+            let mut link_budget = ExtractionBudget::for_frame(max_frame);
+            let parsed = if let Some(t) = tup {
                 if t.len() < 2 {
                     return Err(PyValueError::new_err(
                         "link tuple must have at least (trace_id, span_id)",
@@ -1342,22 +1705,36 @@ impl MmapWriter {
                 let ltid = py_extract_trace_id(&t.get_item(0)?)?;
                 let lsid = py_extract_span_id(&t.get_item(1)?)?;
                 let flags = if t.len() > 2 && !t.get_item(2)?.is_none() {
-                    t.get_item(2)?.extract::<u32>()?
+                    t.get_item(2)?.extract::<u32>().unwrap_or(1)
                 } else {
                     1
                 };
                 let ts = if t.len() > 3 && !t.get_item(3)?.is_none() {
-                    t.get_item(3)?.extract::<String>()?
+                    let s = t.get_item(3)?.extract::<String>()?;
+                    if s.len() > max_frame {
+                        self.inner.writer.record_drop(SignalKind::Traces, s.len());
+                        all_extracted_ok = false;
+                        continue;
+                    }
+                    s
                 } else {
                     String::new()
                 };
                 let attrs = if t.len() > 4 {
-                    py_to_raw_attrs(Some(&t.get_item(4)?))?
+                    match py_to_raw_attrs(Some(&t.get_item(4)?), &mut link_budget) {
+                        Ok(a) => a,
+                        Err(ExtractError::BudgetExceeded(est)) => {
+                            self.inner.writer.record_drop(SignalKind::Traces, est);
+                            all_extracted_ok = false;
+                            continue;
+                        }
+                        Err(ExtractError::Py(e)) => return Err(e),
+                    }
                 } else {
                     Vec::new()
                 };
                 let dropped = if t.len() > 5 && !t.get_item(5)?.is_none() {
-                    t.get_item(5)?.extract::<u32>()?
+                    t.get_item(5)?.extract::<u32>().unwrap_or(0)
                 } else {
                     0
                 };
@@ -1371,22 +1748,36 @@ impl MmapWriter {
                 let ltid = py_extract_trace_id(&l.get_item(0)?)?;
                 let lsid = py_extract_span_id(&l.get_item(1)?)?;
                 let flags = if l.len() > 2 && !l.get_item(2)?.is_none() {
-                    l.get_item(2)?.extract::<u32>()?
+                    l.get_item(2)?.extract::<u32>().unwrap_or(1)
                 } else {
                     1
                 };
                 let ts = if l.len() > 3 && !l.get_item(3)?.is_none() {
-                    l.get_item(3)?.extract::<String>()?
+                    let s = l.get_item(3)?.extract::<String>()?;
+                    if s.len() > max_frame {
+                        self.inner.writer.record_drop(SignalKind::Traces, s.len());
+                        all_extracted_ok = false;
+                        continue;
+                    }
+                    s
                 } else {
                     String::new()
                 };
                 let attrs = if l.len() > 4 {
-                    py_to_raw_attrs(Some(&l.get_item(4)?))?
+                    match py_to_raw_attrs(Some(&l.get_item(4)?), &mut link_budget) {
+                        Ok(a) => a,
+                        Err(ExtractError::BudgetExceeded(est)) => {
+                            self.inner.writer.record_drop(SignalKind::Traces, est);
+                            all_extracted_ok = false;
+                            continue;
+                        }
+                        Err(ExtractError::Py(e)) => return Err(e),
+                    }
                 } else {
                     Vec::new()
                 };
                 let dropped = if l.len() > 5 && !l.get_item(5)?.is_none() {
-                    l.get_item(5)?.extract::<u32>()?
+                    l.get_item(5)?.extract::<u32>().unwrap_or(0)
                 } else {
                     0
                 };
@@ -1402,40 +1793,67 @@ impl MmapWriter {
                     .and_then(|ts_obj| ts_obj.call_method0("to_header").ok())
                     .and_then(|h| h.extract::<String>().ok())
                     .unwrap_or_default();
+                if ts.len() > max_frame {
+                    self.inner.writer.record_drop(SignalKind::Traces, ts.len());
+                    all_extracted_ok = false;
+                    continue;
+                }
                 let attrs = match item.getattr("attributes") {
-                    Ok(a) => py_to_raw_attrs(Some(&a))?,
+                    Ok(a) => match py_to_raw_attrs(Some(&a), &mut link_budget) {
+                        Ok(v) => v,
+                        Err(ExtractError::BudgetExceeded(est)) => {
+                            self.inner.writer.record_drop(SignalKind::Traces, est);
+                            all_extracted_ok = false;
+                            continue;
+                        }
+                        Err(ExtractError::Py(e)) => return Err(e),
+                    },
                     Err(_) => Vec::new(),
                 };
                 (ctx.trace_id, ctx.span_id, ctx.flags, ts, attrs, 0)
             };
             extracted.push(ExtractedLink {
-                trace_id: ltid,
-                span_id: lsid,
-                flags,
-                dropped_attributes_count: dropped,
-                trace_state: ts,
-                attrs,
+                trace_id: parsed.0,
+                span_id: parsed.1,
+                flags: parsed.2,
+                dropped_attributes_count: parsed.5,
+                trace_state: parsed.3,
+                attrs: parsed.4,
             });
         }
 
         if extracted.is_empty() {
-            return Ok(true);
+            return Ok(all_extracted_ok);
         }
 
         let inner = Arc::clone(&self.inner);
-        py.detach(move || {
+        Ok(py.detach(move || {
+            if !inner.is_usable() {
+                return false;
+            }
             let max_len = inner.writer.max_frame_size(SignalKind::Traces) as usize;
-            let mut all_ok = true;
+            let mut all_ok = all_extracted_ok;
 
             // Emit each link (splitting if needed per Spec Section 2.2) with zero dict spilling
             for link in &extracted {
-                let est_payload =
-                    40 + 36 + link.trace_state.len() + encoded_attrs_size(&link.attrs);
+                if !inner.is_usable() {
+                    return false;
+                }
+                let est_payload = 76usize
+                    .saturating_add(link.trace_state.len())
+                    .saturating_add(encoded_attrs_size(&link.attrs));
                 if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
                     all_ok = false;
                     continue;
                 }
-                let owned_attrs = intern_attrs(&link.attrs, inner.writer.dict())?;
+                let owned_attrs = match intern_attrs(&link.attrs, inner.writer.dict()) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        inner.writer.record_drop(SignalKind::Traces, est_payload);
+                        all_ok = false;
+                        continue;
+                    }
+                };
                 let mut buf = vec![0u8; max_len];
                 let ok = with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
                     let lr = [LinkRecordWrite {
@@ -1467,9 +1885,8 @@ impl MmapWriter {
                     all_ok = false;
                 }
             }
-            Ok(all_ok)
-        })
-        .map_err(dict_err_to_py)
+            all_ok
+        }))
     }
 
     /// Commits `SetStatus` (Codec `0x01`) immediately to the Traces lane.
@@ -1483,14 +1900,31 @@ impl MmapWriter {
         status_code: u8,
         status_message: Option<&str>,
     ) -> PyResult<bool> {
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
         let tid = py_extract_trace_id(trace_id)?;
         let sid = py_extract_span_id(span_id)?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
+        let est_payload = 44usize.saturating_add(
+            status_message
+                .map(|s| 2usize.saturating_add(s.len()))
+                .unwrap_or(0),
+        );
+        if est_payload > max_frame {
+            self.inner
+                .writer
+                .record_drop(SignalKind::Traces, est_payload);
+            return Ok(false);
+        }
         let msg_owned = status_message.map(str::to_owned);
         let sc = validate_status_code(status_code);
         let inner = Arc::clone(&self.inner);
 
         Ok(py.detach(move || {
-            let est_payload = 44 + msg_owned.as_ref().map(|s| 2 + s.len()).unwrap_or(0);
+            if !inner.is_usable() {
+                return false;
+            }
             if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
                 return false;
             }
@@ -1537,34 +1971,63 @@ impl MmapWriter {
         trace_id: &Bound<'_, PyAny>,
         span_id: &Bound<'_, PyAny>,
         name: &str,
-        timestamp_ns: Option<u64>,
+        timestamp_ns: Option<&Bound<'_, PyAny>>,
         attrs: Option<&Bound<'_, PyAny>>,
         dropped_attributes_count: Option<u32>,
     ) -> PyResult<bool> {
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
         let tid = py_extract_trace_id(trace_id)?;
         let sid = py_extract_span_id(span_id)?;
-        let raw_attrs = py_to_raw_attrs(attrs)?;
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
+        let base_est = 40usize
+            .saturating_add(if dropped_attributes_count.is_some() {
+                4
+            } else {
+                0
+            })
+            .saturating_add(2)
+            .saturating_add(name.len());
+        if base_est > max_frame {
+            self.inner.writer.record_drop(SignalKind::Traces, base_est);
+            return Ok(false);
+        }
+        let mut budget = ExtractionBudget::for_frame(max_frame);
+        let raw_attrs = match py_to_raw_attrs(attrs, &mut budget) {
+            Ok(a) => a,
+            Err(ExtractError::BudgetExceeded(est)) => {
+                self.inner
+                    .writer
+                    .record_drop(SignalKind::Traces, base_est.saturating_add(est));
+                return Ok(false);
+            }
+            Err(ExtractError::Py(e)) => return Err(e),
+        };
+        let ts_opt = extract_opt_u64_clamped(timestamp_ns)?;
         let name_owned = name.to_owned();
         let inner = Arc::clone(&self.inner);
 
-        py.detach(move || {
-            let est_payload =
-                40 + if dropped_attributes_count.is_some() {
-                    4
-                } else {
-                    0
-                } + 2
-                    + name_owned.len()
-                    + encoded_attrs_size(&raw_attrs);
-            if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
-                return Ok(false);
+        Ok(py.detach(move || {
+            if !inner.is_usable() {
+                return false;
             }
-            let owned_attrs = intern_attrs(&raw_attrs, inner.writer.dict())?;
+            let est_payload = base_est.saturating_add(encoded_attrs_size(&raw_attrs));
+            if !inner.check_payload_fits(SignalKind::Traces, est_payload) {
+                return false;
+            }
+            let owned_attrs = match intern_attrs(&raw_attrs, inner.writer.dict()) {
+                Ok(a) => a,
+                Err(_) => {
+                    inner.writer.record_drop(SignalKind::Traces, est_payload);
+                    return false;
+                }
+            };
             let max_len = inner.writer.max_frame_size(SignalKind::Traces) as usize;
             let mut buf = vec![0u8; max_len];
-            let ts = timestamp_ns.unwrap_or_else(now_unix_nanos);
+            let ts = ts_opt.unwrap_or_else(now_unix_nanos);
 
-            let ok = with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
+            with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
                 match encode_span_event(
                     &mut buf,
                     &SpanEventWrite {
@@ -1585,10 +2048,8 @@ impl MmapWriter {
                         false
                     }
                 }
-            });
-            Ok(ok)
-        })
-        .map_err(dict_err_to_py)
+            })
+        }))
     }
 
     /// Commits a `LogEvent` (Codec `0x01`, crash-immediate) to the Logs lane.
@@ -1614,8 +2075,8 @@ impl MmapWriter {
         severity_text: Option<&str>,
         event_name: Option<&str>,
         body: Option<&Bound<'_, PyAny>>,
-        time_unix_nano: Option<u64>,
-        observed_time_unix_nano: Option<u64>,
+        time_unix_nano: Option<&Bound<'_, PyAny>>,
+        observed_time_unix_nano: Option<&Bound<'_, PyAny>>,
         span_context: Option<&Bound<'_, PyAny>>,
         attrs: Option<&Bound<'_, PyAny>>,
         dropped_attributes_count: Option<u32>,
@@ -1625,56 +2086,118 @@ impl MmapWriter {
                 "severity_number must be in 0..=24, got {severity_number}"
             )));
         }
+        if !self.inner.is_usable() {
+            return Ok(false);
+        }
+        let max_frame = self.inner.writer.max_frame_size(SignalKind::Logs) as usize;
+        let sev_text_ref = severity_text.filter(|s| !s.is_empty());
+        let ev_name_ref = event_name.filter(|s| !s.is_empty());
+        let sev_len = sev_text_ref
+            .map(|s| 2usize.saturating_add(s.len()))
+            .unwrap_or(0);
+        if sev_len > max_frame || ev_name_ref.map(|s| s.len()).unwrap_or(0) > 65_536 {
+            self.inner.writer.record_drop(
+                SignalKind::Logs,
+                sev_len.max(ev_name_ref.map(|s| s.len()).unwrap_or(0)),
+            );
+            return Ok(false);
+        }
+
+        let mut budget = ExtractionBudget::for_frame(max_frame);
         let raw_body = match body {
-            Some(b) if !b.is_none() => Some(py_to_raw_value(b, 0)?),
+            Some(b) if !b.is_none() => match py_to_raw_value(b, 0, &mut budget) {
+                Ok(v) => Some(v),
+                Err(ExtractError::BudgetExceeded(est)) => {
+                    self.inner.writer.record_drop(SignalKind::Logs, est);
+                    return Ok(false);
+                }
+                Err(ExtractError::Py(e)) => return Err(e),
+            },
             _ => None,
         };
-        let raw_attrs = py_to_raw_attrs(attrs)?;
+        let raw_attrs = match py_to_raw_attrs(attrs, &mut budget) {
+            Ok(a) => a,
+            Err(ExtractError::BudgetExceeded(est)) => {
+                self.inner.writer.record_drop(SignalKind::Logs, est);
+                return Ok(false);
+            }
+            Err(ExtractError::Py(e)) => return Err(e),
+        };
+        let t_ns_opt = extract_opt_u64_clamped(time_unix_nano)?;
+        let obs_ns_opt = extract_opt_u64_clamped(observed_time_unix_nano)?;
         let span_ctx = py_extract_span_context(span_context)?;
-        let sev_text_owned = severity_text.filter(|s| !s.is_empty()).map(str::to_owned);
-        let ev_name_owned = event_name.filter(|s| !s.is_empty()).map(str::to_owned);
+        let sev_text_owned = sev_text_ref.map(str::to_owned);
+        let ev_name_owned = ev_name_ref.map(str::to_owned);
         let inner = Arc::clone(&self.inner);
 
-        py.detach(move || {
+        Ok(py.detach(move || {
+            if !inner.is_usable() {
+                return false;
+            }
             let now = now_unix_nanos();
-            let t_ns = time_unix_nano.unwrap_or(now);
-            let obs_ns = observed_time_unix_nano.or(Some(now));
+            let t_ns = t_ns_opt.unwrap_or(now);
+            let obs_ns = obs_ns_opt.or(Some(now));
 
             // Exact pre-interning size check: ZERO dictionary spilling for oversized logs!
-            let est_payload = 16
-                + if obs_ns.is_some() { 8 } else { 0 }
-                + if ev_name_owned.is_some() { 4 } else { 0 }
-                + if dropped_attributes_count.is_some() {
+            let est_payload = 16usize
+                .saturating_add(if obs_ns.is_some() { 8 } else { 0 })
+                .saturating_add(if ev_name_owned.is_some() { 4 } else { 0 })
+                .saturating_add(if dropped_attributes_count.is_some() {
                     4
                 } else {
                     0
-                }
-                + if span_ctx.is_some() { 28 } else { 0 }
-                + sev_text_owned.as_ref().map(|s| 2 + s.len()).unwrap_or(0)
-                + raw_body
-                    .as_ref()
-                    .map(RawValue::encoded_any_size)
-                    .unwrap_or(0)
-                + encoded_attrs_size(&raw_attrs);
+                })
+                .saturating_add(if span_ctx.is_some() { 28 } else { 0 })
+                .saturating_add(
+                    sev_text_owned
+                        .as_ref()
+                        .map(|s| 2usize.saturating_add(s.len()))
+                        .unwrap_or(0),
+                )
+                .saturating_add(
+                    raw_body
+                        .as_ref()
+                        .map(RawValue::encoded_any_size)
+                        .unwrap_or(0),
+                )
+                .saturating_add(encoded_attrs_size(&raw_attrs));
             if !inner.check_payload_fits(SignalKind::Logs, est_payload) {
-                return Ok(false);
+                return false;
             }
 
             let d = inner.writer.dict();
             let event_name_ref = match ev_name_owned.as_deref() {
-                Some(name) => Some(d.intern_string(name)?),
+                Some(name) => match d.intern_string(name) {
+                    Ok(r) => Some(r),
+                    Err(_) => {
+                        inner.writer.record_drop(SignalKind::Logs, est_payload);
+                        return false;
+                    }
+                },
                 None => None,
             };
             let owned_body = match raw_body.as_ref() {
-                Some(b) => Some(b.intern(d)?),
+                Some(b) => match b.intern(d) {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        inner.writer.record_drop(SignalKind::Logs, est_payload);
+                        return false;
+                    }
+                },
                 None => None,
             };
-            let owned_attrs = intern_attrs(&raw_attrs, d)?;
+            let owned_attrs = match intern_attrs(&raw_attrs, d) {
+                Ok(a) => a,
+                Err(_) => {
+                    inner.writer.record_drop(SignalKind::Logs, est_payload);
+                    return false;
+                }
+            };
 
             let max_len = inner.writer.max_frame_size(SignalKind::Logs) as usize;
             let mut buf = vec![0u8; max_len];
 
-            let ok = with_tlv_refs(&owned_attrs, owned_body.as_ref(), |tlv_refs, body_ref| {
+            with_tlv_refs(&owned_attrs, owned_body.as_ref(), |tlv_refs, body_ref| {
                 match encode_log_event(
                     &mut buf,
                     &LogEventWrite {
@@ -1696,28 +2219,25 @@ impl MmapWriter {
                         false
                     }
                 }
-            });
-            Ok(ok)
-        })
-        .map_err(dict_err_to_py)
+            })
+        }))
     }
 
     /// Generates a fast non-zero 128-bit Trace ID using the thread-local Rust xorshift64* PRNG.
     fn next_trace_id(&self) -> u128 {
-        with_tl(&self.inner.writer, |tl| {
-            u128::from_be_bytes(tl.next_trace_id())
-        })
+        u128::from_be_bytes(standalone_next_trace_id())
     }
 
     /// Generates a fast non-zero 64-bit Span ID using the thread-local Rust xorshift64* PRNG.
     fn next_span_id(&self) -> u64 {
-        with_tl(&self.inner.writer, |tl| {
-            u64::from_be_bytes(tl.next_span_id())
-        })
+        u64::from_be_bytes(standalone_next_span_id())
     }
 
     /// Flushes any staged Codec `0x02` metrics immediately to mmap and wakes the collector.
     fn flush(&self, py: Python<'_>) {
+        if !self.inner.is_usable() {
+            return;
+        }
         let inner = Arc::clone(&self.inner);
         py.detach(move || inner.flush_internal());
     }
@@ -1725,6 +2245,6 @@ impl MmapWriter {
     /// Gracefully flushes all pending data and transitions `producer_state` to `CLOSED (3)`.
     fn shutdown(&self, py: Python<'_>) {
         let inner = Arc::clone(&self.inner);
-        py.detach(move || inner.shutdown_internal());
+        py.detach(move || inner.shutdown_internal(true));
     }
 }

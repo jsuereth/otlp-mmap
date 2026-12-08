@@ -11,6 +11,113 @@ use pyo3::types::{
     PyString, PyTuple,
 };
 
+/// Maximum pre-allocation capacity when converting Python containers to Rust `Vec`s.
+/// Prevents capacity-overflow panics from untrusted `__len__` implementations (e.g. `sys.maxsize`).
+const MAX_PREALLOC_CAPACITY: usize = 4096;
+
+/// Extraction budget bounding cumulative Rust heap allocations while holding the GIL.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractionBudget {
+    max_bytes: usize,
+    used_bytes: usize,
+    max_key_bytes: usize,
+    used_key_bytes: usize,
+    max_items: usize,
+    used_items: usize,
+}
+
+impl ExtractionBudget {
+    pub(crate) fn new(max_bytes: usize, max_items: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            max_key_bytes: max_bytes.saturating_mul(8).clamp(4096, 65_536),
+            used_key_bytes: 0,
+            max_items,
+            used_items: 0,
+        }
+    }
+
+    /// Creates a budget sized for a single lane frame (`max_frame_size`).
+    pub(crate) fn for_frame(max_frame_size: usize) -> Self {
+        Self::new(max_frame_size, max_frame_size.min(MAX_PREALLOC_CAPACITY))
+    }
+
+    /// Creates a generous but bounded budget for Dictionary v2 metadata entries.
+    pub(crate) fn for_dict() -> Self {
+        Self::new(65_536, MAX_PREALLOC_CAPACITY)
+    }
+
+    #[inline]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    #[inline]
+    pub(crate) fn max_key_bytes(&self) -> usize {
+        self.max_key_bytes
+    }
+
+    #[inline]
+    pub(crate) fn remaining_items(&self) -> usize {
+        self.max_items.saturating_sub(self.used_items)
+    }
+
+    #[inline]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[inline]
+    pub(crate) fn charge_item(&mut self, count: usize) -> Result<(), ExtractError> {
+        let next = self.used_items.saturating_add(count);
+        if next > self.max_items {
+            return Err(ExtractError::BudgetExceeded(
+                self.used_bytes.saturating_add(count),
+            ));
+        }
+        self.used_items = next;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), ExtractError> {
+        let next = self.used_bytes.saturating_add(bytes);
+        if next > self.max_bytes {
+            return Err(ExtractError::BudgetExceeded(next));
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn charge_key_bytes(&mut self, bytes: usize) -> Result<(), ExtractError> {
+        let next = self.used_key_bytes.saturating_add(bytes);
+        if next > self.max_key_bytes {
+            return Err(ExtractError::BudgetExceeded(
+                self.used_bytes.saturating_add(bytes),
+            ));
+        }
+        self.used_key_bytes = next;
+        Ok(())
+    }
+}
+
+/// Error returned during bounded Python -> Rust value extraction.
+pub(crate) enum ExtractError {
+    /// Standard Python exception (e.g. `ValueError` for TLV nesting > 64, or user `__iter__` error).
+    Py(PyErr),
+    /// Cumulative byte or item budget exceeded BEFORE allocating oversized buffers.
+    /// Carries estimated byte size for accurate drop telemetry (`dropped_bytes`).
+    BudgetExceeded(usize),
+}
+
+impl From<PyErr> for ExtractError {
+    fn from(err: PyErr) -> Self {
+        Self::Py(err)
+    }
+}
+
 /// Uninterned attribute / body value extracted from Python while holding the GIL.
 #[derive(Debug, Clone)]
 pub(crate) enum RawValue {
@@ -44,7 +151,15 @@ impl RawValue {
             Self::String(s) => CanonicalVal::String(s.clone()),
             Self::Bool(b) => CanonicalVal::Bool(*b),
             Self::Int(i) => CanonicalVal::Int(*i),
-            Self::Double(d) => CanonicalVal::Double(d.to_bits()),
+            Self::Double(d) => {
+                // Canonicalize all NaN bit patterns to one key so NaN cannot poison caches.
+                let bits = if d.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    d.to_bits()
+                };
+                CanonicalVal::Double(bits)
+            }
             Self::Bytes(b) => CanonicalVal::Bytes(b.clone()),
             Self::Array(items) => {
                 CanonicalVal::Array(items.iter().map(Self::to_canonical).collect())
@@ -65,8 +180,12 @@ impl RawValue {
     pub(crate) fn encoded_any_size(&self) -> usize {
         match self {
             Self::Empty | Self::Bool(_) => 1,
-            Self::String(s) => 1 + if s.len() <= 255 { 1 } else { 2 } + s.len(),
-            Self::Bytes(b) => 1 + if b.len() <= 255 { 1 } else { 2 } + b.len(),
+            Self::String(s) => 1usize
+                .saturating_add(if s.len() <= 255 { 1 } else { 2 })
+                .saturating_add(s.len()),
+            Self::Bytes(b) => 1usize
+                .saturating_add(if b.len() <= 255 { 1 } else { 2 })
+                .saturating_add(b.len()),
             Self::Int(i) => {
                 if i32::try_from(*i).is_ok() {
                     1 + 4
@@ -75,21 +194,19 @@ impl RawValue {
                 }
             }
             Self::Double(_) => 1 + 8,
-            Self::Array(items) => 1 + 2 + items.iter().map(Self::encoded_any_size).sum::<usize>(),
-            Self::KvList(kvs) => {
-                1 + 2
-                    + kvs
-                        .iter()
-                        .map(|(_, v)| v.encoded_tlv_attr_size())
-                        .sum::<usize>()
-            }
+            Self::Array(items) => items
+                .iter()
+                .fold(3usize, |acc, v| acc.saturating_add(v.encoded_any_size())),
+            Self::KvList(kvs) => kvs.iter().fold(3usize, |acc, (_, v)| {
+                acc.saturating_add(v.encoded_tlv_attr_size())
+            }),
         }
     }
 
     /// Exact encoded `TlvAttr` byte size (`1 B tag + 4 B u32 key_ref + value payload`).
     #[inline]
     pub(crate) fn encoded_tlv_attr_size(&self) -> usize {
-        4 + self.encoded_any_size()
+        4usize.saturating_add(self.encoded_any_size())
     }
 
     /// Interns any nested `KvList` keys and converts to `OwnedAnyValue`.
@@ -124,7 +241,9 @@ impl RawValue {
 }
 
 pub(crate) fn encoded_attrs_size(attrs: &[(String, RawValue)]) -> usize {
-    attrs.iter().map(|(_, v)| v.encoded_tlv_attr_size()).sum()
+    attrs.iter().fold(0usize, |acc, (_, v)| {
+        acc.saturating_add(v.encoded_tlv_attr_size())
+    })
 }
 
 pub(crate) fn intern_attrs(
@@ -142,85 +261,211 @@ pub(crate) fn intern_attrs(
     Ok(out)
 }
 
-/// Extracts a Python value into `RawValue`, enforcing `MAX_TLV_DEPTH = 64`.
-pub(crate) fn py_to_raw_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<RawValue> {
-    if depth > MAX_TLV_DEPTH {
-        return Err(PyValueError::new_err(format!(
-            "TLV nesting depth exceeds maximum ({MAX_TLV_DEPTH})"
-        )));
+fn py_str_bounded(
+    py_s: &Bound<'_, PyString>,
+    budget: &mut ExtractionBudget,
+) -> Result<String, ExtractError> {
+    if let Ok(char_len) = py_s.len()
+        && char_len > budget.max_bytes()
+    {
+        return Err(ExtractError::BudgetExceeded(
+            budget.used_bytes().saturating_add(char_len),
+        ));
     }
+    let cow = py_s.to_string_lossy();
+    let wire_hdr = if cow.len() <= 255 { 2usize } else { 3usize };
+    budget.charge_bytes(wire_hdr.saturating_add(cow.len()))?;
+    Ok(cow.into_owned())
+}
+
+fn py_key_to_string(
+    k: &Bound<'_, PyAny>,
+    budget: &mut ExtractionBudget,
+) -> Result<String, ExtractError> {
+    let py_s = if let Ok(s) = k.cast::<PyString>() {
+        s.clone()
+    } else {
+        k.str()?
+    };
+    if let Ok(char_len) = py_s.len()
+        && char_len > budget.max_key_bytes()
+    {
+        return Err(ExtractError::BudgetExceeded(
+            budget.used_bytes().saturating_add(char_len),
+        ));
+    }
+    let cow = py_s.to_string_lossy();
+    budget.charge_key_bytes(cow.len())?;
+    budget.charge_bytes(4)?; // 4-byte u32 key_ref on wire
+    Ok(cow.into_owned())
+}
+
+/// Extracts a Python `int` into `i64`, clamping out-of-range arbitrary-precision integers
+/// instead of raising `OverflowError`.
+pub(crate) fn py_extract_i64_clamped(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err("expected int, got bool"));
+    }
+    if !obj.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err("expected int"));
+    }
+    if let Ok(v) = obj.extract::<i64>() {
+        return Ok(v);
+    }
+    if obj.lt(0).unwrap_or(false) {
+        Ok(i64::MIN)
+    } else {
+        Ok(i64::MAX)
+    }
+}
+
+/// Extracts a Python `int` into `u64`, clamping negative values to `0` and `>= 2^64` to `u64::MAX`
+/// instead of raising `OverflowError`.
+pub(crate) fn py_extract_u64_clamped(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err("expected unsigned int, got bool"));
+    }
+    if !obj.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err("expected unsigned int"));
+    }
+    if let Ok(v) = obj.extract::<u64>() {
+        return Ok(v);
+    }
+    if obj.lt(0).unwrap_or(false) {
+        Ok(0)
+    } else {
+        Ok(u64::MAX)
+    }
+}
+
+/// Extracts a Python value into `RawValue`, enforcing `MAX_TLV_DEPTH = 64` and a cumulative
+/// byte/item extraction budget to prevent pre-bounds heap exhaustion or Rust panics.
+pub(crate) fn py_to_raw_value(
+    obj: &Bound<'_, PyAny>,
+    depth: usize,
+    budget: &mut ExtractionBudget,
+) -> Result<RawValue, ExtractError> {
+    if depth > MAX_TLV_DEPTH {
+        return Err(ExtractError::Py(PyValueError::new_err(format!(
+            "TLV nesting depth exceeds maximum ({MAX_TLV_DEPTH})"
+        ))));
+    }
+    budget.charge_item(1)?;
     if obj.is_none() {
+        budget.charge_bytes(1)?;
         return Ok(RawValue::Empty);
     }
     // Check bool BEFORE int because bool is a subclass of int in Python!
     if obj.is_instance_of::<PyBool>() {
+        budget.charge_bytes(1)?;
         return Ok(RawValue::Bool(obj.extract::<bool>()?));
     }
     if obj.is_instance_of::<PyInt>() {
-        return Ok(RawValue::Int(obj.extract::<i64>()?));
+        if let Ok(v) = obj.extract::<i64>() {
+            budget.charge_bytes(if i32::try_from(v).is_ok() { 5 } else { 9 })?;
+            return Ok(RawValue::Int(v));
+        }
+        // Out-of-range arbitrary-precision Python int: stringify cleanly instead of OverflowError.
+        return match obj.str() {
+            Ok(py_s) => Ok(RawValue::String(py_str_bounded(&py_s, budget)?)),
+            Err(_) => Err(ExtractError::BudgetExceeded(
+                budget.used_bytes().saturating_add(4301),
+            )),
+        };
     }
     if obj.is_instance_of::<PyFloat>() {
+        budget.charge_bytes(9)?;
         return Ok(RawValue::Double(obj.extract::<f64>()?));
     }
-    if obj.is_instance_of::<PyString>() {
-        return Ok(RawValue::String(obj.extract::<String>()?));
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(RawValue::String(py_str_bounded(s, budget)?));
     }
     if let Ok(b) = obj.cast::<PyBytes>() {
-        return Ok(RawValue::Bytes(b.as_bytes().to_vec()));
+        let slice = b.as_bytes();
+        let wire_hdr = if slice.len() <= 255 { 2usize } else { 3usize };
+        budget.charge_bytes(wire_hdr.saturating_add(slice.len()))?;
+        return Ok(RawValue::Bytes(slice.to_vec()));
     }
     if let Ok(ba) = obj.cast::<PyByteArray>() {
+        let len = ba.len();
+        let wire_hdr = if len <= 255 { 2usize } else { 3usize };
+        budget.charge_bytes(wire_hdr.saturating_add(len))?;
         return Ok(RawValue::Bytes(ba.to_vec()));
     }
     if let Ok(d) = obj.cast::<PyDict>() {
-        let mut items = Vec::with_capacity(d.len());
+        budget.charge_bytes(3)?;
+        let cap = d
+            .len()
+            .min(MAX_PREALLOC_CAPACITY)
+            .min(budget.remaining_items());
+        let mut items = Vec::with_capacity(cap);
         for (k, v) in d.iter() {
-            let key = k
-                .extract::<String>()
-                .or_else(|_| Ok::<_, PyErr>(k.str()?.to_string()))?;
-            items.push((key, py_to_raw_value(&v, depth + 1)?));
+            let key = py_key_to_string(&k, budget)?;
+            items.push((key, py_to_raw_value(&v, depth + 1, budget)?));
         }
         return Ok(RawValue::KvList(items));
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        let mut items = Vec::with_capacity(list.len());
+        budget.charge_bytes(3)?;
+        let cap = list
+            .len()
+            .min(MAX_PREALLOC_CAPACITY)
+            .min(budget.remaining_items());
+        let mut items = Vec::with_capacity(cap);
         for elem in list.iter() {
-            items.push(py_to_raw_value(&elem, depth + 1)?);
+            items.push(py_to_raw_value(&elem, depth + 1, budget)?);
         }
         return Ok(RawValue::Array(items));
     }
     if let Ok(tuple) = obj.cast::<PyTuple>() {
-        let mut items = Vec::with_capacity(tuple.len());
+        budget.charge_bytes(3)?;
+        let cap = tuple
+            .len()
+            .min(MAX_PREALLOC_CAPACITY)
+            .min(budget.remaining_items());
+        let mut items = Vec::with_capacity(cap);
         for elem in tuple.iter() {
-            items.push(py_to_raw_value(&elem, depth + 1)?);
+            items.push(py_to_raw_value(&elem, depth + 1, budget)?);
         }
         return Ok(RawValue::Array(items));
     }
     if let Ok(mapping) = obj.cast::<PyMapping>() {
+        budget.charge_bytes(3)?;
         let keys = mapping.keys()?;
-        let mut items = Vec::with_capacity(keys.len());
+        let cap = keys
+            .len()
+            .min(MAX_PREALLOC_CAPACITY)
+            .min(budget.remaining_items());
+        let mut items = Vec::with_capacity(cap);
         for k in keys.iter() {
             let v = mapping.get_item(&k)?;
-            let key = k
-                .extract::<String>()
-                .or_else(|_| Ok::<_, PyErr>(k.str()?.to_string()))?;
-            items.push((key, py_to_raw_value(&v, depth + 1)?));
+            let key = py_key_to_string(&k, budget)?;
+            items.push((key, py_to_raw_value(&v, depth + 1, budget)?));
         }
         return Ok(RawValue::KvList(items));
     }
     if let Ok(seq) = obj.cast::<PySequence>() {
+        budget.charge_bytes(3)?;
         let len = seq.len()?;
-        let mut items = Vec::with_capacity(len);
+        // Cap pre-allocation to prevent capacity-overflow Rust panics on adversarial __len__!
+        let cap = len.min(MAX_PREALLOC_CAPACITY).min(budget.remaining_items());
+        let mut items = Vec::with_capacity(cap);
         for i in 0..len {
             let elem = seq.get_item(i)?;
-            items.push(py_to_raw_value(&elem, depth + 1)?);
+            items.push(py_to_raw_value(&elem, depth + 1, budget)?);
         }
         return Ok(RawValue::Array(items));
     }
-    Ok(RawValue::String(obj.str()?.to_string()))
+    let py_s = obj.str()?;
+    Ok(RawValue::String(py_str_bounded(&py_s, budget)?))
 }
 
-/// Extracts optional Python mapping or iterable of `(k, v)` pairs into `Vec<(String, RawValue)>`.
-pub(crate) fn py_to_raw_attrs(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(String, RawValue)>> {
+/// Extracts optional Python mapping or iterable of `(k, v)` pairs into `Vec<(String, RawValue)>`,
+/// enforcing the provided extraction budget and stringifying non-`str` attribute keys consistently.
+pub(crate) fn py_to_raw_attrs(
+    obj: Option<&Bound<'_, PyAny>>,
+    budget: &mut ExtractionBudget,
+) -> Result<Vec<(String, RawValue)>, ExtractError> {
     let Some(obj) = obj else {
         return Ok(Vec::new());
     };
@@ -228,26 +473,34 @@ pub(crate) fn py_to_raw_attrs(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(S
         return Ok(Vec::new());
     }
     if let Ok(d) = obj.cast::<PyDict>() {
-        let mut out = Vec::with_capacity(d.len());
+        let cap = d
+            .len()
+            .min(MAX_PREALLOC_CAPACITY)
+            .min(budget.remaining_items());
+        let mut out = Vec::with_capacity(cap);
         for (k, v) in d.iter() {
             if v.is_none() {
                 continue;
             }
-            let key = k.extract::<String>()?;
-            out.push((key, py_to_raw_value(&v, 0)?));
+            let key = py_key_to_string(&k, budget)?;
+            out.push((key, py_to_raw_value(&v, 0, budget)?));
         }
         return Ok(out);
     }
     if let Ok(mapping) = obj.cast::<PyMapping>() {
         let keys = mapping.keys()?;
-        let mut out = Vec::with_capacity(keys.len());
+        let cap = keys
+            .len()
+            .min(MAX_PREALLOC_CAPACITY)
+            .min(budget.remaining_items());
+        let mut out = Vec::with_capacity(cap);
         for k in keys.iter() {
             let v = mapping.get_item(&k)?;
             if v.is_none() {
                 continue;
             }
-            let key = k.extract::<String>()?;
-            out.push((key, py_to_raw_value(&v, 0)?));
+            let key = py_key_to_string(&k, budget)?;
+            out.push((key, py_to_raw_value(&v, 0, budget)?));
         }
         return Ok(out);
     }
@@ -255,16 +508,31 @@ pub(crate) fn py_to_raw_attrs(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(S
     let mut out = Vec::new();
     for item in iter {
         let item = item?;
-        let (k, v): (String, Bound<'_, PyAny>) = item.extract()?;
+        let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
         if v.is_none() {
             continue;
         }
-        out.push((k, py_to_raw_value(&v, 0)?));
+        let key = py_key_to_string(&k, budget)?;
+        out.push((key, py_to_raw_value(&v, 0, budget)?));
     }
     Ok(out)
 }
 
+/// Convenience wrapper for Dictionary metadata extraction (maps `BudgetExceeded` to `PyValueError`).
+pub(crate) fn py_to_raw_attrs_dict(
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<(String, RawValue)>> {
+    let mut budget = ExtractionBudget::for_dict();
+    py_to_raw_attrs(obj, &mut budget).map_err(|e| match e {
+        ExtractError::Py(err) => err,
+        ExtractError::BudgetExceeded(bytes) => PyValueError::new_err(format!(
+            "attributes exceed maximum extraction budget ({bytes} bytes)"
+        )),
+    })
+}
+
 /// Extracts a 16-byte W3C Trace ID from either `bytes` (len 16) or `int` (big-endian `u128`).
+/// Out-of-range integers are clamped cleanly instead of raising `OverflowError`.
 pub(crate) fn py_extract_trace_id(obj: &Bound<'_, PyAny>) -> PyResult<[u8; 16]> {
     if let Ok(b) = obj.cast::<PyBytes>() {
         let slice = b.as_bytes();
@@ -279,7 +547,13 @@ pub(crate) fn py_extract_trace_id(obj: &Bound<'_, PyAny>) -> PyResult<[u8; 16]> 
         return Ok(out);
     }
     if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
-        let v: u128 = obj.extract()?;
+        let v: u128 = if let Ok(n) = obj.extract::<u128>() {
+            n
+        } else if obj.lt(0).unwrap_or(false) {
+            0
+        } else {
+            u128::MAX
+        };
         return Ok(v.to_be_bytes());
     }
     Err(PyTypeError::new_err(
@@ -288,6 +562,7 @@ pub(crate) fn py_extract_trace_id(obj: &Bound<'_, PyAny>) -> PyResult<[u8; 16]> 
 }
 
 /// Extracts an 8-byte W3C Span ID from either `bytes` (len 8) or `int` (big-endian `u64`).
+/// Out-of-range integers are clamped cleanly instead of raising `OverflowError`.
 pub(crate) fn py_extract_span_id(obj: &Bound<'_, PyAny>) -> PyResult<[u8; 8]> {
     if let Ok(b) = obj.cast::<PyBytes>() {
         let slice = b.as_bytes();
@@ -302,7 +577,7 @@ pub(crate) fn py_extract_span_id(obj: &Bound<'_, PyAny>) -> PyResult<[u8; 8]> {
         return Ok(out);
     }
     if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
-        let v: u64 = obj.extract()?;
+        let v: u64 = py_extract_u64_clamped(obj)?;
         return Ok(v.to_be_bytes());
     }
     Err(PyTypeError::new_err(
@@ -541,7 +816,10 @@ pub(crate) fn owned_any_to_py(
         OwnedAnyValue::Double(d) => Ok((*d).into_pyobject(py)?.into_any().unbind()),
         OwnedAnyValue::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
         OwnedAnyValue::ValueRef(r) => {
-            let s = dict.get_string(*r as u32).map_err(dict_err_to_py)?;
+            let r_u32 = u32::try_from(*r).map_err(|_| {
+                PyValueError::new_err(format!("dictionary ValueRef exceeds u32::MAX: {r}"))
+            })?;
+            let s = dict.get_string(r_u32).map_err(dict_err_to_py)?;
             Ok(PyString::new(py, s.as_str()).into_any().unbind())
         }
         OwnedAnyValue::Array(items) => {
@@ -554,7 +832,13 @@ pub(crate) fn owned_any_to_py(
         OwnedAnyValue::KvList(kvs) => {
             let out = PyDict::new(py);
             for kv in kvs {
-                let k = dict.get_string(kv.key_ref as u32).map_err(dict_err_to_py)?;
+                let kr_u32 = u32::try_from(kv.key_ref).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "dictionary key_ref exceeds u32::MAX: {}",
+                        kv.key_ref
+                    ))
+                })?;
+                let k = dict.get_string(kr_u32).map_err(dict_err_to_py)?;
                 out.set_item(k.as_str(), owned_any_to_py(py, &kv.value, dict)?)?;
             }
             Ok(out.into_any().unbind())
@@ -569,9 +853,13 @@ pub(crate) fn owned_attrs_to_py_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     for attr in attrs {
-        let k = dict
-            .get_string(attr.key_ref as u32)
-            .map_err(dict_err_to_py)?;
+        let kr_u32 = u32::try_from(attr.key_ref).map_err(|_| {
+            PyValueError::new_err(format!(
+                "dictionary key_ref exceeds u32::MAX: {}",
+                attr.key_ref
+            ))
+        })?;
+        let k = dict.get_string(kr_u32).map_err(dict_err_to_py)?;
         out.set_item(k.as_str(), owned_any_to_py(py, &attr.value, dict)?)?;
     }
     Ok(out)

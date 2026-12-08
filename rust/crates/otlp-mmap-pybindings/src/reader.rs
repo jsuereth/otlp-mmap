@@ -8,12 +8,15 @@ use otlp_mmap_core::codec01::{
 use otlp_mmap_core::codec02::{decode_logs_batch, decode_metrics_batch, decode_traces_batch};
 use otlp_mmap_core::dict::DictionaryReader;
 use otlp_mmap_core::dict_codec::{AggregationConfig, Temporality};
+use otlp_mmap_core::error::CoreError;
 use otlp_mmap_core::file::MmapReader;
 use otlp_mmap_core::layout::{CodecId, SignalKind};
 use otlp_mmap_core::tlv::{OwnedAnyValue, OwnedTlvAttr, SpanContext};
 use parking_lot::Mutex;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use std::path::Path;
 use std::sync::Arc;
 
 struct DecodedMeasurement {
@@ -105,13 +108,103 @@ pub struct TestReader {
     reader: Arc<Mutex<MmapReader>>,
 }
 
+#[cfg(unix)]
+fn validate_regular_file_nofollow(path: &Path) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Platform-specific O_NOFOLLOW | O_NONBLOCK constants so we do not alter Cargo.lock.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const OPEN_FLAGS: i32 = 0o100000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    const OPEN_FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    const OPEN_FLAGS: i32 = 0x20000 | 0x80; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    const OPEN_FLAGS: i32 = 0x20000 | 0x4000; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const OPEN_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    const OPEN_FLAGS: i32 = 0;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_FLAGS)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must refer to a regular file",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_regular_file_nofollow(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must refer to a regular file (symlinks rejected)",
+        ));
+    }
+    Ok(())
+}
+
 #[pymethods]
 impl TestReader {
     #[new]
     fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
         let path_owned = path.to_owned();
         let reader = py
-            .detach(move || MmapReader::open(&path_owned))
+            .detach(move || -> Result<MmapReader, CoreError> {
+                validate_regular_file_nofollow(Path::new(&path_owned))?;
+                MmapReader::open(&path_owned)
+            })
             .map_err(core_err_to_py)?;
         Ok(Self {
             reader: Arc::new(Mutex::new(reader)),
@@ -743,12 +836,24 @@ fn build_drained_py_dict<'py>(
             && let Ok(aset) = dict.get_attribute_set(asr)
         {
             for a in &aset.attributes {
-                let k = dict.get_string(a.key_ref as u32).map_err(dict_err_to_py)?;
+                let kr_u32 = u32::try_from(a.key_ref).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "dictionary key_ref exceeds u32::MAX: {}",
+                        a.key_ref
+                    ))
+                })?;
+                let k = dict.get_string(kr_u32).map_err(dict_err_to_py)?;
                 merged.set_item(k.as_str(), owned_any_to_py(py, &a.value, dict)?)?;
             }
         }
         for a in &m.attrs {
-            let k = dict.get_string(a.key_ref as u32).map_err(dict_err_to_py)?;
+            let kr_u32 = u32::try_from(a.key_ref).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "dictionary key_ref exceeds u32::MAX: {}",
+                    a.key_ref
+                ))
+            })?;
+            let k = dict.get_string(kr_u32).map_err(dict_err_to_py)?;
             merged.set_item(k.as_str(), owned_any_to_py(py, &a.value, dict)?)?;
         }
         d.set_item("attributes", merged)?;
