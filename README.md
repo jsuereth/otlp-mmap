@@ -4,6 +4,7 @@ An open-source OpenTelemetry transport and polyglot SDK/collector suite using **
 
 **OTLP-MMAP v2** is a clean-slate binary protocol (`magic = "OTLPMMP2"`, `version = 2`) and 5-language implementation (**Rust, Java 22+ FFM, Go, Python PyO3, Node.js C++20 N-API**) engineered for **zero steady-state heap allocations**, **multi-million ops/sec**, **~77 µs cross-container shared-`futex` wakeup**, **7×–26× higher collector-outage survival density**, and **zero-transposition export to OTLP/gRPC & OTAP (Apache Arrow)**.
 
+- [User Guide (`docs/`)](docs/README.md)
 - [Why mmap?](#why-mmap)
 - [Design Principles](#design-principles)
 - [Architecture & Design Decisions (ADRs)](#architecture--design-decisions-adrs)
