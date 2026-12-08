@@ -66,6 +66,7 @@ All wire layouts, alignment rules, and empirical prototype findings from prior r
 | **[Binary Conformance Vectors (`spec/CONFORMANCE_VECTORS.md`)](spec/CONFORMANCE_VECTORS.md)** | Byte-exact hex test vectors (Header, Lane Directory, Dictionary v2 entries, TLV attributes, Codec `0x01`, and Codec `0x02` SoA) enforced across all 5 SDK languages. |
 | **[System Requirements (`design/REQUIREMENTS.md`)](design/REQUIREMENTS.md)** | Functional (FR-1..FR-6) and Non-Functional (NFR-1..NFR-8) requirements, v1 bottleneck diagnosis, and quantitative verification gates. |
 | **[Security Threat Model (`design/THREAT_MODEL.md`)](design/THREAT_MODEL.md)** | Trust boundaries, STRIDE analysis, shared-memory threat model (`SIGBUS`/TOCTOU/bounds/FFI safety), and full security audit & remediation register. |
+| **[GitHub-Only Publishing Plan (`design/PUBLISHING_PLAN.md`)](design/PUBLISHING_PLAN.md)** | Zero-external-account release & consumption strategy via GHCR, GitHub Releases, and GitHub Pages (Maven + PEP 503 Python wheels + npm tarballs + Go/Rust tags). |
 | **[ADR-001: Failure-Domain & Crash-Loss Model](design/decisions/ADR-001-failure-domain-and-crash-loss-model.md)** | Formal 4-failure-mode guarantee table (`SIGKILL`, mid-write thread crash, collector outage, unexported state), `producer_state` init handshake, and hard security bounds. |
 | **[ADR-002: Hybrid SPSC + Aeron MPSC & Shared Futex](design/decisions/ADR-002-hybrid-spsc-aeron-mpsc-ringbuffer.md)** | Records empirical benchmarks from `perf/ipc-prototypes` (Proto A/B/C/D vs `perf/baseline`) justifying hybrid SPSC+MPSC byte-stream shards (`48–63.6M/s`, `7.1×–12.8×` density) and Linux shared `futex` wakeup (`~55 µs` @ `0.013%` idle CPU). |
 | **[ADR-003: Dual-Mode Binary (`0x01`) & Columnar SoA (`0x02`)](design/decisions/ADR-003-dual-mode-binary-and-columnar-soa-wire.md)** | Records empirical benchmarks from `perf/wire-prototypes` (Proto A/B1/B2/C vs `prost`) justifying crash-immediate Codec `0x01` and Arrow/OTAP-ready Codec `0x02` SoA (`0 / 0` allocs, `6.5×–10.3×` faster encode, up to `-49.6%` wire size). |
@@ -102,9 +103,9 @@ All wire layouts, alignment rules, and empirical prototype findings from prior r
 
 ### 1. Head-to-Head Docker Comparison: Traditional OTel SDK (OTLP/gRPC) vs. OTLP-MMAP v2
 
-Measured live across **4 languages (Java 25, Go 1.26, Python 3.14, Node.js 24)** via [`./demos/vs-pure-sdk/run_comparison.sh --sweep`](demos/vs-pure-sdk/run_comparison.sh) on Linux cgroup v2 (`--cpus=2 --memory=1g` app container, `--cpus=1 --memory=256m` `otlp-mmap-collector` sidecar, 5 s warmup + 20 s measured sequentially with zero CPU contention, plus a full **4-language `c = 1, 4, 16, 32` concurrency scaling sweep**). Every HTTP request (50/50 `/hello` and `/fib?n=15`) emits **1 Server Span** (attributes + event), **1 Counter**, **1 Histogram**, and **1 trace-correlated Log**; **0 HTTP errors** across **5.35M+ measured requests** (**6.59M+ incl. warmup**, 48 trials), **0 dropped mmap frames on 47 of 48 trials** (`99.98%` span / `100.00%` log delivery at 30,198 req/s Go saturation on the 8 MiB `standard` preset), and **verified downstream OTel Collector telemetry ingestion** with exact drop-rate accounting on every trial.
+Measured live on the security-hardened `v2` codebase across **4 languages (Java 25, Go 1.26, Python 3.14, Node.js 24)** via [`./demos/vs-pure-sdk/run_comparison.sh --sweep`](demos/vs-pure-sdk/run_comparison.sh) on Linux cgroup v2 (`--cpus=2 --memory=1g` app container, `--cpus=1 --memory=256m` `otlp-mmap-collector` sidecar, 5 s warmup + 20 s measured sequentially with zero CPU contention, plus a full **4-language `c = 1, 4, 16, 32` concurrency scaling sweep**). Every HTTP request (50/50 `/hello` and `/fib?n=15`) emits **1 Server Span** (attributes + event), **1 Counter**, **1 Histogram**, and **1 trace-correlated Log**; **0 HTTP errors** across **5.18M+ measured requests** (**6.40M+ incl. warmup**, 48 trials), **0.00% log drops across all 24 MMAP trials**, **0 dropped mmap frames on 22 of 24 MMAP trials** (`99.89%–99.97%` span / `100.00%` log delivery at 27.8k–28.8k req/s Go saturation on the 8 MiB `standard` preset), and **verified downstream OTel Collector telemetry ingestion** with exact drop-rate accounting on every trial.
 
-> **Full Report, 4-Language Concurrency Scaling Tables, Optimization Impact & Methodology:** **[Performance Comparison Report (`demos/vs-pure-sdk/RESULTS.md`)](demos/vs-pure-sdk/RESULTS.md)** · Raw Dataset: [`results.json`](demos/vs-pure-sdk/results.json) · Chart Generator: [`generate_charts.py`](demos/vs-pure-sdk/generate_charts.py)
+> **Full Report, 4-Language Concurrency Scaling Tables, Security-Hardened Results & Methodology:** **[Performance Comparison Report (`demos/vs-pure-sdk/RESULTS.md`)](demos/vs-pure-sdk/RESULTS.md)** · Raw Dataset: [`results.json`](demos/vs-pure-sdk/results.json) · Chart Generator: [`generate_charts.py`](demos/vs-pure-sdk/generate_charts.py)
 
 ![Throughput Comparison](demos/vs-pure-sdk/charts/throughput-comparison.svg)
 
@@ -116,51 +117,51 @@ Measured live across **4 languages (Java 25, Go 1.26, Python 3.14, Node.js 24)**
 
 | Metric (`(mmap - pure) / pure`) | Java 25 | Go 1.26 | Python 3.14 | Node.js 24 | 4-Lang Overall Avg |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Throughput (req/s)** | `0.0%` *(4,000/s)* | `0.0%` *(8,000/s)* | **`+9.5%`** *(pure fell to 319.5/s)* | `0.0%` *(2,000/s)* | **`+2.4%`** |
-| **Latency p50 (ms)** | `+2.7%` *(0.29 -> 0.30)* | **`-0.5%`** *(0.22 -> 0.22)* | **`-77.3%`** *(4.67 -> 1.06)* | **`-12.7%`** *(0.37 -> 0.32)* | **`-21.9%`** |
-| **Latency p99 (ms)** | **`-47.6%`** *(1.33 -> 0.70)* | **`-63.9%`** *(2.46 -> 0.89)* | **`-99.2%`** *(200.67 -> 1.51)* | **`-87.5%`** *(5.59 -> 0.70)* | **`-74.5%`** |
-| **App CPU (%)** | **`-10.5%`** | **`-3.8%`** | **`-55.0%`** | **`-21.0%`**\* | **`-22.6%`** |
-| **Total CPU (App + Sidecar %)** | `+0.4%` | `+16.6%` | **`-47.1%`** | `+13.9%`\* | **`-4.0%`** |
-| **App CPU ms / 1k req** | **`-10.4%`** | **`-3.2%`** | **`-59.0%`** | **`-21.0%`**\* | **`-23.4%`** |
-| **Total CPU ms / 1k req** | `+0.5%` | `+17.3%` | **`-51.8%`** | `+13.9%`\* | **`-5.0%`** |
-| **App RAM Avg (MiB)** | **`-45.3%`** | **`-69.5%`** | **`-68.6%`** | **`-48.8%`** | **`-58.0%`** |
-| **Total RAM Avg (App + Sidecar MiB)** | **`-40.1%`** | **`-57.4%`** | **`-66.0%`** | **`-45.1%`** | **`-52.1%`** |
-| **App RAM Peak (MiB)** | **`-47.1%`** | **`-68.8%`** | **`-67.3%`** | **`-46.4%`** | **`-57.4%`** |
-| **Total RAM Peak (App + Sidecar MiB)** | **`-40.1%`** | **`-50.2%`** | **`-58.4%`** | **`-35.9%`** | **`-46.1%`** |
-| **App Private Anon RSS (MiB)** | **`-19.8%`** | **`-61.8%`** | **`-50.2%`** | **`-50.3%`** | **`-45.5%`** |
-| **Total Private Anon RSS (MiB)** | **`-17.4%`** | **`-43.7%`** | **`-48.4%`** | **`-48.4%`** | **`-39.5%`** |
+| **Throughput (req/s)** | `0.0%` *(4,000/s)* | `0.0%` *(8,000/s)* | **`+6.4%`** *(pure fell to 328.8/s)* | `0.0%` *(2,000/s)* | **`+1.6%`** |
+| **Latency p50 (ms)** | `0.0%` *(0.28 -> 0.28)* | **`-3.8%`** *(0.21 -> 0.20)* | **`-86.0%`** *(7.34 -> 1.03)* | **`-7.1%`** *(0.37 -> 0.34)* | **`-24.2%`** |
+| **Latency p99 (ms)** | **`-25.8%`** *(1.48 -> 1.10)* | **`-67.4%`** *(1.70 -> 0.56)* | **`-99.2%`** *(208.10 -> 1.56)* | **`-87.1%`** *(5.83 -> 0.75)* | **`-69.9%`** |
+| **App CPU (%)** | **`-11.2%`** | **`-7.2%`** | **`-54.3%`** | **`-19.9%`**\* | **`-23.1%`** |
+| **Total CPU (App + Sidecar %)** | `+0.2%` | `+10.8%` | **`-46.4%`** | `+17.6%`\* | **`-4.5%`** |
+| **App CPU ms / 1k req** | **`-10.6%`** | **`-7.2%`** | **`-56.9%`** | **`-19.7%`**\* | **`-23.6%`** |
+| **Total CPU ms / 1k req** | `+0.9%` | `+10.8%` | **`-49.5%`** | `+17.8%`\* | **`-5.0%`** |
+| **App RAM Avg (MiB)** | **`-14.1%`** | **`-54.4%`** | **`-44.5%`** | **`-45.1%`** | **`-39.5%`** |
+| **Total RAM Avg (App + Sidecar MiB)** | **`-8.1%`** | **`-34.8%`** | **`-39.8%`** | **`-37.9%`** | **`-30.1%`** |
+| **App RAM Peak (MiB)** | **`-21.6%`** | **`-55.2%`** | **`-42.5%`** | **`-42.8%`** | **`-40.5%`** |
+| **Total RAM Peak (App + Sidecar MiB)** | **`-8.2%`** | **`-13.2%`** | **`-29.1%`** | **`-27.3%`** | **`-19.4%`** |
+| **App Private Anon RSS (MiB)** | **`-18.8%`** | **`-62.4%`** | **`-49.9%`** | **`-47.1%`** | **`-44.5%`** |
+| **Total Private Anon RSS (MiB)** | **`-14.0%`** | **`-42.0%`** | **`-47.8%`** | **`-41.6%`** | **`-36.4%`** |
 | **Log Delivery (Pure / MMAP)** | `100%` / **`100%`** | `100%` / **`100%`** | `100%` / **`100%`** | `42.1%` (**57.9% drop**) / **`100%`** | **0.00% MMAP drops** |
 
-*Sidecar footprint (fixed-rate): `2.7–7.9 MiB` avg RAM (`0.9–4.7 MiB` private anon RSS) and `6.1–24.8%` of 1 core across all 4 languages.*
+*Sidecar footprint (fixed-rate): `2.7–6.8 MiB` avg RAM (`1.1–5.4 MiB` private anon RSS) and `5.9–21.4%` of 1 core across all 4 languages.*
 
 #### Case 2: Peak Saturation Load (Max-RPS: Java 32 conc, Go 32 conc, Python 16 conc, Node.js 32 conc)
 
 | Metric (`(mmap - pure) / pure`) | Java 25 | Go 1.26 | Python 3.14 | Node.js 24 | 4-Lang Overall Avg |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Throughput (req/s)** | **`+34.9%`** *(8,372 -> 11,290)* | **`+20.2%`** *(25,124 -> 30,198)* | **`+126.2%`** *(481 -> 1,088)* | **`+41.0%`**\* *(8,250 -> 11,636)* | **`+55.6%`** |
-| **Latency p50 (ms)** | **`-7.8%`** *(1.14 -> 1.05)* | **`-3.2%`** *(0.94 -> 0.92)* | **`-16.8%`** *(17.04 -> 14.18)* | **`-22.6%`**\* *(3.10 -> 2.40)* | **`-12.6%`** |
-| **Latency p99 (ms)** | **`-6.2%`** *(72.74 -> 68.24)* | **`-45.8%`** *(5.83 -> 3.16)* | **`-85.0%`** *(182.57 -> 27.39)* | **`-48.3%`**\* *(10.46 -> 5.41)* | **`-46.3%`** |
-| **App CPU (%)** | **`-1.6%`** | **`-1.7%`** | `+14.6%` | **`-4.9%`** | `+1.6%` |
-| **Total CPU (App + Sidecar %)** | `+13.4%` | `+41.1%` | `+23.8%` | `+77.0%`\* | `+38.8%` |
-| **App CPU ms / 1k req** | **`-25.8%`** | **`-18.0%`** | **`-48.7%`** | **`-32.5%`**\* | **`-31.2%`** |
-| **Total CPU ms / 1k req** | **`-14.5%`** | `+17.7%` | **`-44.6%`** | `+25.6%`\* | **`-4.0%`** |
-| **App RAM Avg (MiB)** | **`-30.0%`** | **`-47.4%`** | **`-39.6%`** | **`-46.8%`** | **`-41.0%`** |
-| **Total RAM Avg (App + Sidecar MiB)** | **`-24.7%`** | **`-9.4%`** | **`-34.1%`** | **`-42.6%`** | **`-27.7%`** |
-| **App RAM Peak (MiB)** | **`-38.1%`** | **`-50.4%`** | **`-39.2%`** | **`-47.0%`** | **`-43.7%`** |
-| **Total RAM Peak (App + Sidecar MiB)** | **`-27.0%`** | `+21.6%` | **`-26.8%`** | **`-38.6%`** | **`-17.7%`** |
-| **App Private Anon RSS (MiB)** | **`-34.5%`** | **`-65.8%`** | **`-49.7%`** | **`-48.7%`** | **`-49.7%`** |
-| **Total Private Anon RSS (MiB)** | **`-30.6%`** | **`-20.2%`** | **`-47.3%`** | **`-46.6%`** | **`-36.2%`** |
-| **Log Delivery (Pure / MMAP)** | `100%` / **`100%`** | `100%` / **`100%`** | `100%` / **`100%`** | `10.8%` (**89.2% drop**) / **`100%`** | **99.99%+ MMAP delivery** |
+| **Throughput (req/s)** | **`+32.1%`** *(8,416 -> 11,119)* | **`+12.4%`** *(24,742 -> 27,822)* | **`+128.9%`** *(465 -> 1,064)* | **`+47.9%`**\* *(7,473 -> 11,052)* | **`+55.3%`** |
+| **Latency p50 (ms)** | **`-7.2%`** *(1.15 -> 1.06)* | `+0.1%` *(0.95 -> 0.96)* | **`-15.0%`** *(17.15 -> 14.57)* | **`-21.5%`**\* *(3.23 -> 2.54)* | **`-10.9%`** |
+| **Latency p99 (ms)** | **`-8.5%`** *(72.10 -> 65.97)* | **`-31.9%`** *(5.89 -> 4.01)* | **`-87.3%`** *(215.79 -> 27.32)* | **`-58.6%`**\* *(13.15 -> 5.44)* | **`-46.6%`** |
+| **App CPU (%)** | **`-0.9%`** | **`-1.8%`** | `+16.4%` | **`-6.2%`** | `+1.9%` |
+| **Total CPU (App + Sidecar %)** | `+14.7%` | `+40.8%` | `+26.0%` | `+72.8%`\* | `+38.6%` |
+| **App CPU ms / 1k req** | **`-25.0%`** | **`-12.1%`** | **`-49.2%`** | **`-36.6%`**\* | **`-30.7%`** |
+| **Total CPU ms / 1k req** | **`-13.1%`** | `+26.1%` | **`-45.0%`** | `+16.9%`\* | **`-3.8%`** |
+| **App RAM Avg (MiB)** | **`-31.4%`** | **`-48.1%`** | **`-40.2%`** | **`-47.2%`** | **`-41.7%`** |
+| **Total RAM Avg (App + Sidecar MiB)** | **`-25.0%`** | **`-1.4%`** | **`-30.5%`** | **`-38.5%`** | **`-23.8%`** |
+| **App RAM Peak (MiB)** | **`-40.9%`** | **`-49.3%`** | **`-38.4%`** | **`-47.4%`** | **`-44.0%`** |
+| **Total RAM Peak (App + Sidecar MiB)** | **`-27.2%`** | `+39.9%` | **`-16.5%`** | **`-32.8%`** | **`-9.2%`** |
+| **App Private Anon RSS (MiB)** | **`-36.5%`** | **`-66.3%`** | **`-51.4%`** | **`-49.6%`** | **`-51.0%`** |
+| **Total Private Anon RSS (MiB)** | **`-31.3%`** | **`-9.1%`** | **`-44.7%`** | **`-42.6%`** | **`-31.9%`** |
+| **Log Delivery (Pure / MMAP)** | `100%` / **`100%`** | `100%` / **`100%`** | `100%` / **`100%`** | `11.6%` (**88.4% drop**) / **`100%`** | **99.99%+ MMAP delivery** |
 
-*\*Note on Node.js 24 `pure` log delivery: Upstream `@opentelemetry/sdk-logs@0.202.0`'s `BatchLogRecordProcessor` only flushes one 512-record batch per `1,000 ms` timer tick, silently dropping **57.9%** of logs at 2,000 req/s (`20,992 / 49,892`), **89.2%** at saturation (`20,992 / 195,029`), and **69.4%–84.4%** across the concurrency sweep — skipping their serialization/export CPU. OTLP-MMAP v2 delivered **100.0%** of all spans and logs with **0 dropped frames**.*
+*\*Note on Node.js 24 `pure` log delivery: Upstream `@opentelemetry/sdk-logs@0.202.0`'s `BatchLogRecordProcessor` only flushes one 512-record batch per `1,000 ms` timer tick, silently dropping **57.9%** of logs at 2,000 req/s (`20,992 / 49,892`), **88.4%** at saturation (`20,992 / 181,122`), and **66.1%–84.8%** across the concurrency sweep — skipping their serialization/export CPU. OTLP-MMAP v2 delivered **100.0%** of all spans and logs with **0 dropped frames**.*
 
 **Takeaways:**
-- **All 4 languages win on throughput, p99 latency, App CPU, and Total RAM — including across every concurrency level (`c = 1, 4, 16, 32`):** Overall 4-language averages hit **`+55.6%` max throughput**, **`-74.5%` sustained p99** (`-46.3%` saturation p99), **`-22.6%` App CPU / `-4.0%` Total CPU (incl. sidecar!)** at fixed load (`-31.2%` App / `-4.0%` Total CPU ms/1k req at saturation), and **`-52.1%` Total RAM** (`-39.5%` Total Private Anon RSS).
-- **Java 25 (`+34.9%` max RPS, `-14.5%` Total CPU/req & `-47.6%` sustained p99):** Eliminating lock contention (`S=16` SPSC shards + zero-alloc FFM fast paths) yields **`11,290` vs `8,372 req/s`** at saturation (`+12.7%` to `+46.7%` across `c = 1..32`, beating pure on Total CPU ms/1k req incl. sidecar at every concurrency) with `-40.1%` Total RAM (`-17.4%` Total Anon RSS) at 4,000 req/s and zero-loss `SIGKILL`/OOM crash durability.
-- **Go 1.26 (`+20.2%` max RPS, `-63.9%` sustained p99 & `-57.4%` Total RAM):** Eliminating `google.golang.org/grpc` + Protobuf heap churn yields **`30,198` vs `25,124 req/s`** (`+11.4%` to `+20.6%` across `c = 1..32`, 0 drops on all sweep points), `-45.8%` saturation p99, `-18.0%` App CPU ms/1k req, and flat `9.5–9.9 MiB` App Private Anon RSS (trading `+17.7%` Total CPU ms/1k req for the 1-vCPU Rust sidecar draining 60k+ spans+logs/s).
-- **Python 3.14 (`2.26×` max RPS, `-99.2%` sustained p99, `-47.1%` Total CPU & `-66.0%` Total RAM):** Offloading SDK aggregation, protobuf encoding, and `grpcio` out of the Python runtime & GIL wins decisively on every single metric — `2.03×–2.41×` higher RPS and `-39.5%` to `-55.5%` lower Total CPU ms/1k req across `c = 1..32`.
-- **Node.js 24 (`+41.0%` max RPS, `-87.5%` sustained p99, `-45.1%` Total RAM & 100% log delivery):** Zero-alloc N-API fast paths + JS TLV scratch/WeakMap caching deliver **`11,636` vs `8,250 req/s`** (`+13.2%` to `+75.3%` across `c = 1..32`), `-21.0%` fixed-rate App CPU, `-32.5%` saturation App CPU ms/1k req, and **0.0% log drops** (vs **57.9%–89.2%** silent drops in official `@opentelemetry/sdk-logs`; tuning `metricsFlushIntervalMs` upward from `2 ms` is a clear lever to trim Node.js sidecar CPU).
-- **Tiny, amortizable sidecar:** `otlp-mmap-collector` uses just **`2.7–7.9 MiB` avg RAM** (`0.9–4.7 MiB` private RSS) across all fixed-rate runs (and only `14.8 MiB` at `30,198 req/s` Go saturation), and a single daemon serves all `*.otlp` files in a shared pod/node directory.
+- **All 4 languages win on throughput, p99 latency, App CPU, and Total RAM:** Overall 4-language averages hit **`+55.3%` max throughput**, **`-69.9%` sustained p99** (`-46.6%` saturation p99), **`-23.1%` App CPU / `-4.5%` Total CPU (incl. sidecar!)** at fixed load (`-30.7%` App / `-3.8%` Total CPU ms/1k req at saturation), and **`-30.1%` Total RAM** (`-36.4%` Total Private Anon RSS).
+- **Java 25 (`+32.1%` max RPS, `-13.1%` Total CPU/req & `-25.8%` sustained p99):** Eliminating lock contention (`S=16` SPSC shards + zero-alloc FFM fast paths) yields **`11,119` vs `8,416 req/s`** at saturation (beating pure on Total CPU ms/1k req incl. sidecar at every concurrency `c = 1..32`) with `-14.0%` to `-31.3%` Total Anon RSS and zero-loss `SIGKILL`/OOM crash durability.
+- **Go 1.26 (`+12.4%` max RPS, `-67.4%` sustained p99 & `-34.8%` Total RAM):** Eliminating `google.golang.org/grpc` + Protobuf heap churn yields **`27,822` vs `24,742 req/s`** (`+7.9%` to `+18.4%` across `c = 1..32`), `-31.9%` saturation p99, `-12.1%` App CPU ms/1k req, and flat `9.5–9.9 MiB` App Private Anon RSS.
+- **Python 3.14 (`2.29×` max RPS, `-99.2%` sustained p99, `-46.4%` Total CPU & `-39.8%` Total RAM):** Offloading SDK aggregation, protobuf encoding, and `grpcio` out of the Python runtime & GIL wins decisively on every single metric — `2.20×–2.47×` higher RPS and `-44.5%` to `-56.6%` lower Total CPU ms/1k req across `c = 1..32`.
+- **Node.js 24 (`+47.9%` max RPS, `-87.1%` sustained p99, `-37.9%` Total RAM & 100% log delivery):** Zero-alloc N-API fast paths + JS TLV scratch/WeakMap caching deliver **`11,052` vs `7,473 req/s`** (`+20.3%` to `+44.4%` across `c = 1..32`), `-19.9%` fixed-rate App CPU, `-36.6%` saturation App CPU ms/1k req, and **0.0% log drops** (vs **57.9%–88.4%** silent drops in official `@opentelemetry/sdk-logs`).
+- **Tiny, amortizable sidecar:** `otlp-mmap-collector` uses just **`2.7–6.8 MiB` avg RAM** (`1.1–5.4 MiB` private RSS) across all fixed-rate runs (and only `18.1 MiB` at `27,822 req/s` Go saturation), and a single daemon serves all `*.otlp` files in a shared pod/node directory.
 
 See the complete **[Performance Comparison Report (`demos/vs-pure-sdk/RESULTS.md`)](demos/vs-pure-sdk/RESULTS.md)** and runner guide ([`demos/vs-pure-sdk/README.md`](demos/vs-pure-sdk/README.md)) for full raw tables, all 4 languages' concurrency scaling data, before-vs-after optimization impact, and reproduction commands.
 
@@ -170,15 +171,15 @@ Verified on Linux `x86_64` (Intel Xeon 2.20 GHz) — full details in [`completed
 
 | Benchmark / Verification Gate | Measured Result | Heap Allocs / Notes |
 | :--- | ---: | :--- |
-| **Collector Steady-State Audit (`zero_alloc_audit`)** | **0 allocs / 0 B** | Across 50k dict lookups + 52k metric aggregations (`CountingAllocator`) |
-| **Rust E2E Pipeline (`SPSC` + `0x02` SoA + `ExplicitHistogram` Agg)** | **18.1M meas/s** (`55.2 ns/row`) | **0.00 allocs/op** (single-consumer E2E ingest) |
-| **Rust Core IPC (`SPSC` / `Aeron MPSC`, 64 B batch64)** | **40.0M / 19.5M ops/s** | `25.0 ns/op` SPSC write+drain |
-| **Rust Dictionary v2 L1 Cache (`String` / `Scope` / `Resource`)** | **18.8 / 19.0 / 22.9 ns** | **0.00 allocs/op** (`43.6M–53.3M lookups/s`) |
+| **Collector Steady-State Audit (`zero_alloc_audit`)** | **0 allocs / 0 B** | Across 50k dict lookups + 52k metric aggregations (`CountingAllocator`, incl. atomic snapshot drain) |
+| **Rust E2E Pipeline (`SPSC` + `0x02` SoA + `ExplicitHistogram` Agg)** | **17.56M meas/s** (`57.0 ns/row`) | **0.00 allocs/op** (single-consumer E2E ingest with atomic snapshot copy) |
+| **Rust Core IPC (`SPSC` / `Aeron MPSC`, 64 B batch64)** | **29.1M / 16.3M ops/s** | `34.4 ns/op` SPSC write+atomic snapshot drain |
+| **Rust Dictionary v2 L1 Cache (`String` / `Scope` / `Resource`)** | **18.6 / 18.6 / 18.8 ns** | **0.00 allocs/op** (`53.3M–53.9M lookups/s`) |
 | **Java 25 FFM SDK (`Raw SPSC 0x01` / `OTel Counter 0x01`)** | **9.20M / 7.27M ops/s** | **0.0 B/op** (`4.02M ops/s` on `0x02` SoA; single VMA) |
-| **Go Native SDK (`Codec 0x02` / `Codec 0x01` / `OTel Counter`)** | **9.79M / 3.73M / 1.21M ops/s** | **0 B/op, 0 allocs/op** (`CGO_ENABLED=0`) |
+| **Go Native SDK (`Codec 0x02` / `Codec 0x01` / `OTel Counter`)** | **14.3M / 8.17M / 3.97M ops/s** | **0 B/op, 0 allocs/op** (`CGO_ENABLED=0`, with `closeMu` lifecycle guard) |
 | **Node.js SDK (`Native 0x02 SoA` / `OTel Counter`)** | **2.29M / 558k ops/s** | C++20 N-API + TypeScript |
 | **Python PyO3 SDK (`Bound Histogram` / `Bound Counter` `0x02`)** | **1.33M / 1.13M ops/s** | GIL released (`py.detach`); `4.73M/s` Rust PRNG trace IDs |
-| **Cross-Container Shared `futex` Wakeup (Docker, isolated PID NS)** | **77 µs median** (`0.065–0.080 ms`) | `woken=[1, 1, 1]` across container namespaces |
+| **Cross-Container Shared `futex` Wakeup (Docker, isolated PID NS)** | **68 µs median** (`0.064–0.082 ms`) | `woken=[1, 1, 1]` across container namespaces |
 | **Producer `SIGKILL` Crash Durability (All 5 Languages)** | **0 committed events lost** | Exit `137`; `50/50` spans + `50/50` logs recovered per language |
 | **3-Second Collector Restart Outage Survival (`8 MiB` Preset)** | **0 dropped frames** | `989/989` spans, metrics & logs intact (`dropped_frames=0`) |
 | **Live Kubernetes Native-Sidecar E2E (All 5 Languages, `k3s`)** | **5/5 Services 100% PASS** | Restricted PSS (`UID 10001`, `readOnlyRootFilesystem: true`) |
