@@ -44,7 +44,7 @@ spec:
       initContainers:
         # Native sidecar: starts before the app and stays running until after the app exits
         - name: otlp-mmap-collector
-          image: ghcr.io/jsuereth/otlp-mmap-collector:latest
+          image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
           restartPolicy: Always
           env:
             - name: OTLP_MMAP_DIR
@@ -101,7 +101,7 @@ In Docker Compose, share a `tmpfs` volume between your service and `otlp-mmap-co
 ```yaml
 services:
   otlp-mmap-collector:
-    image: ghcr.io/jsuereth/otlp-mmap-collector:latest
+    image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
     user: "10001:10001"
     read_only: true
     cap_drop: ["ALL"]

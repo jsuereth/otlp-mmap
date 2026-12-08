@@ -6,9 +6,16 @@ The Node.js SDK implements the `@opentelemetry/api` and `@opentelemetry/api-logs
 
 - **Node.js 24** (or Node.js 22+ with a C++20 compiler to build the native addon)
 
-## Build / Install Locally
+## Install
 
-> **Note: This package is not published to a registry yet.** Until release tarballs are published on GitHub Releases, build from a checkout of `https://github.com/jsuereth/otlp-mmap` and install via a local `file:` dependency:
+Install the released package directly from GitHub Releases (no authentication required):
+
+```bash
+npm install https://github.com/jsuereth/otlp-mmap/releases/download/v0.2.0/jsuereth-otlp-mmap-0.2.0.tgz
+```
+
+<details>
+<summary>Building from source instead</summary>
 
 ```bash
 git clone https://github.com/jsuereth/otlp-mmap.git
@@ -26,6 +33,8 @@ Then reference it in your service's `package.json`:
   }
 }
 ```
+
+</details>
 
 ## Initialize and Instrument Your Service
 

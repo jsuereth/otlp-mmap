@@ -4,10 +4,25 @@ The Python SDK provides OpenTelemetry-compatible tracing, metrics, and logging b
 
 ## Requirements & Installation
 
-> **Note: Prebuilt wheels are not published yet.** Until wheels are published on GitHub Releases, build the native extension and Python package from a checkout of `https://github.com/jsuereth/otlp-mmap` (see `sdk/python/Dockerfile` for a complete multi-stage container build):
+- **Python 3.13 or 3.14** on Linux (`x86_64` or `aarch64`)
 
-- **Python 3.13 or 3.14**
-- Rust toolchain + `maturin` (only needed when building from source)
+Install the prebuilt wheels directly from the GitHub-hosted package index (no Rust compiler or authentication required):
+
+```bash
+pip install --extra-index-url https://jsuereth.github.io/otlp-mmap/pypi/simple/ otlp-mmap-sdk==0.2.0
+```
+
+Or add it to your `requirements.txt`:
+
+```text
+--extra-index-url https://jsuereth.github.io/otlp-mmap/pypi/simple/
+otlp-mmap-sdk==0.2.0
+```
+
+<details>
+<summary>Building from source instead</summary>
+
+Requires a Rust toolchain and `maturin` (see `sdk/python/Dockerfile` for a complete multi-stage container build):
 
 ```bash
 git clone https://github.com/jsuereth/otlp-mmap.git
@@ -15,6 +30,8 @@ cd otlp-mmap
 maturin build --release -m rust/crates/otlp-mmap-pybindings/Cargo.toml --out dist
 pip install dist/otlp_mmap_pybindings-*.whl ./sdk/python
 ```
+
+</details>
 
 ## Initialize and Instrument Your Service
 

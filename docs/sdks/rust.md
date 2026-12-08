@@ -8,11 +8,9 @@ Add `otlp-mmap-sdk` and `otlp-mmap-core` directly from GitHub in your `Cargo.tom
 
 ```toml
 [dependencies]
-otlp-mmap-core = { git = "https://github.com/jsuereth/otlp-mmap.git", branch = "main" }
-otlp-mmap-sdk = { git = "https://github.com/jsuereth/otlp-mmap.git", branch = "main" }
+otlp-mmap-core = { git = "https://github.com/jsuereth/otlp-mmap.git", tag = "v0.2.0" }
+otlp-mmap-sdk = { git = "https://github.com/jsuereth/otlp-mmap.git", tag = "v0.2.0" }
 ```
-
-*(Pin to `tag = "v0.2.0"` or a specific `rev = "..."` for reproducible builds.)*
 
 ## Initialize and Instrument Your Service
 

@@ -12,22 +12,34 @@ The Java SDK implements the standard OpenTelemetry API (`Tracer`, `Meter`, and `
 
 ## Add the Dependency
 
-> **Note: This artifact is not published yet.** Until the GitHub release repository is published, build and install the artifact locally from a checkout of `https://github.com/jsuereth/otlp-mmap`:
+Add the GitHub-hosted Maven repository and dependency to your project's `pom.xml` (no authentication required):
+
+```xml
+<repositories>
+  <repository>
+    <id>jsuereth-otlp-mmap</id>
+    <url>https://jsuereth.github.io/otlp-mmap/maven</url>
+  </repository>
+</repositories>
+
+<dependencies>
+  <dependency>
+    <groupId>com.github.jsuereth</groupId>
+    <artifactId>otlp-mmap-sdk</artifactId>
+    <version>0.2.0</version>
+  </dependency>
+</dependencies>
+```
+
+<details>
+<summary>Building from source instead</summary>
 
 ```bash
 git clone https://github.com/jsuereth/otlp-mmap.git
 cd otlp-mmap/sdk/java && mvn -B install -DskipTests
 ```
 
-Then add it to your project's `pom.xml`:
-
-```xml
-<dependency>
-  <groupId>com.github.jsuereth</groupId>
-  <artifactId>otlp-mmap-sdk</artifactId>
-  <version>0.2.0-SNAPSHOT</version>
-</dependency>
-```
+</details>
 
 ## Initialize and Instrument Your Service
 
