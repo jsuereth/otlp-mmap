@@ -11,7 +11,7 @@ pub mod otap;
 pub mod pipeline;
 pub mod traces;
 
-pub use exporter::{ExportProtocol, OtlpGrpcExporter, TelemetryExporter};
+pub use exporter::{ExportProtocol, OtlpCompression, OtlpGrpcExporter, TelemetryExporter};
 pub use logs::EventCollector;
 pub use metrics::MetricStorage;
 pub use otap::{IpcCompression, OtapDecoder, OtapEncoder, OtapError, OtapGrpcExporter};

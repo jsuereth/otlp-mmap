@@ -37,9 +37,15 @@ public final class PureOtelFactory {
                 AttributeKey.stringKey("service.name"), serviceName,
                 AttributeKey.stringKey("service.instance.id"), instanceId)));
 
-        OtlpGrpcSpanExporter spanExporter = OtlpGrpcSpanExporter.builder()
-                .setEndpoint(otlpEndpoint)
-                .build();
+        String compression = System.getenv("OTEL_EXPORTER_OTLP_COMPRESSION");
+        boolean useGzip = compression != null && "gzip".equalsIgnoreCase(compression.trim());
+
+        var spanExporterBuilder = OtlpGrpcSpanExporter.builder()
+                .setEndpoint(otlpEndpoint);
+        if (useGzip) {
+            spanExporterBuilder.setCompression("gzip");
+        }
+        OtlpGrpcSpanExporter spanExporter = spanExporterBuilder.build();
         SdkTracerProvider tracerProvider = SdkTracerProvider.builder()
                 .setResource(resource)
                 .addSpanProcessor(BatchSpanProcessor.builder(spanExporter)
@@ -49,9 +55,12 @@ public final class PureOtelFactory {
                         .build())
                 .build();
 
-        OtlpGrpcMetricExporter metricExporter = OtlpGrpcMetricExporter.builder()
-                .setEndpoint(otlpEndpoint)
-                .build();
+        var metricExporterBuilder = OtlpGrpcMetricExporter.builder()
+                .setEndpoint(otlpEndpoint);
+        if (useGzip) {
+            metricExporterBuilder.setCompression("gzip");
+        }
+        OtlpGrpcMetricExporter metricExporter = metricExporterBuilder.build();
         SdkMeterProvider meterProvider = SdkMeterProvider.builder()
                 .setResource(resource)
                 .registerMetricReader(PeriodicMetricReader.builder(metricExporter)
@@ -59,9 +68,12 @@ public final class PureOtelFactory {
                         .build())
                 .build();
 
-        OtlpGrpcLogRecordExporter logExporter = OtlpGrpcLogRecordExporter.builder()
-                .setEndpoint(otlpEndpoint)
-                .build();
+        var logExporterBuilder = OtlpGrpcLogRecordExporter.builder()
+                .setEndpoint(otlpEndpoint);
+        if (useGzip) {
+            logExporterBuilder.setCompression("gzip");
+        }
+        OtlpGrpcLogRecordExporter logExporter = logExporterBuilder.build();
         SdkLoggerProvider loggerProvider = SdkLoggerProvider.builder()
                 .setResource(resource)
                 .addLogRecordProcessor(BatchLogRecordProcessor.builder(logExporter)

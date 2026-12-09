@@ -18,8 +18,8 @@
 //! Arrow IPC schemas and delta-encoded dictionaries across batches.
 
 use crate::exporter::{
-    is_oversized_resource_exhausted_msg, is_plaintext_non_loopback, is_status_retryable,
-    normalize_endpoint,
+    OtlpCompression, is_oversized_resource_exhausted_msg, is_plaintext_non_loopback,
+    is_status_retryable, normalize_endpoint,
 };
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -400,34 +400,69 @@ struct OtapStreamSession {
 }
 
 impl OtapStreamSession {
-    async fn open(
+    async fn open_with_first_batch(
         signal: OtapSignal,
         channel: Channel,
-        ipc_compression: IpcCompression,
+        grpc_compression: OtlpCompression,
+        encoder: OtapEncoder,
+        first_bar: BatchArrowRecords,
+        connect_timeout: Duration,
         ack_timeout: Duration,
-    ) -> std::result::Result<Self, OtapError> {
+    ) -> std::result::Result<(Self, BatchStatus), OtapError> {
+        let first_batch_id = first_bar.batch_id;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        // Enqueue the first BatchArrowRecords BEFORE awaiting the RPC response headers.
+        // Go gRPC servers (including upstream otel-collector-contrib's otelarrowreceiver)
+        // defer sending HTTP/2 response headers until they write the first BatchStatus,
+        // which only happens after receiving the first BatchArrowRecords frame.
+        tx.send(first_bar)
+            .await
+            .map_err(|_| OtapError::OutboundStreamClosed {
+                batch_id: first_batch_id,
+            })?;
         let stream = ReceiverStream::new(rx);
-        let responses = match signal {
-            OtapSignal::Metrics => {
-                let mut client = ArrowMetricsServiceClient::new(channel);
-                client.arrow_metrics(stream).await?.into_inner()
-            }
-            OtapSignal::Traces => {
-                let mut client = ArrowTracesServiceClient::new(channel);
-                client.arrow_traces(stream).await?.into_inner()
-            }
-            OtapSignal::Logs => {
-                let mut client = ArrowLogsServiceClient::new(channel);
-                client.arrow_logs(stream).await?.into_inner()
-            }
+        let open_fut = async {
+            let responses = match signal {
+                OtapSignal::Metrics => {
+                    let mut client = ArrowMetricsServiceClient::new(channel);
+                    if let Some(enc) = grpc_compression.to_tonic_encoding() {
+                        client = client.send_compressed(enc);
+                    }
+                    client.arrow_metrics(stream).await?.into_inner()
+                }
+                OtapSignal::Traces => {
+                    let mut client = ArrowTracesServiceClient::new(channel);
+                    if let Some(enc) = grpc_compression.to_tonic_encoding() {
+                        client = client.send_compressed(enc);
+                    }
+                    client.arrow_traces(stream).await?.into_inner()
+                }
+                OtapSignal::Logs => {
+                    let mut client = ArrowLogsServiceClient::new(channel);
+                    if let Some(enc) = grpc_compression.to_tonic_encoding() {
+                        client = client.send_compressed(enc);
+                    }
+                    client.arrow_logs(stream).await?.into_inner()
+                }
+            };
+            Ok::<_, OtapError>(responses)
         };
-        Ok(Self {
-            encoder: OtapEncoder::with_compression(ipc_compression),
+        let responses = tokio::time::timeout(connect_timeout.max(ack_timeout), open_fut)
+            .await
+            .map_err(|_| {
+                OtapError::GrpcStatus(tonic::Status::deadline_exceeded(format!(
+                    "timed out opening OTAP {} stream",
+                    signal.as_str()
+                )))
+            })??;
+        let mut session = Self {
+            encoder,
             tx,
             responses,
             ack_timeout,
-        })
+        };
+        let status = session.await_ack(first_batch_id).await?;
+        Ok((session, status))
     }
 
     async fn send_and_ack(
@@ -440,6 +475,10 @@ impl OtapStreamSession {
             .await
             .map_err(|_| OtapError::OutboundStreamClosed { batch_id })?;
 
+        self.await_ack(batch_id).await
+    }
+
+    async fn await_ack(&mut self, batch_id: i64) -> std::result::Result<BatchStatus, OtapError> {
         let next_msg = tokio::time::timeout(self.ack_timeout, self.responses.message())
             .await
             .map_err(|_| OtapError::AckTimeout { batch_id })?;
@@ -495,6 +534,7 @@ pub struct OtapGrpcExporter {
     endpoint: String,
     channel: Channel,
     ipc_compression: IpcCompression,
+    grpc_compression: OtlpCompression,
     max_retries: usize,
     initial_backoff: Duration,
     connect_timeout: Duration,
@@ -527,6 +567,7 @@ impl OtapGrpcExporter {
             endpoint,
             channel,
             ipc_compression,
+            grpc_compression: OtlpCompression::None,
             max_retries,
             initial_backoff: Duration::from_millis(50),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -536,6 +577,13 @@ impl OtapGrpcExporter {
             traces: Mutex::new(None),
             logs: Mutex::new(None),
         })
+    }
+
+    /// Configures wire-level gRPC stream compression (`none`, `gzip`, or `zstd`).
+    #[must_use]
+    pub const fn with_grpc_compression(mut self, compression: OtlpCompression) -> Self {
+        self.grpc_compression = compression;
+        self
     }
 
     /// Attaches a shutdown flag + wakeup notifier so retry backoff sleeps cancel immediately
@@ -594,64 +642,35 @@ impl OtapGrpcExporter {
         let mut backoff = self.initial_backoff;
 
         for attempt in 0..=self.max_retries {
-            if guard.is_none() {
-                let open_res = tokio::time::timeout(
-                    self.connect_timeout,
-                    OtapStreamSession::open(
-                        signal,
-                        self.channel.clone(),
-                        self.ipc_compression,
-                        self.ack_timeout,
-                    ),
-                )
-                .await;
-
-                match open_res {
-                    Ok(Ok(session)) => {
-                        *guard = Some(session);
-                    }
-                    Ok(Err(err)) => {
-                        if attempt < self.max_retries && is_otap_error_retryable(&err) {
-                            if self.sleep_or_cancelled(backoff).await {
-                                return Err(OtapError::Cancelled {
-                                    signal: signal.as_str(),
-                                    cause: err.to_string(),
-                                }
-                                .into());
-                            }
-                            backoff = (backoff * 2).min(Duration::from_secs(2));
-                            continue;
-                        }
-                        return Err(err.into());
-                    }
-                    Err(_) => {
-                        let err = OtapError::GrpcStatus(tonic::Status::deadline_exceeded(format!(
-                            "timed out opening OTAP {} stream",
-                            signal.as_str()
-                        )));
-                        if attempt < self.max_retries {
-                            if self.sleep_or_cancelled(backoff).await {
-                                return Err(OtapError::Cancelled {
-                                    signal: signal.as_str(),
-                                    cause: err.to_string(),
-                                }
-                                .into());
-                            }
-                            backoff = (backoff * 2).min(Duration::from_secs(2));
-                            continue;
-                        }
-                        return Err(err.into());
-                    }
-                }
-            }
-
             let send_res = if let Some(session) = guard.as_mut() {
                 match encode(&mut session.encoder) {
                     Ok(bar) => session.send_and_ack(bar).await,
                     Err(err) => Err(err),
                 }
             } else {
-                unreachable!("OTAP stream session initialized above");
+                let mut encoder = OtapEncoder::with_compression(self.ipc_compression);
+                match encode(&mut encoder) {
+                    Ok(first_bar) => {
+                        match OtapStreamSession::open_with_first_batch(
+                            signal,
+                            self.channel.clone(),
+                            self.grpc_compression,
+                            encoder,
+                            first_bar,
+                            self.connect_timeout,
+                            self.ack_timeout,
+                        )
+                        .await
+                        {
+                            Ok((session, status)) => {
+                                *guard = Some(session);
+                                Ok(status)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
             };
 
             match send_res {

@@ -650,3 +650,116 @@ async fn otap_exporter_does_not_retry_permanent_rejection_and_cancels_on_shutdow
         "shutdown must cancel OTAP retry backoff sleeps promptly"
     );
 }
+
+#[tokio::test]
+async fn otap_exporter_interoperates_with_deferred_response_headers_server() {
+    // Go gRPC servers (including upstream otel-collector-contrib's otelarrowreceiver)
+    // wait to read the first BatchArrowRecords before sending HTTP/2 response headers.
+    struct DeferredHeaderTracesService {
+        decoded: Arc<Mutex<Vec<ExportTraceServiceRequest>>>,
+    }
+
+    #[tonic::async_trait]
+    impl ArrowTracesService for DeferredHeaderTracesService {
+        type ArrowTracesStream = ReceiverStream<Result<BatchStatus, Status>>;
+
+        async fn arrow_traces(
+            &self,
+            request: Request<Streaming<BatchArrowRecords>>,
+        ) -> Result<Response<Self::ArrowTracesStream>, Status> {
+            let mut inbound = request.into_inner();
+            let (tx, rx) = mpsc::channel(8);
+            let mut decoder = OtapDecoder::new();
+
+            // Block BEFORE returning Ok(Response::new(...)) until the first batch arrives,
+            // matching Go grpc-go's deferred response header behavior.
+            let first = inbound
+                .next()
+                .await
+                .ok_or_else(|| Status::cancelled("client closed stream before first batch"))??;
+            let mut first = first;
+            let first_id = first.batch_id;
+            let decoded_first = decoder
+                .decode_traces(&mut first)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            self.decoded.lock().push(decoded_first);
+            let _ = tx
+                .send(Ok(BatchStatus {
+                    batch_id: first_id,
+                    status_code: StatusCode::Ok as i32,
+                    status_message: String::new(),
+                }))
+                .await;
+
+            let decoded_store = Arc::clone(&self.decoded);
+            tokio::spawn(async move {
+                while let Some(Ok(mut bar)) = inbound.next().await {
+                    let batch_id = bar.batch_id;
+                    let decoded = decoder.decode_traces(&mut bar).unwrap();
+                    decoded_store.lock().push(decoded);
+                    let _ = tx
+                        .send(Ok(BatchStatus {
+                            batch_id,
+                            status_code: StatusCode::Ok as i32,
+                            status_message: String::new(),
+                        }))
+                        .await;
+                }
+            });
+
+            Ok(Response::new(ReceiverStream::new(rx)))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let decoded = Arc::new(Mutex::new(Vec::new()));
+    let svc = DeferredHeaderTracesService {
+        decoded: Arc::clone(&decoded),
+    };
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(ArrowTracesServiceServer::new(svc))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let exporter = OtapGrpcExporter::new(format!("http://{addr}"), 0, IpcCompression::Zstd)
+        .unwrap()
+        .with_ack_timeout(Duration::from_secs(3));
+    for name in ["first-deferred-span", "second-streamed-span"] {
+        let req = ExportTraceServiceRequest {
+            resource_spans: vec![opentelemetry_proto::tonic::trace::v1::ResourceSpans {
+                resource: Some(opentelemetry_proto::tonic::resource::v1::Resource::default()),
+                scope_spans: vec![opentelemetry_proto::tonic::trace::v1::ScopeSpans {
+                    scope: Some(
+                        opentelemetry_proto::tonic::common::v1::InstrumentationScope::default(),
+                    ),
+                    spans: vec![opentelemetry_proto::tonic::trace::v1::Span {
+                        trace_id: vec![0x11; 16],
+                        span_id: vec![0x22; 8],
+                        name: name.to_owned(),
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        exporter.export_traces(req).await.unwrap();
+    }
+    exporter.shutdown().await.unwrap();
+    server.abort();
+
+    let guard = decoded.lock();
+    assert_eq!(guard.len(), 2);
+    assert_eq!(
+        guard[0].resource_spans[0].scope_spans[0].spans[0].name,
+        "first-deferred-span"
+    );
+    assert_eq!(
+        guard[1].resource_spans[0].scope_spans[0].spans[0].name,
+        "second-streamed-span"
+    );
+}

@@ -16,7 +16,43 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::{Channel, Endpoint};
+
+/// Wire-level gRPC compression applied to OTLP/gRPC exports (`--otlp-compression` /
+/// `OTEL_EXPORTER_OTLP_COMPRESSION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum OtlpCompression {
+    /// Uncompressed OTLP/gRPC payloads (default).
+    #[default]
+    None,
+    /// Standard OTLP gRPC gzip compression.
+    Gzip,
+    /// Zstandard gRPC compression.
+    Zstd,
+}
+
+impl OtlpCompression {
+    /// Converts into tonic's wire [`CompressionEncoding`].
+    #[must_use]
+    pub const fn to_tonic_encoding(self) -> Option<CompressionEncoding> {
+        match self {
+            Self::None => None,
+            Self::Gzip => Some(CompressionEncoding::Gzip),
+            Self::Zstd => Some(CompressionEncoding::Zstd),
+        }
+    }
+}
+
+impl fmt::Display for OtlpCompression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Gzip => f.write_str("gzip"),
+            Self::Zstd => f.write_str("zstd"),
+        }
+    }
+}
 
 /// Downstream wire protocol used by `otlp-mmap-collector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -59,6 +95,24 @@ impl TelemetryExporter {
                 max_retries,
                 otap_ipc_compression,
             )?))),
+        }
+    }
+
+    /// Configures wire-level gRPC compression for OTLP/gRPC exports (no-op for OTAP).
+    #[must_use]
+    pub fn with_otlp_compression(self, compression: OtlpCompression) -> Self {
+        match self {
+            Self::Otlp(e) => Self::Otlp(e.with_compression(compression)),
+            Self::Otap(e) => Self::Otap(e),
+        }
+    }
+
+    /// Configures wire-level gRPC stream compression for OTAP exports (no-op for OTLP).
+    #[must_use]
+    pub fn with_otap_grpc_compression(self, compression: OtlpCompression) -> Self {
+        match self {
+            Self::Otlp(e) => Self::Otlp(e),
+            Self::Otap(e) => Self::Otap(Box::new(e.with_grpc_compression(compression))),
         }
     }
 
@@ -125,6 +179,7 @@ impl TelemetryExporter {
 pub struct OtlpGrpcExporter {
     endpoint: String,
     channel: Channel,
+    compression: OtlpCompression,
     max_retries: usize,
     initial_backoff: Duration,
     shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
@@ -147,10 +202,18 @@ impl OtlpGrpcExporter {
         Ok(Self {
             endpoint,
             channel,
+            compression: OtlpCompression::None,
             max_retries,
             initial_backoff: Duration::from_millis(50),
             shutdown: None,
         })
+    }
+
+    /// Configures wire-level gRPC compression (`none`, `gzip`, or `zstd`).
+    #[must_use]
+    pub const fn with_compression(mut self, compression: OtlpCompression) -> Self {
+        self.compression = compression;
+        self
     }
 
     /// Attaches a shutdown flag + wakeup notifier so retry backoff sleeps cancel immediately
@@ -184,6 +247,9 @@ impl OtlpGrpcExporter {
 
     pub async fn export_metrics(&self, req: ExportMetricsServiceRequest) -> Result<()> {
         let mut client = MetricsServiceClient::new(self.channel.clone());
+        if let Some(enc) = self.compression.to_tonic_encoding() {
+            client = client.send_compressed(enc);
+        }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
             let is_last = attempt == self.max_retries;
@@ -217,6 +283,9 @@ impl OtlpGrpcExporter {
 
     pub async fn export_traces(&self, req: ExportTraceServiceRequest) -> Result<()> {
         let mut client = TraceServiceClient::new(self.channel.clone());
+        if let Some(enc) = self.compression.to_tonic_encoding() {
+            client = client.send_compressed(enc);
+        }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
             let is_last = attempt == self.max_retries;
@@ -249,6 +318,9 @@ impl OtlpGrpcExporter {
 
     pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
         let mut client = LogsServiceClient::new(self.channel.clone());
+        if let Some(enc) = self.compression.to_tonic_encoding() {
+            client = client.send_compressed(enc);
+        }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
             let is_last = attempt == self.max_retries;

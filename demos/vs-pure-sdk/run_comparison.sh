@@ -58,12 +58,17 @@ NODEJS_CONCURRENCY="${NODEJS_CONCURRENCY:-32}"
 NODEJS_FIXED_RPS="${NODEJS_FIXED_RPS:-2000}"
 
 LANGUAGES="${LANGUAGES:-java go python nodejs}"
+MODES="${MODES:-pure mmap mmap-otap}"
+OTLP_COMPRESSION="${OTLP_COMPRESSION:-gzip}"
+OTAP_IPC_COMPRESSION="${OTAP_IPC_COMPRESSION:-none}"
+OTAP_GRPC_COMPRESSION="${OTAP_GRPC_COMPRESSION:-zstd}"
 CASES="${CASES:-fixed-rate saturation}"
 RUN_CONCURRENCY_SWEEP="${RUN_CONCURRENCY_SWEEP:-0}"
 SWEEP_CONCURRENCIES="${SWEEP_CONCURRENCIES:-1 4 16 32}"
 SWEEP_WARMUP_SECS="${SWEEP_WARMUP_SECS:-3}"
 SWEEP_DURATION_SECS="${SWEEP_DURATION_SECS:-10}"
 JSON_OUT="${JSON_OUT:-}"
+MERGE_JSON="${MERGE_JSON:-0}"
 
 usage() {
   cat <<'EOF'
@@ -73,11 +78,17 @@ Options:
   --sweep              Also run 4-language concurrency scaling sweep (c = 1, 4, 16, 32)
   --sweep-only         Run only the concurrency scaling sweep (skip fixed-rate & saturation)
   --skip-build         Reuse already-built Docker images (same as SKIP_BUILD=1)
+  --modes "<list>"     Space-separated modes to run (default: "pure mmap mmap-otap")
   --json-out <path>    Write structured benchmark JSON report to <path>
+  --merge-into <path>  Merge newly run trials into an existing <path> JSON (replaces only
+                       matching (case, lang, concurrency, mode) entries & recomputes deltas)
   -h, --help           Show this help text
 
 Environment overrides:
   LANGUAGES="java go python nodejs"
+  MODES="pure mmap mmap-otap"
+  OTLP_COMPRESSION="gzip"       # gzip | zstd (collector only) | none
+  OTAP_IPC_COMPRESSION="zstd"   # zstd | lz4 | none
   CASES="fixed-rate saturation"
   RUN_CONCURRENCY_SWEEP=1
   SWEEP_CONCURRENCIES="1 4 16 32"
@@ -103,8 +114,17 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --modes)
+      MODES="$2"
+      shift 2
+      ;;
     --json-out)
       JSON_OUT="$2"
+      shift 2
+      ;;
+    --merge-into)
+      JSON_OUT="$2"
+      MERGE_JSON=1
       shift 2
       ;;
     -h|--help)
@@ -235,6 +255,29 @@ read_mem_anon_bytes() {
   fi
 }
 
+is_mmap_mode() {
+  [[ "$1" == "mmap" || "$1" == "mmap-otap" ]]
+}
+
+# Read exact integer rx_bytes and tx_bytes summed across all container NICs via Docker Engine API
+# (zero observer effect; works on distroless/scratch images like otel-collector-contrib).
+read_net_rx_tx_bytes() {
+  local cname="$1"
+  curl -sf --unix-socket /var/run/docker.sock \
+    "http://localhost/containers/${cname}/stats?stream=false&one-shot=true" 2>/dev/null \
+    | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    nets = d.get("networks") or {}
+    rx = sum(int(v.get("rx_bytes", 0)) for v in nets.values())
+    tx = sum(int(v.get("tx_bytes", 0)) for v in nets.values())
+    print(f"{rx} {tx}")
+except Exception:
+    print("0 0")
+'
+}
+
 wait_http_ready() {
   local net="$1"
   local url="$2"
@@ -347,11 +390,16 @@ run_single_trial() {
     --opt o=size=256m,uid=10001,gid=10001,mode=0770 \
     "${vol}" >/dev/null
 
+  local otelcol_cfg="${SCRIPT_DIR}/otel-collector-config.yaml"
+  if [[ "${mode}" == "mmap-otap" ]]; then
+    otelcol_cfg="${SCRIPT_DIR}/otel-collector-otap-config.yaml"
+  fi
+
   log "=== [${lang} | ${mode} | ${case_name} | c=${concurrency}] Starting downstream OTel Collector ==="
   docker run -d --name "${otelcol}" --network "${net}" \
     --user 10001:10001 \
     --cpus=2 --memory=1g \
-    -v "${SCRIPT_DIR}/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+    -v "${otelcol_cfg}:/etc/otelcol-contrib/config.yaml:ro" \
     otel/opentelemetry-collector-contrib:0.161.0 \
     --config=/etc/otelcol-contrib/config.yaml >/dev/null
 
@@ -362,12 +410,20 @@ run_single_trial() {
   fi
 
   local col_cg=""
-  if [[ "${mode}" == "mmap" ]]; then
+  local export_proto="otlp"
+  if [[ "${mode}" == "mmap-otap" ]]; then
+    export_proto="otap"
+  fi
+  if is_mmap_mode "${mode}"; then
     docker run -d --name "${mmapcol}" --network "${net}" \
       --user 10001:10001 \
       --cpus="${COLLECTOR_CPUS}" --memory="${COLLECTOR_MEM}" \
       -e OTLP_MMAP_DIR=/otlp/export \
       -e "OTEL_EXPORTER_OTLP_ENDPOINT=http://${otelcol}:4317" \
+      -e "OTEL_EXPORTER_OTLP_COMPRESSION=${OTLP_COMPRESSION}" \
+      -e "OTLP_MMAP_EXPORT_PROTOCOL=${export_proto}" \
+      -e "OTLP_MMAP_OTAP_IPC_COMPRESSION=${OTAP_IPC_COMPRESSION}" \
+      -e "OTLP_MMAP_OTAP_GRPC_COMPRESSION=${OTAP_GRPC_COMPRESSION}" \
       -e OTLP_MMAP_FLUSH_INTERVAL_MS=1000 \
       -e OTLP_MMAP_METRIC_INTERVAL_MS=1000 \
       -v "${vol}:/otlp/export" \
@@ -377,15 +433,19 @@ run_single_trial() {
   fi
 
   local mmap_file="/otlp/export/${lang}.otlp"
+  local app_otel_mode="pure"
   local extra_args=()
-  if [[ "${mode}" == "mmap" ]]; then
+  if is_mmap_mode "${mode}"; then
+    app_otel_mode="mmap"
     extra_args+=(-v "${vol}:/otlp/export" -e "OTLP_MMAP_FILE=${mmap_file}" -e "OTLP_MMAP_PRESET=${MMAP_PRESET}")
+  elif [[ "${OTLP_COMPRESSION}" != "none" ]]; then
+    extra_args+=(-e "OTEL_EXPORTER_OTLP_COMPRESSION=${OTLP_COMPRESSION}")
   fi
 
   docker run -d --name "${app}" --network "${net}" \
     --user 10001:10001 \
     --cpus="${APP_CPUS}" --memory="${APP_MEM}" \
-    -e "OTEL_MODE=${mode}" \
+    -e "OTEL_MODE=${app_otel_mode}" \
     -e "OTEL_SERVICE_NAME=bench-${lang}-${mode}" \
     -e "OTEL_EXPORTER_OTLP_ENDPOINT=http://${otelcol}:4317" \
     -e "HTTP_PORT=8080" \
@@ -416,15 +476,16 @@ run_single_trial() {
     "${loadgen_args[@]}" -warmup 0s -duration "${warmup_s}s" \
     >"${warmup_json_file}" 2>/dev/null
 
-  # Let any warmup burst settle briefly before snapshot
-  sleep 0.5
+  # Let the final 1s warmup export batch flush cleanly before snapshotting CPU & network counters
+  sleep 1.5
 
-  # 2. Snapshot cgroup CPU counters right before measured window
-  local t0_ns app_cpu0 col_cpu0
+  # 2. Snapshot cgroup CPU counters & downstream OTel Collector network byte counters right before measured window
+  local t0_ns app_cpu0 col_cpu0 otel_rx0 otel_tx0
+  read -r otel_rx0 otel_tx0 <<< "$(read_net_rx_tx_bytes "${otelcol}")"
   t0_ns="$(date +%s%N)"
   app_cpu0="$(read_cpu_usec "${app}" "${app_cg}")"
   col_cpu0=0
-  if [[ "${mode}" == "mmap" ]]; then
+  if is_mmap_mode "${mode}"; then
     col_cpu0="$(read_cpu_usec "${mmapcol}" "${col_cg}")"
   fi
 
@@ -436,7 +497,7 @@ run_single_trial() {
       local a_cur a_anon c_cur c_anon
       a_cur="$(read_mem_current_bytes "${app}" "${app_cg}" 2>/dev/null || echo 0)"
       a_anon="$(read_mem_anon_bytes "${app}" "${app_cg}" 2>/dev/null || echo 0)"
-      if [[ "${mode}" == "mmap" ]]; then
+      if is_mmap_mode "${mode}"; then
         c_cur="$(read_mem_current_bytes "${mmapcol}" "${col_cg}" 2>/dev/null || echo 0)"
         c_anon="$(read_mem_anon_bytes "${mmapcol}" "${col_cg}" 2>/dev/null || echo 0)"
       else
@@ -467,7 +528,7 @@ run_single_trial() {
   app_peak="$(read_mem_peak_bytes "${app}" "${app_cg}")"
   col_cpu1=0
   col_peak=0
-  if [[ "${mode}" == "mmap" ]]; then
+  if is_mmap_mode "${mode}"; then
     col_cpu1="$(read_cpu_usec "${mmapcol}" "${col_cg}")"
     col_peak="$(read_mem_peak_bytes "${mmapcol}" "${col_cg}")"
   fi
@@ -476,14 +537,18 @@ run_single_trial() {
   kill "${sampler_pid}" >/dev/null 2>&1 || true
   wait "${sampler_pid}" 2>/dev/null || true
 
-  # 6. Flush & verify downstream OTel Collector actually received spans, metrics, and logs
+  # 6. Flush & drain all remaining telemetry from the measured window, then snapshot
+  #    downstream OTel Collector rx_bytes BEFORE scraping :8888/metrics so network bytes
+  #    reflect strictly telemetry wire traffic for the measured window.
   docker run --rm --user 10001:10001 --network "${net}" "${CURL_IMAGE}" -sf "http://${app}:8080/flush" >/dev/null 2>&1 || true
   sleep 2.5
+  local otel_rx1 otel_tx1
+  read -r otel_rx1 otel_tx1 <<< "$(read_net_rx_tx_bytes "${otelcol}")"
   local otelcol_counts
   otelcol_counts="$(scrape_otelcol_counts "${net}")"
 
   local dropped_frames=0
-  if [[ "${mode}" == "mmap" ]]; then
+  if is_mmap_mode "${mode}"; then
     dropped_frames="$(docker run --rm --user 10001:10001 -v "${vol}:/otlp/export:ro" \
       alpine:3.24 sh -c "od -An -tu8 -j88 -N8 ${mmap_file} 2>/dev/null | tr -d ' '" || echo 0)"
     dropped_frames="${dropped_frames:-0}"
@@ -495,6 +560,7 @@ run_single_trial() {
     "${t0_ns}" "${t1_ns}" \
     "${app_cpu0}" "${app_cpu1}" "${app_peak}" \
     "${col_cpu0}" "${col_cpu1}" "${col_peak}" \
+    "${otel_rx0}" "${otel_rx1}" "${otel_tx0}" "${otel_tx1}" \
     "${dropped_frames}" "${warmup_json_file}" "${load_json_file}" "${mem_log}" "${otelcol_counts}" >> "${RESULTS_JSONL}" <<'PYEOF'
 import json, sys
 
@@ -504,8 +570,9 @@ import json, sys
     t0_ns, t1_ns,
     app_cpu0, app_cpu1, app_peak,
     col_cpu0, col_cpu1, col_peak,
+    otel_rx0, otel_rx1, otel_tx0, otel_tx1,
     dropped_frames, warmup_json_file, load_json_file, mem_log, otelcol_counts_str,
-) = sys.argv[1:20]
+) = sys.argv[1:24]
 
 with open(warmup_json_file, "r", encoding="utf-8") as fh:
     warmup_load = json.load(fh)
@@ -529,6 +596,9 @@ wall_secs = (int(t1_ns) - int(t0_ns)) / 1e9
 app_cpu_usec = max(0, int(app_cpu1) - int(app_cpu0))
 col_cpu_usec = max(0, int(col_cpu1) - int(col_cpu0))
 tot_cpu_usec = app_cpu_usec + col_cpu_usec
+
+net_rx_bytes = max(0, int(otel_rx1) - int(otel_rx0))
+net_tx_bytes = max(0, int(otel_tx1) - int(otel_tx0))
 
 ok_reqs = max(1, int(load["success_requests"]))
 warmup_ok_reqs = int(warmup_load.get("success_requests", 0))
@@ -584,6 +654,14 @@ record = {
         "ram_peak_mib": round((int(app_peak) + int(col_peak)) / (1024.0 * 1024.0), 2),
         "anon_avg_mib": round(mean_mib(a_anons) + mean_mib(c_anons), 2),
     },
+    "network": {
+        "otelcol_rx_bytes": net_rx_bytes,
+        "otelcol_tx_bytes": net_tx_bytes,
+        "rx_mib": round(net_rx_bytes / (1024.0 * 1024.0), 3),
+        "rx_mb_per_sec": round((net_rx_bytes / (1024.0 * 1024.0)) / max(wall_secs, 0.001), 3),
+        "rx_bytes_per_req": round(net_rx_bytes / ok_reqs, 2),
+        "rx_kib_per_1k_req": round((net_rx_bytes / 1024.0) / (ok_reqs / 1000.0), 2),
+    },
     "otelcol_received": otelcol,
     "expected_spans": expected_events,
     "expected_logs": expected_events,
@@ -607,15 +685,17 @@ c = last["otelcol_received"]
 l = last["load"]
 a = last["app"]
 t = last["total"]
+n = last["network"]
 print(
     f"  verified [{lang}/{mode}/{case_name}/c={conc}] "
     f"rps={l['throughput_rps']:,.1f}, p99={l['latency_p99_ms']:.2f}ms, "
     f"app_cpu={a['cpu_pct']:.1f}%, tot_cpu={t['cpu_pct']:.1f}%, "
-    f"app_ram={a['ram_avg_mib']:.1f}MiB, tot_ram={t['ram_avg_mib']:.1f}MiB | "
+    f"app_ram={a['ram_avg_mib']:.1f}MiB, tot_ram={t['ram_avg_mib']:.1f}MiB, "
+    f"net={n['rx_mib']:.2f}MiB ({n['rx_bytes_per_req']:.1f}B/req) | "
     f"spans={c['spans']:,}/{last['expected_spans']:,} (drop {last['span_drop_pct']:.2f}%), "
     f"logs={c['logs']:,}/{last['expected_logs']:,} (drop {last['log_drop_pct']:.2f}%), "
     f"metrics={c['metric_points']:,}"
-    + (f", mmap_dropped_frames={last['mmap_dropped_frames']}" if mode == "mmap" else ""),
+    + (f", mmap_dropped_frames={last['mmap_dropped_frames']}" if mode in ("mmap", "mmap-otap") else ""),
     file=sys.stderr,
 )
 if c["spans"] <= 0 or c["metric_points"] <= 0 or c["logs"] <= 0:
@@ -633,34 +713,58 @@ print_summary() {
   host_info="Linux $(uname -r | cut -d- -f1) $(uname -m) (cgroup v2), $(nproc) vCPU ($(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo || echo unknown)), $(awk '/MemTotal/{printf "%.0f GiB RAM", $2/1048576}' /proc/meminfo)"
   docker_ver="$(docker version --format 'Docker {{.Server.Version}}' 2>/dev/null || echo Docker)"
 
-  python3 - "${RESULTS_JSONL}" "${JSON_OUT}" \
+  python3 - "${RESULTS_JSONL}" "${JSON_OUT}" "${MERGE_JSON}" \
     "${host_info}" "${docker_ver}" \
     "${APP_CPUS}" "${APP_MEM}" "${COLLECTOR_CPUS}" "${COLLECTOR_MEM}" \
     "${WARMUP_SECS}" "${DURATION_SECS}" "${SWEEP_WARMUP_SECS}" "${SWEEP_DURATION_SECS}" \
-    "${MMAP_PRESET}" \
+    "${MMAP_PRESET}" "${OTLP_COMPRESSION}" "${OTAP_IPC_COMPRESSION}" "${OTAP_GRPC_COMPRESSION}" \
     "${JAVA_FIXED_RPS}" "${JAVA_CONCURRENCY}" \
     "${GO_FIXED_RPS}" "${GO_CONCURRENCY}" \
     "${PYTHON_FIXED_RPS}" "${PYTHON_CONCURRENCY}" \
     "${NODEJS_FIXED_RPS}" "${NODEJS_CONCURRENCY}" <<'PYEOF'
-import json, sys
+import json, os, sys
 
 (
-    jsonl_path, json_out,
+    jsonl_path, json_out, merge_json_flag,
     host_info, docker_ver,
     app_cpus, app_mem, col_cpus, col_mem,
     warmup_s, dur_s, sweep_warmup_s, sweep_dur_s,
-    mmap_preset,
+    mmap_preset, otlp_compression, otap_ipc_compression, otap_grpc_compression,
     java_rps, java_conc,
     go_rps, go_conc,
     py_rps, py_conc,
     node_rps, node_conc,
-) = sys.argv[1:22]
+) = sys.argv[1:26]
 
-rows = []
+new_rows = []
 with open(jsonl_path, "r", encoding="utf-8") as fh:
     for line in fh:
         if line.strip():
-            rows.append(json.loads(line))
+            new_rows.append(json.loads(line))
+
+existing_doc = None
+if merge_json_flag == "1" and json_out and os.path.exists(json_out):
+    with open(json_out, "r", encoding="utf-8") as fh:
+        existing_doc = json.load(fh)
+    existing_rows = list(existing_doc.get("trials", [])) + list(existing_doc.get("concurrency_sweep", []))
+    key_fn = lambda r: (r["case"], r["lang"], int(r["concurrency"]), r["mode"])
+    merged = {key_fn(r): r for r in existing_rows}
+    for r in new_rows:
+        merged[key_fn(r)] = r
+    case_order = {"fixed-rate": 0, "saturation": 1, "concurrency-sweep": 2}
+    lang_order = {"java": 0, "go": 1, "python": 2, "nodejs": 3}
+    mode_order = {"pure": 0, "mmap": 1, "mmap-otap": 2}
+    rows = sorted(
+        merged.values(),
+        key=lambda r: (
+            case_order.get(r["case"], 9),
+            lang_order.get(r["lang"], 9),
+            int(r["concurrency"]),
+            mode_order.get(r["mode"], 9),
+        ),
+    )
+else:
+    rows = new_rows
 
 std_rows = [r for r in rows if r["case"] != "concurrency-sweep"]
 sweep_rows = [r for r in rows if r["case"] == "concurrency-sweep"]
@@ -674,6 +778,10 @@ langs = []
 for r in rows:
     if r["lang"] not in langs:
         langs.append(r["lang"])
+modes_present = []
+for r in rows:
+    if r["mode"] not in modes_present:
+        modes_present.append(r["mode"])
 
 def pct(new, old):
     if old == 0:
@@ -688,38 +796,46 @@ metrics_spec = [
     ("latency_p50_ms", "Latency p50 (ms)", lambda m, p: pct(m["load"]["latency_p50_ms"], p["load"]["latency_p50_ms"])),
     ("latency_p99_ms", "Latency p99 (ms)", lambda m, p: pct(m["load"]["latency_p99_ms"], p["load"]["latency_p99_ms"])),
     ("app_cpu_pct", "App CPU (%)", lambda m, p: pct(m["app"]["cpu_pct"], p["app"]["cpu_pct"])),
-    ("total_cpu_pct", "Total CPU (App + Sidecar %)", lambda m, p: pct(m["total"]["cpu_pct"], p["app"]["cpu_pct"])),
+    ("total_cpu_pct", "Total CPU (App + Sidecar %)", lambda m, p: pct(m["total"]["cpu_pct"], p["total"]["cpu_pct"] if p["mode"] != "pure" else p["app"]["cpu_pct"])),
     ("app_cpu_ms_per_1k", "App CPU ms / 1k req", lambda m, p: pct(m["app"]["cpu_ms_per_1k_req"], p["app"]["cpu_ms_per_1k_req"])),
-    ("total_cpu_ms_per_1k", "Total CPU ms / 1k req (App + Sidecar)", lambda m, p: pct(m["total"]["cpu_ms_per_1k_req"], p["app"]["cpu_ms_per_1k_req"])),
+    ("total_cpu_ms_per_1k", "Total CPU ms / 1k req (App + Sidecar)", lambda m, p: pct(m["total"]["cpu_ms_per_1k_req"], p["total"]["cpu_ms_per_1k_req"] if p["mode"] != "pure" else p["app"]["cpu_ms_per_1k_req"])),
     ("app_ram_avg_mib", "App RAM Avg (MiB)", lambda m, p: pct(m["app"]["ram_avg_mib"], p["app"]["ram_avg_mib"])),
-    ("total_ram_avg_mib", "Total RAM Avg (App + Sidecar MiB)", lambda m, p: pct(m["total"]["ram_avg_mib"], p["app"]["ram_avg_mib"])),
+    ("total_ram_avg_mib", "Total RAM Avg (App + Sidecar MiB)", lambda m, p: pct(m["total"]["ram_avg_mib"], p["total"]["ram_avg_mib"] if p["mode"] != "pure" else p["app"]["ram_avg_mib"])),
     ("app_ram_peak_mib", "App RAM Peak (MiB)", lambda m, p: pct(m["app"]["ram_peak_mib"], p["app"]["ram_peak_mib"])),
-    ("total_ram_peak_mib", "Total RAM Peak (App + Sidecar MiB)", lambda m, p: pct(m["total"]["ram_peak_mib"], p["app"]["ram_peak_mib"])),
+    ("total_ram_peak_mib", "Total RAM Peak (App + Sidecar MiB)", lambda m, p: pct(m["total"]["ram_peak_mib"], p["total"]["ram_peak_mib"] if p["mode"] != "pure" else p["app"]["ram_peak_mib"])),
     ("app_anon_rss_mib", "App Private Anon RSS (MiB)", lambda m, p: pct(m["app"]["anon_avg_mib"], p["app"]["anon_avg_mib"])),
-    ("total_anon_rss_mib", "Total Private Anon RSS (MiB)", lambda m, p: pct(m["total"]["anon_avg_mib"], p["app"]["anon_avg_mib"])),
+    ("total_anon_rss_mib", "Total Private Anon RSS (MiB)", lambda m, p: pct(m["total"]["anon_avg_mib"], p["total"]["anon_avg_mib"] if p["mode"] != "pure" else p["app"]["anon_avg_mib"])),
+    ("net_rx_mib", "Network Bytes Sent (MiB)", lambda m, p: pct(m["network"]["rx_mib"], p["network"]["rx_mib"])),
+    ("net_rx_bytes_per_req", "Network Bytes / Request", lambda m, p: pct(m["network"]["rx_bytes_per_req"], p["network"]["rx_bytes_per_req"])),
 ]
 
-deltas_pct = {}
-for case_name in cases:
-    case_deltas = {}
-    for key, _label, fn in metrics_spec:
-        per_lang = {}
-        vals = []
-        for lang in langs:
-            pure = by_key.get((case_name, lang, "pure"))
-            mmap = by_key.get((case_name, lang, "mmap"))
-            if pure and mmap:
-                v = round(fn(mmap, pure), 1)
-                per_lang[lang] = v
-                vals.append(v)
-        if vals:
-            per_lang["overall_avg"] = round(sum(vals) / len(vals), 1)
-        case_deltas[key] = per_lang
-    deltas_pct[case_name] = case_deltas
+def compute_deltas(new_mode, base_mode):
+    out = {}
+    for case_name in cases:
+        case_deltas = {}
+        for key, _label, fn in metrics_spec:
+            per_lang = {}
+            vals = []
+            for lang in langs:
+                base = by_key.get((case_name, lang, base_mode))
+                new = by_key.get((case_name, lang, new_mode))
+                if base and new:
+                    v = round(fn(new, base), 1)
+                    per_lang[lang] = v
+                    vals.append(v)
+            if vals:
+                per_lang["overall_avg"] = round(sum(vals) / len(vals), 1)
+            case_deltas[key] = per_lang
+        out[case_name] = case_deltas
+    return out
+
+deltas_pct = compute_deltas("mmap", "pure")
+deltas_otap_vs_pure_pct = compute_deltas("mmap-otap", "pure")
+deltas_otap_vs_mmap_pct = compute_deltas("mmap-otap", "mmap")
 
 if json_out:
     doc = {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
         "environment": {
             "host": host_info,
             "docker": docker_ver,
@@ -738,22 +854,26 @@ if json_out:
                 "measured_secs": int(sweep_dur_s),
             },
             "mmap_preset": mmap_preset,
+            "otlp_compression": otlp_compression,
+            "otap_ipc_compression": otap_ipc_compression,
+            "otap_grpc_compression": otap_grpc_compression,
             "export_cadence_ms": 1000,
+            "modes": modes_present,
         },
         "languages": {
             "java": {
                 "display_name": "Java 25",
                 "runtime": "Eclipse Temurin 25 JRE",
                 "pure_sdk": "opentelemetry-sdk 1.49.0",
-                "mmap_sdk": "OTLP-MMAP v2 Java FFM",
+                "mmap_sdk": "OTLP-MMAP Java",
                 "fixed_rps": int(java_rps),
                 "saturation_concurrency": int(java_conc),
             },
             "go": {
                 "display_name": "Go 1.26",
-                "runtime": "Go 1.26.7 (net/http)",
+                "runtime": "Go 1.26 (net/http)",
                 "pure_sdk": "go.opentelemetry.io/otel v1.48.0",
-                "mmap_sdk": "OTLP-MMAP v2 Pure Go",
+                "mmap_sdk": "OTLP-MMAP Go",
                 "fixed_rps": int(go_rps),
                 "saturation_concurrency": int(go_conc),
             },
@@ -761,7 +881,7 @@ if json_out:
                 "display_name": "Python 3.14",
                 "runtime": "CPython 3.14 (Flask + Waitress)",
                 "pure_sdk": "opentelemetry-sdk 1.46.1",
-                "mmap_sdk": "OTLP-MMAP v2 Python PyO3",
+                "mmap_sdk": "OTLP-MMAP Python",
                 "fixed_rps": int(py_rps),
                 "saturation_concurrency": int(py_conc),
             },
@@ -769,18 +889,31 @@ if json_out:
                 "display_name": "Node.js 24",
                 "runtime": "Node.js 24 (node:http)",
                 "pure_sdk": "@opentelemetry/sdk-* 2.0.1 / 0.202.0",
-                "mmap_sdk": "OTLP-MMAP v2 C++20 N-API",
+                "mmap_sdk": "OTLP-MMAP Node.js",
                 "fixed_rps": int(node_rps),
                 "saturation_concurrency": int(node_conc),
             },
         },
         "trials": std_rows,
         "deltas_pct": deltas_pct,
+        "deltas_otap_vs_pure_pct": deltas_otap_vs_pure_pct,
+        "deltas_otap_vs_mmap_pct": deltas_otap_vs_mmap_pct,
         "concurrency_sweep": sweep_rows,
     }
+    if existing_doc and "compression_isolation" in existing_doc:
+        doc["compression_isolation"] = existing_doc["compression_isolation"]
     with open(json_out, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
+
+otap_comp_lbl = otap_grpc_compression if otap_ipc_compression == "none" else (
+    otap_ipc_compression if otap_grpc_compression == "none" else f"{otap_ipc_compression}+{otap_grpc_compression}"
+)
+mode_titles = {
+    "pure": f"OTel SDK (OTLP+{otlp_compression})",
+    "mmap": f"OTLP-MMAP + OTLP ({otlp_compression})",
+    "mmap-otap": f"OTLP-MMAP + OTAP ({otap_comp_lbl})",
+}
 
 for case_name in cases:
     print("")
@@ -788,62 +921,69 @@ for case_name in cases:
     print(f"CASE: {case_name.upper()}")
     print("======================================================================")
     print("")
-    print("### Raw Measured Metrics (Pure SDK vs MMAP v2 App / Sidecar / Total)")
+    print("### Raw Measured Metrics (OTel SDK OTLP vs OTLP-MMAP OTLP vs OTLP-MMAP OTAP)")
     print("")
-    print("| Language | Component | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Avg CPU% | CPU Core-s | CPU ms/1k req | RAM Avg (MiB) | RAM Peak (MiB) | Anon RSS (MiB) | Spans / Metrics / Logs | Span / Log Drop % | MMap Drops |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
+    print("| Language | Component | Throughput (req/s) | p50 (ms) | p99 (ms) | Avg CPU% | CPU ms/1k | RAM Avg (MiB) | Anon RSS (MiB) | Net MiB | Net B/req | Spans / Metrics / Logs | Span/Log Drop % | MMap Drops |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
     for lang in langs:
-        pure = by_key.get((case_name, lang, "pure"))
-        mmap = by_key.get((case_name, lang, "mmap"))
-        if pure:
-            l = pure["load"]
-            a = pure["app"]
-            oc = pure["otelcol_received"]
-            print(
-                f"| {lang} | Traditional OTel SDK (`pure`) | {l['throughput_rps']:,.1f} | {l['latency_p50_ms']:.2f} | {l['latency_p95_ms']:.2f} | {l['latency_p99_ms']:.2f} "
-                f"| {a['cpu_pct']:.1f}% | {a['cpu_core_secs']:.2f} | {a['cpu_ms_per_1k_req']:.2f} | {a['ram_avg_mib']:.1f} | {a['ram_peak_mib']:.1f} | {a['anon_avg_mib']:.1f} "
-                f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {pure['span_drop_pct']:.2f}% / {pure['log_drop_pct']:.2f}% | - |"
-            )
-        if mmap:
-            l = mmap["load"]
-            a = mmap["app"]
-            c = mmap["collector"]
-            t = mmap["total"]
-            oc = mmap["otelcol_received"]
-            d = mmap["mmap_dropped_frames"]
-            print(
-                f"| {lang} | MMAP v2 App only (`mmap-app`) | {l['throughput_rps']:,.1f} | {l['latency_p50_ms']:.2f} | {l['latency_p95_ms']:.2f} | {l['latency_p99_ms']:.2f} "
-                f"| {a['cpu_pct']:.1f}% | {a['cpu_core_secs']:.2f} | {a['cpu_ms_per_1k_req']:.2f} | {a['ram_avg_mib']:.1f} | {a['ram_peak_mib']:.1f} | {a['anon_avg_mib']:.1f} "
-                f"| *(via sidecar)* | *(via sidecar)* | {d:,} |"
-            )
-            print(
-                f"| {lang} | MMAP v2 Sidecar (`otlp-mmap-collector`) | - | - | - | - "
-                f"| {c['cpu_pct']:.1f}% | {c['cpu_core_secs']:.2f} | {c['cpu_ms_per_1k_req']:.2f} | {c['ram_avg_mib']:.1f} | {c['ram_peak_mib']:.1f} | {c['anon_avg_mib']:.1f} "
-                f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {mmap['span_drop_pct']:.2f}% / {mmap['log_drop_pct']:.2f}% | - |"
-            )
-            print(
-                f"| {lang} | **MMAP v2 Total (`app + sidecar`)** | **{l['throughput_rps']:,.1f}** | **{l['latency_p50_ms']:.2f}** | **{l['latency_p95_ms']:.2f}** | **{l['latency_p99_ms']:.2f}** "
-                f"| **{t['cpu_pct']:.1f}%** | **{t['cpu_core_secs']:.2f}** | **{t['cpu_ms_per_1k_req']:.2f}** | **{t['ram_avg_mib']:.1f}** | **{t['ram_peak_mib']:.1f}** | **{t['anon_avg_mib']:.1f}** "
-                f"| **{oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,}** | **{mmap['span_drop_pct']:.2f}% / {mmap['log_drop_pct']:.2f}%** | **{d:,}** |"
-            )
-
-    print("")
-    print("### Exact % Change: OTLP-MMAP v2 vs Traditional OTel SDK (`(mmap - pure) / pure`)")
-    print("")
-    lang_labels = {"java": "Java", "python": "Python", "go": "Go", "nodejs": "Node.js"}
-    print("| Metric | " + " | ".join(f"{lang_labels.get(l, l.capitalize())} % Change" for l in langs) + " | Overall Avg % Change |")
-    print("|---|" + "---:|" * (len(langs) + 1))
-
-    for key, label, _fn in metrics_spec:
-        cells = []
-        per_lang = deltas_pct[case_name][key]
-        for lang in langs:
-            if lang in per_lang:
-                cells.append(fmt_pct(per_lang[lang]))
+        for mode in ("pure", "mmap", "mmap-otap"):
+            rec = by_key.get((case_name, lang, mode))
+            if not rec:
+                continue
+            l = rec["load"]
+            a = rec["app"]
+            c = rec["collector"]
+            t = rec["total"]
+            n = rec["network"]
+            oc = rec["otelcol_received"]
+            d = rec["mmap_dropped_frames"]
+            if mode == "pure":
+                print(
+                    f"| {lang} | {mode_titles[mode]} | {l['throughput_rps']:,.1f} | {l['latency_p50_ms']:.2f} | {l['latency_p99_ms']:.2f} "
+                    f"| {a['cpu_pct']:.1f}% | {a['cpu_ms_per_1k_req']:.2f} | {a['ram_avg_mib']:.1f} | {a['anon_avg_mib']:.1f} "
+                    f"| {n['rx_mib']:.2f} | {n['rx_bytes_per_req']:.1f} "
+                    f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}% | - |"
+                )
             else:
-                cells.append("n/a")
-        avg_str = fmt_pct(per_lang["overall_avg"]) if "overall_avg" in per_lang else "n/a"
-        print(f"| {label} | " + " | ".join(cells) + f" | **{avg_str}** |")
+                tag = "OTLP" if mode == "mmap" else "OTAP"
+                print(
+                    f"| {lang} | MMAP ({tag}) App only | {l['throughput_rps']:,.1f} | {l['latency_p50_ms']:.2f} | {l['latency_p99_ms']:.2f} "
+                    f"| {a['cpu_pct']:.1f}% | {a['cpu_ms_per_1k_req']:.2f} | {a['ram_avg_mib']:.1f} | {a['anon_avg_mib']:.1f} "
+                    f"| *(via sidecar)* | *(via sidecar)* | *(via sidecar)* | *(via sidecar)* | {d:,} |"
+                )
+                print(
+                    f"| {lang} | MMAP ({tag}) Sidecar | - | - | - "
+                    f"| {c['cpu_pct']:.1f}% | {c['cpu_ms_per_1k_req']:.2f} | {c['ram_avg_mib']:.1f} | {c['anon_avg_mib']:.1f} "
+                    f"| {n['rx_mib']:.2f} | {n['rx_bytes_per_req']:.1f} "
+                    f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}% | - |"
+                )
+                print(
+                    f"| {lang} | **{mode_titles[mode]} Total** | **{l['throughput_rps']:,.1f}** | **{l['latency_p50_ms']:.2f}** | **{l['latency_p99_ms']:.2f}** "
+                    f"| **{t['cpu_pct']:.1f}%** | **{t['cpu_ms_per_1k_req']:.2f}** | **{t['ram_avg_mib']:.1f}** | **{t['anon_avg_mib']:.1f}** "
+                    f"| **{n['rx_mib']:.2f}** | **{n['rx_bytes_per_req']:.1f}** "
+                    f"| **{oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,}** | **{rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}%** | **{d:,}** |"
+                )
+
+    lang_labels = {"java": "Java", "python": "Python", "go": "Go", "nodejs": "Node.js"}
+    for title_lbl, delta_map in (
+        ("OTLP-MMAP (OTLP) vs OTel SDK (OTLP)", deltas_pct),
+        ("OTLP-MMAP (OTAP) vs OTel SDK (OTLP)", deltas_otap_vs_pure_pct),
+        ("OTLP-MMAP (OTAP) vs OTLP-MMAP (OTLP)", deltas_otap_vs_mmap_pct),
+    ):
+        if not any(delta_map.get(case_name, {}).get(k) for k, _, _ in metrics_spec):
+            continue
+        print("")
+        print(f"### Exact % Change: {title_lbl}")
+        print("")
+        print("| Metric | " + " | ".join(f"{lang_labels.get(l, l.capitalize())} % Change" for l in langs) + " | Overall Avg % Change |")
+        print("|---|" + "---:|" * (len(langs) + 1))
+        for key, label, _fn in metrics_spec:
+            cells = []
+            per_lang = delta_map[case_name][key]
+            for lang in langs:
+                cells.append(fmt_pct(per_lang[lang]) if lang in per_lang else "n/a")
+            avg_str = fmt_pct(per_lang["overall_avg"]) if "overall_avg" in per_lang else "n/a"
+            print(f"| {label} | " + " | ".join(cells) + f" | **{avg_str}** |")
 
 if sweep_rows:
     print("")
@@ -854,18 +994,20 @@ if sweep_rows:
     concs = sorted({int(r["concurrency"]) for r in sweep_rows})
     for lang in langs:
         print(f"\n### {lang.upper()} Concurrency Scaling")
-        print("| c | Mode | Throughput (req/s) | p99 (ms) | App CPU% | Sidecar CPU% | Total CPU% | Total CPU ms/1k | App RAM | Sidecar RAM | Total RAM | Span/Log Drop % | MMap Drops |")
+        print("| c | Mode | Throughput (req/s) | p99 (ms) | App CPU% | Sidecar CPU% | Total CPU% | Total CPU ms/1k | Total RAM | Net MiB | Net B/req | Span/Log Drop % | MMap Drops |")
         print("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for c in concs:
-            for mode in ("pure", "mmap"):
+            for mode in ("pure", "mmap", "mmap-otap"):
                 r = sweep_by.get((lang, c, mode))
                 if not r:
                     continue
+                n = r["network"]
                 print(
                     f"| {c} | {mode} | {r['load']['throughput_rps']:,.1f} | {r['load']['latency_p99_ms']:.2f} "
                     f"| {r['app']['cpu_pct']:.1f}% | {r['collector']['cpu_pct']:.1f}% | {r['total']['cpu_pct']:.1f}% "
-                    f"| {r['total']['cpu_ms_per_1k_req']:.1f} | {r['app']['ram_avg_mib']:.1f} | {r['collector']['ram_avg_mib']:.1f} "
-                    f"| {r['total']['ram_avg_mib']:.1f} | {r['span_drop_pct']:.1f}% / {r['log_drop_pct']:.1f}% | {r['mmap_dropped_frames']:,} |"
+                    f"| {r['total']['cpu_ms_per_1k_req']:.1f} | {r['total']['ram_avg_mib']:.1f} "
+                    f"| {n['rx_mib']:.2f} | {n['rx_bytes_per_req']:.1f} "
+                    f"| {r['span_drop_pct']:.1f}% / {r['log_drop_pct']:.1f}% | {r['mmap_dropped_frames']:,} |"
                 )
 PYEOF
 }
@@ -874,15 +1016,17 @@ main() {
   build_images
   for case_name in ${CASES}; do
     for lang in ${LANGUAGES}; do
-      run_single_trial "${lang}" "pure" "${case_name}"
-      run_single_trial "${lang}" "mmap" "${case_name}"
+      for mode in ${MODES}; do
+        run_single_trial "${lang}" "${mode}" "${case_name}"
+      done
     done
   done
   if [[ "${RUN_CONCURRENCY_SWEEP}" == "1" ]]; then
     for lang in ${LANGUAGES}; do
       for conc in ${SWEEP_CONCURRENCIES}; do
-        run_single_trial "${lang}" "pure" "concurrency-sweep" "${conc}" "${SWEEP_WARMUP_SECS}" "${SWEEP_DURATION_SECS}"
-        run_single_trial "${lang}" "mmap" "concurrency-sweep" "${conc}" "${SWEEP_WARMUP_SECS}" "${SWEEP_DURATION_SECS}"
+        for mode in ${MODES}; do
+          run_single_trial "${lang}" "${mode}" "concurrency-sweep" "${conc}" "${SWEEP_WARMUP_SECS}" "${SWEEP_DURATION_SECS}"
+        done
       done
     done
   fi
