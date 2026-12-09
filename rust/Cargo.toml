@@ -21,19 +21,21 @@ criterion = { version = "0.8", features = ["html_reports"] }
 libc = "0.2"
 memmap2 = "0.9"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "metrics", "trace", "logs"] }
+otel-arrow-dfe-pdata = "0.68.0"
 parking_lot = "0.12"
 prost = "0.14"
 smallvec = "1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 otlp-mmap-core = { path = "crates/otlp-mmap-core" }
 otlp-mmap-collector = { path = "crates/otlp-mmap-collector" }
+otlp-mmap-sdk = { path = "crates/otlp-mmap-sdk" }
 
 [profile.release]
 lto = "thin"

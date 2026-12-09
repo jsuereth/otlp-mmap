@@ -4,17 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Zero-alloc OTLP-MMAP v2 collector daemon and OTLP/gRPC exporter"
+description = "Zero-alloc OTLP-MMAP v2 collector daemon with OTLP/gRPC and OTAP/Arrow exporters"
 
 [dependencies]
 ahash.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 opentelemetry-proto.workspace = true
+otel-arrow-dfe-pdata.workspace = true
 otlp-mmap-core.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
 smallvec.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
@@ -23,6 +25,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+otlp-mmap-sdk.workspace = true
 tempfile.workspace = true
 
 [[bench]]

@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+use crate::otap::{IpcCompression, OtapGrpcExporter};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
@@ -10,11 +11,111 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, trace_service_client::TraceServiceClient,
 };
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tonic::transport::{Channel, Endpoint};
+
+/// Downstream wire protocol used by `otlp-mmap-collector`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ExportProtocol {
+    /// Standard OTLP/gRPC unary export (`MetricsService`, `TraceService`, `LogsService`).
+    #[default]
+    Otlp,
+    /// OpenTelemetry with Apache Arrow bidirectional streaming (`ArrowMetricsService`,
+    /// `ArrowTracesService`, `ArrowLogsService`).
+    Otap,
+}
+
+impl fmt::Display for ExportProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Otlp => f.write_str("otlp"),
+            Self::Otap => f.write_str("otap"),
+        }
+    }
+}
+
+/// Protocol-agnostic telemetry exporter dispatching to either OTLP/gRPC or OTAP/Arrow.
+pub enum TelemetryExporter {
+    Otlp(OtlpGrpcExporter),
+    Otap(Box<OtapGrpcExporter>),
+}
+
+impl TelemetryExporter {
+    /// Creates a lazy-connecting exporter for the selected `protocol`.
+    pub fn new(
+        protocol: ExportProtocol,
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        otap_ipc_compression: IpcCompression,
+    ) -> Result<Self> {
+        match protocol {
+            ExportProtocol::Otlp => Ok(Self::Otlp(OtlpGrpcExporter::new(endpoint, max_retries)?)),
+            ExportProtocol::Otap => Ok(Self::Otap(Box::new(OtapGrpcExporter::new(
+                endpoint,
+                max_retries,
+                otap_ipc_compression,
+            )?))),
+        }
+    }
+
+    /// Attaches a shutdown flag + wakeup notifier so retry backoff sleeps cancel immediately
+    /// on graceful shutdown (`R-12`).
+    pub fn with_shutdown(self, flag: Arc<AtomicBool>, notify: Arc<Notify>) -> Self {
+        match self {
+            Self::Otlp(e) => Self::Otlp(e.with_shutdown(flag, notify)),
+            Self::Otap(e) => Self::Otap(Box::new(e.with_shutdown(flag, notify))),
+        }
+    }
+
+    #[must_use]
+    pub const fn protocol(&self) -> ExportProtocol {
+        match self {
+            Self::Otlp(_) => ExportProtocol::Otlp,
+            Self::Otap(_) => ExportProtocol::Otap,
+        }
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        match self {
+            Self::Otlp(e) => e.endpoint(),
+            Self::Otap(e) => e.endpoint(),
+        }
+    }
+
+    pub async fn export_metrics(&self, req: ExportMetricsServiceRequest) -> Result<()> {
+        match self {
+            Self::Otlp(e) => e.export_metrics(req).await,
+            Self::Otap(e) => e.export_metrics(req).await,
+        }
+    }
+
+    pub async fn export_traces(&self, req: ExportTraceServiceRequest) -> Result<()> {
+        match self {
+            Self::Otlp(e) => e.export_traces(req).await,
+            Self::Otap(e) => e.export_traces(req).await,
+        }
+    }
+
+    pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
+        match self {
+            Self::Otlp(e) => e.export_logs(req).await,
+            Self::Otap(e) => e.export_logs(req).await,
+        }
+    }
+
+    /// Gracefully closes any active streaming sessions (no-op for unary OTLP/gRPC).
+    pub async fn shutdown(&self) -> Result<()> {
+        match self {
+            Self::Otlp(_) => Ok(()),
+            Self::Otap(e) => e.shutdown().await,
+        }
+    }
+}
 
 /// Zero-clone OTLP/gRPC exporter with exponential retry backoff (ADR-004),
 /// shutdown-cancellable retries (`R-12`), and non-loopback plaintext warning (`R-16`).
@@ -179,12 +280,23 @@ impl OtlpGrpcExporter {
     }
 }
 
-fn normalize_endpoint(ep: String) -> String {
+pub(crate) fn normalize_endpoint(ep: String) -> String {
     if ep.starts_with("http://") || ep.starts_with("https://") {
         ep
     } else {
         format!("http://{ep}")
     }
+}
+
+/// Returns `true` if a `ResourceExhausted` message indicates an oversized payload
+/// that should not be retried (`R-12`).
+pub(crate) fn is_oversized_resource_exhausted_msg(msg: &str) -> bool {
+    let msg = msg.to_ascii_lowercase();
+    msg.contains("length")
+        || msg.contains("size")
+        || msg.contains("limit")
+        || msg.contains("large")
+        || msg.contains("exceed")
 }
 
 /// Returns `true` if `endpoint` uses plaintext `http://` targeting a non-loopback host (`R-16`).
@@ -211,14 +323,7 @@ pub fn is_status_retryable(status: &tonic::Status) -> bool {
         | tonic::Code::DeadlineExceeded
         | tonic::Code::Aborted
         | tonic::Code::Internal => true,
-        tonic::Code::ResourceExhausted => {
-            let msg = status.message().to_ascii_lowercase();
-            !(msg.contains("length")
-                || msg.contains("size")
-                || msg.contains("limit")
-                || msg.contains("large")
-                || msg.contains("exceed"))
-        }
+        tonic::Code::ResourceExhausted => !is_oversized_resource_exhausted_msg(status.message()),
         _ => false,
     }
 }
