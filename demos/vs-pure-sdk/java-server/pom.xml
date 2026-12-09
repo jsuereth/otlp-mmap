@@ -14,7 +14,7 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>25</maven.compiler.release>
-        <otel.version>1.49.0</otel.version>
+        <otel.version>1.67.0</otel.version>
     </properties>
 
     <dependencies>
