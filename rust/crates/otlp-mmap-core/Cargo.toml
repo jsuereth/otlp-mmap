@@ -1,24 +1,22 @@
 [package]
 name = "otlp-mmap-core"
 version.workspace = true
-authors.workspace = true
-repository.workspace = true
-license.workspace = true
-publish.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
+description = "Core OTLP-MMAP v2 shared-memory transport, Dictionary v2, and zero-copy dual-mode codecs (0x01 / 0x02)"
 
 [dependencies]
-otlp-mmap-protocol = { path = "../otlp-mmap-protocol" }
+ahash.workspace = true
+libc.workspace = true
 memmap2.workspace = true
-prost.workspace = true
+parking_lot.workspace = true
 thiserror.workspace = true
-opentelemetry-proto.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 criterion.workspace = true
+tempfile.workspace = true
 
 [[bench]]
-name = "ring_benchmark"
+name = "core_bench"
 harness = false

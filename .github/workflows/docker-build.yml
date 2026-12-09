@@ -4,7 +4,14 @@ on:
   push:
     branches:
       - main
+      - v2
+    tags:
+      - "v*"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -12,45 +19,54 @@ env:
 
 permissions:
   contents: read
-  packages: write
-  attestations: write
-  id-token: write
 
 jobs:
   build_and_publish:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
         include:
-          - image: mmap-demo
-            dockerfile: ./java/otlp-mmap/Dockerfile
-            context: ./java/otlp-mmap
-          - image: mmap-collector
-            dockerfile: ./rust/mmap-collector.Dockerfile
+          - image: otlp-mmap-collector
+            dockerfile: ./rust/collector.Dockerfile
             context: ./rust
-          - image: mmap-python-demo
-            dockerfile: ./python/otlp-mmap-example-server/Dockerfile
+          - image: otlp-mmap-demo-rust
+            dockerfile: ./rust/sdk-demo.Dockerfile
+            context: ./rust
+          - image: otlp-mmap-demo-java
+            dockerfile: ./sdk/java/Dockerfile
+            context: ./sdk/java
+          - image: otlp-mmap-demo-go
+            dockerfile: ./sdk/go/Dockerfile
+            context: ./sdk/go
+          - image: otlp-mmap-demo-python
+            dockerfile: ./sdk/python/Dockerfile
             context: .
-          # - image: otlp-mmap-python-base
-          #   dockerfile: ./rust/python-lib.Dockerfile
-          #   context: ./rust
+          - image: otlp-mmap-demo-nodejs
+            dockerfile: ./sdk/nodejs/Dockerfile
+            context: ./sdk/nodejs
 
     steps:
-      - name: checkout
+      - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: setup-buildx
+      - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: gh-docker-login
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: extract-meta ${{ matrix.image }}
+      - name: Extract metadata (${{ matrix.image }})
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -61,7 +77,7 @@ jobs:
             type=semver,pattern=v{{version}}
             type=sha,format=short
 
-      - name: build-push ${{ matrix.image }}
+      - name: Build and push (${{ matrix.image }})
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -70,9 +86,14 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=pub-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=pub-${{ matrix.image }}
           provenance: true
           sbom: true
 
-      - name: report-digest
+      - name: Report digest
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          echo "Image ${{ matrix.image }} pushed with digest: ${{ steps.push.outputs.digest }}"
+          echo "Image ${IMAGE_NAME} pushed with digest: ${IMAGE_DIGEST}"

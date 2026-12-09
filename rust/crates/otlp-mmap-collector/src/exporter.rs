@@ -1,308 +1,224 @@
-//! Exporter traits and default OTLP/gRPC exporter implementation with retry backoff.
+#![deny(unsafe_code)]
 
-use std::future::Future;
-
-use opentelemetry_proto::tonic::collector::{
-    logs::v1::{ExportLogsServiceRequest, logs_service_client::LogsServiceClient},
-    metrics::v1::{ExportMetricsServiceRequest, metrics_service_client::MetricsServiceClient},
-    trace::v1::{ExportTraceServiceRequest, trace_service_client::TraceServiceClient},
+use anyhow::Result;
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
 };
-use tonic::{
-    Code, Status,
-    transport::{Channel, Endpoint},
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsServiceRequest, metrics_service_client::MetricsServiceClient,
 };
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest, trace_service_client::TraceServiceClient,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tonic::transport::{Channel, Endpoint};
 
-use crate::{Error, RetryConfig};
-
-/// Async exporter trait for OTLP trace batches.
-#[allow(async_fn_in_trait)]
-pub trait TraceExporter: Send + Sync {
-    /// Exports a batch of OTLP spans.
-    async fn export(&self, request: ExportTraceServiceRequest) -> Result<(), Error>;
-}
-
-/// Async exporter trait for OTLP metric batches.
-#[allow(async_fn_in_trait)]
-pub trait MetricExporter: Send + Sync {
-    /// Exports a batch of OTLP metrics.
-    async fn export(&self, request: ExportMetricsServiceRequest) -> Result<(), Error>;
-}
-
-/// Async exporter trait for OTLP log batches.
-#[allow(async_fn_in_trait)]
-pub trait LogExporter: Send + Sync {
-    /// Exports a batch of OTLP logs.
-    async fn export(&self, request: ExportLogsServiceRequest) -> Result<(), Error>;
-}
-
-/// Returns true if the given gRPC status represents a transient error that should be retried.
-pub fn is_transient_grpc_error(status: &Status) -> bool {
-    matches!(
-        status.code(),
-        Code::Unavailable
-            | Code::ResourceExhausted
-            | Code::DeadlineExceeded
-            | Code::Aborted
-            | Code::Unknown
-    )
-}
-
-/// Executes an async export operation with exponential backoff retry on transient gRPC errors.
-pub async fn retry_with_backoff<F, Fut, T>(retry: &RetryConfig, mut op: F) -> Result<T, Error>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, Error>>,
-{
-    let mut attempt = 0usize;
-    let mut delay = retry.initial_backoff;
-
-    loop {
-        match op().await {
-            Ok(val) => return Ok(val),
-            Err(Error::TonicError(status))
-                if is_transient_grpc_error(&status) && attempt < retry.max_retries =>
-            {
-                attempt += 1;
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                delay = delay.saturating_mul(2).min(retry.max_backoff);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Default OTLP/gRPC exporter implementing [`TraceExporter`], [`MetricExporter`], and [`LogExporter`].
-#[derive(Clone, Debug)]
+/// Zero-clone OTLP/gRPC exporter with exponential retry backoff (ADR-004),
+/// shutdown-cancellable retries (`R-12`), and non-loopback plaintext warning (`R-16`).
+///
+/// Moves the request directly without cloning when `max_retries == 0` or on the final attempt.
+#[derive(Clone)]
 pub struct OtlpGrpcExporter {
+    endpoint: String,
     channel: Channel,
-    retry: RetryConfig,
+    max_retries: usize,
+    initial_backoff: Duration,
+    shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
 }
 
 impl OtlpGrpcExporter {
-    /// Connects to an OTLP/gRPC endpoint with default retry configuration.
-    pub async fn connect(endpoint: impl Into<String>) -> Result<Self, Error> {
-        Self::connect_with_retry(endpoint, RetryConfig::default()).await
-    }
-
-    /// Connects to an OTLP/gRPC endpoint with custom retry configuration.
-    pub async fn connect_with_retry(
-        endpoint: impl Into<String>,
-        retry: RetryConfig,
-    ) -> Result<Self, Error> {
-        let channel = Endpoint::from_shared(endpoint.into())?.connect().await?;
-        Ok(Self { channel, retry })
-    }
-
-    /// Creates an exporter from an existing tonic [`Channel`] and retry configuration.
-    pub fn from_channel(channel: Channel, retry: RetryConfig) -> Self {
-        Self { channel, retry }
-    }
-}
-
-impl TraceExporter for OtlpGrpcExporter {
-    async fn export(&self, request: ExportTraceServiceRequest) -> Result<(), Error> {
-        retry_with_backoff(&self.retry, || {
-            let mut client = TraceServiceClient::new(self.channel.clone());
-            let req = request.clone();
-            async move {
-                client.export(req).await?;
-                Ok(())
-            }
+    /// Creates a lazy-connecting OTLP/gRPC exporter targeting `endpoint` (e.g., `http://127.0.0.1:4317`).
+    pub fn new(endpoint: impl Into<String>, max_retries: usize) -> Result<Self> {
+        let endpoint = normalize_endpoint(endpoint.into());
+        if is_plaintext_non_loopback(&endpoint) {
+            tracing::warn!(
+                endpoint = %endpoint,
+                "exporting OTLP telemetry over plaintext http:// to a non-loopback endpoint; configure TLS/https:// or a loopback sidecar"
+            );
+        }
+        let ep = Endpoint::from_shared(endpoint.clone())?
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10));
+        let channel = ep.connect_lazy();
+        Ok(Self {
+            endpoint,
+            channel,
+            max_retries,
+            initial_backoff: Duration::from_millis(50),
+            shutdown: None,
         })
-        .await
     }
-}
 
-impl MetricExporter for OtlpGrpcExporter {
-    async fn export(&self, request: ExportMetricsServiceRequest) -> Result<(), Error> {
-        retry_with_backoff(&self.retry, || {
-            let mut client = MetricsServiceClient::new(self.channel.clone());
-            let req = request.clone();
-            async move {
-                client.export(req).await?;
-                Ok(())
+    /// Attaches a shutdown flag + wakeup notifier so retry backoff sleeps cancel immediately
+    /// on graceful shutdown (`R-12`).
+    pub fn with_shutdown(mut self, flag: Arc<AtomicBool>, notify: Arc<Notify>) -> Self {
+        self.shutdown = Some((flag, notify));
+        self
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    async fn sleep_or_cancelled(&self, dur: Duration) -> bool {
+        let Some((flag, notify)) = &self.shutdown else {
+            tokio::time::sleep(dur).await;
+            return false;
+        };
+        if flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let notified = notify.notified();
+        if flag.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => flag.load(Ordering::Acquire),
+            _ = notified => true,
+        }
+    }
+
+    pub async fn export_metrics(&self, req: ExportMetricsServiceRequest) -> Result<()> {
+        let mut client = MetricsServiceClient::new(self.channel.clone());
+        let mut backoff = self.initial_backoff;
+        for attempt in 0..=self.max_retries {
+            let is_last = attempt == self.max_retries;
+            let payload = if is_last {
+                // Zero-clone move on final attempt (or when max_retries == 0)!
+                return client
+                    .export(req)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| anyhow::anyhow!("OTLP metrics export failed: {e}"));
+            } else {
+                req.clone()
+            };
+            match client.export(payload).await {
+                Ok(_) => return Ok(()),
+                Err(status) if is_status_retryable(&status) => {
+                    if self.sleep_or_cancelled(backoff).await {
+                        return Err(anyhow::anyhow!(
+                            "OTLP metrics export cancelled during shutdown: {status}"
+                        ));
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                }
+                Err(status) => {
+                    return Err(anyhow::anyhow!("OTLP metrics export failed: {status}"));
+                }
             }
-        })
-        .await
+        }
+        Ok(())
     }
-}
 
-impl LogExporter for OtlpGrpcExporter {
-    async fn export(&self, request: ExportLogsServiceRequest) -> Result<(), Error> {
-        retry_with_backoff(&self.retry, || {
-            let mut client = LogsServiceClient::new(self.channel.clone());
-            let req = request.clone();
-            async move {
-                client.export(req).await?;
-                Ok(())
+    pub async fn export_traces(&self, req: ExportTraceServiceRequest) -> Result<()> {
+        let mut client = TraceServiceClient::new(self.channel.clone());
+        let mut backoff = self.initial_backoff;
+        for attempt in 0..=self.max_retries {
+            let is_last = attempt == self.max_retries;
+            let payload = if is_last {
+                return client
+                    .export(req)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| anyhow::anyhow!("OTLP traces export failed: {e}"));
+            } else {
+                req.clone()
+            };
+            match client.export(payload).await {
+                Ok(_) => return Ok(()),
+                Err(status) if is_status_retryable(&status) => {
+                    if self.sleep_or_cancelled(backoff).await {
+                        return Err(anyhow::anyhow!(
+                            "OTLP traces export cancelled during shutdown: {status}"
+                        ));
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                }
+                Err(status) => {
+                    return Err(anyhow::anyhow!("OTLP traces export failed: {status}"));
+                }
             }
-        })
-        .await
+        }
+        Ok(())
+    }
+
+    pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
+        let mut client = LogsServiceClient::new(self.channel.clone());
+        let mut backoff = self.initial_backoff;
+        for attempt in 0..=self.max_retries {
+            let is_last = attempt == self.max_retries;
+            let payload = if is_last {
+                return client
+                    .export(req)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| anyhow::anyhow!("OTLP logs export failed: {e}"));
+            } else {
+                req.clone()
+            };
+            match client.export(payload).await {
+                Ok(_) => return Ok(()),
+                Err(status) if is_status_retryable(&status) => {
+                    if self.sleep_or_cancelled(backoff).await {
+                        return Err(anyhow::anyhow!(
+                            "OTLP logs export cancelled during shutdown: {status}"
+                        ));
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                }
+                Err(status) => {
+                    return Err(anyhow::anyhow!("OTLP logs export failed: {status}"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+fn normalize_endpoint(ep: String) -> String {
+    if ep.starts_with("http://") || ep.starts_with("https://") {
+        ep
+    } else {
+        format!("http://{ep}")
+    }
+}
+
+/// Returns `true` if `endpoint` uses plaintext `http://` targeting a non-loopback host (`R-16`).
+pub fn is_plaintext_non_loopback(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
     };
-    use tokio::time::Duration;
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host_lc = host.to_ascii_lowercase();
+    !matches!(host_lc.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
 
-    #[test]
-    fn test_transient_grpc_error_classification() {
-        assert!(is_transient_grpc_error(&Status::unavailable("temp")));
-        assert!(is_transient_grpc_error(&Status::resource_exhausted(
-            "throttled"
-        )));
-        assert!(is_transient_grpc_error(&Status::deadline_exceeded(
-            "timeout"
-        )));
-        assert!(is_transient_grpc_error(&Status::aborted("aborted")));
-        assert!(is_transient_grpc_error(&Status::unknown("unknown")));
-
-        assert!(!is_transient_grpc_error(&Status::invalid_argument("bad")));
-        assert!(!is_transient_grpc_error(&Status::internal("bug")));
-        assert!(!is_transient_grpc_error(&Status::permission_denied(
-            "denied"
-        )));
-        assert!(!is_transient_grpc_error(&Status::unauthenticated("auth")));
-    }
-
-    #[tokio::test]
-    async fn test_retry_with_backoff_succeeds_after_transient_errors() {
-        tokio::time::pause();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let retry = RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(50),
-        };
-
-        let attempts_clone = attempts.clone();
-        let result = retry_with_backoff(&retry, || {
-            let count = attempts_clone.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if count < 2 {
-                    Err(Error::TonicError(Status::unavailable("try again")))
-                } else {
-                    Ok(42)
-                }
-            }
-        })
-        .await;
-
-        assert_eq!(result.expect("should succeed on 3rd attempt"), 42);
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_retry_with_backoff_does_not_retry_permanent_error() {
-        tokio::time::pause();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let retry = RetryConfig {
-            max_retries: 5,
-            initial_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(50),
-        };
-
-        let attempts_clone = attempts.clone();
-        let result: Result<(), Error> = retry_with_backoff(&retry, || {
-            attempts_clone.fetch_add(1, Ordering::SeqCst);
-            async { Err(Error::TonicError(Status::invalid_argument("permanent"))) }
-        })
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn test_retry_with_backoff_exhausts_max_retries() {
-        tokio::time::pause();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let retry = RetryConfig {
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(15),
-        };
-
-        let attempts_clone = attempts.clone();
-        let result: Result<(), Error> = retry_with_backoff(&retry, || {
-            attempts_clone.fetch_add(1, Ordering::SeqCst);
-            async { Err(Error::TonicError(Status::deadline_exceeded("timeout"))) }
-        })
-        .await;
-
-        assert!(result.is_err());
-        // 1 initial attempt + 2 retries = 3 total attempts
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_otlp_grpc_exporter_retries_transient_server_error() {
-        use opentelemetry_proto::tonic::collector::trace::v1::{
-            ExportTraceServiceResponse,
-            trace_service_server::{TraceService, TraceServiceServer},
-        };
-        use tonic::{Request, Response, transport::Server};
-
-        struct FlakyTraceService {
-            calls: Arc<AtomicUsize>,
+/// Returns `true` if a gRPC status represents a transient error safe to retry (`R-12`).
+/// Oversized `ResourceExhausted` payloads are NOT retried.
+pub fn is_status_retryable(status: &tonic::Status) -> bool {
+    match status.code() {
+        tonic::Code::Unavailable
+        | tonic::Code::DeadlineExceeded
+        | tonic::Code::Aborted
+        | tonic::Code::Internal => true,
+        tonic::Code::ResourceExhausted => {
+            let msg = status.message().to_ascii_lowercase();
+            !(msg.contains("length")
+                || msg.contains("size")
+                || msg.contains("limit")
+                || msg.contains("large")
+                || msg.contains("exceed"))
         }
-
-        #[tonic::async_trait]
-        impl TraceService for FlakyTraceService {
-            async fn export(
-                &self,
-                _request: Request<ExportTraceServiceRequest>,
-            ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                if n < 2 {
-                    Err(Status::unavailable("temporarily unavailable"))
-                } else {
-                    Ok(Response::new(ExportTraceServiceResponse {
-                        partial_success: None,
-                    }))
-                }
-            }
-        }
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
-        drop(listener);
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let svc = FlakyTraceService {
-            calls: calls.clone(),
-        };
-        let server_handle = tokio::spawn(async move {
-            let _ = Server::builder()
-                .add_service(TraceServiceServer::new(svc))
-                .serve(addr)
-                .await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let exporter = OtlpGrpcExporter::connect_with_retry(
-            format!("http://{addr}"),
-            RetryConfig {
-                max_retries: 3,
-                initial_backoff: Duration::from_millis(10),
-                max_backoff: Duration::from_millis(50),
-            },
-        )
-        .await
-        .expect("connect");
-
-        TraceExporter::export(&exporter, ExportTraceServiceRequest::default())
-            .await
-            .expect("should succeed after retries");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        server_handle.abort();
+        _ => false,
     }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "otlp-mmap-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ergonomic Rust OpenTelemetry producer SDK over OTLP-MMAP v2"
+
+[dependencies]
+ahash.workspace = true
+anyhow.workspace = true
+otlp-mmap-core.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+otlp-mmap-collector.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+opentelemetry-proto.workspace = true

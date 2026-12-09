@@ -1,0 +1,33 @@
+# Strict root .dockerignore for multi-stage builds using repo root context (`.`).
+.git/
+.gitignore
+.github/
+.DS_Store
+
+# Build artifacts & caches
+**/target/
+**/node_modules/
+**/build/
+**/dist/
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.pyc
+**/*.pyo
+**/*.rs.bk
+**/*.egg-info/
+
+# Runtime telemetry, sockets, secrets & local overrides
+**/*.otlp
+**/*.sock
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+*.log

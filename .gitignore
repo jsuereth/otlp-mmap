@@ -1,37 +1,36 @@
-# Project specific
-*.meta
-*.otlp
-
-# VS Code
-.vscode/
-
-# Scala / SBT + Ecosystem
-.bloop/
-.scala-build/
-lib_managed/
-src_managed/
-project/boot/
-project/plugins/project/
+# Rust
 target/
-.bloop/
-.metals/
-metals.sbt
+**/*.rs.bk
+
+# Java
+sdk/java/.gradle/
+sdk/java/build/
+sdk/java/target/
+*.class
+*.jar
+
+# Go
+sdk/go/bin/
 
 # Python
 __pycache__/
-*.pyc
-*.pyd
-*.so
-.Python
-build/
-dist/
+*.py[cod]
+.pytest_cache/
 *.egg-info/
-.env
-.venv
+.venv/
+venv/
+dist/
+wheels/
 
-# Rust
-target/
-.cargo/
-*.o
-*.d
-*.rlib
+# Node.js
+node_modules/
+sdk/nodejs/build/
+sdk/nodejs/dist/
+npm-debug.log*
+
+# Runtime / Benchmarks / Temp
+*.otlp
+*.mmap
+*.sock
+/tmp/
+.DS_Store

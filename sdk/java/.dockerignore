@@ -1,0 +1,9 @@
+.git/
+.DS_Store
+target/
+*.otlp
+*.sock
+.env
+.env.*
+*.class
+*.log

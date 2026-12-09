@@ -1,0 +1,877 @@
+"""OpenTelemetry Metrics API implementation backed by OTLP-MMAP v2 (Codec 0x02 micro-batcher)."""
+
+from __future__ import annotations
+
+import math
+import os
+import threading
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from opentelemetry import metrics, trace
+from opentelemetry.context import Context
+from opentelemetry.metrics import (
+    CallbackOptions,
+    CallbackT,
+    Counter,
+    Histogram,
+    Meter,
+    MeterProvider,
+    ObservableCounter,
+    ObservableGauge,
+    ObservableUpDownCounter,
+    Observation,
+    UpDownCounter,
+    _Gauge,
+)
+from opentelemetry.util import types as otel_types
+
+from otlp_mmap_sdk.client import OtlpMmapClient, _canonical_attr_key
+
+_MAX_CACHED_METERS = 4096
+_MAX_CACHED_INSTRUMENTS = 4096
+_MAX_ASYNC_INSTRUMENTS = 4096
+_MAX_CALLBACKS_PER_INSTRUMENT = 64
+
+DEFAULT_HISTOGRAM_BOUNDARIES: tuple[float, ...] = (
+    0.0,
+    5.0,
+    10.0,
+    25.0,
+    50.0,
+    75.0,
+    100.0,
+    250.0,
+    500.0,
+    750.0,
+    1000.0,
+    2500.0,
+    5000.0,
+    7500.0,
+    10000.0,
+)
+
+
+def _is_valid_non_negative_number(amount: Any) -> bool:
+    """Returns True only for finite non-negative ints/floats (rejects bool, NaN, Inf, < 0)."""
+    if isinstance(amount, bool):
+        return False
+    if isinstance(amount, int):
+        return amount >= 0
+    if isinstance(amount, float):
+        return not (math.isnan(amount) or math.isinf(amount) or amount < 0.0)
+    return False
+
+
+def _is_valid_finite_number(amount: Any) -> bool:
+    """Returns True only for finite ints/floats (rejects bool, NaN, Inf)."""
+    if isinstance(amount, bool):
+        return False
+    if isinstance(amount, int):
+        return True
+    if isinstance(amount, float):
+        return not (math.isnan(amount) or math.isinf(amount))
+    return False
+
+
+def _normalize_callbacks(
+    callbacks: Sequence[CallbackT] | CallbackT | None,
+) -> list[CallbackT]:
+    if callbacks is None:
+        return []
+    if callable(callbacks):
+        return [callbacks]
+    try:
+        return list(callbacks)
+    except Exception:
+        return []
+
+
+def _active_exemplar_ctx(context: Context | None) -> Any:
+    if context is None:
+        return None
+    try:
+        span_ctx = trace.get_current_span(context).get_span_context()
+        if span_ctx is not None and span_ctx.is_valid:
+            return span_ctx
+    except Exception:
+        return None
+    return None
+
+
+class _BoundMetricBase:
+    """Base mixin providing AttributeSet-accelerated and bound recording paths."""
+
+    __slots__ = ("_client", "_metric_ref")
+
+    def __init__(self, client: OtlpMmapClient, metric_ref: int) -> None:
+        self._client = client
+        self._metric_ref = metric_ref
+
+    @property
+    def metric_ref(self) -> int:
+        return self._metric_ref
+
+    def _record_value(
+        self,
+        amount: int | float,
+        attributes: otel_types.Attributes = None,
+        context: Context | None = None,
+        *,
+        force_float: bool = False,
+    ) -> None:
+        if self._metric_ref <= 0 or self._client.is_shutdown:
+            return
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            self._client.record_sdk_drop(1)
+            return
+        try:
+            span_ctx = _active_exemplar_ctx(context)
+            attr_set_ref, inline_attrs = self._client.resolve_metric_attributes(
+                attributes
+            )
+            if span_ctx is None and inline_attrs is None:
+                if force_float or isinstance(amount, float):
+                    self._client.writer.record_float(
+                        self._metric_ref, float(amount), attr_set_ref
+                    )
+                else:
+                    self._client.writer.record_int(
+                        self._metric_ref, int(amount), attr_set_ref
+                    )
+                return
+
+            val: int | float = float(amount) if force_float else amount
+            self._client.writer.record_measurement(
+                self._metric_ref,
+                val,
+                attr_set_ref=attr_set_ref,
+                attrs=inline_attrs,
+                span_context=span_ctx,
+            )
+        except Exception:
+            self._client.record_sdk_drop(1)
+
+    def bind(self, attributes: Mapping[str, Any]) -> int:
+        """Pre-interns ``attributes`` as a Dictionary v2 ``AttributeSet`` ref for O(1) recording."""
+        try:
+            return self._client.intern_attribute_set(attributes)
+        except Exception:
+            self._client.record_sdk_drop(1)
+            return 0
+
+
+class MmapCounter(_BoundMetricBase, Counter):
+    """Monotonic synchronous Counter (Sum, cumulative, monotonic)."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        name: str,
+        unit: str = "",
+        description: str = "",
+    ) -> None:
+        _BoundMetricBase.__init__(self, client, metric_ref)
+        Counter.__init__(self, name=name, unit=unit, description=description)
+
+    def add(
+        self,
+        amount: int | float,
+        attributes: otel_types.Attributes = None,
+        context: Context | None = None,
+    ) -> None:
+        if not _is_valid_non_negative_number(amount):
+            return
+        self._record_value(amount, attributes, context)
+
+    def add_bound(self, amount: int | float, attr_set_ref: int) -> None:
+        """Fast path using a pre-interned ``attr_set_ref``."""
+        if (
+            self._metric_ref <= 0
+            or self._client.is_shutdown
+            or not _is_valid_non_negative_number(amount)
+        ):
+            return
+        try:
+            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
+            if isinstance(amount, float):
+                self._client.writer.record_float(self._metric_ref, amount, ref)
+            else:
+                self._client.writer.record_int(self._metric_ref, int(amount), ref)
+        except Exception:
+            self._client.record_sdk_drop(1)
+
+
+class MmapUpDownCounter(_BoundMetricBase, UpDownCounter):
+    """Non-monotonic synchronous UpDownCounter (Sum, cumulative, non-monotonic)."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        name: str,
+        unit: str = "",
+        description: str = "",
+    ) -> None:
+        _BoundMetricBase.__init__(self, client, metric_ref)
+        UpDownCounter.__init__(self, name=name, unit=unit, description=description)
+
+    def add(
+        self,
+        amount: int | float,
+        attributes: otel_types.Attributes = None,
+        context: Context | None = None,
+    ) -> None:
+        if not _is_valid_finite_number(amount):
+            return
+        self._record_value(amount, attributes, context)
+
+    def add_bound(self, amount: int | float, attr_set_ref: int) -> None:
+        if (
+            self._metric_ref <= 0
+            or self._client.is_shutdown
+            or not _is_valid_finite_number(amount)
+        ):
+            return
+        try:
+            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
+            if isinstance(amount, float):
+                self._client.writer.record_float(self._metric_ref, amount, ref)
+            else:
+                self._client.writer.record_int(self._metric_ref, int(amount), ref)
+        except Exception:
+            self._client.record_sdk_drop(1)
+
+
+class MmapHistogram(_BoundMetricBase, Histogram):
+    """Synchronous Histogram (ExplicitHistogram, cumulative)."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        name: str,
+        unit: str = "",
+        description: str = "",
+    ) -> None:
+        _BoundMetricBase.__init__(self, client, metric_ref)
+        Histogram.__init__(self, name=name, unit=unit, description=description)
+
+    def record(
+        self,
+        amount: int | float,
+        attributes: otel_types.Attributes = None,
+        context: Context | None = None,
+    ) -> None:
+        if not _is_valid_non_negative_number(amount):
+            return
+        self._record_value(amount, attributes, context, force_float=True)
+
+    def record_bound(self, amount: int | float, attr_set_ref: int) -> None:
+        if (
+            self._metric_ref <= 0
+            or self._client.is_shutdown
+            or not _is_valid_non_negative_number(amount)
+        ):
+            return
+        try:
+            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
+            self._client.writer.record_float(self._metric_ref, float(amount), ref)
+        except Exception:
+            self._client.record_sdk_drop(1)
+
+
+class MmapGauge(_BoundMetricBase, _Gauge):
+    """Synchronous Gauge (Gauge, cumulative)."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        name: str,
+        unit: str = "",
+        description: str = "",
+    ) -> None:
+        _BoundMetricBase.__init__(self, client, metric_ref)
+        _Gauge.__init__(self, name=name, unit=unit, description=description)
+
+    def set(
+        self,
+        amount: int | float,
+        attributes: otel_types.Attributes = None,
+        context: Context | None = None,
+    ) -> None:
+        if not _is_valid_finite_number(amount):
+            return
+        self._record_value(amount, attributes, context)
+
+    def set_bound(self, amount: int | float, attr_set_ref: int) -> None:
+        if (
+            self._metric_ref <= 0
+            or self._client.is_shutdown
+            or not _is_valid_finite_number(amount)
+        ):
+            return
+        try:
+            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
+            if isinstance(amount, float):
+                self._client.writer.record_float(self._metric_ref, amount, ref)
+            else:
+                self._client.writer.record_int(self._metric_ref, int(amount), ref)
+        except Exception:
+            self._client.record_sdk_drop(1)
+
+
+class _AsyncInstrumentMixin(_BoundMetricBase):
+    __slots__ = ("_callbacks", "_cb_lock", "_monotonic")
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        callbacks: Sequence[CallbackT] | CallbackT | None,
+        *,
+        monotonic: bool = False,
+    ) -> None:
+        _BoundMetricBase.__init__(self, client, metric_ref)
+        self._callbacks = _normalize_callbacks(callbacks)[:_MAX_CALLBACKS_PER_INSTRUMENT]
+        self._cb_lock = threading.Lock()
+        self._monotonic = monotonic
+
+    def add_callbacks(self, callbacks: Sequence[CallbackT] | CallbackT | None) -> None:
+        extra = _normalize_callbacks(callbacks)
+        if not extra:
+            return
+        with self._cb_lock:
+            for cb in extra:
+                if len(self._callbacks) >= _MAX_CALLBACKS_PER_INSTRUMENT:
+                    break
+                if cb not in self._callbacks:
+                    self._callbacks.append(cb)
+
+    def collect(self, options: CallbackOptions) -> None:
+        if self._metric_ref <= 0 or self._client.is_shutdown:
+            return
+        with self._cb_lock:
+            callbacks = list(self._callbacks)
+        for cb in callbacks:
+            try:
+                observations: Iterable[Observation] = cb(options)
+                if observations is None:
+                    continue
+                for obs in observations:
+                    try:
+                        val = obs.value
+                        if self._monotonic:
+                            if not _is_valid_non_negative_number(val):
+                                continue
+                        else:
+                            if not _is_valid_finite_number(val):
+                                continue
+                        self._record_value(val, obs.attributes, obs.context)
+                    except Exception:
+                        self._client.record_sdk_drop(1)
+            except Exception:
+                self._client.record_sdk_drop(1)
+
+
+class MmapObservableCounter(_AsyncInstrumentMixin, ObservableCounter):
+    """Asynchronous ObservableCounter."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        name: str,
+        callbacks: Sequence[CallbackT] | CallbackT | None = None,
+        unit: str = "",
+        description: str = "",
+    ) -> None:
+        _AsyncInstrumentMixin.__init__(
+            self, client, metric_ref, callbacks, monotonic=True
+        )
+        ObservableCounter.__init__(
+            self, name=name, callbacks=callbacks, unit=unit, description=description
+        )
+
+
+class MmapObservableUpDownCounter(_AsyncInstrumentMixin, ObservableUpDownCounter):
+    """Asynchronous ObservableUpDownCounter."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        name: str,
+        callbacks: Sequence[CallbackT] | CallbackT | None = None,
+        unit: str = "",
+        description: str = "",
+    ) -> None:
+        _AsyncInstrumentMixin.__init__(
+            self, client, metric_ref, callbacks, monotonic=False
+        )
+        ObservableUpDownCounter.__init__(
+            self, name=name, callbacks=callbacks, unit=unit, description=description
+        )
+
+
+class MmapObservableGauge(_AsyncInstrumentMixin, ObservableGauge):
+    """Asynchronous ObservableGauge."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        name: str,
+        callbacks: Sequence[CallbackT] | CallbackT | None = None,
+        unit: str = "",
+        description: str = "",
+    ) -> None:
+        _AsyncInstrumentMixin.__init__(
+            self, client, metric_ref, callbacks, monotonic=False
+        )
+        ObservableGauge.__init__(
+            self, name=name, callbacks=callbacks, unit=unit, description=description
+        )
+
+
+class MmapMeter(Meter):
+    """OpenTelemetry Meter creating synchronous and asynchronous OTLP-MMAP v2 instruments."""
+
+    def __init__(
+        self,
+        provider: MmapMeterProvider,
+        client: OtlpMmapClient,
+        scope_ref: int,
+        name: str,
+        version: str | None = None,
+        schema_url: str | None = None,
+        *,
+        max_cached_instruments: int = _MAX_CACHED_INSTRUMENTS,
+    ) -> None:
+        super().__init__(name=name, version=version, schema_url=schema_url)
+        self._provider = provider
+        self._client = client
+        self._scope_ref = scope_ref
+        self._max_cached_instruments = max(0, max_cached_instruments)
+        self._instruments: dict[tuple[str, str, str, str], Any] = {}
+        self._instruments_lock = threading.Lock()
+
+    def _safe_register_metric(self, **kwargs: Any) -> int:
+        if self._client.is_shutdown or self._scope_ref <= 0:
+            return 0
+        try:
+            return self._client.writer.register_metric(self._scope_ref, **kwargs)
+        except Exception:
+            self._client.record_sdk_drop(1)
+            return 0
+
+    def create_counter(
+        self,
+        name: str,
+        unit: str = "",
+        description: str = "",
+        **_kwargs: Any,
+    ) -> MmapCounter:
+        key = (name, unit, description, "counter")
+        cached = self._instruments.get(key)
+        if cached is not None:
+            return cached
+        with self._instruments_lock:
+            cached = self._instruments.get(key)
+            if cached is not None:
+                return cached
+            metric_ref = self._safe_register_metric(
+                name=name,
+                description=description,
+                unit=unit,
+                agg_kind="sum",
+                temporality="cumulative",
+                is_monotonic=True,
+            )
+            inst = MmapCounter(
+                self._client, metric_ref, name, unit=unit, description=description
+            )
+            if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
+                self._instruments[key] = inst
+            return inst
+
+    def create_up_down_counter(
+        self,
+        name: str,
+        unit: str = "",
+        description: str = "",
+        **_kwargs: Any,
+    ) -> MmapUpDownCounter:
+        key = (name, unit, description, "up_down_counter")
+        cached = self._instruments.get(key)
+        if cached is not None:
+            return cached
+        with self._instruments_lock:
+            cached = self._instruments.get(key)
+            if cached is not None:
+                return cached
+            metric_ref = self._safe_register_metric(
+                name=name,
+                description=description,
+                unit=unit,
+                agg_kind="sum",
+                temporality="cumulative",
+                is_monotonic=False,
+            )
+            inst = MmapUpDownCounter(
+                self._client, metric_ref, name, unit=unit, description=description
+            )
+            if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
+                self._instruments[key] = inst
+            return inst
+
+    def create_histogram(
+        self,
+        name: str,
+        unit: str = "",
+        description: str = "",
+        *,
+        explicit_bucket_boundaries_advisory: Sequence[float] | None = None,
+        _attributes_advisory: Sequence[str] | None = None,
+        **_kwargs: Any,
+    ) -> MmapHistogram:
+        key = (name, unit, description, "histogram")
+        cached = self._instruments.get(key)
+        if cached is not None:
+            return cached
+        with self._instruments_lock:
+            cached = self._instruments.get(key)
+            if cached is not None:
+                return cached
+            try:
+                boundaries = (
+                    list(explicit_bucket_boundaries_advisory)
+                    if explicit_bucket_boundaries_advisory is not None
+                    else list(DEFAULT_HISTOGRAM_BOUNDARIES)
+                )
+                allowed = (
+                    list(_attributes_advisory)
+                    if _attributes_advisory is not None
+                    else None
+                )
+            except Exception:
+                self._client.record_sdk_drop(1)
+                return MmapHistogram(
+                    self._client, 0, name, unit=unit, description=description
+                )
+            metric_ref = self._safe_register_metric(
+                name=name,
+                description=description,
+                unit=unit,
+                agg_kind="explicit_histogram",
+                temporality="cumulative",
+                boundaries=boundaries,
+                allowed_attr_keys=allowed,
+            )
+            inst = MmapHistogram(
+                self._client, metric_ref, name, unit=unit, description=description
+            )
+            if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
+                self._instruments[key] = inst
+            return inst
+
+    def create_gauge(
+        self,
+        name: str,
+        unit: str = "",
+        description: str = "",
+        *,
+        _attributes_advisory: Sequence[str] | None = None,
+        **_kwargs: Any,
+    ) -> MmapGauge:
+        key = (name, unit, description, "gauge")
+        cached = self._instruments.get(key)
+        if cached is not None:
+            return cached
+        with self._instruments_lock:
+            cached = self._instruments.get(key)
+            if cached is not None:
+                return cached
+            try:
+                allowed = (
+                    list(_attributes_advisory)
+                    if _attributes_advisory is not None
+                    else None
+                )
+            except Exception:
+                self._client.record_sdk_drop(1)
+                return MmapGauge(
+                    self._client, 0, name, unit=unit, description=description
+                )
+            metric_ref = self._safe_register_metric(
+                name=name,
+                description=description,
+                unit=unit,
+                agg_kind="gauge",
+                temporality="cumulative",
+                allowed_attr_keys=allowed,
+            )
+            inst = MmapGauge(
+                self._client, metric_ref, name, unit=unit, description=description
+            )
+            if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
+                self._instruments[key] = inst
+            return inst
+
+    def create_observable_counter(
+        self,
+        name: str,
+        callbacks: Sequence[CallbackT] | None = None,
+        unit: str = "",
+        description: str = "",
+        **_kwargs: Any,
+    ) -> MmapObservableCounter:
+        key = (name, unit, description, "observable_counter")
+        with self._instruments_lock:
+            cached = self._instruments.get(key)
+            if cached is not None:
+                cached.add_callbacks(callbacks)
+                return cached
+            metric_ref = self._safe_register_metric(
+                name=name,
+                description=description,
+                unit=unit,
+                agg_kind="sum",
+                temporality="cumulative",
+                is_monotonic=True,
+            )
+            inst = MmapObservableCounter(
+                self._client,
+                metric_ref,
+                name,
+                callbacks=callbacks,
+                unit=unit,
+                description=description,
+            )
+            if metric_ref > 0:
+                if len(self._instruments) < self._max_cached_instruments:
+                    self._instruments[key] = inst
+                self._provider._register_async(inst)
+            return inst
+
+    def create_observable_up_down_counter(
+        self,
+        name: str,
+        callbacks: Sequence[CallbackT] | None = None,
+        unit: str = "",
+        description: str = "",
+        **_kwargs: Any,
+    ) -> MmapObservableUpDownCounter:
+        key = (name, unit, description, "observable_up_down_counter")
+        with self._instruments_lock:
+            cached = self._instruments.get(key)
+            if cached is not None:
+                cached.add_callbacks(callbacks)
+                return cached
+            metric_ref = self._safe_register_metric(
+                name=name,
+                description=description,
+                unit=unit,
+                agg_kind="sum",
+                temporality="cumulative",
+                is_monotonic=False,
+            )
+            inst = MmapObservableUpDownCounter(
+                self._client,
+                metric_ref,
+                name,
+                callbacks=callbacks,
+                unit=unit,
+                description=description,
+            )
+            if metric_ref > 0:
+                if len(self._instruments) < self._max_cached_instruments:
+                    self._instruments[key] = inst
+                self._provider._register_async(inst)
+            return inst
+
+    def create_observable_gauge(
+        self,
+        name: str,
+        callbacks: Sequence[CallbackT] | None = None,
+        unit: str = "",
+        description: str = "",
+        **_kwargs: Any,
+    ) -> MmapObservableGauge:
+        key = (name, unit, description, "observable_gauge")
+        with self._instruments_lock:
+            cached = self._instruments.get(key)
+            if cached is not None:
+                cached.add_callbacks(callbacks)
+                return cached
+            metric_ref = self._safe_register_metric(
+                name=name,
+                description=description,
+                unit=unit,
+                agg_kind="gauge",
+                temporality="cumulative",
+            )
+            inst = MmapObservableGauge(
+                self._client,
+                metric_ref,
+                name,
+                callbacks=callbacks,
+                unit=unit,
+                description=description,
+            )
+            if metric_ref > 0:
+                if len(self._instruments) < self._max_cached_instruments:
+                    self._instruments[key] = inst
+                self._provider._register_async(inst)
+            return inst
+
+
+class MmapMeterProvider(MeterProvider):
+    """OpenTelemetry MeterProvider backed by an :class:`OtlpMmapClient`."""
+
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        *,
+        owns_client: bool = False,
+        async_collect_interval_secs: float | None = None,
+        max_cached_meters: int = _MAX_CACHED_METERS,
+    ) -> None:
+        self._client = client
+        self._owns_client = owns_client
+        self._creator_pid = os.getpid()
+        self._max_cached_meters = max(0, max_cached_meters)
+        self._meters: dict[tuple[str, str, str, Any], MmapMeter] = {}
+        self._async_instruments: list[_AsyncInstrumentMixin] = []
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._collect_thread: threading.Thread | None = None
+        if async_collect_interval_secs is not None and async_collect_interval_secs > 0:
+            self._collect_thread = threading.Thread(
+                target=self._periodic_collect,
+                args=(async_collect_interval_secs,),
+                daemon=True,
+                name="otlp-mmap-async-metrics",
+            )
+            self._collect_thread.start()
+
+    def _periodic_collect(self, interval_secs: float) -> None:
+        while not self._stop_event.wait(interval_secs):
+            if os.getpid() != self._creator_pid or self._client.is_shutdown:
+                break
+            try:
+                self.collect()
+            except Exception:
+                self._client.record_sdk_drop(1)
+
+    def _register_async(self, instrument: _AsyncInstrumentMixin) -> None:
+        if self._client.is_shutdown:
+            return
+        with self._lock:
+            if len(self._async_instruments) < _MAX_ASYNC_INSTRUMENTS:
+                self._async_instruments.append(instrument)
+
+    def get_meter(
+        self,
+        name: str,
+        version: str | None = None,
+        schema_url: str | None = None,
+        attributes: otel_types.Attributes = None,
+    ) -> MmapMeter:
+        if self._client.is_shutdown:
+            return MmapMeter(
+                self, self._client, 0, name or "", version=version, schema_url=schema_url
+            )
+        try:
+            n = name or ""
+            v = version or ""
+            s = schema_url or ""
+            attr_key = _canonical_attr_key(attributes)
+            if attr_key is not None:
+                key = (n, v, s, attr_key)
+                cached = self._meters.get(key)
+                if cached is not None:
+                    return cached
+                with self._lock:
+                    cached = self._meters.get(key)
+                    if cached is not None:
+                        return cached
+                    scope_ref = self._client.register_scope(
+                        n, v, s, attributes if attr_key else None
+                    )
+                    meter = MmapMeter(
+                        self,
+                        self._client,
+                        scope_ref,
+                        n,
+                        version=version,
+                        schema_url=schema_url,
+                    )
+                    if (
+                        scope_ref > 0
+                        and len(self._meters) < self._max_cached_meters
+                    ):
+                        self._meters[key] = meter
+                    return meter
+            scope_ref = self._client.register_scope(n, v, s, attributes)
+            return MmapMeter(
+                self, self._client, scope_ref, n, version=version, schema_url=schema_url
+            )
+        except Exception:
+            self._client.record_sdk_drop(1)
+            return MmapMeter(
+                self, self._client, 0, name or "", version=version, schema_url=schema_url
+            )
+
+    def collect(self, timeout_millis: float = 10000) -> None:
+        """Invokes all registered asynchronous instrument callbacks and records observations."""
+        if self._client.is_shutdown:
+            return
+        try:
+            with self._lock:
+                instruments = list(self._async_instruments)
+            if not instruments:
+                return
+            options = CallbackOptions(timeout_millis=timeout_millis)
+            for inst in instruments:
+                try:
+                    inst.collect(options)
+                except Exception:
+                    self._client.record_sdk_drop(1)
+        except Exception:
+            self._client.record_sdk_drop(1)
+
+    def force_flush(self, timeout_millis: float = 30000) -> bool:
+        try:
+            self.collect(timeout_millis=timeout_millis)
+            self._client.flush()
+            return True
+        except Exception:
+            return False
+
+    def shutdown(self, timeout_millis: float = 30000) -> None:
+        self._stop_event.set()
+        try:
+            if (
+                self._collect_thread is not None
+                and os.getpid() == self._creator_pid
+            ):
+                self._collect_thread.join(
+                    timeout=max(0.1, timeout_millis / 1000.0)
+                )
+                self._collect_thread = None
+        except Exception:
+            pass
+        try:
+            self.collect(timeout_millis=timeout_millis)
+        except Exception:
+            self._client.record_sdk_drop(1)
+        finally:
+            try:
+                if self._owns_client:
+                    self._client.shutdown()
+                else:
+                    self._client.flush()
+            except Exception:
+                pass

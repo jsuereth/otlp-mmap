@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "otlp-mmap-pybindings"
+version = "0.2.0"
+description = "PyO3 bindings for OTLP-MMAP v2 shared-memory OpenTelemetry transport"
+requires-python = ">=3.13"
+license = { text = "Apache-2.0" }
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "otlp_mmap_pybindings"

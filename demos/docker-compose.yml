@@ -1,0 +1,183 @@
+# Full Polyglot OTLP-MMAP v2 Demo Stack
+#
+# Runs:
+#   - OpenTelemetry Collector Contrib (OTLP gRPC :4317 -> JSON lines file + debug)
+#   - otlp-mmap-collector (watches shared tmpfs /otlp/export for *.otlp files)
+#   - 5 native SDK demo producers (Rust, Java 22+ FFM, Go, Python PyO3, Node.js N-API)
+#
+# Usage:
+#   docker compose -f demos/docker-compose.yml up --build
+#   # Inspect collected JSON lines:
+#   docker compose -f demos/docker-compose.yml run --rm --entrypoint cat otlp-mmap-collector /otel-output/otlp-output.json
+#   # Or run the full automated E2E suite:
+#   ./deploy/e2e/test_docker_e2e.sh
+
+x-hardened-common: &hardened-common
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+x-hardened-with-tmp: &hardened-with-tmp
+  <<: *hardened-common
+  tmpfs:
+    - /tmp:size=16m,uid=10001,gid=10001,mode=0700
+
+services:
+  otel-collector:
+    <<: *hardened-common
+    image: otel/opentelemetry-collector-contrib:0.161.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:13133:13133"
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - otel-output:/otel-output
+    networks:
+      - otlp-net
+
+  otlp-mmap-collector:
+    <<: *hardened-common
+    build:
+      context: ../rust
+      dockerfile: collector.Dockerfile
+    image: otlp-mmap-collector:v2
+    depends_on:
+      - otel-collector
+    environment:
+      OTLP_MMAP_DIR: /otlp/export
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTLP_MMAP_FLUSH_INTERVAL_MS: "${OTLP_MMAP_FLUSH_INTERVAL_MS:-1000}"
+      OTLP_MMAP_METRIC_INTERVAL_MS: "${OTLP_MMAP_METRIC_INTERVAL_MS:-1000}"
+    volumes:
+      - mmap-shared:/otlp/export
+      - otel-output:/otel-output:ro
+    networks:
+      - otlp-net
+
+  demo-rust:
+    <<: *hardened-with-tmp
+    build:
+      context: ../rust
+      dockerfile: sdk-demo.Dockerfile
+    image: otlp-mmap-demo-rust:v2
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/rust.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-rust
+      OTLP_MMAP_DEMO_SPANS: "${OTLP_MMAP_DEMO_SPANS:-50}"
+      OTLP_MMAP_DEMO_METRICS: "${OTLP_MMAP_DEMO_METRICS:-100}"
+      OTLP_MMAP_DEMO_LOGS: "${OTLP_MMAP_DEMO_LOGS:-50}"
+      OTLP_MMAP_DEMO_MODE: "${OTLP_MMAP_DEMO_MODE:-normal}"
+      OTLP_MMAP_DEMO_DURATION_SECS: "${OTLP_MMAP_DEMO_DURATION_SECS:-10}"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - otlp-net
+
+  demo-java:
+    <<: *hardened-with-tmp
+    build:
+      context: ../sdk/java
+      dockerfile: Dockerfile
+    image: otlp-mmap-demo-java:v2
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/java.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-java
+      OTLP_MMAP_DEMO_SPANS: "${OTLP_MMAP_DEMO_SPANS:-50}"
+      OTLP_MMAP_DEMO_METRICS: "${OTLP_MMAP_DEMO_METRICS:-100}"
+      OTLP_MMAP_DEMO_LOGS: "${OTLP_MMAP_DEMO_LOGS:-50}"
+      OTLP_MMAP_DEMO_MODE: "${OTLP_MMAP_DEMO_MODE:-normal}"
+      OTLP_MMAP_DEMO_DURATION_SECS: "${OTLP_MMAP_DEMO_DURATION_SECS:-10}"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - otlp-net
+
+  demo-go:
+    <<: *hardened-with-tmp
+    build:
+      context: ../sdk/go
+      dockerfile: Dockerfile
+    image: otlp-mmap-demo-go:v2
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/go.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-go
+      OTLP_MMAP_DEMO_SPANS: "${OTLP_MMAP_DEMO_SPANS:-50}"
+      OTLP_MMAP_DEMO_METRICS: "${OTLP_MMAP_DEMO_METRICS:-100}"
+      OTLP_MMAP_DEMO_LOGS: "${OTLP_MMAP_DEMO_LOGS:-50}"
+      OTLP_MMAP_DEMO_MODE: "${OTLP_MMAP_DEMO_MODE:-normal}"
+      OTLP_MMAP_DEMO_DURATION_SECS: "${OTLP_MMAP_DEMO_DURATION_SECS:-10}"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - otlp-net
+
+  demo-python:
+    <<: *hardened-with-tmp
+    build:
+      context: ..
+      dockerfile: sdk/python/Dockerfile
+    image: otlp-mmap-demo-python:v2
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/python.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-python
+      OTLP_MMAP_DEMO_SPANS: "${OTLP_MMAP_DEMO_SPANS:-50}"
+      OTLP_MMAP_DEMO_METRICS: "${OTLP_MMAP_DEMO_METRICS:-100}"
+      OTLP_MMAP_DEMO_LOGS: "${OTLP_MMAP_DEMO_LOGS:-50}"
+      OTLP_MMAP_DEMO_MODE: "${OTLP_MMAP_DEMO_MODE:-normal}"
+      OTLP_MMAP_DEMO_DURATION_SECS: "${OTLP_MMAP_DEMO_DURATION_SECS:-10}"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - otlp-net
+
+  demo-nodejs:
+    <<: *hardened-with-tmp
+    build:
+      context: ../sdk/nodejs
+      dockerfile: Dockerfile
+    image: otlp-mmap-demo-nodejs:v2
+    depends_on:
+      - otlp-mmap-collector
+    environment:
+      OTLP_MMAP_FILE: /otlp/export/nodejs.otlp
+      OTLP_MMAP_DEMO_SERVICE: demo-nodejs
+      OTLP_MMAP_DEMO_SPANS: "${OTLP_MMAP_DEMO_SPANS:-50}"
+      OTLP_MMAP_DEMO_METRICS: "${OTLP_MMAP_DEMO_METRICS:-100}"
+      OTLP_MMAP_DEMO_LOGS: "${OTLP_MMAP_DEMO_LOGS:-50}"
+      OTLP_MMAP_DEMO_MODE: "${OTLP_MMAP_DEMO_MODE:-normal}"
+      OTLP_MMAP_DEMO_DURATION_SECS: "${OTLP_MMAP_DEMO_DURATION_SECS:-10}"
+    volumes:
+      - mmap-shared:/otlp/export
+    networks:
+      - otlp-net
+
+networks:
+  otlp-net:
+    driver: bridge
+
+volumes:
+  mmap-shared:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=256m,uid=10001,gid=10001,mode=0770"
+  otel-output:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=128m,uid=10001,gid=10001,mode=0750"

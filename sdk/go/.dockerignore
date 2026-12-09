@@ -1,0 +1,9 @@
+.git/
+.DS_Store
+*.otlp
+*.sock
+.env
+.env.*
+*.test
+*.out
+coverage.*

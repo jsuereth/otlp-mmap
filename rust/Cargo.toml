@@ -1,26 +1,46 @@
-# Workspace definition ========================================================
 [workspace]
-members = ["crates/*"]
 resolver = "3"
+members = [
+    "crates/otlp-mmap-core",
+    "crates/otlp-mmap-collector",
+    "crates/otlp-mmap-sdk",
+    "crates/otlp-mmap-pybindings",
+]
 
 [workspace.package]
-version = "0.21.2"
-authors = ["OpenTelemetry"]
+version = "0.2.0"
 edition = "2024"
-repository = "https://github.com/jsuereth/otlp-mmap"
 license = "Apache-2.0"
-publish = false
-rust-version = "1.100.1"
+rust-version = "1.100"
 
 [workspace.dependencies]
-memmap2 = "0.9.12"
-opentelemetry-proto = { version = "0.33.1", features = ["full"] }
-prost = "0.14.6"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full", "test-util"] }
-scc = "3.9.3"
-tonic = "0.14.9"
-clap = { version = "4.6.10", features = ["derive", "env"] }
-pyo3 = { version = "0.30.1", features = ["extension-module"] }
-tempfile = "3.27.0"
-criterion = { version = "0.8.2", features = ["html_reports"] }
+ahash = "0.8"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+criterion = { version = "0.8", features = ["html_reports"] }
+libc = "0.2"
+memmap2 = "0.9"
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "metrics", "trace", "logs"] }
+parking_lot = "0.12"
+prost = "0.14"
+smallvec = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tonic = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+otlp-mmap-core = { path = "crates/otlp-mmap-core" }
+otlp-mmap-collector = { path = "crates/otlp-mmap-collector" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

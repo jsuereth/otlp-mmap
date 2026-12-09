@@ -1,0 +1,595 @@
+# Polyglot Kubernetes Native-Sidecar Pods (Jobs) for OTLP-MMAP v2 (ADR-008)
+#
+# Each language runs in its own Pod alongside an `otlp-mmap-collector` native sidecar
+# (`initContainers` with `restartPolicy: Always`, Kubernetes 1.29+), communicating
+# strictly over a Pod-local `emptyDir: { medium: Memory, sizeLimit: 64Mi }` tmpfs
+# volume across isolated container PID namespaces with restricted non-root security.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otlp-mmap-demo
+  namespace: otlp-mmap-e2e
+  labels:
+    app.kubernetes.io/name: otlp-mmap-demo
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: demo-rust
+  namespace: otlp-mmap-e2e
+  labels:
+    app.kubernetes.io/name: demo-rust
+    otlp-mmap.io/lang: rust
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-rust
+        otlp-mmap.io/lang: rust
+    spec:
+      serviceAccountName: otlp-mmap-demo
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: otlp-mmap-collector
+          image: otlp-mmap-collector:v2
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          env:
+            - name: OTLP_MMAP_DIR
+              value: /otlp/export
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
+            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
+              value: "1000"
+            - name: OTLP_MMAP_METRIC_INTERVAL_MS
+              value: "1000"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 3"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+      containers:
+        - name: demo-rust
+          image: otlp-mmap-demo-rust:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/rust.otlp
+            - name: OTLP_MMAP_DEMO_SERVICE
+              value: demo-rust
+            - name: OTLP_MMAP_DEMO_SPANS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_METRICS
+              value: "100"
+            - name: OTLP_MMAP_DEMO_LOGS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_MODE
+              value: normal
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: mmap-shared
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: demo-java
+  namespace: otlp-mmap-e2e
+  labels:
+    app.kubernetes.io/name: demo-java
+    otlp-mmap.io/lang: java
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-java
+        otlp-mmap.io/lang: java
+    spec:
+      serviceAccountName: otlp-mmap-demo
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: otlp-mmap-collector
+          image: otlp-mmap-collector:v2
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          env:
+            - name: OTLP_MMAP_DIR
+              value: /otlp/export
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
+            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
+              value: "1000"
+            - name: OTLP_MMAP_METRIC_INTERVAL_MS
+              value: "1000"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 3"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+      containers:
+        - name: demo-java
+          image: otlp-mmap-demo-java:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/java.otlp
+            - name: OTLP_MMAP_DEMO_SERVICE
+              value: demo-java
+            - name: OTLP_MMAP_DEMO_SPANS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_METRICS
+              value: "100"
+            - name: OTLP_MMAP_DEMO_LOGS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_MODE
+              value: normal
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: mmap-shared
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: demo-go
+  namespace: otlp-mmap-e2e
+  labels:
+    app.kubernetes.io/name: demo-go
+    otlp-mmap.io/lang: go
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-go
+        otlp-mmap.io/lang: go
+    spec:
+      serviceAccountName: otlp-mmap-demo
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: otlp-mmap-collector
+          image: otlp-mmap-collector:v2
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          env:
+            - name: OTLP_MMAP_DIR
+              value: /otlp/export
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
+            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
+              value: "1000"
+            - name: OTLP_MMAP_METRIC_INTERVAL_MS
+              value: "1000"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 3"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+      containers:
+        - name: demo-go
+          image: otlp-mmap-demo-go:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/go.otlp
+            - name: OTLP_MMAP_DEMO_SERVICE
+              value: demo-go
+            - name: OTLP_MMAP_DEMO_SPANS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_METRICS
+              value: "100"
+            - name: OTLP_MMAP_DEMO_LOGS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_MODE
+              value: normal
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: mmap-shared
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: demo-python
+  namespace: otlp-mmap-e2e
+  labels:
+    app.kubernetes.io/name: demo-python
+    otlp-mmap.io/lang: python
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-python
+        otlp-mmap.io/lang: python
+    spec:
+      serviceAccountName: otlp-mmap-demo
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: otlp-mmap-collector
+          image: otlp-mmap-collector:v2
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          env:
+            - name: OTLP_MMAP_DIR
+              value: /otlp/export
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
+            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
+              value: "1000"
+            - name: OTLP_MMAP_METRIC_INTERVAL_MS
+              value: "1000"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 3"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+      containers:
+        - name: demo-python
+          image: otlp-mmap-demo-python:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/python.otlp
+            - name: OTLP_MMAP_DEMO_SERVICE
+              value: demo-python
+            - name: OTLP_MMAP_DEMO_SPANS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_METRICS
+              value: "100"
+            - name: OTLP_MMAP_DEMO_LOGS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_MODE
+              value: normal
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: mmap-shared
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: demo-nodejs
+  namespace: otlp-mmap-e2e
+  labels:
+    app.kubernetes.io/name: demo-nodejs
+    otlp-mmap.io/lang: nodejs
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-nodejs
+        otlp-mmap.io/lang: nodejs
+    spec:
+      serviceAccountName: otlp-mmap-demo
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: otlp-mmap-collector
+          image: otlp-mmap-collector:v2
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          env:
+            - name: OTLP_MMAP_DIR
+              value: /otlp/export
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
+            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
+              value: "1000"
+            - name: OTLP_MMAP_METRIC_INTERVAL_MS
+              value: "1000"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 3"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+      containers:
+        - name: demo-nodejs
+          image: otlp-mmap-demo-nodejs:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/nodejs.otlp
+            - name: OTLP_MMAP_DEMO_SERVICE
+              value: demo-nodejs
+            - name: OTLP_MMAP_DEMO_SPANS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_METRICS
+              value: "100"
+            - name: OTLP_MMAP_DEMO_LOGS
+              value: "50"
+            - name: OTLP_MMAP_DEMO_MODE
+              value: normal
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mmap-shared
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: mmap-shared
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
