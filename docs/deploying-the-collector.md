@@ -1,29 +1,25 @@
 # Deploying `otlp-mmap-collector`
 
-`otlp-mmap-collector` is a lightweight companion process that watches a shared directory for `.otlp` memory-mapped files, aggregates metrics, assembles spans and logs, and forwards standard OTLP/gRPC telemetry to your existing OpenTelemetry Collector or observability backend.
+`otlp-mmap-collector` watches a shared directory for `.otlp` memory-mapped files, aggregates metrics, assembles spans and logs, and exports standard OTLP/gRPC telemetry to your OpenTelemetry Collector or backend.
 
-A single `otlp-mmap-collector` instance can watch multiple `.otlp` files in the same directory, and automatically handles services starting, restarting, or crashing.
-
----
+A single `otlp-mmap-collector` instance can watch multiple `.otlp` files in the same directory and handles services starting, restarting, or crashing automatically.
 
 ## Configuration Options
 
-You can configure `otlp-mmap-collector` with either command-line flags or environment variables:
+Configure `otlp-mmap-collector` with command-line flags or environment variables:
 
 | Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--dir` | `OTLP_MMAP_DIR` | `/otlp/export` | Directory to watch for `*.otlp` files. Recommended for most deployments. |
-| `--file` | `OTLP_MMAP_FILE` | *(unset)* | Watch a single specific `.otlp` file instead of a directory. |
+| `--file` | `OTLP_MMAP_FILE` | *(unset)* | Watch a single `.otlp` file instead of a directory. Takes precedence over `--dir` if both are set. |
 | `--endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | Downstream OTLP/gRPC endpoint (your OpenTelemetry Collector or backend). |
-| `--flush-interval-ms` | `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | How often traces and logs are flushed downstream (in milliseconds). |
-| `--metric-interval-ms` | `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | How often aggregated metrics are exported downstream (in milliseconds). |
-| `--max-retries` | `OTLP_MMAP_MAX_RETRIES` | `3` | Maximum retry attempts if the downstream endpoint is temporarily unavailable. |
-
----
+| `--flush-interval-ms` | `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | Trace and log flush interval in milliseconds (minimum `10`). |
+| `--metric-interval-ms` | `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | Aggregated metric export interval in milliseconds (minimum `10`). |
+| `--max-retries` | `OTLP_MMAP_MAX_RETRIES` | `3` | Maximum retry attempts when the downstream endpoint is temporarily unavailable. |
 
 ## Option 1: Kubernetes Sidecar (Recommended)
 
-In Kubernetes, run `otlp-mmap-collector` as a **native sidecar** inside the same Pod as your application, sharing a memory-backed `emptyDir` volume. This keeps every service isolated to its own Pod while giving your app full crash durability.
+In Kubernetes (1.29+), run `otlp-mmap-collector` as a native sidecar (`initContainers` with `restartPolicy: Always`) in the same Pod as your application, sharing a memory-backed `emptyDir` volume. Each service stays isolated to its own Pod, and because native sidecars terminate after the application container exits, `otlp-mmap-collector` drains and exports remaining telemetry even after an abrupt app crash.
 
 ```yaml
 apiVersion: apps/v1
@@ -42,7 +38,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        # Native sidecar: starts before the app and stays running until after the app exits
+        # Native sidecar: starts before the app and stops after the app exits
         - name: otlp-mmap-collector
           image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
           restartPolicy: Always
@@ -84,19 +80,15 @@ spec:
         - name: otlp-shm
           emptyDir:
             medium: Memory
-            # Always set a sizeLimit larger than your chosen SDK buffer preset
+            # Set sizeLimit with room for the SDK buffer preset and dictionary growth
             sizeLimit: 64Mi
 ```
 
-> **Tip**: Because Kubernetes native sidecars shut down *after* your application container exits, `otlp-mmap-collector` automatically drains and exports any final telemetry left in shared memory—even if your app exits abruptly.
-
-See [`deploy/k8s/polyglot-sidecar-pods.yaml`](../deploy/k8s/polyglot-sidecar-pods.yaml) for a complete working example.
-
----
+See [`deploy/k8s/polyglot-sidecar-pods.yaml`](../deploy/k8s/polyglot-sidecar-pods.yaml) for a full working manifest.
 
 ## Option 2: Docker Compose
 
-In Docker Compose, share a `tmpfs` volume between your service and `otlp-mmap-collector`, both running as the same non-root user (`10001:10001`):
+In Docker Compose, share a `tmpfs` volume between your service and `otlp-mmap-collector`, running both under the same non-root UID/GID (`10001:10001`):
 
 ```yaml
 services:
@@ -129,11 +121,9 @@ volumes:
       o: size=64m,uid=10001,gid=10001,mode=0770
 ```
 
----
+## Option 3: Bare-Metal or VM Host
 
-## Option 3: Bare-Metal / VM Host Process
-
-On a Linux host, mount or use a directory on `/dev/shm` (or another local `tmpfs` mount) owned by a dedicated service user/group with `0750` or `0770` permissions:
+On a Linux host, use a directory on `/dev/shm` (or another local `tmpfs` mount) owned by a dedicated service user/group with `0750` or `0770` permissions:
 
 ```bash
 mkdir -p /dev/shm/otlp-export
@@ -144,6 +134,8 @@ otlp-mmap-collector \
   --endpoint http://127.0.0.1:4317
 ```
 
-Then configure each local service to write to its own file inside `/dev/shm/otlp-export/` (for example `/dev/shm/otlp-export/checkout.otlp`).
+Point each local service at its own file inside `/dev/shm/otlp-export/` (for example `/dev/shm/otlp-export/checkout.otlp`).
 
-> **Important**: Always use a **local** filesystem (`tmpfs`, `/dev/shm`, or local disk). Do not place `.otlp` files on network filesystems such as NFS or EFS, which do not support fast cross-process shared memory synchronization.
+Always place `.otlp` files on a local filesystem (`tmpfs`, `/dev/shm`, or local disk). Do not use network filesystems such as NFS or EFS, which do not support cross-process shared memory synchronization.
+
+For buffer sizing and production security settings, see [Configuration & Tuning](configuration-and-tuning.md).
