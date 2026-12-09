@@ -1,6 +1,6 @@
-# OTLP-MMAP vs. OpenTelemetry SDK Benchmark Demo
+# OTLP-MMAP vs. Traditional OpenTelemetry SDK Benchmark
 
-Reproducible, CPU-isolated Docker benchmark comparing three compressed telemetry export stacks:
+Self-contained, reproducible Docker comparison between three compressed telemetry export stacks:
 
 1. **OTel SDK (`OTEL_MODE=pure`, OTLP+gzip)**: Official OpenTelemetry SDK with standard batching (`BatchSpanProcessor`, `PeriodicMetricReader`, `BatchLogRecordProcessor`) exporting compressed OTLP/gRPC (`OTEL_EXPORTER_OTLP_COMPRESSION=gzip`).
 2. **OTLP-MMAP + OTLP (`mmap`, OTLP+gzip)**: OTLP-MMAP SDK writing to a shared tmpfs file drained asynchronously by `otlp-mmap-collector` over compressed OTLP/gRPC (`gzip`).

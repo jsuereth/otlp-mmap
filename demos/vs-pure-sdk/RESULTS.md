@@ -60,7 +60,7 @@ Comparing OTLP and OTAP under the **exact same compression setting** separates A
 
 All percentages are relative to **OTel SDK (`OTLP+gzip`)** unless noted (`OTAP vs MMAP-OTLP`).
 
-| Metric | Java 25 (OTLP / **OTAP**) | Go 1.26 (OTLP / **OTAP**) | Python 3.14 (OTLP / **OTAP**) | Node.js 24 (OTLP / **OTAP**) | 4-Lang Avg (OTLP / **OTAP**) |
+| Metric | Java (OTLP / **OTAP**) | Go (OTLP / **OTAP**) | Python (OTLP / **OTAP**) | Node.js (OTLP / **OTAP**) | 4-Lang Avg (OTLP / **OTAP**) |
 |---|---:|---:|---:|---:|---:|
 | **Throughput (req/s)** | `0.0%` / `0.0%` | `0.0%` / `0.0%` | **`+8.8%`** / **`+8.8%`** | `0.0%` / `0.0%` | **`+2.2%`** / **`+2.2%`** |
 | **Latency p99 (ms)** | **`-56.8%`** / **`-60.4%`** | **`-81.9%`** / **`-82.0%`** | **`-99.2%`** / **`-99.2%`** | **`-88.4%`** / **`-87.9%`** | **`-81.6%`** / **`-82.4%`** |
@@ -74,7 +74,7 @@ All percentages are relative to **OTel SDK (`OTLP+gzip`)** unless noted (`OTAP v
 
 ### Max-RPS Saturation (Java c=32, Go c=32, Python c=16, Node.js c=32)
 
-| Metric | Java 25 (OTLP / **OTAP**) | Go 1.26 (OTLP / **OTAP**) | Python 3.14 (OTLP / **OTAP**) | Node.js 24 (OTLP / **OTAP**) | 4-Lang Avg (OTLP / **OTAP**) |
+| Metric | Java (OTLP / **OTAP**) | Go (OTLP / **OTAP**) | Python (OTLP / **OTAP**) | Node.js (OTLP / **OTAP**) | 4-Lang Avg (OTLP / **OTAP**) |
 |---|---:|---:|---:|---:|---:|
 | **Throughput (req/s)** | **`+28.5%`** / **`+20.7%`** | **`+33.7%`**† / **`+31.7%`** | **`+119.1%`** / **`+114.8%`** | **`+45.3%`**\* / **`+42.5%`**\* | **`+56.6%`** / **`+52.4%`** |
 | **Latency p99 (ms)** | **`-1.3%`** / **`-1.5%`** | **`-58.7%`** / **`-57.5%`** | **`-84.5%`** / **`-84.3%`** | **`-52.4%`**\* / **`-51.0%`**\* | **`-49.2%`** / **`-48.6%`** |
@@ -93,6 +93,7 @@ All percentages are relative to **OTel SDK (`OTLP+gzip`)** unless noted (`OTAP v
 ## Test Environment & Methodology
 
 - **Host**: Linux `7.1.6 x86_64` (cgroup v2), 16 vCPU (`Intel Xeon @ 2.20GHz`), 63 GiB RAM, Docker `29.8.0`
+- **Runtimes & SDKs**: Java 25 (`opentelemetry-sdk 1.49.0`), Go 1.26 (`go.opentelemetry.io/otel v1.48.0`), Python 3.14 (`opentelemetry-sdk 1.46.1`), Node.js 24 (`@opentelemetry/sdk-* 2.0.1 / 0.202.0`), Rust `otlp-mmap-collector` (`otel-arrow-dfe-pdata 0.68.0`).
 - **Isolation**: Every trial runs sequentially on a fresh Docker network, fresh `256 MiB` tmpfs volume (`uid=10001,gid=10001,mode=0770`), and fresh downstream `otel/opentelemetry-collector-contrib:0.161.0` container (`otlp` receiver for `pure`/`mmap`; `otelarrow` receiver for `mmap-otap`, both feeding `batch -> nop` with Prometheus `:8888/metrics`).
 - **Container limits**: App `--cpus=2 --memory=1g`, Sidecar `--cpus=1 --memory=256m`, Downstream Collector `--cpus=2 --memory=1g`, Loadgen `--cpus=2 --memory=512m` (all non-root `10001:10001`).
 - **Identical workload**: 50/50 mix of `GET /hello` and `GET /fib?n=15`. Every request emits 1 Server Span (with attributes, event, and `OK` status), 1 Counter (`http.server.requests`), 1 Histogram (`http.server.duration_ms`), and 1 trace-correlated `INFO` Log record. Export cadence is `1,000 ms` across all stacks (`maxQueueSize=8192`, `maxExportBatchSize=512` for OTel SDKs; `standard` 8 MiB preset for OTLP-MMAP).
@@ -176,7 +177,7 @@ All percentages are relative to **OTel SDK (`OTLP+gzip`)** unless noted (`OTAP v
 
 ### Case 3: 4-Language Concurrency Scaling Sweep (`c = 1, 4, 16, 32` — 10s Measured)
 
-#### Java 25
+#### Java
 
 | c | Mode | Throughput (req/s) | p99 (ms) | App + Sidecar CPU% | Total CPU ms/1k | Total RAM (Anon) MiB | Net MiB | Net B/req | Span / Log Drop % |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -193,7 +194,7 @@ All percentages are relative to **OTel SDK (`OTLP+gzip`)** unless noted (`OTAP v
 | 32 | OTLP-MMAP (`OTLP+gzip`) | 7,120.6 | 76.82 | 189.2% + 24.0% = 213.2% | 324.0 | 78.5 (69.2) | 5.61 | 82.6 | 0.0% / 0.0% |
 | 32 | **OTLP-MMAP (`OTAP+zstd`)** | **7,271.6** | **76.50** | **188.7% + 21.9% = 210.5%** | **312.6** | **82.6 (73.3)** | **5.09** | **73.4** | **0.0% / 0.0%** |
 
-#### Go 1.26
+#### Go
 
 | c | Mode | Throughput (req/s) | p99 (ms) | App + Sidecar CPU% | Total CPU ms/1k | Total RAM (Anon) MiB | Net MiB | Net B/req | Span / Log Drop % |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -210,7 +211,7 @@ All percentages are relative to **OTel SDK (`OTLP+gzip`)** unless noted (`OTAP v
 | 32 | OTLP-MMAP (`OTLP+gzip`) | 26,471.2 | 3.55 | 139.5% + 83.1% = 222.6% | 118.6 | 110.2 (98.5) | 20.68 | 81.9 | 0.0% / 0.0% |
 | 32 | **OTLP-MMAP (`OTAP+zstd`)** | **28,287.9** | **3.35** | **180.1% + 81.3% = 261.4%** | **99.9** | **76.9 (64.3)** | **19.43** | **72.0** | **0.0% / 0.0%** |
 
-#### Python 3.14
+#### Python
 
 | c | Mode | Throughput (req/s) | p99 (ms) | App + Sidecar CPU% | Total CPU ms/1k | Total RAM (Anon) MiB | Net MiB | Net B/req | Span / Log Drop % |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -227,7 +228,7 @@ All percentages are relative to **OTel SDK (`OTLP+gzip`)** unless noted (`OTAP v
 | 32 | OTLP-MMAP (`OTLP+gzip`) | 1,045.5 | 56.71 | 117.1% + 10.8% = 127.9% | 1,323.3 | 39.9 (31.1) | 0.84 | 84.8 | 0.0% / 0.0% |
 | 32 | **OTLP-MMAP (`OTAP+zstd`)** | **1,038.7** | **56.79** | **117.3% + 10.9% = 128.2%** | **1,335.8** | **40.6 (31.6)** | **0.81** | **81.5** | **0.0% / 0.0%** |
 
-#### Node.js 24
+#### Node.js
 
 | c | Mode | Throughput (req/s) | p99 (ms) | App + Sidecar CPU% | Total CPU ms/1k | Total RAM (Anon) MiB | Net MiB | Net B/req | Span / Log Drop % |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
