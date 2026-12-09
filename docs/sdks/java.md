@@ -1,18 +1,19 @@
 # Using OTLP-MMAP with Java
 
-The Java SDK implements the standard OpenTelemetry API (`Tracer`, `Meter`, and `LogsBridge`) on top of Java 22+ native memory access, with no protobuf or gRPC dependencies required in your application.
+The Java SDK implements the standard OpenTelemetry API (`Tracer`, `Meter`, and `LogsBridge`) and writes telemetry to a local shared-memory file instead of exporting over the network. Your service avoids protobuf and gRPC dependencies, keeps telemetry across application crashes, and buffers traffic during collector restarts.
 
 ## Requirements
 
-- **Java 22 or newer** (tested on Java 25)
-- Enable native access on the JVM command line so the SDK can notify the local collector efficiently:
+- Java 25 (the released `0.2.0` JAR targets `--release 25`; Java 22+ is supported when building from source)
+- Linux (or Unix with `mmap` support)
+- Pass `--enable-native-access=ALL-UNNAMED` on the JVM command line so the SDK can map shared memory and notify the local collector:
   ```bash
   java --enable-native-access=ALL-UNNAMED -jar your-service.jar
   ```
 
 ## Add the Dependency
 
-Add the GitHub-hosted Maven repository and dependency to your project's `pom.xml` (no authentication required):
+Add the GitHub-hosted Maven repository and dependency to your `pom.xml` (no authentication required):
 
 ```xml
 <repositories>
@@ -43,9 +44,11 @@ cd otlp-mmap/sdk/java && mvn -B install -DskipTests
 
 ## Initialize and Instrument Your Service
 
-Create a single `MmapOpenTelemetry` instance at startup and close it on shutdown:
+Create one `MmapOpenTelemetry` instance at startup and close it on shutdown:
 
 ```java
+import com.github.jsuereth.otlp.mmap.otel.MmapOpenTelemetry;
+import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.logs.Severity;
@@ -56,8 +59,6 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Scope;
-import com.github.jsuereth.otlp.mmap.otel.MmapOpenTelemetry;
-import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 
 import java.nio.file.Path;
 
@@ -75,7 +76,7 @@ Runtime.getRuntime().addShutdownHook(new Thread(() -> {
     otel.close();
 }));
 
-// Use standard OpenTelemetry Tracer, Meter, and Logger APIs
+// Use standard OpenTelemetry Tracer, Meter, and LogsBridge APIs
 Tracer tracer = otel.getTracer("my-java-service", "1.0.0");
 Meter meter = otel.getMeter("my-java-service");
 var logger = otel.getLogsBridge().get("my-java-service");
@@ -106,8 +107,9 @@ try (Scope ignored = span.makeCurrent()) {
 }
 ```
 
-## Notes for Java Services
+## Notes
 
-- **Virtual Threads**: The SDK automatically handles both platform threads and Java Virtual Threads without pinning carrier threads.
-- **Reuse `Attributes` and `AttributeKey`**: Defining `AttributeKey` constants and reusing common `Attributes` sets (like HTTP method + route) avoids repeated allocation and gives the best throughput.
-- **Full example**: See [`sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java`](../../sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java).
+- **Virtual Threads**: Works with both platform threads and Java Virtual Threads without pinning carrier threads.
+- **Reuse `Attributes` and `AttributeKey`**: Define `AttributeKey` constants and reuse common `Attributes` sets (such as HTTP method and route) to avoid repeated allocations on busy paths.
+- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- Full example: [`sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java`](../../sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java).

@@ -1,12 +1,14 @@
 # Using OTLP-MMAP with Python
 
-The Python SDK provides OpenTelemetry-compatible tracing, metrics, and logging backed by a native Rust extension that releases the Python GIL during shared-memory writes. This removes protobuf serialization, metric aggregation, and `grpcio` networking overhead from your Python application.
+The Python SDK provides OpenTelemetry-compatible tracing, metrics, and logging over a local shared-memory file instead of `grpcio` and protobuf. Telemetry writes stay fast, survive process crashes, and buffer through collector restarts while moving metric aggregation and network export out of your Python process.
 
-## Requirements & Installation
+## Requirements
 
-- **Python 3.13 or 3.14** on Linux (`x86_64` or `aarch64`)
+- Python 3.13 or 3.14 on Linux (`x86_64` or `aarch64`)
 
-Install the prebuilt wheels directly from the GitHub-hosted package index (no Rust compiler or authentication required):
+## Install
+
+Install the prebuilt wheels from the GitHub-hosted package index (no compiler or authentication required):
 
 ```bash
 pip install --extra-index-url https://jsuereth.github.io/otlp-mmap/pypi/simple/ otlp-mmap-sdk==0.2.0
@@ -22,7 +24,7 @@ otlp-mmap-sdk==0.2.0
 <details>
 <summary>Building from source instead</summary>
 
-Requires a Rust toolchain and `maturin` (see `sdk/python/Dockerfile` for a complete multi-stage container build):
+Requires a Rust toolchain and `maturin` (see [`sdk/python/Dockerfile`](../../sdk/python/Dockerfile) for a complete multi-stage container build):
 
 ```bash
 git clone https://github.com/jsuereth/otlp-mmap.git
@@ -35,7 +37,7 @@ pip install dist/otlp_mmap_pybindings-*.whl ./sdk/python
 
 ## Initialize and Instrument Your Service
 
-Create one `OtlpMmapSdk` instance when your worker starts, and call `shutdown()` when it exits:
+Create one `OtlpMmapSdk` instance when your worker starts, and call `force_flush()` and `shutdown()` when it exits:
 
 ```python
 import os
@@ -61,7 +63,7 @@ duration = meter.create_histogram(
     explicit_bucket_boundaries_advisory=[5.0, 10.0, 25.0, 50.0, 100.0],
 )
 
-# Optional fast path: pre-register common attribute sets once
+# Optional: pre-register common attribute sets once for reuse on hot paths
 hello_attrs = sdk.client.intern_attribute_set(
     {"http.method": "GET", "http.route": "/hello"}
 )
@@ -87,7 +89,8 @@ sdk.force_flush()
 sdk.shutdown()
 ```
 
-## Notes for Python Services
+## Notes
 
-- **Multi-process servers (Gunicorn / uWSGI / `os.fork()`)**: Initialize `OtlpMmapSdk` **after** forking (for example in a Gunicorn `post_fork` hook) and give each worker process its own filename (such as `/otlp/export/my-service-<pid>.otlp`). Do not create a single SDK instance in the parent process and share it across forked children.
-- **Full example**: See [`sdk/python/demo.py`](../../sdk/python/demo.py) and [`demos/vs-pure-sdk/python-server/server.py`](../../demos/vs-pure-sdk/python-server/server.py).
+- **Multi-process servers (Gunicorn, uWSGI, `os.fork()`)**: Initialize `OtlpMmapSdk` after forking (for example, in a Gunicorn `post_fork` hook) and give each worker its own filename such as `/otlp/export/my-service-<pid>.otlp`. Do not share a parent SDK instance across forked children.
+- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- Full examples: [`sdk/python/demo.py`](../../sdk/python/demo.py) and [`demos/vs-pure-sdk/python-server/app.py`](../../demos/vs-pure-sdk/python-server/app.py).

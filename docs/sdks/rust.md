@@ -1,10 +1,15 @@
 # Using OTLP-MMAP with Rust
 
-The Rust SDK writes traces, metrics, and logs directly into shared memory with zero protobuf or gRPC dependencies in your application crate.
+The Rust SDK writes traces, metrics, and logs to a local shared-memory file for `otlp-mmap-collector` to export, without pulling protobuf or gRPC dependencies into your application crate. Telemetry stays in OS-backed memory so it survives application crashes and buffers through collector restarts.
+
+## Requirements
+
+- Rust 1.100 or newer (2024 edition)
+- Linux (or Unix with `mmap` support)
 
 ## Add the Dependencies
 
-Add `otlp-mmap-sdk` and `otlp-mmap-core` directly from GitHub in your `Cargo.toml`:
+Add `otlp-mmap-core` and `otlp-mmap-sdk` in your `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -25,7 +30,7 @@ fn main() -> Result<()> {
     let mmap_file = std::env::var("OTLP_MMAP_FILE")
         .unwrap_or_else(|_| "/otlp/export/my-rust-service.otlp".to_owned());
 
-    // Pick a preset: Edge2MiB, Standard8MiB, HighThroughput32MiB, or Extreme128MiB
+    // Presets: Edge2MiB, Standard8MiB, HighThroughput32MiB, or Extreme128MiB
     let cfg = SdkConfig::with_preset(SizingPreset::Standard8MiB, "my-rust-service");
     let sdk = OtlpMmapSdk::create(&mmap_file, cfg)?;
 
@@ -41,7 +46,7 @@ fn main() -> Result<()> {
         vec![5.0, 10.0, 25.0, 50.0, 100.0],
     )?;
 
-    // Pre-register common attribute sets once for zero-allocation hot paths
+    // Pre-register reused attribute sets once to avoid repeated encoding on hot paths
     let route_attrs = sdk.intern_attribute_set(&[
         ("http.method", AttrValue::from("GET")),
         ("http.route", AttrValue::from("/hello")),
@@ -76,6 +81,8 @@ fn main() -> Result<()> {
 }
 ```
 
-## Full Example
+## Notes
 
-See [`rust/crates/otlp-mmap-sdk/src/bin/otlp-mmap-rust-demo.rs`](../../rust/crates/otlp-mmap-sdk/src/bin/otlp-mmap-rust-demo.rs).
+- Pre-register common attribute combinations with `sdk.intern_attribute_set(...)` and pass the handle to `add_with_attr_set` / `record_with_attr_set` on busy paths.
+- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- Full example: [`rust/crates/otlp-mmap-sdk/src/bin/otlp-mmap-rust-demo.rs`](../../rust/crates/otlp-mmap-sdk/src/bin/otlp-mmap-rust-demo.rs).
