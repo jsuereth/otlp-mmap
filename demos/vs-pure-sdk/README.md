@@ -1,13 +1,13 @@
-# OTLP-MMAP v2 vs Traditional OpenTelemetry SDK Benchmark Demo
+# OTLP-MMAP vs. Traditional OpenTelemetry SDK Benchmark
 
-Self-contained, reproducible Docker head-to-head comparison between:
+Self-contained, reproducible Docker comparison between:
 
-1. **Traditional OpenTelemetry SDK (`OTEL_MODE=pure`)**: Official `opentelemetry-sdk` + OTLP/gRPC exporter (`BatchSpanProcessor` + `PeriodicMetricReader`/`PeriodicExportingMetricReader` + `BatchLogRecordProcessor`).
-2. **OTLP-MMAP v2 (`OTEL_MODE=mmap`)**: Native OTLP-MMAP v2 SDK (Java 25 FFM `MemorySegment`, Pure Go, Python 3.14 PyO3 Rust bindings, Node.js 24 C++20 N-API) writing into a shared tmpfs file drained out-of-band by the `otlp-mmap-collector` Rust sidecar.
+1. **Traditional OpenTelemetry SDK (`OTEL_MODE=pure`)**: Official `opentelemetry-sdk` + OTLP/gRPC exporter (`BatchSpanProcessor`, `PeriodicMetricReader`/`PeriodicExportingMetricReader`, and `BatchLogRecordProcessor`).
+2. **OTLP-MMAP (`OTEL_MODE=mmap`)**: OTLP-MMAP SDKs for Java, Go, Python, and Node.js writing to a shared `tmpfs` file drained out-of-band by the `otlp-mmap-collector` sidecar.
 
-Both modes run the **exact same HTTP server code** (`/hello` and `/fib?n=15` emitting a Server Span + `http.server.requests` Counter + `http.server.duration_ms` Histogram + trace-correlated `INFO` Log record on every request) and deliver telemetry to the **exact same downstream OpenTelemetry Collector** (`otel/opentelemetry-collector-contrib:0.161.0`).
+Both modes run the same HTTP server code (`/hello` and `/fib?n=15`, emitting one server span, one `http.server.requests` counter update, one `http.server.duration_ms` histogram recording, and one trace-correlated `INFO` log per request) and export to the same downstream OpenTelemetry Collector (`otel/opentelemetry-collector-contrib:0.161.0`).
 
-See **[RESULTS.md](./RESULTS.md)** for full live measured numbers, exact `%` deltas (App-only and Total App+Sidecar), and engineering analysis.
+See [RESULTS.md](./RESULTS.md) for measured results, relative deltas (app-only and app + sidecar), and tradeoff analysis.
 
 ---
 
@@ -15,15 +15,15 @@ See **[RESULTS.md](./RESULTS.md)** for full live measured numbers, exact `%` del
 
 | Path | Purpose |
 |---|---|
-| `run_comparison.sh` | Controlled, sequential, CPU-isolated Docker benchmark runner (Saturation + Fixed-Rate, cgroup v2 CPU/RAM accounting, downstream OTel Collector verification) |
-| `RESULTS.md` | Real measured benchmark results, raw tables, `%` deltas, and tradeoff analysis |
+| `run_comparison.sh` | Controlled, sequential, CPU-isolated Docker benchmark runner (saturation + fixed-rate, cgroup v2 CPU/RAM accounting, downstream OTel Collector verification) |
+| `RESULTS.md` | Measured benchmark results, raw tables, `%` deltas, and tradeoff analysis |
 | `docker-compose.yml` | Interactive side-by-side Docker Compose stack running all 8 servers (Java, Python, Go, Node.js × pure/mmap) + collectors |
 | `otel-collector-config.yaml` | Downstream OTel Collector config (`otlp` gRPC -> `batch` -> `nop` + Prometheus `:8888/metrics`) |
-| `java-server/` | Pure Java 25 HTTP server (`com.sun.net.httpserver.HttpServer`) supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `python-server/` | Python 3.14 Flask + Waitress HTTP server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `go-server/` | Pure Go `net/http` server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `nodejs-server/` | Node.js 24 `node:http` server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `loadgen/` | Lightweight compiled Go HTTP/1.1 keep-alive load generator supporting `saturation` and `fixed-rate` modes |
+| `java-server/` | Java HTTP server (`com.sun.net.httpserver.HttpServer`) supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
+| `python-server/` | Python Flask + Waitress HTTP server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
+| `go-server/` | Go `net/http` server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
+| `nodejs-server/` | Node.js `node:http` server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
+| `loadgen/` | Compiled Go HTTP/1.1 keep-alive load generator supporting `saturation` and `fixed-rate` modes |
 
 ---
 
@@ -74,25 +74,25 @@ docker compose -f demos/vs-pure-sdk/docker-compose.yml up --build
 In another terminal:
 
 ```bash
-# Java 25 — Traditional OTel SDK (:8081) vs OTLP-MMAP v2 (:8082)
+# Java — Traditional OTel SDK (:8081) vs OTLP-MMAP (:8082)
 curl http://localhost:8081/hello
 curl "http://localhost:8081/fib?n=15"
 curl http://localhost:8082/hello
 curl "http://localhost:8082/fib?n=15"
 
-# Python 3.14 — Traditional OTel SDK (:8083) vs OTLP-MMAP v2 (:8084)
+# Python — Traditional OTel SDK (:8083) vs OTLP-MMAP (:8084)
 curl http://localhost:8083/hello
 curl "http://localhost:8083/fib?n=15"
 curl http://localhost:8084/hello
 curl "http://localhost:8084/fib?n=15"
 
-# Go — Traditional OTel SDK (:8085) vs OTLP-MMAP v2 (:8086)
+# Go — Traditional OTel SDK (:8085) vs OTLP-MMAP (:8086)
 curl http://localhost:8085/hello
 curl "http://localhost:8085/fib?n=15"
 curl http://localhost:8086/hello
 curl "http://localhost:8086/fib?n=15"
 
-# Node.js 24 — Traditional OTel SDK (:8087) vs OTLP-MMAP v2 (:8088)
+# Node.js — Traditional OTel SDK (:8087) vs OTLP-MMAP (:8088)
 curl http://localhost:8087/hello
 curl "http://localhost:8087/fib?n=15"
 curl http://localhost:8088/hello

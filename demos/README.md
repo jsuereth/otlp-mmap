@@ -1,6 +1,8 @@
-# OTLP-MMAP v2 Polyglot Demos & E2E Guide
+# OTLP-MMAP Demos & E2E Guide
 
-This directory contains the runnable 5-language demo stack (Rust, Java 22+ FFM, Go, Python PyO3, and Node.js N-API) writing OTLP-MMAP v2 shared-memory telemetry into a shared `tmpfs` volume, drained by `otlp-mmap-collector`, and exported via OTLP/gRPC to OpenTelemetry Collector Contrib.
+This directory contains a 5-language demo stack (Rust, Java, Go, Python, and Node.js) that writes telemetry over shared memory into a `tmpfs` volume, where `otlp-mmap-collector` drains it and exports via OTLP/gRPC to OpenTelemetry Collector Contrib.
+
+For the 4-language head-to-head benchmark comparing the official OpenTelemetry SDKs against OTLP-MMAP, see [`vs-pure-sdk/README.md`](vs-pure-sdk/README.md) and [`vs-pure-sdk/RESULTS.md`](vs-pure-sdk/RESULTS.md).
 
 ## Architecture
 

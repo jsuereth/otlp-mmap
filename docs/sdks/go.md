@@ -1,15 +1,15 @@
 # Using OTLP-MMAP with Go
 
-The Go SDK is pure Go (`CGO_ENABLED=0` friendly) and implements the standard `go.opentelemetry.io/otel` `TracerProvider`, `MeterProvider`, and `LoggerProvider` interfaces without pulling in `google.golang.org/grpc` or protobuf libraries.
+The Go SDK implements the standard `go.opentelemetry.io/otel` `TracerProvider`, `MeterProvider`, and `LoggerProvider` interfaces and writes telemetry to a local shared-memory file. It is pure Go with no `cgo`, protobuf, or gRPC dependencies, keeps telemetry across application crashes, and buffers traffic during collector restarts.
 
 ## Requirements
 
-- **Go 1.26 or newer**
+- Go 1.26 or newer
 - Linux (or Unix with `mmap` support)
 
 ## Add the Module
 
-Fetch the released module directly from GitHub:
+Fetch the released module from GitHub:
 
 ```bash
 go get github.com/jsuereth/otlp-mmap/sdk/go@v0.2.0
@@ -44,13 +44,10 @@ func main() {
 		mmapFile = "/otlp/export/my-go-service.otlp"
 	}
 
-	// Pick a buffer preset: PresetEdge2MiB, PresetStandard8MiB,
-	// PresetHighThroughput32MiB, or PresetExtreme128MiB
-	cfg := mmap.DefaultConfig(mmap.PresetStandard8MiB)
-
+	// Presets: PresetEdge2MiB, PresetStandard8MiB, PresetHigh32MiB, or PresetExtreme128MiB
 	provider, err := mmapotel.NewProvider(
 		mmapFile,
-		mmapotel.WithConfig(cfg),
+		mmapotel.WithPreset(mmap.PresetStandard8MiB),
 		mmapotel.WithResourceAttributes(
 			attribute.String("service.name", "my-go-service"),
 		),
@@ -62,7 +59,7 @@ func main() {
 		_ = provider.Shutdown(context.Background())
 	}()
 
-	// Optional: register globally so existing libraries pick it up automatically
+	// Optional: register globally so existing instrumentation picks it up
 	otel.SetTracerProvider(provider.TracerProvider())
 	otel.SetMeterProvider(provider.MeterProvider())
 
@@ -87,7 +84,7 @@ func main() {
 	var rec otellog.Record
 	rec.SetSeverity(otellog.SeverityInfo)
 	rec.SetSeverityText("INFO")
-	rec.SetBody(otellog.StringValue("Handled request"))
+	rec.SetBody(attribute.StringValue("Handled request"))
 	logger.Emit(ctx, rec)
 
 	span.SetStatus(codes.Ok, "")
@@ -95,8 +92,9 @@ func main() {
 }
 ```
 
-## Notes for Go Services
+## Notes
 
-- **Pre-build `attribute.NewSet(...)`**: For metrics on hot paths, passing `metric.WithAttributeSet(...)` with a pre-built set avoids repeated allocations.
-- **Zero cgo**: Works seamlessly with `CGO_ENABLED=0` static binaries.
-- **Full example**: See [`sdk/go/cmd/demo/main.go`](../../sdk/go/cmd/demo/main.go).
+- **Pre-build `attribute.NewSet(...)`**: Passing a reused `metric.WithAttributeSet(...)` option avoids repeated allocations on busy metric paths.
+- **Static binaries**: Pure Go with no `cgo`, so `CGO_ENABLED=0` builds work out of the box.
+- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- Full example: [`sdk/go/cmd/demo/main.go`](../../sdk/go/cmd/demo/main.go).
