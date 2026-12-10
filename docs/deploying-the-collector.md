@@ -1,6 +1,6 @@
 # Deploying `otlp-mmap-collector`
 
-`otlp-mmap-collector` watches a shared directory for `.otlp` memory-mapped files, aggregates metrics, assembles spans and logs, and exports standard OTLP/gRPC telemetry to your OpenTelemetry Collector or backend.
+`otlp-mmap-collector` watches a shared directory for `.otlp` memory-mapped files, aggregates metrics, assembles spans and logs, and exports telemetry over OTLP/gRPC or OTAP (OpenTelemetry with Apache Arrow) to your OpenTelemetry Collector or backend.
 
 A single `otlp-mmap-collector` instance can watch multiple `.otlp` files in the same directory and handles services starting, restarting, or crashing automatically.
 
@@ -12,7 +12,11 @@ Configure `otlp-mmap-collector` with command-line flags or environment variables
 | :--- | :--- | :--- | :--- |
 | `--dir` | `OTLP_MMAP_DIR` | `/otlp/export` | Directory to watch for `*.otlp` files. Recommended for most deployments. |
 | `--file` | `OTLP_MMAP_FILE` | *(unset)* | Watch a single `.otlp` file instead of a directory. Takes precedence over `--dir` if both are set. |
-| `--endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | Downstream OTLP/gRPC endpoint (your OpenTelemetry Collector or backend). |
+| `--endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | Downstream OTLP/gRPC or OTAP endpoint (your OpenTelemetry Collector or backend). |
+| `--export-protocol` | `OTLP_MMAP_EXPORT_PROTOCOL` | `otlp` | Downstream wire protocol: `otlp` (OTLP/gRPC) or `otap` (Apache Arrow streaming). |
+| `--otlp-compression` | `OTEL_EXPORTER_OTLP_COMPRESSION` | `none` | Wire compression for OTLP/gRPC (`none`, `gzip`, or `zstd`). |
+| `--otap-ipc-compression` | `OTLP_MMAP_OTAP_IPC_COMPRESSION` | `zstd` | Arrow IPC buffer compression in OTAP mode (`zstd`, `lz4`, or `none`). |
+| `--otap-grpc-compression` | `OTLP_MMAP_OTAP_GRPC_COMPRESSION` | `zstd` | Wire gRPC stream compression in OTAP mode (`zstd`, `gzip`, or `none`). |
 | `--flush-interval-ms` | `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | Trace and log flush interval in milliseconds (minimum `10`). |
 | `--metric-interval-ms` | `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | Aggregated metric export interval in milliseconds (minimum `10`). |
 | `--max-retries` | `OTLP_MMAP_MAX_RETRIES` | `3` | Maximum retry attempts when the downstream endpoint is temporarily unavailable. |
@@ -137,5 +141,42 @@ otlp-mmap-collector \
 Point each local service at its own file inside `/dev/shm/otlp-export/` (for example `/dev/shm/otlp-export/checkout.otlp`).
 
 Always place `.otlp` files on a local filesystem (`tmpfs`, `/dev/shm`, or local disk). Do not use network filesystems such as NFS or EFS, which do not support cross-process shared memory synchronization.
+
+## Exporting with OTAP (Apache Arrow)
+
+By default, `otlp-mmap-collector` exports standard OTLP/gRPC (`--export-protocol otlp`). To export metrics, traces, and logs over OTAP streaming (`ArrowMetricsService`, `ArrowTracesService`, and `ArrowLogsService`), set `--export-protocol otap` or `OTLP_MMAP_EXPORT_PROTOCOL=otap`:
+
+```bash
+otlp-mmap-collector \
+  --dir /dev/shm/otlp-export \
+  --endpoint http://otel-collector:4317 \
+  --export-protocol otap \
+  --otap-ipc-compression none \
+  --otap-grpc-compression zstd
+```
+
+In OTAP mode, shared-memory ingestion and aggregation stay unchanged; each periodic export batch is encoded into stateful Arrow streams that reuse schemas and delta dictionaries per signal. On transient stream failures, the collector reopens the stream with fresh encoder state. Using single-pass gRPC `zstd` compression (`--otap-ipc-compression none --otap-grpc-compression zstd`) avoids double-compressing buffers and keeps sidecar memory low.
+
+To receive OTAP in the OpenTelemetry Collector Contrib distribution, enable the `otelarrow` receiver:
+
+```yaml
+receivers:
+  otelarrow:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otelarrow]
+      exporters: [debug]
+    traces:
+      receivers: [otelarrow]
+      exporters: [debug]
+    logs:
+      receivers: [otelarrow]
+      exporters: [debug]
+```
 
 For buffer sizing and production security settings, see [Configuration & Tuning](configuration-and-tuning.md).

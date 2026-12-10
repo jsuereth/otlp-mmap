@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use otlp_mmap_collector::{CollectorConfig, run_collector};
+use otlp_mmap_collector::{
+    CollectorConfig, ExportProtocol, IpcCompression, OtlpCompression, run_collector,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +13,7 @@ use std::time::Duration;
 #[derive(Debug, Parser)]
 #[command(
     name = "otlp-mmap-collector",
-    about = "OTLP-MMAP v2 shared-memory telemetry collector and OTLP/gRPC exporter"
+    about = "OTLP-MMAP v2 shared-memory telemetry collector with OTLP/gRPC and OTAP/Arrow export"
 )]
 struct Args {
     /// Single mmap file to watch (mutually exclusive with --dir / OTLP_MMAP_DIR).
@@ -22,13 +24,49 @@ struct Args {
     #[arg(long, env = "OTLP_MMAP_DIR")]
     dir: Option<PathBuf>,
 
-    /// Downstream OTLP/gRPC collector endpoint.
+    /// Downstream OTLP/gRPC or OTAP collector endpoint.
     #[arg(
         long,
         env = "OTEL_EXPORTER_OTLP_ENDPOINT",
         default_value = "http://127.0.0.1:4317"
     )]
     endpoint: String,
+
+    /// Downstream wire export protocol (`otlp` or `otap`).
+    #[arg(
+        long,
+        env = "OTLP_MMAP_EXPORT_PROTOCOL",
+        value_enum,
+        default_value_t = ExportProtocol::Otlp
+    )]
+    export_protocol: ExportProtocol,
+
+    /// Wire-level gRPC compression used when `--export-protocol otlp` is selected.
+    #[arg(
+        long,
+        env = "OTEL_EXPORTER_OTLP_COMPRESSION",
+        value_enum,
+        default_value_t = OtlpCompression::None
+    )]
+    otlp_compression: OtlpCompression,
+
+    /// Arrow IPC payload compression used when `--export-protocol otap` is selected.
+    #[arg(
+        long,
+        env = "OTLP_MMAP_OTAP_IPC_COMPRESSION",
+        value_enum,
+        default_value_t = IpcCompression::Zstd
+    )]
+    otap_ipc_compression: IpcCompression,
+
+    /// Wire-level gRPC stream compression used when `--export-protocol otap` is selected.
+    #[arg(
+        long,
+        env = "OTLP_MMAP_OTAP_GRPC_COMPRESSION",
+        value_enum,
+        default_value_t = OtlpCompression::Zstd
+    )]
+    otap_grpc_compression: OtlpCompression,
 
     /// Trace and log flush interval in milliseconds.
     #[arg(long, env = "OTLP_MMAP_FLUSH_INTERVAL_MS", default_value_t = 1000)]
@@ -64,6 +102,10 @@ async fn main() -> Result<()> {
         mmap_file,
         mmap_dir,
         otlp_endpoint: args.endpoint,
+        export_protocol: args.export_protocol,
+        otlp_compression: args.otlp_compression,
+        otap_ipc_compression: args.otap_ipc_compression,
+        otap_grpc_compression: args.otap_grpc_compression,
         flush_interval: Duration::from_millis(args.flush_interval_ms.max(10)),
         metric_interval: Duration::from_millis(args.metric_interval_ms.max(10)),
         max_retries: args.max_retries,
@@ -74,6 +116,10 @@ async fn main() -> Result<()> {
         file = ?cfg.mmap_file,
         dir = ?cfg.mmap_dir,
         endpoint = %cfg.otlp_endpoint,
+        protocol = %cfg.export_protocol,
+        otlp_compression = %cfg.otlp_compression,
+        otap_ipc_compression = %cfg.otap_ipc_compression,
+        otap_grpc_compression = %cfg.otap_grpc_compression,
         flush_ms = cfg.flush_interval.as_millis(),
         metric_ms = cfg.metric_interval.as_millis(),
         "starting otlp-mmap-collector"

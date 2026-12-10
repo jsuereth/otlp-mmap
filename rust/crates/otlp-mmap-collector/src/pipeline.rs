@@ -1,8 +1,9 @@
 #![deny(unsafe_code)]
 
-use crate::exporter::OtlpGrpcExporter;
+use crate::exporter::{ExportProtocol, OtlpCompression, TelemetryExporter};
 use crate::logs::EventCollector;
 use crate::metrics::MetricStorage;
+use crate::otap::IpcCompression;
 use crate::traces::ActiveSpans;
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
@@ -50,6 +51,10 @@ pub struct CollectorConfig {
     pub mmap_file: Option<PathBuf>,
     pub mmap_dir: Option<PathBuf>,
     pub otlp_endpoint: String,
+    pub export_protocol: ExportProtocol,
+    pub otlp_compression: OtlpCompression,
+    pub otap_ipc_compression: IpcCompression,
+    pub otap_grpc_compression: OtlpCompression,
     pub flush_interval: Duration,
     pub metric_interval: Duration,
     pub max_log_batch_size: usize,
@@ -65,6 +70,10 @@ impl Default for CollectorConfig {
             mmap_file: None,
             mmap_dir: None,
             otlp_endpoint: "http://127.0.0.1:4317".to_owned(),
+            export_protocol: ExportProtocol::Otlp,
+            otlp_compression: OtlpCompression::None,
+            otap_ipc_compression: IpcCompression::Zstd,
+            otap_grpc_compression: OtlpCompression::None,
             flush_interval: Duration::from_millis(1000),
             metric_interval: Duration::from_millis(1000),
             max_log_batch_size: 512,
@@ -438,11 +447,18 @@ async fn join_worker_async(handle: std::thread::JoinHandle<()>) {
 /// with automatic `file_generation` rotation and concurrent per-file futex-driven worker threads.
 pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> Result<()> {
     let export_shutdown_notify = Arc::new(Notify::new());
-    let exporter = OtlpGrpcExporter::new(&cfg.otlp_endpoint, cfg.max_retries)?
-        .with_shutdown(Arc::clone(&shutdown), Arc::clone(&export_shutdown_notify));
+    let exporter = TelemetryExporter::new(
+        cfg.export_protocol,
+        &cfg.otlp_endpoint,
+        cfg.max_retries,
+        cfg.otap_ipc_compression,
+    )?
+    .with_otlp_compression(cfg.otlp_compression)
+    .with_otap_grpc_compression(cfg.otap_grpc_compression)
+    .with_shutdown(Arc::clone(&shutdown), Arc::clone(&export_shutdown_notify));
     let (tx, mut rx) = mpsc::channel::<ExportMessage>(256);
 
-    // Async OTLP/gRPC exporter consumer task
+    // Async telemetry exporter consumer task (OTLP/gRPC or OTAP/Arrow)
     let export_handle = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             match msg {
@@ -462,6 +478,9 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                     }
                 }
             }
+        }
+        if let Err(e) = exporter.shutdown().await {
+            tracing::warn!(error = %e, "exporter shutdown error");
         }
     });
 

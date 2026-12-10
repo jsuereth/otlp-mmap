@@ -89,6 +89,10 @@ Every language demo container honors the following environment variables:
 | :--- | :--- | :--- |
 | `OTLP_MMAP_DIR` | `/otlp/export` | Directory watched for all `*.otlp` files (supports concurrent producers and `file_generation` rotation) |
 | `OTLP_MMAP_FILE` | *(optional)* | Single `.otlp` file path (alternative to `OTLP_MMAP_DIR`) |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://otel-collector:4317` | Downstream OTLP/gRPC endpoint |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://otel-collector:4317` | Downstream OTLP/gRPC or OTAP endpoint |
+| `OTLP_MMAP_EXPORT_PROTOCOL` | `otlp` | Wire export protocol (`otlp` or `otap`) |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | `none` | Wire compression for OTLP/gRPC (`none`, `gzip`, or `zstd`) |
+| `OTLP_MMAP_OTAP_IPC_COMPRESSION` | `zstd` | Arrow IPC buffer compression in OTAP mode (`zstd`, `lz4`, or `none`) |
+| `OTLP_MMAP_OTAP_GRPC_COMPRESSION` | `zstd` | Wire gRPC stream compression in OTAP mode (`zstd`, `gzip`, or `none`) |
 | `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | Trace/log batch flush interval in milliseconds |
 | `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | Metric aggregation export interval in milliseconds |

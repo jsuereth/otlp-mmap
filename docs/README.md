@@ -2,14 +2,14 @@
 
 OTLP-MMAP is an OpenTelemetry SDK suite (Rust, Java, Go, Python, and Node.js) and local collector (`otlp-mmap-collector`) that transfers traces, metrics, and logs through a shared memory-mapped file instead of over the network from inside your application.
 
-Your service writes telemetry directly into a fixed-size file in shared memory. A local `otlp-mmap-collector` process running alongside it reads that file, aggregates metrics, and exports standard OTLP/gRPC telemetry to your OpenTelemetry Collector or backend.
+Your service writes telemetry directly into a fixed-size file in shared memory. A local `otlp-mmap-collector` process running alongside it reads that file, aggregates metrics, and exports OTLP/gRPC or OTAP (Apache Arrow) telemetry to your OpenTelemetry Collector or backend.
 
 ## Why use OTLP-MMAP?
 
 - **Fast application writes**: Telemetry writes go straight to shared memory instead of competing with request handling for serialization and network I/O.
 - **Telemetry survives process crashes**: Because records are written into OS-backed shared memory, traces and logs emitted right before a crash or OOM kill remain in memory like a flight recorder and are still exported after the process exits.
 - **Buffers through collector restarts**: If the local collector restarts or the downstream network stalls, the fixed-size shared buffer absorbs traffic without growing your application's heap or blocking requests.
-- **Moves export work out of your service**: Metric aggregation, OTLP encoding, retries, and gRPC networking run in the separate `otlp-mmap-collector` process rather than inside your application.
+- **Moves export work out of your service**: Metric aggregation, OTLP or OTAP encoding, compression, retries, and gRPC networking run in the separate `otlp-mmap-collector` process rather than inside your application.
 
 ## When is it a good fit?
 

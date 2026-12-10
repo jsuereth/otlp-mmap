@@ -2,7 +2,7 @@
 
 An open-source OpenTelemetry transport, collector, and multi-language SDK suite that uses OS-backed memory-mapped files (`mmap`) to pass telemetry between an application and a local collector.
 
-OTLP-MMAP provides SDKs for Rust, Java, Go, Python, and Node.js alongside a Rust collector daemon (`otlp-mmap-collector`) that reads shared memory and exports over OTLP/gRPC. Writing telemetry to local shared memory keeps the application hot path fast, preserves committed traces and logs if the application crashes, buffers bursts during collector restarts or downstream outages, and moves aggregation, serialization, and network export out of the application process.
+OTLP-MMAP provides SDKs for Rust, Java, Go, Python, and Node.js alongside a Rust collector daemon (`otlp-mmap-collector`) that reads shared memory and exports over OTLP/gRPC or OTAP (OpenTelemetry with Apache Arrow). Writing telemetry to local shared memory keeps the application hot path fast, preserves committed traces and logs if the application crashes, buffers bursts during collector restarts or downstream outages, and moves aggregation, serialization, compression, and network export out of the application process.
 
 - [User Guide](docs/README.md)
 - [Why mmap?](#why-mmap)
@@ -46,11 +46,11 @@ The design of OTLP-MMAP is guided by the following principles:
 |  - Shared MPSC overflow ring         |        |  - Binary & columnar decoders        |
 |  - Binary dictionary & ring writer   |        |  - Metric aggregation & span assembly|
 +------------------+-------------------+        +------------------^-----+-------------+
-                   |  mmap + atomics + wakeup                      |     | OTLP/gRPC
+                   |  mmap + atomics + wakeup                      |     | OTLP / OTAP
                    v  (tmpfs / emptyDir: Memory)                   |     v
 +------------------------------------------------------------------+  +-------------------+
 | Header | Lane Directory | Metrics | Traces | Logs | Dictionary   |  | OTel Collector /  |
-|        | (M, T, L)      | Rings   | Rings  | Rings|              |  | OTLP Backend      |
+|        | (M, T, L)      | Rings   | Rings  | Rings|              |  | OTLP/OTAP Backend |
 +------------------------------------------------------------------+  +-------------------+
 ```
 
@@ -81,7 +81,7 @@ Wire layouts, alignment rules, requirements, and architecture decisions are docu
 | Path | Description |
 | :--- | :--- |
 | [`rust/crates/otlp-mmap-core`](rust/crates/otlp-mmap-core) | Core protocol library: ring buffers, shared-memory mapping, wakeups, dictionary, codecs, and Criterion benchmarks. |
-| [`rust/crates/otlp-mmap-collector`](rust/crates/otlp-mmap-collector) | Multi-file Rust collector daemon (`otlp-mmap-collector`) with metric aggregation, span assembly, log collection, and OTLP/gRPC export. |
+| [`rust/crates/otlp-mmap-collector`](rust/crates/otlp-mmap-collector) | Multi-file Rust collector daemon (`otlp-mmap-collector`) with metric aggregation, span assembly, log collection, and OTLP/gRPC or OTAP export. |
 | [`rust/crates/otlp-mmap-sdk`](rust/crates/otlp-mmap-sdk) | Rust producer SDK and demo binary (`otlp-mmap-rust-demo`). |
 | [`rust/crates/otlp-mmap-pybindings`](rust/crates/otlp-mmap-pybindings) | PyO3 extension exposing the Rust SDK to Python. |
 | [`sdk/java`](sdk/java) | Java SDK using the Foreign Function & Memory (FFM) API, Maven build, demo app, and benchmarks. |
@@ -89,7 +89,7 @@ Wire layouts, alignment rules, requirements, and architecture decisions are docu
 | [`sdk/python`](sdk/python) | Python OpenTelemetry SDK wrapping `otlp-mmap-pybindings`, with pytest suite, demo app, and benchmarks. |
 | [`sdk/nodejs`](sdk/nodejs) | Node.js SDK combining a C++ N-API native addon with a TypeScript `@opentelemetry/api` wrapper, tests, demo, and benchmarks. |
 | [`demos/`](demos/) | Five-language Docker Compose demo stack ([`docker-compose.yml`](demos/docker-compose.yml)), throughput comparison script ([`bench-compare.sh`](demos/bench-compare.sh)), and [`demos/README.md`](demos/README.md). |
-| [`demos/vs-pure-sdk/`](demos/vs-pure-sdk/) | Four-language Docker benchmark comparing the official OpenTelemetry SDKs (OTLP/gRPC) against OTLP-MMAP + sidecar across Java, Go, Python, and Node.js ([`README.md`](demos/vs-pure-sdk/README.md), [`RESULTS.md`](demos/vs-pure-sdk/RESULTS.md), [`results.json`](demos/vs-pure-sdk/results.json), [`generate_charts.py`](demos/vs-pure-sdk/generate_charts.py)). |
+| [`demos/vs-pure-sdk/`](demos/vs-pure-sdk/) | Four-language Docker benchmark comparing the official OpenTelemetry SDKs (OTLP) against OTLP-MMAP + sidecar (OTLP and OTAP) across Java, Go, Python, and Node.js ([`README.md`](demos/vs-pure-sdk/README.md), [`RESULTS.md`](demos/vs-pure-sdk/RESULTS.md), [`results.json`](demos/vs-pure-sdk/results.json), [`generate_charts.py`](demos/vs-pure-sdk/generate_charts.py)). |
 | [`deploy/e2e/`](deploy/e2e/) | Automated Docker E2E/chaos suite ([`test_docker_e2e.sh`](deploy/e2e/test_docker_e2e.sh)), Kubernetes native-sidecar E2E suite ([`test_k8s_e2e.sh`](deploy/e2e/test_k8s_e2e.sh)), and OTLP JSON verifier ([`verify_otlp_output.py`](deploy/e2e/verify_otlp_output.py)). |
 | [`deploy/k8s/`](deploy/k8s/) | Kubernetes Kustomize manifests using native sidecars, `emptyDir: { medium: Memory }`, non-root containers, and Restricted Pod Security Standards. |
 | [`.github/workflows/`](.github/workflows/) | GitHub Actions workflows for CI + `kind` E2E ([`ci.yml`](.github/workflows/ci.yml)), container image builds ([`docker-build.yml`](.github/workflows/docker-build.yml)), releases ([`release.yml`](.github/workflows/release.yml)), and security audits ([`security-audit.yml`](.github/workflows/security-audit.yml)). |
@@ -99,9 +99,9 @@ Wire layouts, alignment rules, requirements, and architecture decisions are docu
 
 ## Benchmark Results
 
-### Traditional OTel SDK vs. OTLP-MMAP (Docker)
+### Traditional OTel SDK vs. OTLP-MMAP (OTLP & OTAP)
 
-Measured across Java, Go, Python, and Node.js using [`./demos/vs-pure-sdk/run_comparison.sh --sweep`](demos/vs-pure-sdk/run_comparison.sh) on Linux (cgroup v2). Each trial runs sequentially without CPU contention: the app container is capped at 2 vCPU / 1 GiB RAM, and the `otlp-mmap-collector` sidecar at 1 vCPU / 256 MiB RAM. Every HTTP request (50/50 `/hello` and `/fib?n=15`) emits one server span, one counter update, one histogram recording, and one trace-correlated log record. Across 48 trials (5.18M+ measured requests, 0 HTTP errors), OTLP-MMAP had 0.00% log drops across all 24 MMAP trials and 0 dropped mmap frames on 22 of 24 trials (99.89%–99.97% span delivery during Go saturation on the 8 MiB `standard` preset).
+Measured across Java, Go, Python, and Node.js using [`./demos/vs-pure-sdk/run_comparison.sh --sweep`](demos/vs-pure-sdk/run_comparison.sh) on Linux (cgroup v2). All three stacks run with wire compression enabled: **OTel SDK (`OTLP+gzip`)**, **OTLP-MMAP (`OTLP+gzip`)**, and **OTLP-MMAP (`OTAP+zstd`)**. Each trial runs sequentially without CPU contention: the app container is capped at 2 vCPU / 1 GiB RAM, and the `otlp-mmap-collector` sidecar at 1 vCPU / 256 MiB RAM. Every HTTP request (50/50 `/hello` and `/fib?n=15`) emits one server span, one counter update, one histogram recording, and one trace-correlated log record. Across 72 trials (7.73M+ measured requests, 0 HTTP errors), all 24 OTAP trials delivered 100.00% of spans and logs with 0 dropped mmap frames.
 
 See the full report in [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULTS.md) (raw dataset: [`results.json`](demos/vs-pure-sdk/results.json), chart generator: [`generate_charts.py`](demos/vs-pure-sdk/generate_charts.py)).
 
@@ -111,57 +111,44 @@ See the full report in [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULT
 
 ![Memory Comparison](demos/vs-pure-sdk/charts/memory-comparison.svg)
 
+![Network Bandwidth Comparison](demos/vs-pure-sdk/charts/network-comparison.svg)
+
 #### Case 1: Sustained Load (Fixed-Rate: Java 4,000, Go 8,000, Python 350, Node.js 2,000 req/s)
 
-| Metric (`(mmap - pure) / pure`) | Java | Go | Python | Node.js | 4-Lang Avg |
+Deltas are relative to OTel SDK (`OTLP+gzip`), shown as `OTLP / OTAP`:
+
+| Metric | Java | Go | Python | Node.js | 4-Lang Avg |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Throughput (req/s)** | `0.0%` *(4,000/s)* | `0.0%` *(8,000/s)* | **`+6.4%`** *(pure fell to 328.8/s)* | `0.0%` *(2,000/s)* | **`+1.6%`** |
-| **Latency p50 (ms)** | `0.0%` *(0.28 -> 0.28)* | **`-3.8%`** *(0.21 -> 0.20)* | **`-86.0%`** *(7.34 -> 1.03)* | **`-7.1%`** *(0.37 -> 0.34)* | **`-24.2%`** |
-| **Latency p99 (ms)** | **`-25.8%`** *(1.48 -> 1.10)* | **`-67.4%`** *(1.70 -> 0.56)* | **`-99.2%`** *(208.10 -> 1.56)* | **`-87.1%`** *(5.83 -> 0.75)* | **`-69.9%`** |
-| **App CPU (%)** | **`-11.2%`** | **`-7.2%`** | **`-54.3%`** | **`-19.9%`**\* | **`-23.1%`** |
-| **Total CPU (App + Sidecar %)** | `+0.2%` | `+10.8%` | **`-46.4%`** | `+17.6%`\* | **`-4.5%`** |
-| **App CPU ms / 1k req** | **`-10.6%`** | **`-7.2%`** | **`-56.9%`** | **`-19.7%`**\* | **`-23.6%`** |
-| **Total CPU ms / 1k req** | `+0.9%` | `+10.8%` | **`-49.5%`** | `+17.8%`\* | **`-5.0%`** |
-| **App RAM Avg (MiB)** | **`-14.1%`** | **`-54.4%`** | **`-44.5%`** | **`-45.1%`** | **`-39.5%`** |
-| **Total RAM Avg (App + Sidecar MiB)** | **`-8.1%`** | **`-34.8%`** | **`-39.8%`** | **`-37.9%`** | **`-30.1%`** |
-| **App RAM Peak (MiB)** | **`-21.6%`** | **`-55.2%`** | **`-42.5%`** | **`-42.8%`** | **`-40.5%`** |
-| **Total RAM Peak (App + Sidecar MiB)** | **`-8.2%`** | **`-13.2%`** | **`-29.1%`** | **`-27.3%`** | **`-19.4%`** |
-| **App Private Anon RSS (MiB)** | **`-18.8%`** | **`-62.4%`** | **`-49.9%`** | **`-47.1%`** | **`-44.5%`** |
-| **Total Private Anon RSS (MiB)** | **`-14.0%`** | **`-42.0%`** | **`-47.8%`** | **`-41.6%`** | **`-36.4%`** |
-| **Log Delivery (Pure / MMAP)** | `100%` / **`100%`** | `100%` / **`100%`** | `100%` / **`100%`** | `42.1%` (**57.9% drop**) / **`100%`** | **0.00% MMAP drops** |
+| **Throughput (req/s)** | `0.0%` / `0.0%` | `0.0%` / `0.0%` | **`+8.8%`** / **`+8.8%`** | `0.0%` / `0.0%` | **`+2.2%`** / **`+2.2%`** |
+| **Latency p99 (ms)** | **`-56.8%`** / **`-60.4%`** | **`-81.9%`** / **`-82.0%`** | **`-99.2%`** / **`-99.2%`** | **`-88.4%`** / **`-87.9%`** | **`-81.6%`** / **`-82.4%`** |
+| **App CPU (%)** | **`-12.0%`** / **`-15.8%`** | **`-4.3%`** / **`-5.9%`** | **`-52.0%`** / **`-51.9%`** | **`-22.2%`**\* / **`-21.2%`**\* | **`-22.6%`** / **`-23.7%`** |
+| **Total CPU (App + Sidecar %)** | `+1.4%` / **`-3.4%`** | `+20.8%` / `+15.9%` | **`-42.9%`** / **`-41.9%`** | `+18.6%`\* / `+19.1%`\* | **`-0.5%`** / **`-2.6%`** |
+| **Total CPU ms / 1k req** | `+1.4%` / **`-3.5%`** | `+21.1%` / `+16.0%` | **`-47.5%`** / **`-46.6%`** | `+18.6%`\* / `+19.2%`\* | **`-1.6%`** / **`-3.7%`** |
+| **Total RAM Avg (MiB)** | **`-29.3%`** / **`-42.7%`** | **`-56.2%`** / **`-52.4%`** | **`-64.5%`** / **`-65.8%`** | **`-76.1%`** / **`-76.7%`** | **`-56.5%`** / **`-59.4%`** |
+| **Total Private Anon RSS (MiB)** | **`-15.0%`** / **`-15.2%`** | **`-47.2%`** / **`-40.8%`** | **`-45.7%`** / **`-45.5%`** | **`-38.4%`** / **`-39.3%`** | **`-36.6%`** / **`-35.2%`** |
+| **Wire B/req (`OTAP vs MMAP-OTLP`)** | **`-12.0%`** *(83.6 → 73.6)* | **`-11.7%`** *(82.4 → 72.8)* | `+6.4%` *(89.7 → 95.5)* | **`-9.7%`** *(83.2 → 75.2)* | **`-6.8%`** |
 
-*Sidecar footprint (fixed-rate): `2.7–6.8 MiB` avg RAM (`1.1–5.4 MiB` private anon RSS) and `5.9–21.4%` of 1 core across all 4 languages.*
+#### Case 2: Peak Saturation Load (Max-RPS: Java c=32, Go c=32, Python c=16, Node.js c=32)
 
-#### Case 2: Peak Saturation Load (Max-RPS: Java 32 conc, Go 32 conc, Python 16 conc, Node.js 32 conc)
-
-| Metric (`(mmap - pure) / pure`) | Java | Go | Python | Node.js | 4-Lang Avg |
+| Metric | Java | Go | Python | Node.js | 4-Lang Avg |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Throughput (req/s)** | **`+32.1%`** *(8,416 -> 11,119)* | **`+12.4%`** *(24,742 -> 27,822)* | **`+128.9%`** *(465 -> 1,064)* | **`+47.9%`**\* *(7,473 -> 11,052)* | **`+55.3%`** |
-| **Latency p50 (ms)** | **`-7.2%`** *(1.15 -> 1.06)* | `+0.1%` *(0.95 -> 0.96)* | **`-15.0%`** *(17.15 -> 14.57)* | **`-21.5%`**\* *(3.23 -> 2.54)* | **`-10.9%`** |
-| **Latency p99 (ms)** | **`-8.5%`** *(72.10 -> 65.97)* | **`-31.9%`** *(5.89 -> 4.01)* | **`-87.3%`** *(215.79 -> 27.32)* | **`-58.6%`**\* *(13.15 -> 5.44)* | **`-46.6%`** |
-| **App CPU (%)** | **`-0.9%`** | **`-1.8%`** | `+16.4%` | **`-6.2%`** | `+1.9%` |
-| **Total CPU (App + Sidecar %)** | `+14.7%` | `+40.8%` | `+26.0%` | `+72.8%`\* | `+38.6%` |
-| **App CPU ms / 1k req** | **`-25.0%`** | **`-12.1%`** | **`-49.2%`** | **`-36.6%`**\* | **`-30.7%`** |
-| **Total CPU ms / 1k req** | **`-13.1%`** | `+26.1%` | **`-45.0%`** | `+16.9%`\* | **`-3.8%`** |
-| **App RAM Avg (MiB)** | **`-31.4%`** | **`-48.1%`** | **`-40.2%`** | **`-47.2%`** | **`-41.7%`** |
-| **Total RAM Avg (App + Sidecar MiB)** | **`-25.0%`** | **`-1.4%`** | **`-30.5%`** | **`-38.5%`** | **`-23.8%`** |
-| **App RAM Peak (MiB)** | **`-40.9%`** | **`-49.3%`** | **`-38.4%`** | **`-47.4%`** | **`-44.0%`** |
-| **Total RAM Peak (App + Sidecar MiB)** | **`-27.2%`** | `+39.9%` | **`-16.5%`** | **`-32.8%`** | **`-9.2%`** |
-| **App Private Anon RSS (MiB)** | **`-36.5%`** | **`-66.3%`** | **`-51.4%`** | **`-49.6%`** | **`-51.0%`** |
-| **Total Private Anon RSS (MiB)** | **`-31.3%`** | **`-9.1%`** | **`-44.7%`** | **`-42.6%`** | **`-31.9%`** |
-| **Log Delivery (Pure / MMAP)** | `100%` / **`100%`** | `100%` / **`100%`** | `100%` / **`100%`** | `11.6%` (**88.4% drop**) / **`100%`** | **99.99%+ MMAP delivery** |
+| **Throughput (req/s)** | **`+28.5%`** / **`+20.7%`** | **`+33.7%`**† / **`+31.7%`** | **`+119.1%`** / **`+114.8%`** | **`+45.3%`**\* / **`+42.5%`**\* | **`+56.6%`** / **`+52.4%`** |
+| **Latency p99 (ms)** | **`-1.3%`** / **`-1.5%`** | **`-58.7%`** / **`-57.5%`** | **`-84.5%`** / **`-84.3%`** | **`-52.4%`**\* / **`-51.0%`**\* | **`-49.2%`** / **`-48.6%`** |
+| **App CPU ms / 1k req** | **`-22.0%`** / **`-17.2%`** | **`-26.4%`** / **`-25.4%`** | **`-47.1%`** / **`-46.2%`** | **`-38.8%`**\* / **`-37.6%`**\* | **`-33.6%`** / **`-31.6%`** |
+| **Total CPU ms / 1k req** | **`-7.0%`** / **`-3.8%`** | `+9.9%` / `+8.8%` | **`-42.1%`** / **`-40.9%`** | `+17.3%`\* / `+17.7%`\* | **`-5.5%`** / **`-4.5%`** |
+| **App RAM Avg (MiB)** | **`-37.3%`** / **`-34.9%`** | **`-48.4%`** / **`-49.4%`** | **`-40.6%`** / **`-40.2%`** | **`-43.9%`** / **`-43.7%`** | **`-42.5%`** / **`-42.0%`** |
+| **Wire B/req (`OTAP vs 100%-del. OTLP`)** | **`-11.6%`** *(82.7 → 73.1)* | **`-12.3%`**† *(82.0 → 71.9)* | **`-5.6%`** *(84.3 → 79.6)* | **`-11.2%`** *(82.2 → 73.0)* | **`-10.2%`** |
 
-*\*Note on Node.js `pure` log delivery: Upstream `@opentelemetry/sdk-logs@0.202.0`'s `BatchLogRecordProcessor` only flushes one 512-record batch per `1,000 ms` timer tick, dropping 57.9% of logs at 2,000 req/s (`20,992 / 49,892`), 88.4% at saturation (`20,992 / 181,122`), and 66.1%–84.8% across the concurrency sweep — skipping their export CPU. OTLP-MMAP delivered 100.0% of all spans and logs with 0 dropped frames.*
+*\*Note on Node.js `pure` log delivery: Upstream `@opentelemetry/sdk-logs@0.202.0`'s `BatchLogRecordProcessor` only flushes one 512-record batch per `1,000 ms` timer tick, dropping 56.8% of logs at fixed-rate and 88.2% at saturation (skipping their export CPU and wire bytes). Both OTLP-MMAP modes delivered 100.0% of all spans and logs with 0 dropped frames.*
+
+*†At Go saturation (~29k req/s), the 1-vCPU sidecar on `OTLP+gzip` saturated (`91.8%` CPU, `148 MiB` RAM) and dropped 8.4% of spans / 6.0% of logs. Switching the sidecar to `OTAP+zstd` reduced sidecar CPU to `85.0%` and RAM to `88.7 MiB` (`-40%`) with 0.0% drops (`727,281 / 727,281` spans and logs).*
 
 **Takeaways:**
-- **Consistent gains across all four languages:** On average across Java, Go, Python, and Node.js, OTLP-MMAP achieved +55.3% max throughput, -69.9% sustained p99 latency (-46.6% at saturation), -23.1% App CPU (-4.5% Total CPU including the sidecar) at fixed load, and -30.1% Total RAM (-36.4% Total Private Anon RSS).
-- **Java:** +32.1% max throughput (`11,119` vs `8,416 req/s`), -13.1% Total CPU ms/1k req at saturation (beating `pure` on Total CPU per request across `c = 1..32`), -25.8% sustained p99, and -14.0% to -31.3% Total Anon RSS.
-- **Go:** +12.4% max throughput (`27,822` vs `24,742 req/s`), -67.4% sustained p99 (-31.9% at saturation), -12.1% App CPU ms/1k req at saturation, and -34.8% Total RAM at fixed load (with Go App Private Anon RSS flat at 9.5–9.9 MiB).
-- **Python:** 2.29× max throughput (`1,064` vs `465 req/s`), -99.2% sustained p99, -46.4% Total CPU, and -39.8% Total RAM at fixed load by moving aggregation, protobuf encoding, and gRPC off the Python runtime and GIL.
-- **Node.js:** +47.9% max throughput (`11,052` vs `7,473 req/s`), -87.1% sustained p99, -19.9% fixed-rate App CPU, -37.9% Total RAM, and 0.0% log drops (versus 57.9%–88.4% drops in `@opentelemetry/sdk-logs`).
-- **Low sidecar overhead:** `otlp-mmap-collector` used 2.7–6.8 MiB avg RAM (1.1–5.4 MiB private RSS) across fixed-rate runs and 18.1 MiB at 27,822 req/s Go saturation. One daemon serves all `*.otlp` files in a shared pod or node directory.
+- **Consistent gains across all four languages:** With wire compression enabled on all stacks, OTLP-MMAP achieved +52% to +57% max throughput, -82% sustained p99 latency (-49% at saturation), -23% to -24% App CPU (-0.5% to -2.6% Total CPU including the sidecar) at fixed load, and -35% to -37% Total Private Anon RSS.
+- **OTAP wire savings (apples-to-apples):** On Go at 8,000 req/s, holding the compressor identical, OTAP reduces wire bytes by **-40.5%** uncompressed (`377.1 → 224.2 B/req`), **-5.6%** under `gzip` (`82.5 → 77.9 B/req`), and **-8.8%** under `zstd` (`80.1 → 73.1 B/req`, or **-12.4%** vs `OTel SDK OTLP+gzip`). Across 4-language saturation, `OTAP+zstd` cuts wire bytes by **-10.2%** on average (`72–80 B/req`) with zero app-side impact and better sidecar headroom under high load.
+- **Low sidecar overhead:** Across fixed-rate runs, `otlp-mmap-collector` in OTAP mode used 4.3–8.9 MiB avg RAM (2.6–7.3 MiB private RSS). One daemon serves all `*.otlp` files in a shared pod or node directory.
 
-See [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULTS.md) and [`demos/vs-pure-sdk/README.md`](demos/vs-pure-sdk/README.md) for raw tables, concurrency scaling data, optimization history, and reproduction commands.
+See [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULTS.md) and [`demos/vs-pure-sdk/README.md`](demos/vs-pure-sdk/README.md) for the compression isolation matrix, raw tables, concurrency scaling data, and reproduction commands.
 
 ### Microbenchmarks & E2E Verification
 
@@ -207,7 +194,7 @@ Runs sequential Docker benchmarks comparing the official OpenTelemetry SDKs (OTL
 # Fixed-rate + saturation across all 4 languages (add --sweep for c = 1, 4, 16, 32 scaling):
 ./demos/vs-pure-sdk/run_comparison.sh --sweep
 
-# Regenerate all three SVG benchmark charts from demos/vs-pure-sdk/results.json
+# Regenerate all four SVG benchmark charts from demos/vs-pure-sdk/results.json
 python3 demos/vs-pure-sdk/generate_charts.py
 
 # Or launch the interactive compose stack directly

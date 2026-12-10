@@ -1,13 +1,14 @@
 # OTLP-MMAP vs. Traditional OpenTelemetry SDK Benchmark
 
-Self-contained, reproducible Docker comparison between:
+Self-contained, reproducible Docker comparison between three compressed telemetry export stacks:
 
-1. **Traditional OpenTelemetry SDK (`OTEL_MODE=pure`)**: Official `opentelemetry-sdk` + OTLP/gRPC exporter (`BatchSpanProcessor`, `PeriodicMetricReader`/`PeriodicExportingMetricReader`, and `BatchLogRecordProcessor`).
-2. **OTLP-MMAP (`OTEL_MODE=mmap`)**: OTLP-MMAP SDKs for Java, Go, Python, and Node.js writing to a shared `tmpfs` file drained out-of-band by the `otlp-mmap-collector` sidecar.
+1. **OTel SDK (`OTEL_MODE=pure`, OTLP+gzip)**: Official OpenTelemetry SDK with standard batching (`BatchSpanProcessor`, `PeriodicMetricReader`, `BatchLogRecordProcessor`) exporting compressed OTLP/gRPC (`OTEL_EXPORTER_OTLP_COMPRESSION=gzip`).
+2. **OTLP-MMAP + OTLP (`mmap`, OTLP+gzip)**: OTLP-MMAP SDK writing to a shared tmpfs file drained asynchronously by `otlp-mmap-collector` over compressed OTLP/gRPC (`gzip`).
+3. **OTLP-MMAP + OTAP (`mmap-otap`, OTAP+zstd)**: OTLP-MMAP SDK with `otlp-mmap-collector` exporting Apache Arrow streams over OTAP (`zstd`) into the upstream OpenTelemetry Collector `otelarrow` receiver.
 
-Both modes run the same HTTP server code (`/hello` and `/fib?n=15`, emitting one server span, one `http.server.requests` counter update, one `http.server.duration_ms` histogram recording, and one trace-correlated `INFO` log per request) and export to the same downstream OpenTelemetry Collector (`otel/opentelemetry-collector-contrib:0.161.0`).
+All three modes run the **same HTTP server code** (`/hello` and `/fib?n=15`, emitting 1 Server Span, 1 Counter, 1 Histogram, and 1 trace-correlated `INFO` Log per request) and deliver telemetry to `otel/opentelemetry-collector-contrib:0.161.0`.
 
-See [RESULTS.md](./RESULTS.md) for measured results, relative deltas (app-only and app + sidecar), and tradeoff analysis.
+See **[RESULTS.md](./RESULTS.md)** for measured throughput, latency, CPU, memory, and apples-to-apples network bandwidth results.
 
 ---
 
@@ -15,49 +16,50 @@ See [RESULTS.md](./RESULTS.md) for measured results, relative deltas (app-only a
 
 | Path | Purpose |
 |---|---|
-| `run_comparison.sh` | Controlled, sequential, CPU-isolated Docker benchmark runner (saturation + fixed-rate, cgroup v2 CPU/RAM accounting, downstream OTel Collector verification) |
-| `RESULTS.md` | Measured benchmark results, raw tables, `%` deltas, and tradeoff analysis |
-| `docker-compose.yml` | Interactive side-by-side Docker Compose stack running all 8 servers (Java, Python, Go, Node.js × pure/mmap) + collectors |
-| `otel-collector-config.yaml` | Downstream OTel Collector config (`otlp` gRPC -> `batch` -> `nop` + Prometheus `:8888/metrics`) |
-| `java-server/` | Java HTTP server (`com.sun.net.httpserver.HttpServer`) supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `python-server/` | Python Flask + Waitress HTTP server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `go-server/` | Go `net/http` server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `nodejs-server/` | Node.js `node:http` server supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
-| `loadgen/` | Compiled Go HTTP/1.1 keep-alive load generator supporting `saturation` and `fixed-rate` modes |
+| `run_comparison.sh` | Sequential, CPU-isolated Docker benchmark runner (Fixed-Rate, Saturation, Concurrency Sweep, cgroup v2 CPU/RAM, Docker NIC network bytes, delivery verification, and `--merge-into` partial re-runs) |
+| `generate_charts.py` | Generates `charts/{throughput,cpu,memory,network}-comparison.svg` from `results.json` |
+| `RESULTS.md` | Measured 3-way benchmark results, compression isolation matrix, and analysis |
+| `results.json` | Machine-readable dataset for all 72 benchmark trials + 10-trial compression isolation matrix |
+| `otel-collector-config.yaml` | Downstream OTel Collector config for OTLP/gRPC (`otlp -> batch -> nop` + `:8888/metrics`) |
+| `otel-collector-otap-config.yaml` | Downstream OTel Collector config for OTAP/Arrow (`otelarrow -> batch -> nop` + `:8888/metrics`) |
+| `docker-compose.yml` | Interactive side-by-side Docker Compose stack running all 4 languages (`pure` & `mmap`) |
+| `java-server/`, `go-server/`, `python-server/`, `nodejs-server/` | Benchmark HTTP servers supporting `OTEL_MODE=pure` and `OTEL_MODE=mmap` |
+| `loadgen/` | Compiled Go HTTP/1.1 keep-alive load generator (`fixed-rate` and `saturation` modes) |
 
 ---
 
-## Reproduce the Controlled Head-to-Head Benchmark
-
-Run the full automated suite (builds all images, runs all 16 isolated trials sequentially — Java, Python, Go, & Node.js, `pure` & `mmap`, `saturation` & `fixed-rate`, 5s warmup + 20s measured each — verifies downstream OTel Collector counts, and prints full raw + `% change` Markdown tables):
+## Running the Benchmark
 
 ```bash
-# Fixed-rate + saturation (16 trials across all 4 languages):
+# Fixed-rate + saturation across all 4 languages and all 3 modes (24 trials):
 ./demos/vs-pure-sdk/run_comparison.sh
 
-# Full suite + 4-language concurrency scaling sweep (c = 1, 4, 16, 32 — 48 trials) + results.json:
+# Full suite + 4-language concurrency scaling sweep (c = 1, 4, 16, 32 — 72 trials) + results.json:
 JSON_OUT=demos/vs-pure-sdk/results.json ./demos/vs-pure-sdk/run_comparison.sh --sweep
 
-# Concurrency scaling sweep only (reusing built images):
-./demos/vs-pure-sdk/run_comparison.sh --sweep-only --skip-build
+# Regenerate all 4 SVG charts from results.json:
+python3 demos/vs-pure-sdk/generate_charts.py
 ```
 
-### Useful Environment Overrides
+### Targeted Re-Runs & Compression Overrides
 
 ```bash
-# Reuse already-built Docker images and export full raw JSON metrics:
-SKIP_BUILD=1 JSON_OUT=/tmp/vs-pure-results.json ./demos/vs-pure-sdk/run_comparison.sh
+# Re-run only specific languages/cases and merge cleanly into an existing results.json:
+SKIP_BUILD=1 LANGUAGES="go" CASES="saturation" \
+  ./demos/vs-pure-sdk/run_comparison.sh --merge-into demos/vs-pure-sdk/results.json
 
-# Run a subset of languages:
-SKIP_BUILD=1 LANGUAGES="go nodejs" ./demos/vs-pure-sdk/run_comparison.sh
-SKIP_BUILD=1 LANGUAGES="java python" ./demos/vs-pure-sdk/run_comparison.sh
+# Re-run only specific concurrency points in the sweep:
+SKIP_BUILD=1 LANGUAGES="nodejs" SWEEP_CONCURRENCIES="16 32" \
+  ./demos/vs-pure-sdk/run_comparison.sh --sweep-only --merge-into demos/vs-pure-sdk/results.json
 
-# Run only Fixed-Rate sustained comparison with custom rates/durations:
-SKIP_BUILD=1 CASES="fixed-rate" DURATION_SECS=30 JAVA_FIXED_RPS=4000 PYTHON_FIXED_RPS=350 GO_FIXED_RPS=8000 NODEJS_FIXED_RPS=2000 \
+# Compare uncompressed OTLP vs. uncompressed OTAP on Go:
+SKIP_BUILD=1 LANGUAGES="go" CASES="fixed-rate" \
+  OTLP_COMPRESSION=none OTAP_IPC_COMPRESSION=none OTAP_GRPC_COMPRESSION=none \
   ./demos/vs-pure-sdk/run_comparison.sh
 
-# Adjust container limits or OTLP-MMAP sizing preset (edge | standard | high_throughput):
-SKIP_BUILD=1 APP_CPUS=2 APP_MEM=1g COLLECTOR_CPUS=1 COLLECTOR_MEM=256m MMAP_PRESET=standard \
+# Compare collector OTLP+zstd vs. OTAP+zstd on Go:
+SKIP_BUILD=1 LANGUAGES="go" MODES="mmap mmap-otap" CASES="fixed-rate" \
+  OTLP_COMPRESSION=zstd OTAP_IPC_COMPRESSION=none OTAP_GRPC_COMPRESSION=zstd \
   ./demos/vs-pure-sdk/run_comparison.sh
 ```
 
@@ -65,7 +67,7 @@ SKIP_BUILD=1 APP_CPUS=2 APP_MEM=1g COLLECTOR_CPUS=1 COLLECTOR_MEM=256m MMAP_PRES
 
 ## Interactive Docker Compose Demo
 
-To explore all eight instrumented servers interactively at the same time:
+To explore all eight instrumented servers interactively:
 
 ```bash
 docker compose -f demos/vs-pure-sdk/docker-compose.yml up --build
@@ -74,29 +76,9 @@ docker compose -f demos/vs-pure-sdk/docker-compose.yml up --build
 In another terminal:
 
 ```bash
-# Java — Traditional OTel SDK (:8081) vs OTLP-MMAP (:8082)
+# Java (:8081 pure / :8082 mmap), Python (:8083 / :8084), Go (:8085 / :8086), Node.js (:8087 / :8088)
 curl http://localhost:8081/hello
-curl "http://localhost:8081/fib?n=15"
-curl http://localhost:8082/hello
 curl "http://localhost:8082/fib?n=15"
-
-# Python — Traditional OTel SDK (:8083) vs OTLP-MMAP (:8084)
-curl http://localhost:8083/hello
-curl "http://localhost:8083/fib?n=15"
-curl http://localhost:8084/hello
-curl "http://localhost:8084/fib?n=15"
-
-# Go — Traditional OTel SDK (:8085) vs OTLP-MMAP (:8086)
-curl http://localhost:8085/hello
-curl "http://localhost:8085/fib?n=15"
-curl http://localhost:8086/hello
-curl "http://localhost:8086/fib?n=15"
-
-# Node.js — Traditional OTel SDK (:8087) vs OTLP-MMAP (:8088)
-curl http://localhost:8087/hello
-curl "http://localhost:8087/fib?n=15"
-curl http://localhost:8088/hello
-curl "http://localhost:8088/fib?n=15"
 
 # Verify downstream OpenTelemetry Collector received spans, metric points, and logs:
 curl -s http://localhost:8888/metrics | grep -E "otelcol_receiver_accepted_(spans|metric_points|log_records)"

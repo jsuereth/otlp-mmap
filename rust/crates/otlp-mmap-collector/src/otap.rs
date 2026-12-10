@@ -1,0 +1,1211 @@
+#![deny(unsafe_code)]
+
+//! OpenTelemetry with Apache Arrow (OTAP) codec and bidirectional gRPC streaming exporter.
+//!
+//! # Conversion Path
+//!
+//! `otlp-mmap-collector`'s hot ingestion path reads shared-memory frames with zero heap
+//! allocations into [`crate::MetricStorage`], [`crate::ActiveSpans`], and
+//! [`crate::EventCollector`]. On periodic export flushes, [`crate::FileProcessor`] emits
+//! standard OTLP service requests (`ExportMetricsServiceRequest`, `ExportTraceServiceRequest`,
+//! `ExportLogsServiceRequest`).
+//!
+//! When OTAP export is enabled, [`OtapEncoder`] encodes each OTLP request into a reusable
+//! protobuf scratch buffer, wraps those bytes in `otel-arrow-dfe-pdata`'s zero-copy OTLP wire
+//! views (`RawMetricsData`, `RawTraceData`, `RawLogsData`), converts them to columnar
+//! [`OtapArrowRecords`], and serializes them through a stateful `Producer` into
+//! [`BatchArrowRecords`]. Keeping one [`OtapEncoder`] per bidirectional gRPC stream preserves
+//! Arrow IPC schemas and delta-encoded dictionaries across batches.
+
+use crate::exporter::{
+    OtlpCompression, is_oversized_resource_exhausted_msg, is_plaintext_non_loopback,
+    is_status_retryable, normalize_endpoint,
+};
+use anyhow::Result;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use otel_arrow_dfe_pdata::{
+    Consumer, Producer,
+    arrow::ipc::CompressionType,
+    encode::{
+        encode_logs_otap_batch, encode_metrics_otap_batch, encode_spans_otap_batch,
+        producer::ProducerOptions,
+    },
+    otap::{Logs, Metrics, Traces, from_record_messages},
+    otlp::{
+        ProtoBuffer, ProtoBytesEncoder, logs::LogsProtoBytesEncoder,
+        metrics::MetricsProtoBytesEncoder, traces::TracesProtoBytesEncoder,
+    },
+    proto::opentelemetry::arrow::v1::{
+        arrow_logs_service_client::ArrowLogsServiceClient,
+        arrow_metrics_service_client::ArrowMetricsServiceClient,
+        arrow_traces_service_client::ArrowTracesServiceClient,
+    },
+    views::otlp::bytes::{logs::RawLogsData, metrics::RawMetricsData, traces::RawTraceData},
+};
+use prost::Message;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::{Mutex, Notify, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Channel, Endpoint};
+
+pub use otel_arrow_dfe_pdata::OtapArrowRecords;
+pub use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::{
+    BatchArrowRecords, BatchStatus, StatusCode, arrow_logs_service_server,
+    arrow_metrics_service_server, arrow_traces_service_server,
+};
+
+const STREAM_CHANNEL_CAPACITY: usize = 16;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Arrow IPC compression algorithm applied to OTAP [`BatchArrowRecords`] payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum IpcCompression {
+    /// Zstandard compression (OTAP default).
+    #[default]
+    Zstd,
+    /// LZ4 frame compression.
+    Lz4,
+    /// Uncompressed Arrow IPC payloads.
+    None,
+}
+
+impl IpcCompression {
+    /// Converts into the underlying Arrow IPC [`CompressionType`].
+    #[must_use]
+    pub const fn to_arrow_compression(self) -> Option<CompressionType> {
+        match self {
+            Self::Zstd => Some(CompressionType::ZSTD),
+            Self::Lz4 => Some(CompressionType::LZ4_FRAME),
+            Self::None => None,
+        }
+    }
+}
+
+impl fmt::Display for IpcCompression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Zstd => f.write_str("zstd"),
+            Self::Lz4 => f.write_str("lz4"),
+            Self::None => f.write_str("none"),
+        }
+    }
+}
+
+/// Errors produced during OTAP encoding, decoding, or bidirectional gRPC streaming.
+#[derive(Debug, Error)]
+pub enum OtapError {
+    /// Failed to serialize an OTLP request to protobuf bytes.
+    #[error("failed to encode OTLP protobuf message: {0}")]
+    OtlpEncode(#[from] prost::EncodeError),
+
+    /// Failed to decode OTLP protobuf bytes.
+    #[error("failed to decode OTLP protobuf message: {0}")]
+    OtlpDecode(#[from] prost::DecodeError),
+
+    /// Failed to convert OTLP bytes into columnar OTAP Arrow records.
+    #[error("failed to encode OTLP payload as OTAP Arrow records: {0}")]
+    OtapEncode(#[from] otel_arrow_dfe_pdata::encode::Error),
+
+    /// Failed inside `otel-arrow-dfe-pdata` Arrow IPC producer/consumer pipeline.
+    #[error("OTAP pdata error: {0}")]
+    OtapPdata(#[from] otel_arrow_dfe_pdata::error::Error),
+
+    /// Failed to establish a gRPC transport connection.
+    #[error("OTAP gRPC transport error: {0}")]
+    Transport(#[from] tonic::transport::Error),
+
+    /// gRPC returned a non-OK status.
+    #[error("OTAP gRPC status error: {0}")]
+    GrpcStatus(#[from] tonic::Status),
+
+    /// Outbound stream closed before batch could be sent.
+    #[error("OTAP outbound stream closed while sending batch {batch_id}")]
+    OutboundStreamClosed { batch_id: i64 },
+
+    /// Inbound `BatchStatus` stream closed before acknowledging the batch.
+    #[error("OTAP inbound status stream closed before acknowledging batch {batch_id}")]
+    InboundStreamClosed { batch_id: i64 },
+
+    /// Receiver rejected the batch with a non-OK `BatchStatus`.
+    #[error("OTAP batch {batch_id} rejected with {status_code:?}: {status_message}")]
+    BatchRejected {
+        batch_id: i64,
+        status_code: StatusCode,
+        status_message: String,
+    },
+
+    /// Receiver returned an unrecognized numeric status code in `BatchStatus`.
+    #[error("OTAP batch {batch_id} returned unknown status code {raw_code}: {status_message}")]
+    UnknownBatchStatusCode {
+        batch_id: i64,
+        raw_code: i32,
+        status_message: String,
+    },
+
+    /// Receiver acknowledged a different `batch_id` than the one sent.
+    #[error(
+        "OTAP batch status mismatch: expected batch_id {expected_batch_id}, got {received_batch_id}"
+    )]
+    BatchIdMismatch {
+        expected_batch_id: i64,
+        received_batch_id: i64,
+    },
+
+    /// Timed out waiting for a server `BatchStatus` acknowledgment.
+    #[error("timed out waiting for OTAP acknowledgment of batch {batch_id}")]
+    AckTimeout { batch_id: i64 },
+
+    /// Export retry was cancelled because the collector is shutting down.
+    #[error("OTAP {signal} export cancelled during shutdown: {cause}")]
+    Cancelled { signal: &'static str, cause: String },
+}
+
+/// Returns `true` if an [`OtapError`] represents a transient failure safe to retry
+/// by reopening the bidirectional Arrow stream (`R-12`).
+///
+/// Permanent rejections (such as `InvalidArgument`, `Unimplemented`, `PermissionDenied`,
+/// encoding errors, and oversized `ResourceExhausted` payloads) are NOT retried.
+pub fn is_otap_error_retryable(err: &OtapError) -> bool {
+    match err {
+        OtapError::Transport(_)
+        | OtapError::OutboundStreamClosed { .. }
+        | OtapError::InboundStreamClosed { .. }
+        | OtapError::AckTimeout { .. }
+        | OtapError::BatchIdMismatch { .. } => true,
+        OtapError::GrpcStatus(status) => is_status_retryable(status),
+        OtapError::BatchRejected {
+            status_code,
+            status_message,
+            ..
+        } => match status_code {
+            StatusCode::Unavailable
+            | StatusCode::DeadlineExceeded
+            | StatusCode::Aborted
+            | StatusCode::Canceled => true,
+            StatusCode::ResourceExhausted => !is_oversized_resource_exhausted_msg(status_message),
+            _ => false,
+        },
+        OtapError::OtlpEncode(_)
+        | OtapError::OtlpDecode(_)
+        | OtapError::OtapEncode(_)
+        | OtapError::OtapPdata(_)
+        | OtapError::UnknownBatchStatusCode { .. }
+        | OtapError::Cancelled { .. } => false,
+    }
+}
+
+/// Stateful OTAP encoder wrapping [`otel_arrow_dfe_pdata::Producer`].
+///
+/// Reuses an internal protobuf scratch buffer across batches and keeps Arrow IPC
+/// schemas and delta-encoded dictionaries alive across sequential batches on a stream.
+pub struct OtapEncoder {
+    producer: Producer,
+    proto_buf: Vec<u8>,
+    batches_encoded: u64,
+}
+
+impl Default for OtapEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OtapEncoder {
+    /// Creates an encoder using the default ZSTD Arrow IPC compression.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_compression(IpcCompression::default())
+    }
+
+    /// Creates an encoder with the requested Arrow IPC compression algorithm.
+    #[must_use]
+    pub fn with_compression(ipc_compression: IpcCompression) -> Self {
+        let producer = Producer::new_with_options(ProducerOptions {
+            ipc_compression: ipc_compression.to_arrow_compression(),
+        });
+        Self {
+            producer,
+            proto_buf: Vec::new(),
+            batches_encoded: 0,
+        }
+    }
+
+    /// Encodes an OTLP [`ExportMetricsServiceRequest`] into a wire-ready [`BatchArrowRecords`].
+    pub fn encode_metrics(
+        &mut self,
+        req: &ExportMetricsServiceRequest,
+    ) -> std::result::Result<BatchArrowRecords, OtapError> {
+        self.proto_buf.clear();
+        req.encode(&mut self.proto_buf)?;
+        let raw = RawMetricsData::new(&self.proto_buf);
+        let mut otap = encode_metrics_otap_batch(&raw)?;
+        self.produce_bar(&mut otap)
+    }
+
+    /// Encodes an OTLP [`ExportTraceServiceRequest`] into a wire-ready [`BatchArrowRecords`].
+    pub fn encode_traces(
+        &mut self,
+        req: &ExportTraceServiceRequest,
+    ) -> std::result::Result<BatchArrowRecords, OtapError> {
+        self.proto_buf.clear();
+        req.encode(&mut self.proto_buf)?;
+        let raw = RawTraceData::new(&self.proto_buf);
+        let mut otap = encode_spans_otap_batch(&raw)?;
+        self.produce_bar(&mut otap)
+    }
+
+    /// Encodes an OTLP [`ExportLogsServiceRequest`] into a wire-ready [`BatchArrowRecords`].
+    pub fn encode_logs(
+        &mut self,
+        req: &ExportLogsServiceRequest,
+    ) -> std::result::Result<BatchArrowRecords, OtapError> {
+        self.proto_buf.clear();
+        req.encode(&mut self.proto_buf)?;
+        let raw = RawLogsData::new(&self.proto_buf);
+        let mut otap = encode_logs_otap_batch(&raw)?;
+        self.produce_bar(&mut otap)
+    }
+
+    fn produce_bar(
+        &mut self,
+        records: &mut OtapArrowRecords,
+    ) -> std::result::Result<BatchArrowRecords, OtapError> {
+        let bar = self.producer.produce_bar(records)?;
+        self.batches_encoded = self.batches_encoded.saturating_add(1);
+        Ok(bar)
+    }
+
+    /// Resets underlying Arrow IPC stream schemas and delta dictionaries.
+    pub fn reset_streams(&mut self) -> std::result::Result<(), OtapError> {
+        self.producer.reset_streams()?;
+        Ok(())
+    }
+
+    /// Number of batches encoded by this encoder instance.
+    #[must_use]
+    pub const fn batches_encoded(&self) -> u64 {
+        self.batches_encoded
+    }
+}
+
+/// Stateful OTAP decoder wrapping [`otel_arrow_dfe_pdata::Consumer`].
+///
+/// Tracks Arrow IPC stream schemas and delta dictionaries across batches on a stream
+/// and decodes incoming [`BatchArrowRecords`] back into standard OTLP requests.
+#[derive(Default)]
+pub struct OtapDecoder {
+    consumer: Consumer,
+    metrics_encoder: MetricsProtoBytesEncoder,
+    traces_encoder: TracesProtoBytesEncoder,
+    logs_encoder: LogsProtoBytesEncoder,
+    proto_buffer: ProtoBuffer,
+    batches_decoded: u64,
+}
+
+impl OtapDecoder {
+    /// Creates a new stateful OTAP decoder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decodes a metrics [`BatchArrowRecords`] into an OTLP [`ExportMetricsServiceRequest`].
+    pub fn decode_metrics(
+        &mut self,
+        bar: &mut BatchArrowRecords,
+    ) -> std::result::Result<ExportMetricsServiceRequest, OtapError> {
+        let messages = self.consumer.consume_bar(bar)?;
+        let metrics: Metrics = from_record_messages(messages)?;
+        let mut otap = OtapArrowRecords::Metrics(metrics);
+        self.proto_buffer.clear();
+        self.metrics_encoder
+            .encode(&mut otap, &mut self.proto_buffer)?;
+        self.batches_decoded = self.batches_decoded.saturating_add(1);
+        Ok(ExportMetricsServiceRequest::decode(
+            self.proto_buffer.as_ref(),
+        )?)
+    }
+
+    /// Decodes a traces [`BatchArrowRecords`] into an OTLP [`ExportTraceServiceRequest`].
+    pub fn decode_traces(
+        &mut self,
+        bar: &mut BatchArrowRecords,
+    ) -> std::result::Result<ExportTraceServiceRequest, OtapError> {
+        let messages = self.consumer.consume_bar(bar)?;
+        let traces: Traces = from_record_messages(messages)?;
+        let mut otap = OtapArrowRecords::Traces(traces);
+        self.proto_buffer.clear();
+        self.traces_encoder
+            .encode(&mut otap, &mut self.proto_buffer)?;
+        self.batches_decoded = self.batches_decoded.saturating_add(1);
+        Ok(ExportTraceServiceRequest::decode(
+            self.proto_buffer.as_ref(),
+        )?)
+    }
+
+    /// Decodes a logs [`BatchArrowRecords`] into an OTLP [`ExportLogsServiceRequest`].
+    pub fn decode_logs(
+        &mut self,
+        bar: &mut BatchArrowRecords,
+    ) -> std::result::Result<ExportLogsServiceRequest, OtapError> {
+        let messages = self.consumer.consume_bar(bar)?;
+        let logs: Logs = from_record_messages(messages)?;
+        let mut otap = OtapArrowRecords::Logs(logs);
+        self.proto_buffer.clear();
+        self.logs_encoder
+            .encode(&mut otap, &mut self.proto_buffer)?;
+        self.batches_decoded = self.batches_decoded.saturating_add(1);
+        Ok(ExportLogsServiceRequest::decode(
+            self.proto_buffer.as_ref(),
+        )?)
+    }
+
+    /// Number of batches decoded by this decoder instance.
+    #[must_use]
+    pub const fn batches_decoded(&self) -> u64 {
+        self.batches_decoded
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OtapSignal {
+    Metrics,
+    Traces,
+    Logs,
+}
+
+impl OtapSignal {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Metrics => "metrics",
+            Self::Traces => "traces",
+            Self::Logs => "logs",
+        }
+    }
+}
+
+struct OtapStreamSession {
+    encoder: OtapEncoder,
+    tx: mpsc::Sender<BatchArrowRecords>,
+    responses: tonic::Streaming<BatchStatus>,
+    ack_timeout: Duration,
+}
+
+impl OtapStreamSession {
+    async fn open_with_first_batch(
+        signal: OtapSignal,
+        channel: Channel,
+        grpc_compression: OtlpCompression,
+        encoder: OtapEncoder,
+        first_bar: BatchArrowRecords,
+        connect_timeout: Duration,
+        ack_timeout: Duration,
+    ) -> std::result::Result<(Self, BatchStatus), OtapError> {
+        let first_batch_id = first_bar.batch_id;
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        // Enqueue the first BatchArrowRecords BEFORE awaiting the RPC response headers.
+        // Go gRPC servers (including upstream otel-collector-contrib's otelarrowreceiver)
+        // defer sending HTTP/2 response headers until they write the first BatchStatus,
+        // which only happens after receiving the first BatchArrowRecords frame.
+        tx.send(first_bar)
+            .await
+            .map_err(|_| OtapError::OutboundStreamClosed {
+                batch_id: first_batch_id,
+            })?;
+        let stream = ReceiverStream::new(rx);
+        let open_fut = async {
+            let responses = match signal {
+                OtapSignal::Metrics => {
+                    let mut client = ArrowMetricsServiceClient::new(channel);
+                    if let Some(enc) = grpc_compression.to_tonic_encoding() {
+                        client = client.send_compressed(enc);
+                    }
+                    client.arrow_metrics(stream).await?.into_inner()
+                }
+                OtapSignal::Traces => {
+                    let mut client = ArrowTracesServiceClient::new(channel);
+                    if let Some(enc) = grpc_compression.to_tonic_encoding() {
+                        client = client.send_compressed(enc);
+                    }
+                    client.arrow_traces(stream).await?.into_inner()
+                }
+                OtapSignal::Logs => {
+                    let mut client = ArrowLogsServiceClient::new(channel);
+                    if let Some(enc) = grpc_compression.to_tonic_encoding() {
+                        client = client.send_compressed(enc);
+                    }
+                    client.arrow_logs(stream).await?.into_inner()
+                }
+            };
+            Ok::<_, OtapError>(responses)
+        };
+        let responses = tokio::time::timeout(connect_timeout.max(ack_timeout), open_fut)
+            .await
+            .map_err(|_| {
+                OtapError::GrpcStatus(tonic::Status::deadline_exceeded(format!(
+                    "timed out opening OTAP {} stream",
+                    signal.as_str()
+                )))
+            })??;
+        let mut session = Self {
+            encoder,
+            tx,
+            responses,
+            ack_timeout,
+        };
+        let status = session.await_ack(first_batch_id).await?;
+        Ok((session, status))
+    }
+
+    async fn send_and_ack(
+        &mut self,
+        bar: BatchArrowRecords,
+    ) -> std::result::Result<BatchStatus, OtapError> {
+        let batch_id = bar.batch_id;
+        self.tx
+            .send(bar)
+            .await
+            .map_err(|_| OtapError::OutboundStreamClosed { batch_id })?;
+
+        self.await_ack(batch_id).await
+    }
+
+    async fn await_ack(&mut self, batch_id: i64) -> std::result::Result<BatchStatus, OtapError> {
+        let next_msg = tokio::time::timeout(self.ack_timeout, self.responses.message())
+            .await
+            .map_err(|_| OtapError::AckTimeout { batch_id })?;
+
+        let status = match next_msg {
+            Ok(Some(status)) => status,
+            Ok(None) => return Err(OtapError::InboundStreamClosed { batch_id }),
+            Err(grpc_err) => return Err(OtapError::GrpcStatus(grpc_err)),
+        };
+
+        if status.batch_id != batch_id {
+            return Err(OtapError::BatchIdMismatch {
+                expected_batch_id: batch_id,
+                received_batch_id: status.batch_id,
+            });
+        }
+
+        match StatusCode::try_from(status.status_code) {
+            Ok(StatusCode::Ok) => Ok(status),
+            Ok(status_code) => Err(OtapError::BatchRejected {
+                batch_id,
+                status_code,
+                status_message: status.status_message,
+            }),
+            Err(_) => Err(OtapError::UnknownBatchStatusCode {
+                batch_id,
+                raw_code: status.status_code,
+                status_message: status.status_message,
+            }),
+        }
+    }
+
+    async fn close(mut self) -> std::result::Result<(), OtapError> {
+        drop(self.tx);
+        let drain = async {
+            while let Some(_status) = self.responses.message().await? {}
+            Ok::<(), OtapError>(())
+        };
+        match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain).await {
+            Ok(res) => res,
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// OTAP (OpenTelemetry with Apache Arrow) bidirectional gRPC streaming exporter.
+///
+/// Maintains one lazy bidirectional stream per signal (`ArrowMetricsService`,
+/// `ArrowTracesService`, `ArrowLogsService`) multiplexed over a shared HTTP/2 [`Channel`].
+/// Provides exponential-backoff retry with automatic stream reconnection on transient failures,
+/// shutdown-cancellable retry sleeps (`R-12`), and non-loopback plaintext warnings (`R-16`).
+pub struct OtapGrpcExporter {
+    endpoint: String,
+    channel: Channel,
+    ipc_compression: IpcCompression,
+    grpc_compression: OtlpCompression,
+    max_retries: usize,
+    initial_backoff: Duration,
+    connect_timeout: Duration,
+    ack_timeout: Duration,
+    shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
+    metrics: Mutex<Option<OtapStreamSession>>,
+    traces: Mutex<Option<OtapStreamSession>>,
+    logs: Mutex<Option<OtapStreamSession>>,
+}
+
+impl OtapGrpcExporter {
+    /// Creates a lazy-connecting OTAP/gRPC streaming exporter targeting `endpoint`.
+    pub fn new(
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        ipc_compression: IpcCompression,
+    ) -> Result<Self> {
+        let endpoint = normalize_endpoint(endpoint.into());
+        if is_plaintext_non_loopback(&endpoint) {
+            tracing::warn!(
+                endpoint = %endpoint,
+                "exporting OTAP telemetry over plaintext http:// to a non-loopback endpoint; configure TLS/https:// or a loopback sidecar"
+            );
+        }
+        // Do NOT set a unary `.timeout(...)` on the transport Endpoint because OTAP keeps
+        // bidirectional streams open across batches; per-batch acks are bounded by `ack_timeout`.
+        let ep = Endpoint::from_shared(endpoint.clone())?.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+        let channel = ep.connect_lazy();
+        Ok(Self {
+            endpoint,
+            channel,
+            ipc_compression,
+            grpc_compression: OtlpCompression::None,
+            max_retries,
+            initial_backoff: Duration::from_millis(50),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            ack_timeout: DEFAULT_ACK_TIMEOUT,
+            shutdown: None,
+            metrics: Mutex::new(None),
+            traces: Mutex::new(None),
+            logs: Mutex::new(None),
+        })
+    }
+
+    /// Configures wire-level gRPC stream compression (`none`, `gzip`, or `zstd`).
+    #[must_use]
+    pub const fn with_grpc_compression(mut self, compression: OtlpCompression) -> Self {
+        self.grpc_compression = compression;
+        self
+    }
+
+    /// Attaches a shutdown flag + wakeup notifier so retry backoff sleeps cancel immediately
+    /// on graceful shutdown (`R-12`).
+    pub fn with_shutdown(mut self, flag: Arc<AtomicBool>, notify: Arc<Notify>) -> Self {
+        self.shutdown = Some((flag, notify));
+        self
+    }
+
+    /// Overrides the per-batch server acknowledgment timeout (useful for tests or custom SLAs).
+    pub fn with_ack_timeout(mut self, timeout: Duration) -> Self {
+        self.ack_timeout = timeout;
+        self
+    }
+
+    /// Returns the normalized target endpoint URL.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Returns the configured Arrow IPC compression algorithm.
+    #[must_use]
+    pub const fn ipc_compression(&self) -> IpcCompression {
+        self.ipc_compression
+    }
+
+    async fn sleep_or_cancelled(&self, dur: Duration) -> bool {
+        let Some((flag, notify)) = &self.shutdown else {
+            tokio::time::sleep(dur).await;
+            return false;
+        };
+        if flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let notified = notify.notified();
+        if flag.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => flag.load(Ordering::Acquire),
+            _ = notified => true,
+        }
+    }
+
+    async fn export_signal<F>(
+        &self,
+        signal: OtapSignal,
+        slot: &Mutex<Option<OtapStreamSession>>,
+        mut encode: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut OtapEncoder) -> std::result::Result<BatchArrowRecords, OtapError>,
+    {
+        let mut guard = slot.lock().await;
+        let mut backoff = self.initial_backoff;
+
+        for attempt in 0..=self.max_retries {
+            let send_res = if let Some(session) = guard.as_mut() {
+                match encode(&mut session.encoder) {
+                    Ok(bar) => session.send_and_ack(bar).await,
+                    Err(err) => Err(err),
+                }
+            } else {
+                let mut encoder = OtapEncoder::with_compression(self.ipc_compression);
+                match encode(&mut encoder) {
+                    Ok(first_bar) => {
+                        match OtapStreamSession::open_with_first_batch(
+                            signal,
+                            self.channel.clone(),
+                            self.grpc_compression,
+                            encoder,
+                            first_bar,
+                            self.connect_timeout,
+                            self.ack_timeout,
+                        )
+                        .await
+                        {
+                            Ok((session, status)) => {
+                                *guard = Some(session);
+                                Ok(status)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+
+            match send_res {
+                Ok(_status) => return Ok(()),
+                Err(err) => {
+                    // Always reset the stream after any send/ack error so the next attempt opens
+                    // a fresh stream with synchronized Arrow IPC schemas and delta dictionaries.
+                    *guard = None;
+                    if attempt < self.max_retries && is_otap_error_retryable(&err) {
+                        if self.sleep_or_cancelled(backoff).await {
+                            return Err(OtapError::Cancelled {
+                                signal: signal.as_str(),
+                                cause: err.to_string(),
+                            }
+                            .into());
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(2));
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Exports an OTLP metrics batch over `ArrowMetricsService`.
+    pub async fn export_metrics(&self, req: ExportMetricsServiceRequest) -> Result<()> {
+        self.export_signal(OtapSignal::Metrics, &self.metrics, |enc| {
+            enc.encode_metrics(&req)
+        })
+        .await
+    }
+
+    /// Exports an OTLP traces batch over `ArrowTracesService`.
+    pub async fn export_traces(&self, req: ExportTraceServiceRequest) -> Result<()> {
+        self.export_signal(OtapSignal::Traces, &self.traces, |enc| {
+            enc.encode_traces(&req)
+        })
+        .await
+    }
+
+    /// Exports an OTLP logs batch over `ArrowLogsService`.
+    pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
+        self.export_signal(OtapSignal::Logs, &self.logs, |enc| enc.encode_logs(&req))
+            .await
+    }
+
+    /// Gracefully closes all open bidirectional OTAP streams.
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut first_err: Option<OtapError> = None;
+        for slot in [&self.metrics, &self.traces, &self.logs] {
+            if let Some(session) = slot.lock().await.take()
+                && let Err(e) = session.close().await
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_proto::tonic::common::v1::{
+        AnyValue, InstrumentationScope, KeyValue, any_value::Value as AnyVal,
+    };
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use opentelemetry_proto::tonic::metrics::v1::{
+        AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint,
+        Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics,
+        ScopeMetrics, Sum, exemplar, exponential_histogram_data_point::Buckets, metric::Data,
+        number_data_point,
+    };
+    use opentelemetry_proto::tonic::resource::v1::Resource;
+    use opentelemetry_proto::tonic::trace::v1::{
+        ResourceSpans, ScopeSpans, Span, Status,
+        span::{Event, Link},
+    };
+
+    fn kv_str(k: &str, v: &str) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            key_strindex: 0,
+            value: Some(AnyValue {
+                value: Some(AnyVal::StringValue(v.to_owned())),
+            }),
+        }
+    }
+
+    fn kv_int(k: &str, v: i64) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            key_strindex: 0,
+            value: Some(AnyValue {
+                value: Some(AnyVal::IntValue(v)),
+            }),
+        }
+    }
+
+    fn kv_bool(k: &str, v: bool) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            key_strindex: 0,
+            value: Some(AnyValue {
+                value: Some(AnyVal::BoolValue(v)),
+            }),
+        }
+    }
+
+    #[test]
+    fn roundtrip_metrics_all_compression_modes_exact_fidelity() {
+        let req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "otap-unit-test")],
+                    dropped_attributes_count: 1,
+                    entity_refs: vec![],
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        name: "test.meter".to_owned(),
+                        version: "1.2.3".to_owned(),
+                        attributes: vec![kv_bool("scope.flag", true)],
+                        dropped_attributes_count: 0,
+                    }),
+                    metrics: vec![
+                        Metric {
+                            name: "http.requests".to_owned(),
+                            description: "total requests".to_owned(),
+                            unit: "{req}".to_owned(),
+                            metadata: vec![],
+                            data: Some(Data::Sum(Sum {
+                                data_points: vec![NumberDataPoint {
+                                    attributes: vec![kv_str("http.method", "GET")],
+                                    start_time_unix_nano: 1_700_000_000_000_000_000,
+                                    time_unix_nano: 1_700_000_001_000_000_000,
+                                    value: Some(number_data_point::Value::AsInt(42)),
+                                    exemplars: vec![Exemplar {
+                                        filtered_attributes: vec![],
+                                        time_unix_nano: 1_700_000_000_500_000_000,
+                                        span_id: vec![0x22; 8],
+                                        trace_id: vec![0x11; 16],
+                                        value: Some(exemplar::Value::AsInt(1)),
+                                    }],
+                                    flags: 0,
+                                }],
+                                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                                is_monotonic: true,
+                            })),
+                        },
+                        Metric {
+                            name: "cpu.usage".to_owned(),
+                            description: "cpu ratio".to_owned(),
+                            unit: "1".to_owned(),
+                            metadata: vec![],
+                            data: Some(Data::Gauge(Gauge {
+                                data_points: vec![NumberDataPoint {
+                                    attributes: vec![kv_int("core", 0)],
+                                    start_time_unix_nano: 0,
+                                    time_unix_nano: 1_700_000_001_000_000_000,
+                                    value: Some(number_data_point::Value::AsDouble(0.75)),
+                                    exemplars: vec![],
+                                    flags: 0,
+                                }],
+                            })),
+                        },
+                        Metric {
+                            name: "http.latency".to_owned(),
+                            description: "request latency".to_owned(),
+                            unit: "ms".to_owned(),
+                            metadata: vec![],
+                            data: Some(Data::Histogram(Histogram {
+                                data_points: vec![HistogramDataPoint {
+                                    attributes: vec![kv_str("route", "/checkout")],
+                                    start_time_unix_nano: 1_700_000_000_000_000_000,
+                                    time_unix_nano: 1_700_000_001_000_000_000,
+                                    count: 3,
+                                    sum: Some(60.0),
+                                    bucket_counts: vec![1, 1, 1, 0],
+                                    explicit_bounds: vec![10.0, 25.0, 50.0],
+                                    exemplars: vec![],
+                                    flags: 0,
+                                    min: Some(5.0),
+                                    max: Some(35.0),
+                                }],
+                                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                            })),
+                        },
+                        Metric {
+                            name: "rpc.exp_latency".to_owned(),
+                            description: "exp hist".to_owned(),
+                            unit: "ms".to_owned(),
+                            metadata: vec![],
+                            data: Some(Data::ExponentialHistogram(ExponentialHistogram {
+                                data_points: vec![ExponentialHistogramDataPoint {
+                                    attributes: vec![],
+                                    start_time_unix_nano: 1_700_000_000_000_000_000,
+                                    time_unix_nano: 1_700_000_001_000_000_000,
+                                    count: 2,
+                                    sum: Some(12.5),
+                                    scale: 1,
+                                    zero_count: 1,
+                                    positive: Some(Buckets {
+                                        offset: 2,
+                                        bucket_counts: vec![1],
+                                    }),
+                                    negative: None,
+                                    flags: 0,
+                                    exemplars: vec![],
+                                    min: Some(0.0),
+                                    max: Some(12.5),
+                                    zero_threshold: 0.0,
+                                }],
+                                aggregation_temporality: AggregationTemporality::Delta as i32,
+                            })),
+                        },
+                    ],
+                    schema_url: "https://opentelemetry.io/schemas/1.26.0".to_owned(),
+                }],
+                schema_url: "https://opentelemetry.io/schemas/1.26.0".to_owned(),
+            }],
+        };
+
+        for compression in [
+            IpcCompression::Zstd,
+            IpcCompression::Lz4,
+            IpcCompression::None,
+        ] {
+            let mut encoder = OtapEncoder::with_compression(compression);
+            let mut decoder = OtapDecoder::new();
+
+            // Encode two consecutive batches on the same stateful encoder/decoder to verify
+            // delta-dictionary / schema state stays intact across batches.
+            for batch_idx in 0..2 {
+                let mut bar = encoder.encode_metrics(&req).unwrap();
+                assert_eq!(encoder.batches_encoded(), batch_idx + 1);
+                let decoded = decoder.decode_metrics(&mut bar).unwrap();
+                assert_eq!(decoder.batches_decoded(), batch_idx + 1);
+
+                assert_eq!(decoded.resource_metrics.len(), 1);
+                let rm = &decoded.resource_metrics[0];
+                assert_eq!(rm.schema_url, "https://opentelemetry.io/schemas/1.26.0");
+                let res = rm.resource.as_ref().unwrap();
+                assert_eq!(res.dropped_attributes_count, 1);
+                assert_eq!(
+                    res.attributes,
+                    vec![kv_str("service.name", "otap-unit-test")]
+                );
+
+                assert_eq!(rm.scope_metrics.len(), 1);
+                let sm = &rm.scope_metrics[0];
+                let scope = sm.scope.as_ref().unwrap();
+                assert_eq!(scope.name, "test.meter");
+                assert_eq!(scope.version, "1.2.3");
+                assert_eq!(sm.metrics.len(), 4);
+
+                let sum_m = sm
+                    .metrics
+                    .iter()
+                    .find(|m| m.name == "http.requests")
+                    .unwrap();
+                assert_eq!(sum_m.description, "total requests");
+                assert_eq!(sum_m.unit, "{req}");
+                let Some(Data::Sum(ref s)) = sum_m.data else {
+                    panic!("expected Sum metric");
+                };
+                assert!(s.is_monotonic);
+                assert_eq!(
+                    s.aggregation_temporality,
+                    AggregationTemporality::Cumulative as i32
+                );
+                assert_eq!(s.data_points.len(), 1);
+                assert_eq!(
+                    s.data_points[0].value,
+                    Some(number_data_point::Value::AsInt(42))
+                );
+                assert_eq!(
+                    s.data_points[0].attributes,
+                    vec![kv_str("http.method", "GET")]
+                );
+                assert_eq!(s.data_points[0].exemplars.len(), 1);
+                assert_eq!(s.data_points[0].exemplars[0].trace_id, vec![0x11; 16]);
+                assert_eq!(s.data_points[0].exemplars[0].span_id, vec![0x22; 8]);
+
+                let gauge_m = sm.metrics.iter().find(|m| m.name == "cpu.usage").unwrap();
+                let Some(Data::Gauge(ref g)) = gauge_m.data else {
+                    panic!("expected Gauge metric");
+                };
+                assert_eq!(
+                    g.data_points[0].value,
+                    Some(number_data_point::Value::AsDouble(0.75))
+                );
+                assert_eq!(g.data_points[0].attributes, vec![kv_int("core", 0)]);
+
+                let hist_m = sm
+                    .metrics
+                    .iter()
+                    .find(|m| m.name == "http.latency")
+                    .unwrap();
+                let Some(Data::Histogram(ref h)) = hist_m.data else {
+                    panic!("expected Histogram metric");
+                };
+                assert_eq!(h.data_points[0].count, 3);
+                assert_eq!(h.data_points[0].sum, Some(60.0));
+                assert_eq!(h.data_points[0].bucket_counts, vec![1, 1, 1, 0]);
+                assert_eq!(h.data_points[0].explicit_bounds, vec![10.0, 25.0, 50.0]);
+                assert_eq!(h.data_points[0].min, Some(5.0));
+                assert_eq!(h.data_points[0].max, Some(35.0));
+
+                let exp_m = sm
+                    .metrics
+                    .iter()
+                    .find(|m| m.name == "rpc.exp_latency")
+                    .unwrap();
+                let Some(Data::ExponentialHistogram(ref eh)) = exp_m.data else {
+                    panic!("expected ExponentialHistogram metric");
+                };
+                assert_eq!(
+                    eh.aggregation_temporality,
+                    AggregationTemporality::Delta as i32
+                );
+                assert_eq!(eh.data_points[0].count, 2);
+                assert_eq!(eh.data_points[0].zero_count, 1);
+                assert_eq!(eh.data_points[0].scale, 1);
+                assert_eq!(eh.data_points[0].positive.as_ref().unwrap().offset, 2);
+                assert_eq!(
+                    eh.data_points[0].positive.as_ref().unwrap().bucket_counts,
+                    vec![1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn roundtrip_traces_exact_fidelity() {
+        let req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "trace-svc")],
+                    dropped_attributes_count: 0,
+                    entity_refs: vec![],
+                }),
+                scope_spans: vec![ScopeSpans {
+                    scope: Some(InstrumentationScope {
+                        name: "test.tracer".to_owned(),
+                        version: "0.2.0".to_owned(),
+                        attributes: vec![],
+                        dropped_attributes_count: 0,
+                    }),
+                    spans: vec![Span {
+                        trace_id: vec![0xAA; 16],
+                        span_id: vec![0xBB; 8],
+                        trace_state: "vendor=1".to_owned(),
+                        parent_span_id: vec![0xCC; 8],
+                        flags: 1,
+                        name: "POST /orders".to_owned(),
+                        kind: 2,
+                        start_time_unix_nano: 1_700_000_000_000_000_000,
+                        end_time_unix_nano: 1_700_000_000_010_000_000,
+                        attributes: vec![kv_str("http.method", "POST"), kv_int("http.status", 201)],
+                        dropped_attributes_count: 2,
+                        events: vec![Event {
+                            time_unix_nano: 1_700_000_000_005_000_000,
+                            name: "order.persisted".to_owned(),
+                            attributes: vec![kv_str("db.system", "postgres")],
+                            dropped_attributes_count: 0,
+                        }],
+                        dropped_events_count: 0,
+                        links: vec![Link {
+                            trace_id: vec![0x12; 16],
+                            span_id: vec![0x34; 8],
+                            trace_state: String::new(),
+                            attributes: vec![kv_bool("async", true)],
+                            dropped_attributes_count: 0,
+                            flags: 1,
+                        }],
+                        dropped_links_count: 0,
+                        status: Some(Status {
+                            message: "created".to_owned(),
+                            code: 1,
+                        }),
+                    }],
+                    schema_url: "https://opentelemetry.io/schemas/1.26.0".to_owned(),
+                }],
+                schema_url: "https://opentelemetry.io/schemas/1.26.0".to_owned(),
+            }],
+        };
+
+        let mut encoder = OtapEncoder::new();
+        let mut decoder = OtapDecoder::new();
+        for _ in 0..2 {
+            let mut bar = encoder.encode_traces(&req).unwrap();
+            let decoded = decoder.decode_traces(&mut bar).unwrap();
+
+            assert_eq!(decoded.resource_spans.len(), 1);
+            let rs = &decoded.resource_spans[0];
+            assert_eq!(
+                rs.resource.as_ref().unwrap().attributes,
+                vec![kv_str("service.name", "trace-svc")]
+            );
+            let span = &rs.scope_spans[0].spans[0];
+            assert_eq!(span.trace_id, vec![0xAA; 16]);
+            assert_eq!(span.span_id, vec![0xBB; 8]);
+            assert_eq!(span.parent_span_id, vec![0xCC; 8]);
+            assert_eq!(span.trace_state, "vendor=1");
+            assert_eq!(span.flags, 1);
+            assert_eq!(span.name, "POST /orders");
+            assert_eq!(span.kind, 2);
+            assert_eq!(span.start_time_unix_nano, 1_700_000_000_000_000_000);
+            assert_eq!(span.end_time_unix_nano, 1_700_000_000_010_000_000);
+            assert_eq!(span.dropped_attributes_count, 2);
+            assert_eq!(span.attributes.len(), 2);
+            assert_eq!(span.events.len(), 1);
+            assert_eq!(span.events[0].name, "order.persisted");
+            assert_eq!(
+                span.events[0].attributes,
+                vec![kv_str("db.system", "postgres")]
+            );
+            assert_eq!(span.links.len(), 1);
+            assert_eq!(span.links[0].trace_id, vec![0x12; 16]);
+            assert_eq!(span.links[0].span_id, vec![0x34; 8]);
+            assert_eq!(span.links[0].attributes, vec![kv_bool("async", true)]);
+            let status = span.status.as_ref().unwrap();
+            assert_eq!(status.code, 1);
+            assert_eq!(status.message, "created");
+        }
+    }
+
+    #[test]
+    fn roundtrip_logs_exact_fidelity() {
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "log-svc")],
+                    dropped_attributes_count: 0,
+                    entity_refs: vec![],
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "test.logger".to_owned(),
+                        version: "0.2.0".to_owned(),
+                        attributes: vec![],
+                        dropped_attributes_count: 0,
+                    }),
+                    log_records: vec![LogRecord {
+                        time_unix_nano: 1_700_000_000_000_000_100,
+                        observed_time_unix_nano: 1_700_000_000_000_000_200,
+                        severity_number: 17,
+                        severity_text: "ERROR".to_owned(),
+                        body: Some(AnyValue {
+                            value: Some(AnyVal::StringValue("payment failed".to_owned())),
+                        }),
+                        attributes: vec![kv_str("order.id", "ord-99"), kv_int("attempt", 3)],
+                        dropped_attributes_count: 1,
+                        flags: 1,
+                        trace_id: vec![0xDE; 16],
+                        span_id: vec![0xAD; 8],
+                        event_name: "payment.error".to_owned(),
+                    }],
+                    schema_url: "https://opentelemetry.io/schemas/1.26.0".to_owned(),
+                }],
+                schema_url: "https://opentelemetry.io/schemas/1.26.0".to_owned(),
+            }],
+        };
+
+        let mut encoder = OtapEncoder::new();
+        let mut decoder = OtapDecoder::new();
+        for _ in 0..2 {
+            let mut bar = encoder.encode_logs(&req).unwrap();
+            let decoded = decoder.decode_logs(&mut bar).unwrap();
+
+            assert_eq!(decoded.resource_logs.len(), 1);
+            let rl = &decoded.resource_logs[0];
+            assert_eq!(
+                rl.resource.as_ref().unwrap().attributes,
+                vec![kv_str("service.name", "log-svc")]
+            );
+            let lr = &rl.scope_logs[0].log_records[0];
+            assert_eq!(lr.time_unix_nano, 1_700_000_000_000_000_100);
+            assert_eq!(lr.observed_time_unix_nano, 1_700_000_000_000_000_200);
+            assert_eq!(lr.severity_number, 17);
+            assert_eq!(lr.severity_text, "ERROR");
+            assert_eq!(
+                lr.body.as_ref().and_then(|b| b.value.as_ref()),
+                Some(&AnyVal::StringValue("payment failed".to_owned()))
+            );
+            assert_eq!(lr.event_name, "payment.error");
+            assert_eq!(lr.dropped_attributes_count, 1);
+            assert_eq!(lr.flags, 1);
+            assert_eq!(lr.trace_id, vec![0xDE; 16]);
+            assert_eq!(lr.span_id, vec![0xAD; 8]);
+            assert_eq!(lr.attributes.len(), 2);
+        }
+    }
+
+    #[test]
+    fn otap_retry_classification_matches_security_policy() {
+        assert!(is_otap_error_retryable(&OtapError::AckTimeout {
+            batch_id: 1
+        }));
+        assert!(is_otap_error_retryable(&OtapError::InboundStreamClosed {
+            batch_id: 1
+        }));
+        assert!(is_otap_error_retryable(&OtapError::OutboundStreamClosed {
+            batch_id: 1
+        }));
+        assert!(is_otap_error_retryable(&OtapError::BatchRejected {
+            batch_id: 1,
+            status_code: StatusCode::Unavailable,
+            status_message: "backend overloaded".to_owned(),
+        }));
+        assert!(!is_otap_error_retryable(&OtapError::BatchRejected {
+            batch_id: 1,
+            status_code: StatusCode::ResourceExhausted,
+            status_message: "message size exceeds limit".to_owned(),
+        }));
+        assert!(is_otap_error_retryable(&OtapError::BatchRejected {
+            batch_id: 1,
+            status_code: StatusCode::ResourceExhausted,
+            status_message: "queue backpressure".to_owned(),
+        }));
+        assert!(!is_otap_error_retryable(&OtapError::BatchRejected {
+            batch_id: 1,
+            status_code: StatusCode::InvalidArgument,
+            status_message: "malformed batch".to_owned(),
+        }));
+        assert!(!is_otap_error_retryable(&OtapError::GrpcStatus(
+            tonic::Status::unimplemented("OTAP not enabled on server")
+        )));
+    }
+}

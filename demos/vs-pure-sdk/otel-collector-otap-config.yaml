@@ -1,0 +1,48 @@
+# Downstream OpenTelemetry Collector config for OTAP (Apache Arrow) head-to-head benchmarking.
+# Uses the upstream otelarrow receiver (accepting ArrowMetricsService / ArrowTracesService /
+# ArrowLogsService on :4317), counts accepted spans/metrics/logs on :8888/metrics, and exports
+# to nop so the downstream receiver never bottlenecks or fills disk.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otelarrow:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  batch:
+    timeout: 500ms
+    send_batch_size: 2048
+
+exporters:
+  nop: {}
+
+service:
+  extensions: [health_check]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otelarrow]
+      processors: [batch]
+      exporters: [nop]
+    metrics:
+      receivers: [otelarrow]
+      processors: [batch]
+      exporters: [nop]
+    logs:
+      receivers: [otelarrow]
+      processors: [batch]
+      exporters: [nop]

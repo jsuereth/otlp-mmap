@@ -1,274 +1,327 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 584" width="1280" height="584" role="img">
-  <rect x="0.5" y="0.5" width="1279.0" height="583.0" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="12" />
-  <text x="26.0" y="30.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a" text-anchor="start">Memory Footprint &amp; Concurrency Scaling: Traditional OTel SDK vs. OTLP-MMAP v2 (App + Sidecar)</text>
-  <text x="26.0" y="48.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.3" font-weight="400" fill="#64748b" text-anchor="start">Linux cgroup v2 memory.current (working set) &amp; memory.stat anon (private RSS) · Lower is better</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 600" width="1280" height="600" role="img">
+  <rect x="0.5" y="0.5" width="1279.0" height="599.0" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="12" />
+  <text x="26.0" y="30.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a" text-anchor="start">Memory Footprint &amp; Concurrency Scaling: OTel SDK vs. OTLP-MMAP (OTLP &amp; OTAP)</text>
+  <text x="26.0" y="48.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.1" font-weight="400" fill="#64748b" text-anchor="start">Linux cgroup v2 memory.current (working set) &amp; memory.stat anon (private RSS) · Lower is better</text>
   <rect x="26.0" y="59.5" width="11.0" height="11.0" fill="#64748b" rx="2.5" />
-  <text x="42.0" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="500" fill="#334155" text-anchor="start">Traditional OTel SDK (pure)</text>
-  <rect x="219.9" y="59.5" width="11.0" height="11.0" fill="#2563eb" rx="2.5" />
-  <text x="235.9" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="500" fill="#334155" text-anchor="start">App (OTLP-MMAP v2)</text>
-  <rect x="361.2" y="59.5" width="11.0" height="11.0" fill="#f59e0b" rx="2.5" />
-  <text x="377.2" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="500" fill="#334155" text-anchor="start">Sidecar (stacked)</text>
-  <rect x="496.7" y="59.5" width="14.0" height="11.0" fill="#94a3b8" rx="2.5" />
-  <line x1="498.2" y1="65.0" x2="509.2" y2="65.0" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <text x="515.7" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="500" fill="#334155" text-anchor="start">Private Anon RSS</text>
-  <rect x="629.3" y="57.5" width="54.0" height="15.0" fill="#fef2f2" stroke="#f87171" stroke-width="0.9" rx="3.5" />
-  <text x="656.3" y="67.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#b91c1c" text-anchor="middle">⚠ Drops</text>
-  <text x="689.3" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="500" fill="#334155" text-anchor="start">&gt;1% telemetry dropped</text>
-  <rect x="24.0" y="84.0" width="548.0" height="456.0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />
-  <text x="40.0" y="107.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="start">Fixed-Rate Sustained Load (4 Languages)</text>
-  <text x="40.0" y="123.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.6" font-weight="400" fill="#64748b" text-anchor="start">Avg Working-Set RAM (MiB) · Sidecar adds only 2.7–7.9 MiB</text>
-  <line x1="80.0" y1="478.0" x2="556.0" y2="478.0" stroke="#94a3b8" stroke-width="1" />
-  <text x="72.0" y="481.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">0</text>
-  <line x1="80.0" y1="405.5" x2="556.0" y2="405.5" stroke="#e2e8f0" stroke-width="1" />
-  <text x="72.0" y="409.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">45</text>
-  <line x1="80.0" y1="333.0" x2="556.0" y2="333.0" stroke="#e2e8f0" stroke-width="1" />
-  <text x="72.0" y="336.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">90</text>
-  <line x1="80.0" y1="260.5" x2="556.0" y2="260.5" stroke="#e2e8f0" stroke-width="1" />
-  <text x="72.0" y="264.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">135</text>
+  <text x="42.0" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#334155" text-anchor="start">OTel SDK (OTLP+gzip)</text>
+  <rect x="173.0" y="59.5" width="11.0" height="11.0" fill="#2563eb" rx="2.5" />
+  <text x="189.0" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#334155" text-anchor="start">App: MMAP (OTLP+gzip)</text>
+  <rect x="325.8" y="59.5" width="11.0" height="11.0" fill="#0d9488" rx="2.5" />
+  <text x="341.8" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#334155" text-anchor="start">App: MMAP (OTAP+zstd)</text>
+  <rect x="478.5" y="59.5" width="11.0" height="11.0" fill="#f59e0b" rx="2.5" />
+  <text x="494.5" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#334155" text-anchor="start">Sidecar (stacked)</text>
+  <rect x="608.2" y="59.5" width="14.0" height="11.0" fill="#94a3b8" rx="2.5" />
+  <line x1="609.8" y1="65.0" x2="620.8" y2="65.0" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
+  <text x="627.2" y="69.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#334155" text-anchor="start">Private Anon RSS</text>
+  <rect x="24.0" y="84.0" width="548.0" height="470.0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />
+  <text x="40.0" y="107.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.4" font-weight="700" fill="#0f172a" text-anchor="start">Fixed-Rate Sustained Load (4 Languages)</text>
+  <text x="40.0" y="123.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.4" font-weight="400" fill="#64748b" text-anchor="start">Avg Working-Set RAM (MiB) · OTAP sidecar adds only ~4–9 MiB</text>
+  <line x1="80.0" y1="492.0" x2="556.0" y2="492.0" stroke="#94a3b8" stroke-width="1" />
+  <text x="72.0" y="495.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">0</text>
+  <line x1="80.0" y1="390.7" x2="556.0" y2="390.7" stroke="#e2e8f0" stroke-width="1" />
+  <text x="72.0" y="394.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">100</text>
+  <line x1="80.0" y1="289.3" x2="556.0" y2="289.3" stroke="#e2e8f0" stroke-width="1" />
+  <text x="72.0" y="292.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">200</text>
   <line x1="80.0" y1="188.0" x2="556.0" y2="188.0" stroke="#e2e8f0" stroke-width="1" />
-  <text x="72.0" y="191.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">180</text>
-  <text x="39.0" y="333.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.4" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 39.0 333.0)">Avg Memory (MiB)</text>
-  <rect x="91.5" y="133.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="139.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Tot -8.1%</text>
-  <rect x="91.5" y="154.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="139.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Anon -14.0%</text>
-  <rect x="100.8" y="325.2" width="35.7" height="152.8" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="3" />
-  <text x="118.7" y="320.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="600" fill="#334155" text-anchor="middle">94.8</text>
-  <rect x="142.5" y="346.8" width="35.7" height="131.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
-  <rect x="142.5" y="337.6" width="35.7" height="9.2" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
-  <text x="160.3" y="332.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a" text-anchor="middle">87.2</text>
-  <text x="160.3" y="415.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#ffffff" text-anchor="middle">81.4</text>
-  <line x1="102.8" y1="332.1" x2="134.5" y2="332.1" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <line x1="144.5" y1="352.5" x2="176.2" y2="352.5" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <text x="139.5" y="493.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Java 25</text>
-  <text x="139.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#64748b" text-anchor="middle">4,000 req/s</text>
-  <rect x="210.5" y="133.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="258.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Tot -34.8%</text>
-  <rect x="210.5" y="154.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="258.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Anon -42.0%</text>
-  <rect x="219.8" y="421.9" width="35.7" height="56.1" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="3" />
-  <text x="237.7" y="416.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="600" fill="#334155" text-anchor="middle">34.8</text>
-  <rect x="261.5" y="452.4" width="35.7" height="25.6" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
-  <rect x="261.5" y="441.4" width="35.7" height="11.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
-  <text x="279.4" y="436.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a" text-anchor="middle">22.7</text>
-  <text x="279.4" y="468.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#ffffff" text-anchor="middle">15.9</text>
-  <line x1="221.8" y1="435.6" x2="253.5" y2="435.6" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <line x1="263.5" y1="453.4" x2="295.2" y2="453.4" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <text x="258.5" y="493.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Go 1.26</text>
-  <text x="258.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#64748b" text-anchor="middle">8,000 req/s</text>
-  <rect x="329.5" y="133.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="377.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Tot -39.8%</text>
-  <rect x="329.5" y="154.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="377.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Anon -47.8%</text>
-  <rect x="338.8" y="385.8" width="35.7" height="92.2" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="3" />
-  <text x="356.7" y="380.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="600" fill="#334155" text-anchor="middle">57.2</text>
-  <rect x="380.5" y="426.8" width="35.7" height="51.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
-  <rect x="380.5" y="422.4" width="35.7" height="4.4" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
-  <text x="398.4" y="417.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a" text-anchor="middle">34.5</text>
-  <text x="398.4" y="455.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#ffffff" text-anchor="middle">31.8</text>
-  <line x1="340.8" y1="393.5" x2="372.5" y2="393.5" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <line x1="382.5" y1="433.9" x2="414.2" y2="433.9" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <text x="377.5" y="493.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Python 3.14</text>
-  <text x="377.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#64748b" text-anchor="middle">350 req/s</text>
-  <rect x="448.5" y="133.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="496.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Tot -37.9%</text>
-  <rect x="448.5" y="154.0" width="96.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="496.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.1" font-weight="600" fill="#166534" text-anchor="middle">Anon -41.6%</text>
-  <rect x="457.8" y="354.0" width="35.7" height="124.0" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="3" />
-  <text x="475.7" y="349.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="600" fill="#334155" text-anchor="middle">77.0</text>
-  <rect x="499.5" y="410.0" width="35.7" height="68.0" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
-  <rect x="499.5" y="401.0" width="35.7" height="9.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
-  <text x="517.4" y="396.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a" text-anchor="middle">47.8</text>
-  <text x="517.4" y="447.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#ffffff" text-anchor="middle">42.2</text>
-  <line x1="459.8" y1="364.1" x2="491.5" y2="364.1" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <line x1="501.5" y1="411.5" x2="533.2" y2="411.5" stroke="#ffffff" stroke-width="2" stroke-dasharray="3,2" />
-  <text x="496.5" y="493.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Node.js 24</text>
-  <text x="496.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#64748b" text-anchor="middle">2,000 req/s</text>
-  <rect x="439.5" y="514.0" width="114.0" height="16.5" fill="#fef2f2" stroke="#f87171" stroke-width="0.9" rx="4" />
-  <text x="496.5" y="525.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.1" font-weight="600" fill="#b91c1c" text-anchor="middle">⚠ Pure drops 58% logs</text>
-  <rect x="590.0" y="84.0" width="666.0" height="456.0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />
-  <text x="606.0" y="107.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="start">4-Language Concurrency Scaling (Avg RAM MiB)</text>
-  <text x="606.0" y="123.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.6" font-weight="400" fill="#64748b" text-anchor="start">Stacked App + Sidecar vs Pure SDK across c = 1, 4, 16, 32 · Dashed marks = Private Anon RSS</text>
-  <rect x="602.0" y="132.0" width="316.0" height="193.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
+  <text x="72.0" y="191.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b" text-anchor="end">300</text>
+  <text x="39.0" y="340.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.4" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 39.0 340.0)">Avg Memory (MiB)</text>
+  <rect x="85.5" y="133.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="139.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">OTAP Tot -42.7%</text>
+  <rect x="85.5" y="154.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="139.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">Anon -15.2%</text>
+  <rect x="93.5" y="331.6" width="28.0" height="160.4" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="2.5" />
+  <text x="107.5" y="327.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#334155" text-anchor="middle">158</text>
+  <rect x="125.5" y="405.3" width="28.0" height="86.7" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
+  <rect x="125.5" y="378.5" width="28.0" height="26.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="139.5" y="374.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#1d4ed8" text-anchor="middle">112</text>
+  <rect x="157.5" y="408.2" width="28.0" height="83.8" fill="#0d9488" stroke="#0f766e" stroke-width="0.7" rx="2" />
+  <rect x="157.5" y="400.1" width="28.0" height="8.2" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="171.5" y="395.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#0f766e" text-anchor="middle">90.7</text>
+  <line x1="95.5" y1="394.5" x2="119.5" y2="394.5" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="127.5" y1="409.1" x2="151.5" y2="409.1" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="159.5" y1="409.3" x2="183.5" y2="409.3" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <text x="139.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Java 25</text>
+  <text x="139.5" y="521.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.3" font-weight="400" fill="#64748b" text-anchor="middle">4,000 req/s</text>
+  <rect x="204.5" y="133.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="258.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">OTAP Tot -52.4%</text>
+  <rect x="204.5" y="154.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="258.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">Anon -40.8%</text>
+  <rect x="212.5" y="436.2" width="28.0" height="55.8" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="2.5" />
+  <text x="226.5" y="431.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#334155" text-anchor="middle">55.1</text>
+  <rect x="244.5" y="476.3" width="28.0" height="15.7" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
+  <rect x="244.5" y="467.5" width="28.0" height="8.7" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="258.5" y="463.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#1d4ed8" text-anchor="middle">24.1</text>
+  <rect x="276.5" y="474.4" width="28.0" height="17.6" fill="#0d9488" stroke="#0f766e" stroke-width="0.7" rx="2" />
+  <rect x="276.5" y="465.4" width="28.0" height="9.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="290.5" y="460.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#0f766e" text-anchor="middle">26.2</text>
+  <line x1="214.5" y1="459.6" x2="238.5" y2="459.6" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="246.5" y1="474.9" x2="270.5" y2="474.9" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="278.5" y1="472.8" x2="302.5" y2="472.8" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <text x="258.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Go 1.26</text>
+  <text x="258.5" y="521.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.3" font-weight="400" fill="#64748b" text-anchor="middle">8,000 req/s</text>
+  <rect x="323.5" y="133.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="377.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">OTAP Tot -65.8%</text>
+  <rect x="323.5" y="154.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="377.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">Anon -45.5%</text>
+  <rect x="331.5" y="384.8" width="28.0" height="107.2" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="2.5" />
+  <text x="345.5" y="380.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#334155" text-anchor="middle">106</text>
+  <rect x="363.5" y="458.0" width="28.0" height="34.0" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
+  <rect x="363.5" y="453.9" width="28.0" height="4.1" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="377.5" y="449.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#1d4ed8" text-anchor="middle">37.6</text>
+  <rect x="395.5" y="459.7" width="28.0" height="32.3" fill="#0d9488" stroke="#0f766e" stroke-width="0.7" rx="2" />
+  <rect x="395.5" y="455.4" width="28.0" height="4.3" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="409.5" y="450.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#0f766e" text-anchor="middle">36.2</text>
+  <line x1="333.5" y1="438.1" x2="357.5" y2="438.1" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="365.5" y1="462.8" x2="389.5" y2="462.8" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="397.5" y1="462.7" x2="421.5" y2="462.7" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <text x="377.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Python 3.14</text>
+  <text x="377.5" y="521.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.3" font-weight="400" fill="#64748b" text-anchor="middle">350 req/s</text>
+  <rect x="442.5" y="133.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="496.5" y="145.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">OTAP Tot -76.7%</text>
+  <rect x="442.5" y="154.0" width="108.0" height="17.0" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="496.5" y="166.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#166534" text-anchor="middle">Anon -39.3%</text>
+  <rect x="450.5" y="277.0" width="28.0" height="215.0" fill="#64748b" stroke="#475569" stroke-width="0.7" rx="2.5" />
+  <text x="464.5" y="272.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#334155" text-anchor="middle">212</text>
+  <rect x="482.5" y="447.5" width="28.0" height="44.5" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.7" rx="2" />
+  <rect x="482.5" y="440.6" width="28.0" height="6.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="496.5" y="436.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#1d4ed8" text-anchor="middle">50.7</text>
+  <rect x="514.5" y="448.8" width="28.0" height="43.2" fill="#0d9488" stroke="#0f766e" stroke-width="0.7" rx="2" />
+  <rect x="514.5" y="442.0" width="28.0" height="6.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.7" rx="2" />
+  <text x="528.5" y="437.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="700" fill="#0f766e" text-anchor="middle">49.4</text>
+  <line x1="452.5" y1="420.6" x2="476.5" y2="420.6" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="484.5" y1="448.0" x2="508.5" y2="448.0" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <line x1="516.5" y1="448.6" x2="540.5" y2="448.6" stroke="#ffffff" stroke-width="1.8" stroke-dasharray="2.5,1.5" />
+  <text x="496.5" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a" text-anchor="middle">Node.js 24</text>
+  <text x="496.5" y="521.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.3" font-weight="400" fill="#64748b" text-anchor="middle">2,000 req/s</text>
+  <rect x="438.0" y="528.0" width="117.0" height="16.5" fill="#fef2f2" stroke="#f87171" stroke-width="0.9" rx="4" />
+  <text x="496.5" y="539.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.9" font-weight="600" fill="#b91c1c" text-anchor="middle">⚠ Pure drops 57% logs (OTAP: 0%)</text>
+  <rect x="590.0" y="84.0" width="666.0" height="470.0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />
+  <text x="606.0" y="107.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.4" font-weight="700" fill="#0f172a" text-anchor="start">4-Language Concurrency Scaling (Avg RAM MiB)</text>
+  <text x="606.0" y="123.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.4" font-weight="400" fill="#64748b" text-anchor="start">Stacked App + Sidecar vs OTel SDK across c = 1, 4, 16, 32 · Dashed marks = Private Anon RSS</text>
+  <rect x="602.0" y="132.0" width="316.0" height="200.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
   <text x="612.0" y="150.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#0f172a" text-anchor="start">Java 25</text>
-  <rect x="825.4" y="137.5" width="84.6" height="16.5" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="867.7" y="149.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.2" font-weight="600" fill="#166534" text-anchor="middle">Tot -15% to -1%</text>
-  <line x1="646.0" y1="301.0" x2="906.0" y2="301.0" stroke="#94a3b8" stroke-width="0.9" />
-  <text x="640.0" y="304.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">0</text>
-  <line x1="646.0" y1="257.7" x2="906.0" y2="257.7" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="640.0" y="260.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">50</text>
-  <line x1="646.0" y1="214.3" x2="906.0" y2="214.3" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="640.0" y="217.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">100</text>
-  <line x1="646.0" y1="171.0" x2="906.0" y2="171.0" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="640.0" y="174.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">150</text>
-  <rect x="656.8" y="226.2" width="20.0" height="74.8" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="680.2" y="232.0" width="20.0" height="69.0" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="680.2" y="227.2" width="20.0" height="4.8" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="658.2" y1="229.5" x2="675.2" y2="229.5" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="681.8" y1="234.7" x2="698.8" y2="234.7" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="666.8" y="222.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">86</text>
-  <text x="690.2" y="223.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">85</text>
-  <text x="678.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
-  <rect x="721.8" y="228.6" width="20.0" height="72.4" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="745.2" y="237.8" width="20.0" height="63.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="745.2" y="231.9" width="20.0" height="5.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="723.2" y1="232.0" x2="740.2" y2="232.0" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="746.8" y1="240.2" x2="763.8" y2="240.2" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="731.8" y="225.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">84</text>
-  <text x="755.2" y="228.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">80</text>
-  <text x="743.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
-  <rect x="786.8" y="223.9" width="20.0" height="77.1" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="810.2" y="235.9" width="20.0" height="65.1" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="810.2" y="230.2" width="20.0" height="5.7" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="788.2" y1="227.4" x2="805.2" y2="227.4" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="811.8" y1="238.0" x2="828.8" y2="238.0" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="796.8" y="220.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">89</text>
-  <text x="820.2" y="226.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">82</text>
-  <text x="808.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
-  <rect x="851.8" y="219.8" width="20.0" height="81.2" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="875.2" y="237.8" width="20.0" height="63.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="875.2" y="231.8" width="20.0" height="6.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="853.2" y1="223.3" x2="870.2" y2="223.3" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="876.8" y1="239.9" x2="893.8" y2="239.9" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="861.8" y="216.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">94</text>
-  <text x="885.2" y="228.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">80</text>
-  <text x="873.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
-  <rect x="928.0" y="132.0" width="316.0" height="193.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
+  <rect x="827.2" y="137.5" width="82.8" height="16.5" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="868.6" y="149.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#166534" text-anchor="middle">App -32% to -9%</text>
+  <line x1="646.0" y1="308.0" x2="908.0" y2="308.0" stroke="#94a3b8" stroke-width="0.9" />
+  <text x="640.0" y="311.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">0</text>
+  <line x1="646.0" y1="262.0" x2="908.0" y2="262.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="640.0" y="265.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">50</text>
+  <line x1="646.0" y1="216.0" x2="908.0" y2="216.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="640.0" y="219.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">100</text>
+  <line x1="646.0" y1="170.0" x2="908.0" y2="170.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="640.0" y="173.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">150</text>
+  <rect x="654.5" y="230.9" width="14.5" height="77.1" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="671.5" y="240.0" width="14.5" height="68.0" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="671.5" y="233.4" width="14.5" height="6.6" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="688.5" y="239.6" width="14.5" height="68.4" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="688.5" y="232.7" width="14.5" height="6.8" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="655.7" y1="234.4" x2="667.8" y2="234.4" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="672.7" y1="241.1" x2="684.8" y2="241.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="689.7" y1="241.2" x2="701.8" y2="241.2" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="661.8" y="227.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">84</text>
+  <text x="695.8" y="229.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">82</text>
+  <text x="678.8" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
+  <rect x="720.0" y="231.2" width="14.5" height="76.8" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="737.0" y="243.3" width="14.5" height="64.7" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="737.0" y="235.6" width="14.5" height="7.8" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="754.0" y="238.1" width="14.5" height="69.9" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="754.0" y="230.2" width="14.5" height="7.8" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="721.2" y1="235.1" x2="733.3" y2="235.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="738.2" y1="243.7" x2="750.3" y2="243.7" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="755.2" y1="239.0" x2="767.3" y2="239.0" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="727.2" y="228.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">84</text>
+  <text x="761.2" y="227.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">85</text>
+  <text x="744.2" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
+  <rect x="785.5" y="222.9" width="14.5" height="85.1" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="802.5" y="238.7" width="14.5" height="69.3" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="802.5" y="231.8" width="14.5" height="6.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="819.5" y="237.8" width="14.5" height="70.2" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="819.5" y="230.6" width="14.5" height="7.2" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="786.7" y1="226.9" x2="798.8" y2="226.9" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="803.7" y1="240.1" x2="815.8" y2="240.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="820.7" y1="239.1" x2="832.8" y2="239.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="792.8" y="219.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">93</text>
+  <text x="826.8" y="227.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">84</text>
+  <text x="809.8" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
+  <rect x="851.0" y="207.0" width="14.5" height="101.0" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="868.0" y="243.8" width="14.5" height="64.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="868.0" y="235.8" width="14.5" height="7.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="885.0" y="239.0" width="14.5" height="69.0" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="885.0" y="232.1" width="14.5" height="7.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="852.2" y1="211.1" x2="864.3" y2="211.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="869.2" y1="244.4" x2="881.3" y2="244.4" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="886.2" y1="240.6" x2="898.3" y2="240.6" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="858.2" y="204.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">110</text>
+  <text x="892.2" y="229.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">83</text>
+  <text x="875.2" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
+  <rect x="928.0" y="132.0" width="316.0" height="200.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
   <text x="938.0" y="150.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#0f172a" text-anchor="start">Go 1.26</text>
-  <rect x="1156.3" y="137.5" width="79.7" height="16.5" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="1196.1" y="149.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.2" font-weight="600" fill="#166534" text-anchor="middle">Tot -26% to 0%</text>
-  <line x1="972.0" y1="301.0" x2="1232.0" y2="301.0" stroke="#94a3b8" stroke-width="0.9" />
-  <text x="966.0" y="304.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">0</text>
-  <line x1="972.0" y1="257.7" x2="1232.0" y2="257.7" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="966.0" y="260.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">20</text>
-  <line x1="972.0" y1="214.3" x2="1232.0" y2="214.3" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="966.0" y="217.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">40</text>
-  <line x1="972.0" y1="171.0" x2="1232.0" y2="171.0" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="966.0" y="174.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">60</text>
-  <rect x="982.8" y="242.5" width="20.0" height="58.5" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1006.2" y="269.9" width="20.0" height="31.1" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1006.2" y="257.9" width="20.0" height="12.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="984.2" y1="251.3" x2="1001.2" y2="251.3" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1007.8" y1="270.8" x2="1024.8" y2="270.8" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="992.8" y="239.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">27</text>
-  <text x="1016.2" y="254.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">20</text>
-  <text x="1004.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
-  <rect x="1047.8" y="226.0" width="20.0" height="75.0" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1071.2" y="259.9" width="20.0" height="41.1" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1071.2" y="235.6" width="20.0" height="24.3" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="1049.2" y1="244.9" x2="1066.2" y2="244.9" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1072.8" y1="260.3" x2="1089.8" y2="260.3" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="1057.8" y="222.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">35</text>
-  <text x="1081.2" y="232.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">30</text>
-  <text x="1069.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
-  <rect x="1112.8" y="223.7" width="20.0" height="77.3" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1136.2" y="258.8" width="20.0" height="42.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1136.2" y="223.7" width="20.0" height="35.1" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="1114.2" y1="244.6" x2="1131.2" y2="244.6" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1137.8" y1="248.1" x2="1154.8" y2="248.1" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="1122.8" y="220.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">36</text>
-  <text x="1146.2" y="220.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">36</text>
-  <text x="1134.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
-  <rect x="1177.8" y="217.8" width="20.0" height="83.2" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1201.2" y="258.4" width="20.0" height="42.6" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1201.2" y="224.3" width="20.0" height="34.1" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="1179.2" y1="239.8" x2="1196.2" y2="239.8" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1202.8" y1="250.1" x2="1219.8" y2="250.1" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="1187.8" y="214.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">38</text>
-  <text x="1211.2" y="220.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">35</text>
-  <text x="1199.5" y="314.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
-  <rect x="602.0" y="335.0" width="316.0" height="193.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
-  <text x="612.0" y="353.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#0f172a" text-anchor="start">Python 3.14</text>
-  <rect x="820.6" y="340.5" width="89.4" height="16.5" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
-  <text x="865.3" y="352.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.2" font-weight="600" fill="#166534" text-anchor="middle">Tot -35% to -31%</text>
-  <line x1="646.0" y1="504.0" x2="906.0" y2="504.0" stroke="#94a3b8" stroke-width="0.9" />
-  <text x="640.0" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">0</text>
-  <line x1="646.0" y1="471.5" x2="906.0" y2="471.5" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="640.0" y="474.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">20</text>
-  <line x1="646.0" y1="439.0" x2="906.0" y2="439.0" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="640.0" y="442.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">40</text>
-  <line x1="646.0" y1="406.5" x2="906.0" y2="406.5" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="640.0" y="409.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">60</text>
-  <line x1="646.0" y1="374.0" x2="906.0" y2="374.0" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="640.0" y="377.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">80</text>
-  <rect x="656.8" y="412.2" width="20.0" height="91.8" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="680.2" y="450.1" width="20.0" height="53.9" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="680.2" y="441.1" width="20.0" height="9.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="658.2" y1="418.8" x2="675.2" y2="418.8" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="681.8" y1="455.0" x2="698.8" y2="455.0" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="666.8" y="408.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">56</text>
-  <text x="690.2" y="437.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">39</text>
-  <text x="678.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
-  <rect x="721.8" y="408.4" width="20.0" height="95.6" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="745.2" y="449.9" width="20.0" height="54.1" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="745.2" y="441.3" width="20.0" height="8.6" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="723.2" y1="416.0" x2="740.2" y2="416.0" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="746.8" y1="455.5" x2="763.8" y2="455.5" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="731.8" y="404.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">59</text>
-  <text x="755.2" y="437.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">39</text>
-  <text x="743.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
-  <rect x="786.8" y="406.9" width="20.0" height="97.1" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="810.2" y="449.5" width="20.0" height="54.5" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="810.2" y="440.7" width="20.0" height="8.8" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="788.2" y1="414.5" x2="805.2" y2="414.5" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="811.8" y1="455.6" x2="828.8" y2="455.6" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="796.8" y="403.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">60</text>
-  <text x="820.2" y="437.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">39</text>
-  <text x="808.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
-  <rect x="851.8" y="408.2" width="20.0" height="95.8" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="875.2" y="449.4" width="20.0" height="54.6" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="875.2" y="441.0" width="20.0" height="8.4" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="853.2" y1="415.5" x2="870.2" y2="415.5" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="876.8" y1="455.7" x2="893.8" y2="455.7" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="861.8" y="404.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">59</text>
-  <text x="885.2" y="437.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">39</text>
-  <text x="873.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
-  <rect x="928.0" y="335.0" width="316.0" height="193.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
-  <text x="938.0" y="353.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#0f172a" text-anchor="start">Node.js 24</text>
-  <rect x="1109.3" y="340.5" width="126.7" height="16.5" fill="#fef2f2" stroke="#f87171" stroke-width="0.9" rx="4" />
-  <text x="1172.7" y="352.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.1" font-weight="600" fill="#b91c1c" text-anchor="middle">⚠ Pure drops 66–85% logs</text>
-  <line x1="972.0" y1="504.0" x2="1232.0" y2="504.0" stroke="#94a3b8" stroke-width="0.9" />
-  <text x="966.0" y="507.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">0</text>
-  <line x1="972.0" y1="471.5" x2="1232.0" y2="471.5" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="966.0" y="474.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">25</text>
-  <line x1="972.0" y1="439.0" x2="1232.0" y2="439.0" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="966.0" y="442.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">50</text>
-  <line x1="972.0" y1="406.5" x2="1232.0" y2="406.5" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="966.0" y="409.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">75</text>
-  <line x1="972.0" y1="374.0" x2="1232.0" y2="374.0" stroke="#e2e8f0" stroke-width="0.9" />
-  <text x="966.0" y="377.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.6" font-weight="400" fill="#64748b" text-anchor="end">100</text>
-  <rect x="982.8" y="401.2" width="20.0" height="102.8" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1006.2" y="451.8" width="20.0" height="52.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1006.2" y="444.1" width="20.0" height="7.7" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="984.2" y1="408.8" x2="1001.2" y2="408.8" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1007.8" y1="452.5" x2="1024.8" y2="452.5" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="992.8" y="397.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">79</text>
-  <text x="1016.2" y="440.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">46</text>
-  <text x="1004.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
-  <rect x="1047.8" y="404.6" width="20.0" height="99.4" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1071.2" y="447.8" width="20.0" height="56.2" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1071.2" y="438.3" width="20.0" height="9.6" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="1049.2" y1="411.7" x2="1066.2" y2="411.7" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1072.8" y1="446.0" x2="1089.8" y2="446.0" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="1057.8" y="401.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">76</text>
-  <text x="1081.2" y="434.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">51</text>
-  <text x="1069.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
-  <rect x="1112.8" y="395.5" width="20.0" height="108.5" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1136.2" y="447.5" width="20.0" height="56.5" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1136.2" y="437.8" width="20.0" height="9.6" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="1114.2" y1="404.0" x2="1131.2" y2="404.0" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1137.8" y1="446.4" x2="1154.8" y2="446.4" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="1122.8" y="392.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">83</text>
-  <text x="1146.2" y="434.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">51</text>
-  <text x="1134.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
-  <rect x="1177.8" y="399.5" width="20.0" height="104.5" fill="#64748b" stroke="#475569" stroke-width="0.6" rx="2" />
-  <rect x="1201.2" y="447.1" width="20.0" height="56.9" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.6" rx="1.5" />
-  <rect x="1201.2" y="437.1" width="20.0" height="10.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.6" rx="1.5" />
-  <line x1="1179.2" y1="407.4" x2="1196.2" y2="407.4" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <line x1="1202.8" y1="446.0" x2="1219.8" y2="446.0" stroke="#ffffff" stroke-width="1.6" stroke-dasharray="2.5,1.5" />
-  <text x="1187.8" y="396.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="600" fill="#334155" text-anchor="middle">80</text>
-  <text x="1211.2" y="433.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.8" font-weight="700" fill="#0f172a" text-anchor="middle">51</text>
-  <text x="1199.5" y="517.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
-  <text x="26.0" y="558.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="500" fill="#0f172a" text-anchor="start">App memory.current includes shared tmpfs mmap pages (never double-counted in sidecar). 4-lang fixed-rate avg: -39.5% App RAM, -30.1% Total RAM, -36.4% Total Private Anon RSS.</text>
-  <text x="26.0" y="573.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="500" fill="#b91c1c" text-anchor="start">⚠ Telemetry drop note: Node.js pure dropped 58% of logs at 2,000 req/s (69–84% in sweep), capping its in-process log queue; OTLP-MMAP v2 delivered 100.0% at -45% lower Total RAM.</text>
+  <rect x="1148.5" y="137.5" width="87.5" height="16.5" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="1192.2" y="149.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#166534" text-anchor="middle">App -72% to -48%</text>
+  <line x1="972.0" y1="308.0" x2="1234.0" y2="308.0" stroke="#94a3b8" stroke-width="0.9" />
+  <text x="966.0" y="311.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">0</text>
+  <line x1="972.0" y1="262.0" x2="1234.0" y2="262.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="966.0" y="265.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">50</text>
+  <line x1="972.0" y1="216.0" x2="1234.0" y2="216.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="966.0" y="219.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">100</text>
+  <line x1="972.0" y1="170.0" x2="1234.0" y2="170.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="966.0" y="173.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">150</text>
+  <rect x="980.5" y="263.3" width="14.5" height="44.7" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="997.5" y="294.5" width="14.5" height="13.5" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="997.5" y="287.9" width="14.5" height="6.6" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1014.5" y="295.4" width="14.5" height="12.6" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1014.5" y="287.6" width="14.5" height="7.8" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="981.7" y1="282.3" x2="993.8" y2="282.3" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="998.7" y1="293.6" x2="1010.8" y2="293.6" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1015.7" y1="292.9" x2="1027.8" y2="292.9" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="987.8" y="260.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">49</text>
+  <text x="1021.8" y="284.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">22</text>
+  <text x="1004.8" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
+  <rect x="1046.0" y="276.4" width="14.5" height="31.6" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="1063.0" y="290.5" width="14.5" height="17.5" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="1063.0" y="277.2" width="14.5" height="13.3" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1080.0" y="292.5" width="14.5" height="15.5" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1080.0" y="280.2" width="14.5" height="12.2" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="1047.2" y1="280.7" x2="1059.3" y2="280.7" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1064.2" y1="287.3" x2="1076.3" y2="287.3" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1081.2" y1="289.4" x2="1093.3" y2="289.4" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="1053.2" y="273.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">34</text>
+  <text x="1087.2" y="277.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">30</text>
+  <text x="1070.2" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
+  <rect x="1111.5" y="275.5" width="14.5" height="32.5" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="1128.5" y="289.2" width="14.5" height="18.8" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="1128.5" y="223.2" width="14.5" height="66.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1145.5" y="292.2" width="14.5" height="15.8" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1145.5" y="248.9" width="14.5" height="43.3" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="1112.7" y1="280.5" x2="1124.8" y2="280.5" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1129.7" y1="234.5" x2="1141.8" y2="234.5" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1146.7" y1="259.2" x2="1158.8" y2="259.2" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="1118.8" y="272.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">35</text>
+  <text x="1152.8" y="245.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">64</text>
+  <text x="1135.8" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
+  <rect x="1177.0" y="272.0" width="14.5" height="36.0" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="1194.0" y="289.9" width="14.5" height="18.1" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="1194.0" y="206.6" width="14.5" height="83.3" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1211.0" y="289.2" width="14.5" height="18.8" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1211.0" y="237.2" width="14.5" height="52.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="1178.2" y1="278.6" x2="1190.3" y2="278.6" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1195.2" y1="217.4" x2="1207.3" y2="217.4" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1212.2" y1="248.9" x2="1224.3" y2="248.9" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="1184.2" y="269.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">39</text>
+  <text x="1218.2" y="234.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">77</text>
+  <text x="1201.2" y="321.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
+  <rect x="602.0" y="342.0" width="316.0" height="200.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
+  <text x="612.0" y="360.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#0f172a" text-anchor="start">Python 3.14</text>
+  <rect x="798.9" y="347.5" width="111.1" height="16.5" fill="#dcfce7" stroke="#86efac" stroke-width="0.9" rx="4" />
+  <text x="854.4" y="359.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#166534" text-anchor="middle">OTAP Tot -58% to -31%</text>
+  <line x1="646.0" y1="518.0" x2="908.0" y2="518.0" stroke="#94a3b8" stroke-width="0.9" />
+  <text x="640.0" y="521.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">0</text>
+  <line x1="646.0" y1="472.0" x2="908.0" y2="472.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="640.0" y="475.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">50</text>
+  <line x1="646.0" y1="426.0" x2="908.0" y2="426.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="640.0" y="429.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">100</text>
+  <line x1="646.0" y1="380.0" x2="908.0" y2="380.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="640.0" y="383.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">150</text>
+  <rect x="654.5" y="430.8" width="14.5" height="87.2" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="671.5" y="486.2" width="14.5" height="31.8" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="671.5" y="480.2" width="14.5" height="5.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="688.5" y="487.5" width="14.5" height="30.5" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="688.5" y="481.4" width="14.5" height="6.1" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="655.7" y1="468.2" x2="667.8" y2="468.2" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="672.7" y1="489.5" x2="684.8" y2="489.5" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="689.7" y1="489.4" x2="701.8" y2="489.4" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="661.8" y="427.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">95</text>
+  <text x="695.8" y="478.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">40</text>
+  <text x="678.8" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
+  <rect x="720.0" y="463.9" width="14.5" height="54.1" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="737.0" y="487.3" width="14.5" height="30.7" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="737.0" y="481.5" width="14.5" height="5.8" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="754.0" y="487.3" width="14.5" height="30.7" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="754.0" y="481.4" width="14.5" height="5.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="721.2" y1="468.3" x2="733.3" y2="468.3" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="738.2" y1="489.6" x2="750.3" y2="489.6" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="755.2" y1="489.5" x2="767.3" y2="489.5" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="727.2" y="460.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">59</text>
+  <text x="761.2" y="478.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">40</text>
+  <text x="744.2" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
+  <rect x="785.5" y="463.9" width="14.5" height="54.1" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="802.5" y="487.2" width="14.5" height="30.8" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="802.5" y="480.6" width="14.5" height="6.6" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="819.5" y="487.3" width="14.5" height="30.7" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="819.5" y="481.3" width="14.5" height="6.0" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="786.7" y1="468.1" x2="798.8" y2="468.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="803.7" y1="489.1" x2="815.8" y2="489.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="820.7" y1="489.5" x2="832.8" y2="489.5" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="792.8" y="460.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">59</text>
+  <text x="826.8" y="478.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">40</text>
+  <text x="809.8" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
+  <rect x="851.0" y="463.6" width="14.5" height="54.4" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="868.0" y="487.2" width="14.5" height="30.8" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="868.0" y="481.3" width="14.5" height="5.9" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="885.0" y="487.0" width="14.5" height="31.0" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="885.0" y="480.6" width="14.5" height="6.4" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="852.2" y1="467.9" x2="864.3" y2="467.9" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="869.2" y1="489.4" x2="881.3" y2="489.4" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="886.2" y1="488.9" x2="898.3" y2="488.9" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="858.2" y="460.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">59</text>
+  <text x="892.2" y="477.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">41</text>
+  <text x="875.2" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
+  <rect x="928.0" y="342.0" width="316.0" height="200.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="6" />
+  <text x="938.0" y="360.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#0f172a" text-anchor="start">Node.js 24</text>
+  <rect x="1110.7" y="347.5" width="125.3" height="16.5" fill="#fef2f2" stroke="#f87171" stroke-width="0.9" rx="4" />
+  <text x="1173.4" y="359.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#b91c1c" text-anchor="middle">⚠ Pure drops 63–83% logs</text>
+  <line x1="972.0" y1="518.0" x2="1234.0" y2="518.0" stroke="#94a3b8" stroke-width="0.9" />
+  <text x="966.0" y="521.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">0</text>
+  <line x1="972.0" y1="472.0" x2="1234.0" y2="472.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="966.0" y="475.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">100</text>
+  <line x1="972.0" y1="426.0" x2="1234.0" y2="426.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="966.0" y="429.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">200</text>
+  <line x1="972.0" y1="380.0" x2="1234.0" y2="380.0" stroke="#e2e8f0" stroke-width="0.9" />
+  <text x="966.0" y="383.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#64748b" text-anchor="end">300</text>
+  <rect x="980.5" y="431.7" width="14.5" height="86.3" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="997.5" y="498.2" width="14.5" height="19.8" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="997.5" y="494.6" width="14.5" height="3.5" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1014.5" y="499.4" width="14.5" height="18.6" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1014.5" y="496.1" width="14.5" height="3.3" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="981.7" y1="487.0" x2="993.8" y2="487.0" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="998.7" y1="498.1" x2="1010.8" y2="498.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1015.7" y1="498.9" x2="1027.8" y2="498.9" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="987.8" y="428.7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">188</text>
+  <text x="1021.8" y="493.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">48</text>
+  <text x="1004.8" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=1</text>
+  <rect x="1046.0" y="482.1" width="14.5" height="35.9" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="1063.0" y="498.9" width="14.5" height="19.1" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="1063.0" y="494.4" width="14.5" height="4.5" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1080.0" y="498.7" width="14.5" height="19.3" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1080.0" y="494.5" width="14.5" height="4.2" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="1047.2" y1="484.7" x2="1059.3" y2="484.7" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1064.2" y1="497.1" x2="1076.3" y2="497.1" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1081.2" y1="497.2" x2="1093.3" y2="497.2" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="1053.2" y="479.1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">78</text>
+  <text x="1087.2" y="491.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">51</text>
+  <text x="1070.2" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=4</text>
+  <rect x="1111.5" y="482.4" width="14.5" height="35.6" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="1128.5" y="498.5" width="14.5" height="19.5" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="1128.5" y="494.0" width="14.5" height="4.5" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1145.5" y="498.6" width="14.5" height="19.4" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1145.5" y="494.2" width="14.5" height="4.5" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="1112.7" y1="485.3" x2="1124.8" y2="485.3" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1129.7" y1="496.6" x2="1141.8" y2="496.6" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1146.7" y1="497.0" x2="1158.8" y2="497.0" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="1118.8" y="479.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">77</text>
+  <text x="1152.8" y="491.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">52</text>
+  <text x="1135.8" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=16</text>
+  <rect x="1177.0" y="480.9" width="14.5" height="37.1" fill="#64748b" stroke="#475569" stroke-width="0.5" rx="1.5" />
+  <rect x="1194.0" y="498.3" width="14.5" height="19.7" fill="#2563eb" stroke="#1d4ed8" stroke-width="0.5" rx="1.2" />
+  <rect x="1194.0" y="494.2" width="14.5" height="4.1" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <rect x="1211.0" y="497.5" width="14.5" height="20.5" fill="#0d9488" stroke="#0f766e" stroke-width="0.5" rx="1.2" />
+  <rect x="1211.0" y="493.4" width="14.5" height="4.2" fill="#f59e0b" stroke="#d97706" stroke-width="0.5" rx="1.2" />
+  <line x1="1178.2" y1="483.6" x2="1190.3" y2="483.6" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1195.2" y1="496.8" x2="1207.3" y2="496.8" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <line x1="1212.2" y1="496.3" x2="1224.3" y2="496.3" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="2,1.5" />
+  <text x="1184.2" y="477.9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="600" fill="#334155" text-anchor="middle">81</text>
+  <text x="1218.2" y="490.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="7.3" font-weight="700" fill="#0f766e" text-anchor="middle">54</text>
+  <text x="1201.2" y="531.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#0f172a" text-anchor="middle">c=32</text>
+  <text x="26.0" y="573.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.7" font-weight="500" fill="#0f172a" text-anchor="start">App memory.current includes shared tmpfs mmap pages (never double-counted in sidecar). 4-lang fixed-rate avg (OTAP vs OTel SDK): -66.5% App RAM, -59.4% Total RAM, -35.2% Private Anon RSS.</text>
+  <text x="26.0" y="589.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.6" font-weight="500" fill="#334155" text-anchor="start">Note: Single-pass gRPC zstd over Arrow IPC keeps OTAP sidecar RAM within ~1 MiB of the OTLP sidecar across all 4 languages.</text>
 </svg>
