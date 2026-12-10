@@ -82,7 +82,12 @@ build_lang_image() {
       docker build -f "${REPO_ROOT}/rust/sdk-demo.Dockerfile" -t "${img}" "${REPO_ROOT}/rust"
       ;;
     java)
-      docker build -f "${REPO_ROOT}/sdk/java/Dockerfile" -t "${img}" "${REPO_ROOT}/sdk/java"
+      local m2_args=()
+      local m2_dir="${M2_REPO:-${HOME}/.m2/repository}"
+      if [[ -d "${m2_dir}" ]]; then
+        m2_args=(--build-context "m2=${m2_dir}")
+      fi
+      docker build "${m2_args[@]}" -f "${REPO_ROOT}/sdk/java/Dockerfile" -t "${img}" "${REPO_ROOT}/sdk/java"
       ;;
     go)
       docker build -f "${REPO_ROOT}/sdk/go/Dockerfile" -t "${img}" "${REPO_ROOT}/sdk/go"

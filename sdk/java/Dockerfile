@@ -1,12 +1,23 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage build for pure Java 25 OTLP-MMAP v2 SDK Demo Producer
+# Multi-stage build for the Java OTLP-MMAP SDK Demo Producer.
+# Optionally accepts a pre-populated Maven repository via BuildKit named context:
+#   docker build --build-context m2=$HOME/.m2/repository -f sdk/java/Dockerfile ./sdk/java
+# When omitted, `m2` defaults to empty and Maven resolves dependencies normally.
+FROM scratch AS m2
+
 FROM maven:3.9-eclipse-temurin-25 AS builder
 
 WORKDIR /build
+COPY .mvn ./.mvn
 COPY pom.xml .
 COPY src ./src
-RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -ntp -DskipTests -Daether.connector.basic.threads=2 package
+RUN --mount=type=bind,from=m2,target=/tmp/m2-seed,ro \
+    --mount=type=cache,target=/root/.m2/repository \
+    set -eu; \
+    if [ -n "$(ls -A /tmp/m2-seed 2>/dev/null)" ]; then \
+      tar -C /tmp/m2-seed -cf - . | tar -C /root/.m2/repository -x --skip-old-files -f -; \
+    fi; \
+    mvn -o -DskipTests package || mvn -DskipTests package
 
 FROM eclipse-temurin:25-jre
 

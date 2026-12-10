@@ -145,10 +145,41 @@ jobs:
           sarif_file: 'trivy-fs-results.sarif'
           category: 'trivy-fs'
 
+  prepare-maven-cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    name: Prepare Shared Maven Cache
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore & save shared Maven cache
+        id: m2
+        uses: ./.github/actions/setup-maven-cache
+        with:
+          save: "true"
+
+      - name: Set up Temurin JDK 25 (cache miss only)
+        if: steps.m2.outputs.cache-hit != 'true'
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Populate Maven repository cache (cache miss only)
+        if: steps.m2.outputs.cache-hit != 'true'
+        run: |
+          (cd sdk/java && mvn install)
+          (cd demos/vs-pure-sdk/java-server && mvn -DskipTests package)
+          rm -rf "${HOME}/.m2/repository/com/github/jsuereth"
+
   docker-security-scan:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     name: Docker Image Security Scan
+    needs: [prepare-maven-cache]
     permissions:
       contents: read
       security-events: write
@@ -195,6 +226,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Restore shared Maven cache for Java Docker build
+        if: contains(matrix.dockerfile.name, 'java')
+        uses: ./.github/actions/setup-maven-cache
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -203,6 +238,7 @@ jobs:
         with:
           context: ${{ matrix.dockerfile.context }}
           file: ${{ matrix.dockerfile.path }}
+          build-contexts: ${{ contains(matrix.dockerfile.name, 'java') && format('m2={0}', env.M2_REPO) || '' }}
           push: false
           load: true
           tags: ${{ matrix.dockerfile.name }}:scan

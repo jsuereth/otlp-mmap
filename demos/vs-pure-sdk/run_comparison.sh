@@ -172,7 +172,12 @@ build_images() {
     case "${lang}" in
       java)
         log "  building otlp-mmap-vs-pure-java:v2..."
-        docker build -q -f "${SCRIPT_DIR}/java-server/Dockerfile" -t "otlp-mmap-vs-pure-java:v2" "${REPO_ROOT}" >/dev/null
+        local m2_args=()
+        local m2_dir="${M2_REPO:-${HOME}/.m2/repository}"
+        if [[ -d "${m2_dir}" ]]; then
+          m2_args=(--build-context "m2=${m2_dir}")
+        fi
+        docker build -q "${m2_args[@]}" -f "${SCRIPT_DIR}/java-server/Dockerfile" -t "otlp-mmap-vs-pure-java:v2" "${REPO_ROOT}" >/dev/null
         ;;
       python)
         log "  building otlp-mmap-vs-pure-python:v2..."

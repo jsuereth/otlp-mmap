@@ -54,6 +54,7 @@ jobs:
               + glob.glob("deploy/**/*.yaml", recursive=True)
               + glob.glob("deploy/**/*.yml", recursive=True)
               + glob.glob(".github/workflows/*.yml")
+              + glob.glob(".github/actions/**/*.yml", recursive=True)
           )
           assert yaml_files, "No YAML files found"
           for path in yaml_files:
@@ -72,7 +73,7 @@ jobs:
 
           pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
           sha_re = re.compile(r"@([0-9a-f]{40})$")
-          for wf in sorted(glob.glob(".github/workflows/*.yml")):
+          for wf in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/actions/**/*.yml", recursive=True)):
               with open(wf, "r", encoding="utf-8") as fh:
                   for lineno, line in enumerate(fh, start=1):
                       m = pin_re.match(line)
@@ -130,11 +131,23 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: maven
+
+      - name: Set up shared Maven cache
+        id: m2
+        uses: ./.github/actions/setup-maven-cache
+        with:
+          save: "true"
 
       - name: Build & Test (Maven)
         working-directory: sdk/java
-        run: mvn -B test
+        run: mvn -o test || mvn test
+
+      - name: Pre-warm shared Maven cache for Docker benchmark server
+        if: steps.m2.outputs.cache-hit != 'true'
+        run: |
+          (cd sdk/java && mvn -DskipTests install)
+          (cd demos/vs-pure-sdk/java-server && mvn -DskipTests package)
+          rm -rf "${HOME}/.m2/repository/com/github/jsuereth"
 
   go-tests:
     name: Go Native SDK
@@ -214,6 +227,9 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Restore shared Maven cache for Java Docker build
+        uses: ./.github/actions/setup-maven-cache
+
       - name: Run 4-scenario Docker E2E suite (interop, sigkill, restart, wakeup)
         run: ./deploy/e2e/test_docker_e2e.sh
 
@@ -232,6 +248,9 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
+
+      - name: Restore shared Maven cache for Java Docker build
+        uses: ./.github/actions/setup-maven-cache
 
       - name: Create kind Kubernetes cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
