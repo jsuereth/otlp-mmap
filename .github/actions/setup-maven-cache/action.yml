@@ -1,0 +1,51 @@
+name: Set up shared Maven repository cache
+description: >
+  Restores (and optionally saves) one repository-wide ~/.m2/repository cache
+  shared across all GitHub Actions workflows and Docker BuildKit builds.
+  The cache key is derived solely from pom.xml files so the cache is never
+  recreated unless Maven dependencies change.
+
+inputs:
+  save:
+    description: "Save updated ~/.m2/repository cache on miss ('true' for cache-warming/Maven jobs, 'false' for read-only Docker jobs)"
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: "Whether the exact Maven repository cache key matched"
+    value: ${{ steps.cache-rw.outputs.cache-hit || steps.cache-ro.outputs.cache-hit || 'false' }}
+  m2-repo:
+    description: "Absolute path to the runner's ~/.m2/repository directory (for Docker --build-context m2=...)"
+    value: ${{ steps.m2-env.outputs.m2-repo }}
+
+runs:
+  using: composite
+  steps:
+    - name: Restore & save shared Maven repository cache
+      id: cache-rw
+      if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.m2/repository
+        key: maven-repo-v1-${{ hashFiles('sdk/java/pom.xml', 'demos/vs-pure-sdk/java-server/pom.xml') }}
+        restore-keys: |
+          maven-repo-v1-
+
+    - name: Restore shared Maven repository cache (read-only)
+      id: cache-ro
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.m2/repository
+        key: maven-repo-v1-${{ hashFiles('sdk/java/pom.xml', 'demos/vs-pure-sdk/java-server/pom.xml') }}
+        restore-keys: |
+          maven-repo-v1-
+
+    - name: Export M2_REPO path
+      id: m2-env
+      shell: bash
+      run: |
+        mkdir -p "${HOME}/.m2/repository"
+        echo "M2_REPO=${HOME}/.m2/repository" >> "${GITHUB_ENV}"
+        echo "m2-repo=${HOME}/.m2/repository" >> "${GITHUB_OUTPUT}"

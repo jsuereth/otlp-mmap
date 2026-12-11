@@ -58,7 +58,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: maven
+
+      - name: Set up shared Maven cache
+        uses: ./.github/actions/setup-maven-cache
+        with:
+          save: "true"
 
       - name: Build, test & deploy to static Maven repository
         working-directory: sdk/java
