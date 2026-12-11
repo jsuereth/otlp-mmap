@@ -32,7 +32,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# renovate: datasource=docker depName=curlimages/curl
 CURL_IMAGE="curlimages/curl:8.21.0"
+# renovate: datasource=docker depName=otel/opentelemetry-collector-contrib
+OTEL_IMAGE="otel/opentelemetry-collector-contrib:0.161.0"
+# renovate: datasource=docker depName=alpine
+HELPER_IMAGE="alpine:3.24"
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
 WARMUP_SECS="${WARMUP_SECS:-5}"
@@ -405,7 +410,7 @@ run_single_trial() {
     --user 10001:10001 \
     --cpus=2 --memory=1g \
     -v "${otelcol_cfg}:/etc/otelcol-contrib/config.yaml:ro" \
-    otel/opentelemetry-collector-contrib:0.161.0 \
+    "${OTEL_IMAGE}" \
     --config=/etc/otelcol-contrib/config.yaml >/dev/null
 
   if ! wait_http_ready "${net}" "http://${otelcol}:13133/" 40; then
@@ -555,7 +560,7 @@ run_single_trial() {
   local dropped_frames=0
   if is_mmap_mode "${mode}"; then
     dropped_frames="$(docker run --rm --user 10001:10001 -v "${vol}:/otlp/export:ro" \
-      alpine:3.24 sh -c "od -An -tu8 -j88 -N8 ${mmap_file} 2>/dev/null | tr -d ' '" || echo 0)"
+      "${HELPER_IMAGE}" sh -c "od -An -tu8 -j88 -N8 ${mmap_file} 2>/dev/null | tr -d ' '" || echo 0)"
     dropped_frames="${dropped_frames:-0}"
   fi
 

@@ -32,7 +32,9 @@ VERIFIER="${SCRIPT_DIR}/verify_otlp_output.py"
 
 NAMESPACE="otlp-mmap-e2e"
 COLLECTOR_IMAGE="otlp-mmap-collector:v2"
+# renovate: datasource=docker depName=otel/opentelemetry-collector-contrib
 OTEL_IMAGE="otel/opentelemetry-collector-contrib:0.161.0"
+# renovate: datasource=docker depName=alpine
 HELPER_IMAGE="alpine:3.24"
 
 LANGUAGES="${LANGUAGES:-rust java go python nodejs}"

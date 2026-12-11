@@ -15,6 +15,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# renovate: datasource=docker depName=alpine
+HELPER_IMAGE="alpine:3.24"
 
 MODE="${1:---docker}"
 LANGUAGES="${LANGUAGES:-rust java go python nodejs}"
@@ -120,7 +122,7 @@ run_docker_compare() {
 
     # Read File Header CL1 dropped_frames at byte offset 88 (LE u64, spec Section 4)
     dropped="$(docker run --rm --user 10001:10001 -v "${vol_name}:/otlp/export:ro" \
-      alpine:3.24 sh -c "od -An -tu8 -j88 -N8 /otlp/export/${lang}.otlp 2>/dev/null | tr -d ' '" || echo "n/a")"
+      "${HELPER_IMAGE}" sh -c "od -An -tu8 -j88 -N8 /otlp/export/${lang}.otlp 2>/dev/null | tr -d ' '" || echo "n/a")"
 
     printf "| %-10s | %12s | %15s | %14s |\n" "${lang}" "${elapsed_ms}" "${ops_sec}" "${dropped:-0}"
   done

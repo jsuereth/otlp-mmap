@@ -5,9 +5,12 @@
     "helpers:pinGitHubActionDigests",
     "docker:pinDigests"
   ],
-  "description": "Renovate configuration for otlp-mmap v2: pins container and GitHub Action digests, enforces a 3-day release cooldown, groups updates per ecosystem, and isolates urgent vulnerability alerts",
+  "description": "Renovate configuration for otlp-mmap: updates Rust, Java, Go, Python, Node.js, Dockerfiles, Compose, Kubernetes, GitHub Actions, and CI/E2E script pins with a 3-day cooldown and immediate vulnerability alerts.",
   "minimumReleaseAge": "3 days",
   "separateMajorMinor": false,
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
   "vulnerabilityAlerts": {
     "enabled": true,
     "groupName": null,
@@ -60,10 +63,26 @@
       "matchManagers": [
         "dockerfile",
         "docker-compose",
-        "kubernetes"
+        "kubernetes",
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "docker"
       ],
       "groupName": "container images",
       "groupSlug": "container-images"
+    },
+    {
+      "description": "Keep tag-only references in Compose, Kubernetes, and E2E scripts so kind load docker-image matches manifest tags cleanly (Dockerfiles still pin digests)",
+      "matchManagers": [
+        "docker-compose",
+        "kubernetes",
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "pinDigests": false
     },
     {
       "description": "Group GitHub Actions updates",
@@ -74,13 +93,28 @@
       "groupSlug": "github-actions"
     },
     {
-      "description": "Ignore local monorepo packages from external registry lookups",
+      "description": "Group CI security CLI tool updates",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "crate",
+        "go"
+      ],
+      "groupName": "ci security tools",
+      "groupSlug": "ci-security-tools"
+    },
+    {
+      "description": "Ignore local monorepo packages and locally built container images",
       "matchPackageNames": [
         "otlp-mmap-core",
         "otlp-mmap-collector",
         "otlp-mmap-sdk",
         "otlp-mmap-pybindings",
-        "@jsuereth/otlp-mmap"
+        "com.github.jsuereth:otlp-mmap-sdk",
+        "github.com/jsuereth/otlp-mmap/sdk/go",
+        "@jsuereth/otlp-mmap",
+        "/^otlp-mmap-/"
       ],
       "enabled": false
     }
@@ -101,5 +135,19 @@
     "managerFilePatterns": [
       "/^deploy/k8s/.*\\.ya?ml$/"
     ]
-  }
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track pinned CLI tools in CI workflows and container image tags in E2E/benchmark shell scripts",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.*\\.ya?ml$/",
+        "/^deploy/e2e/.*\\.sh$/",
+        "/^demos/.*\\.sh$/"
+      ],
+      "matchStrings": [
+        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)(?:\\s+versioning=(?<versioning>\\S+))?\\s*\\n.*?(?:=|@|--version\\s+)(?:\"[^\":]+:)?(?<currentValue>v?[0-9][^\"\\s]*)"
+      ]
+    }
+  ]
 }
