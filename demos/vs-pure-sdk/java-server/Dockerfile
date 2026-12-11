@@ -29,10 +29,13 @@ RUN --mount=type=bind,from=m2,target=/tmp/m2-seed,ro \
     (cd /build/sdk/java && (mvn -o -DskipTests install || mvn -DskipTests install)); \
     (cd /build/server && (mvn -o -DskipTests package || mvn -DskipTests package))
 
-FROM eclipse-temurin:25-jre
+FROM eclipse-temurin:25-jre-alpine
 
-RUN groupadd -g 10001 appuser && \
-    useradd -u 10001 -g 10001 -M -s /sbin/nologin appuser && \
+ARG OS_PATCH_EPOCH=0
+RUN : "${OS_PATCH_EPOCH}" && \
+    apk upgrade --no-cache && \
+    addgroup -g 10001 -S appuser && \
+    adduser -u 10001 -G appuser -S -H -D -s /sbin/nologin appuser && \
     mkdir -p /app/lib /otlp/export && \
     chown 10001:10001 /otlp/export && \
     chmod 0770 /otlp/export
