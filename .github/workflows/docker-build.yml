@@ -4,13 +4,25 @@ on:
   push:
     branches:
       - main
-      - v2
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional image tag to publish (e.g. v0.2.0)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      tag:
+        description: "Optional release tag to apply to published images (e.g. v0.2.0)"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: docker-build-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -79,6 +91,7 @@ jobs:
             type=schedule,pattern=nightly
             type=ref,event=branch
             type=semver,pattern=v{{version}}
+            type=raw,value=${{ inputs.tag || 'unset' }},enable=${{ inputs.tag != '' }}
             type=sha,format=short
 
       - name: Build and push (${{ matrix.image }})

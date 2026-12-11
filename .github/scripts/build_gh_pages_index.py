@@ -78,11 +78,13 @@ def download_bytes(url: str, token: str | None) -> bytes:
         return resp.read()
 
 
-def semver_sort_key(version: str) -> tuple[int, int, int, str]:
+def semver_sort_key(version: str) -> tuple[int, int, int, int, str]:
     m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(.*)$", version)
     if not m:
-        return (0, 0, 0, version)
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+        return (0, 0, 0, 0, version)
+    suffix = m.group(4)
+    is_final = 1 if suffix == "" else 0
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), is_final, suffix)
 
 
 def write_maven_metadata(artifact_dir: pathlib.Path, versions: list[str]) -> None:
