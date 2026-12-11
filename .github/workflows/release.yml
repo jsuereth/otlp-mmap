@@ -178,18 +178,47 @@ jobs:
         with:
           save: "true"
 
-      - name: Build, test & deploy to static Maven repository
+      - name: Build, test & stage static Maven repository
         working-directory: sdk/java
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          mvn -B versions:set -DnewVersion="${RELEASE_VERSION}" -DgenerateBackupPoms=false
-          mvn -B clean test
-          mvn -B deploy -DskipTests \
-            -DaltDeploymentRepository="gh-pages::file:${GITHUB_WORKSPACE}/dist-maven"
-          mkdir -p "${GITHUB_WORKSPACE}/dist-release-java"
-          cp "${GITHUB_WORKSPACE}/dist-maven/com/github/jsuereth/otlp-mmap-sdk/${RELEASE_VERSION}/otlp-mmap-sdk-${RELEASE_VERSION}.jar" "${GITHUB_WORKSPACE}/dist-release-java/"
-          cp "${GITHUB_WORKSPACE}/dist-maven/com/github/jsuereth/otlp-mmap-sdk/${RELEASE_VERSION}/otlp-mmap-sdk-${RELEASE_VERSION}.pom" "${GITHUB_WORKSPACE}/dist-release-java/"
+          python3 - <<'PYEOF'
+          import os, pathlib, re
+          pom = pathlib.Path("pom.xml")
+          ver = os.environ["RELEASE_VERSION"]
+          txt = pom.read_text(encoding="utf-8")
+          updated, n = re.subn(
+              r"(<artifactId>otlp-mmap-sdk</artifactId>\s*<version>)[^<]+(</version>)",
+              rf"\g<1>{ver}\g<2>",
+              txt,
+              count=1,
+          )
+          assert n == 1, "Failed to update project version in sdk/java/pom.xml"
+          pom.write_text(updated, encoding="utf-8")
+          PYEOF
+          mvn -o package || mvn package
+          python3 - <<'PYEOF'
+          import hashlib, os, pathlib, shutil
+          ver = os.environ["RELEASE_VERSION"]
+          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          stage = ws / "dist-maven" / "com" / "github" / "jsuereth" / "otlp-mmap-sdk" / ver
+          rel = ws / "dist-release-java"
+          stage.mkdir(parents=True, exist_ok=True)
+          rel.mkdir(parents=True, exist_ok=True)
+          for src, name in [
+              (pathlib.Path("target/otlp-mmap-sdk.jar"), f"otlp-mmap-sdk-{ver}.jar"),
+              (pathlib.Path("pom.xml"), f"otlp-mmap-sdk-{ver}.pom"),
+          ]:
+              dst = stage / name
+              shutil.copy2(src, dst)
+              shutil.copy2(src, rel / name)
+              data = dst.read_bytes()
+              for algo in ("md5", "sha1", "sha256"):
+                  dst.with_name(f"{name}.{algo}").write_text(
+                      hashlib.new(algo, data).hexdigest() + "\n", encoding="utf-8"
+                  )
+          PYEOF
 
       - name: Upload static Maven repository artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
