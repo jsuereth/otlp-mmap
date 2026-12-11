@@ -4,16 +4,6 @@ OTLP-MMAP publishes all release artifacts through GitHub alone (GitHub Releases,
 
 See [`design/PUBLISHING_PLAN.md`](design/PUBLISHING_PLAN.md) for the packaging layout and design rationale.
 
-## One-Time Repository Setup
-
-Before cutting the first release, confirm these GitHub repository settings are configured:
-
-1. **Enable GitHub Pages**: Under **Settings → Pages → Build and deployment**, set **Source** to **GitHub Actions**. This hosts:
-   - Landing page: `https://jsuereth.github.io/otlp-mmap/`
-   - Static Maven repository: `https://jsuereth.github.io/otlp-mmap/maven`
-   - PEP 503 Python package index: `https://jsuereth.github.io/otlp-mmap/pypi/simple/`
-2. **Set GHCR packages to Public**: Under `https://github.com/users/jsuereth/packages`, set visibility to **Public** for `ghcr.io/jsuereth/otlp-mmap-collector` (and the demo images: `otlp-mmap-demo-rust`, `otlp-mmap-demo-java`, `otlp-mmap-demo-go`, `otlp-mmap-demo-python`, and `otlp-mmap-demo-nodejs`) so `docker pull` works without login.
-
 ## Pre-Release Version Checklist
 
 Before running the release workflow for `vX.Y.Z`, make sure the target version is updated, tested, and merged to `main` (with CI and Security Audit green):
