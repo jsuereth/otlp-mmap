@@ -1,6 +1,6 @@
 {
   "name": "@jsuereth/otlp-mmap",
-  "version": "2.0.0",
+  "version": "0.2.0",
   "description": "OTLP-MMAP v2 high-performance shared-memory OpenTelemetry SDK for Node.js (C++20 N-API + TypeScript)",
   "type": "module",
   "gypfile": false,
