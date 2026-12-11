@@ -36,6 +36,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
 
       - name: Install cargo-audit
+        # renovate: datasource=crate depName=cargo-audit
         run: cargo install --locked cargo-audit --version 0.23.0
 
       - name: Run cargo audit
@@ -60,6 +61,7 @@ jobs:
           cache-dependency-path: sdk/go/go.sum
 
       - name: Install govulncheck
+        # renovate: datasource=go depName=golang.org/x/vuln
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
 
       - name: Run govulncheck across SDK and demo modules

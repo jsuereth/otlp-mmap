@@ -23,7 +23,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 VERIFIER="${SCRIPT_DIR}/verify_otlp_output.py"
 OTEL_CONFIG="${REPO_ROOT}/demos/otel-collector-config.yaml"
+# renovate: datasource=docker depName=otel/opentelemetry-collector-contrib
 OTEL_IMAGE="otel/opentelemetry-collector-contrib:0.161.0"
+# renovate: datasource=docker depName=alpine
+HELPER_IMAGE="alpine:3.24"
+# renovate: datasource=docker depName=python
+PYTHON_IMAGE="python:3.13-alpine"
 COLLECTOR_IMAGE="otlp-mmap-collector:v2"
 
 LANGUAGES="${LANGUAGES:-rust java go python nodejs}"
@@ -154,7 +159,7 @@ start_stack() {
 
   # Wait until otel-collector health_check (:13133) is ready
   local deadline=$((SECONDS + 30))
-  until docker run --rm --user 10001:10001 --network "${SC_NET}" alpine:3.24 \
+  until docker run --rm --user 10001:10001 --network "${SC_NET}" "${HELPER_IMAGE}" \
     wget -qO- http://otel-collector:13133/ >/dev/null 2>&1; do
     if (( SECONDS >= deadline )); then
       echo "ERROR: otel-collector failed to become healthy" >&2
@@ -182,7 +187,7 @@ fetch_otlp_output() {
   local dest="$1"
   docker run --rm --user 10001:10001 \
     -v "${SC_OUT_VOL}:/otel-output:ro" \
-    alpine:3.24 sh -c 'cat /otel-output/otlp-output.json 2>/dev/null || true' > "${dest}"
+    "${HELPER_IMAGE}" sh -c 'cat /otel-output/otlp-output.json 2>/dev/null || true' > "${dest}"
 }
 
 # Poll fetch_otlp_output + verify_otlp_output.py until verification passes or FLUSH_WAIT expires.
@@ -226,7 +231,7 @@ inspect_mmap_header() {
   local rel_file="$1"
   docker run --rm --user 10001:10001 \
     -v "${SC_MMAP_VOL}:/otlp/export:ro" \
-    python:3.13-alpine python3 -c "
+    "${PYTHON_IMAGE}" python3 -c "
 import struct, sys
 p = '/otlp/export/${rel_file}'
 with open(p, 'rb') as f:
@@ -508,7 +513,7 @@ scenario_wakeup() {
   # across container PID & mount namespaces (woken >= 1) well below the 250ms fallback!
   docker run --rm --user 10001:10001 \
     -v "${SC_MMAP_VOL}:/otlp/export" \
-    python:3.13-alpine python3 -c "
+    "${PYTHON_IMAGE}" python3 -c "
 import ctypes, mmap, os, platform, statistics, struct, sys, time
 
 arch = platform.machine()

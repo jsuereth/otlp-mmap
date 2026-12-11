@@ -215,15 +215,19 @@ jobs:
           - runner: ubuntu-24.04
             target: x86_64
             manylinux: manylinux_2_28
+            container: quay.io/pypa/manylinux_2_28_x86_64:latest
           - runner: ubuntu-24.04
             target: x86_64
             manylinux: musllinux_1_2
+            container: quay.io/pypa/musllinux_1_2_x86_64:latest
           - runner: ubuntu-24.04-arm
             target: aarch64
             manylinux: manylinux_2_28
+            container: quay.io/pypa/manylinux_2_28_aarch64:latest
           - runner: ubuntu-24.04-arm
             target: aarch64
             manylinux: musllinux_1_2
+            container: quay.io/pypa/musllinux_1_2_aarch64:latest
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -231,10 +235,11 @@ jobs:
           persist-credentials: false
 
       - name: Build wheels with maturin (Python 3.13 & 3.14)
-        uses: PyO3/maturin-action@fdd104694b233054d6e985e29b3af9f126af7ac6 # v1.9.0
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
-          args: --release --locked --manifest-path rust/crates/otlp-mmap-pybindings/Cargo.toml --out dist-wheels --interpreter python3.13 python3.14
+          container: ${{ matrix.container }}
+          args: --release --locked --manifest-path rust/crates/otlp-mmap-pybindings/Cargo.toml --out dist-wheels --interpreter /opt/python/cp313-cp313/bin/python /opt/python/cp314-cp314/bin/python
           manylinux: ${{ matrix.manylinux }}
 
       - name: Upload native wheels
