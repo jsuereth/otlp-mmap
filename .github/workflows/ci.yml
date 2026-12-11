@@ -148,6 +148,7 @@ jobs:
           (cd sdk/java && mvn -DskipTests install)
           (cd demos/vs-pure-sdk/java-server && mvn -DskipTests package)
           rm -rf "${HOME}/.m2/repository/com/github/jsuereth"
+          find "${HOME}/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete
 
   go-tests:
     name: Go Native SDK
