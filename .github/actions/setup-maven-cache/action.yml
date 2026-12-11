@@ -28,9 +28,9 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.m2/repository
-        key: maven-repo-v1-${{ hashFiles('sdk/java/pom.xml', 'demos/vs-pure-sdk/java-server/pom.xml') }}
+        key: maven-repo-v2-${{ hashFiles('sdk/java/pom.xml', 'demos/vs-pure-sdk/java-server/pom.xml') }}
         restore-keys: |
-          maven-repo-v1-
+          maven-repo-v2-
 
     - name: Restore shared Maven repository cache (read-only)
       id: cache-ro
@@ -38,9 +38,9 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.m2/repository
-        key: maven-repo-v1-${{ hashFiles('sdk/java/pom.xml', 'demos/vs-pure-sdk/java-server/pom.xml') }}
+        key: maven-repo-v2-${{ hashFiles('sdk/java/pom.xml', 'demos/vs-pure-sdk/java-server/pom.xml') }}
         restore-keys: |
-          maven-repo-v1-
+          maven-repo-v2-
 
     - name: Export M2_REPO path
       id: m2-env
