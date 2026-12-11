@@ -10,6 +10,16 @@ on:
         description: "Release tag to build/publish (e.g. v0.2.0)"
         required: true
         type: string
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build and test all packages without creating tags or publishing"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,21 +36,125 @@ jobs:
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+      dry_run: ${{ steps.ver.outputs.dry_run }}
+      sha: ${{ steps.ver.outputs.sha }}
     steps:
-      - name: Determine release tag and semver
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Determine and validate release tag & Cargo workspace version
         id: ver
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           TAG="${INPUT_TAG:-${REF_NAME}}"
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "ERROR: Invalid release tag '${TAG}' (expected vX.Y.Z)" >&2
             exit 1
           fi
           VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+          TAG="${TAG}" VERSION="${VERSION}" python3 - <<'PYEOF'
+          import os, sys, tomllib
+
+          with open("rust/Cargo.toml", "rb") as fh:
+              data = tomllib.load(fh)
+          cargo_ver = data.get("workspace", {}).get("package", {}).get("version")
+          expected = os.environ["VERSION"]
+          if cargo_ver != expected:
+              print(
+                  f"ERROR: rust/Cargo.toml [workspace.package].version is '{cargo_ver}', "
+                  f"which does not match release tag '{os.environ['TAG']}' (expected '{expected}'). "
+                  "Update rust/Cargo.toml before cutting this release.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified rust/Cargo.toml [workspace.package].version == {cargo_ver}")
+          PYEOF
+
+          PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
+            PRERELEASE="true"
+          fi
+          DRY_RUN="false"
+          if [[ "${INPUT_DRY_RUN}" == "true" ]]; then
+            DRY_RUN="true"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "dry_run=${DRY_RUN}"
+            echo "sha=${TARGET_SHA}"
+          } >> "${GITHUB_OUTPUT}"
+
+  tag-release:
+    name: Create Release Git Tags
+    needs: [resolve-version]
+    if: needs.resolve-version.outputs.dry_run != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+
+      - name: Create and push release & Go module tags
+        env:
+          RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+          TARGET_SHA: ${{ needs.resolve-version.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          ensure_tag() {
+            local tag="$1"
+            local remote_lines peeled direct existing_sha
+
+            remote_lines="$(git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}")"
+            if [[ -n "${remote_lines}" ]]; then
+              peeled="$(printf '%s\n' "${remote_lines}" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1; exit }')"
+              direct="$(printf '%s\n' "${remote_lines}" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1; exit }')"
+              existing_sha="${peeled:-${direct}}"
+              if [[ "${existing_sha}" == "${TARGET_SHA}" ]]; then
+                echo "Tag '${tag}' already exists on origin at ${TARGET_SHA}; skipping."
+                return 0
+              fi
+              echo "ERROR: Tag '${tag}' already exists on origin pointing to ${existing_sha}, not ${TARGET_SHA}. Refusing to overwrite." >&2
+              return 1
+            fi
+
+            echo "Creating and pushing tag '${tag}' at ${TARGET_SHA}..."
+            git tag -a "${tag}" "${TARGET_SHA}" -m "Release ${RELEASE_TAG}"
+            git push origin "refs/tags/${tag}"
+          }
+
+          ensure_tag "${RELEASE_TAG}"
+          ensure_tag "sdk/go/${RELEASE_TAG}"
+
+  publish-docker:
+    name: Publish Docker Images (GHCR)
+    needs: [resolve-version, tag-release]
+    if: needs.resolve-version.outputs.dry_run != 'true' && github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-build.yml
+    with:
+      tag: ${{ needs.resolve-version.outputs.tag }}
 
   build-java:
     name: Build Java Maven Package
@@ -203,7 +317,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [resolve-version, build-java, build-python-native, build-python-sdk, build-nodejs]
+    needs: [resolve-version, tag-release, build-java, build-python-native, build-python-sdk, build-nodejs]
+    if: needs.resolve-version.outputs.dry_run != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -228,20 +343,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+          RELEASE_PRERELEASE: ${{ needs.resolve-version.outputs.prerelease }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if gh release view "${RELEASE_TAG}" --repo "${REPO}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" release-assets/* --clobber --repo "${REPO}"
           else
-            gh release create "${RELEASE_TAG}" release-assets/* \
-              --repo "${REPO}" \
-              --title "OTLP-MMAP ${RELEASE_TAG}" \
+            args=(
+              "${RELEASE_TAG}"
+              release-assets/*
+              --repo "${REPO}"
+              --title "OTLP-MMAP ${RELEASE_TAG}"
               --generate-notes
+            )
+            if [[ "${RELEASE_PRERELEASE}" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
           fi
 
   publish-pages:
     name: Publish GitHub Pages (Maven & PEP 503 Index)
     needs: [resolve-version, build-java, publish-release]
+    if: needs.resolve-version.outputs.dry_run != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

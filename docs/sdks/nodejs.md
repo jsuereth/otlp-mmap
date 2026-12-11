@@ -4,7 +4,7 @@ The Node.js SDK implements the `@opentelemetry/api` and `@opentelemetry/api-logs
 
 ## Requirements
 
-- Node.js 24 (for the prebuilt `0.2.0` package), or Node.js 22+ with a C++20 compiler when building from source
+- Node.js 24 on Linux `x86_64` (for the prebuilt `0.2.0` release tarball); ARM64, macOS, or Node.js 22+ users should build from source with a C++20 compiler (see *Building from source instead* below)
 - Linux (or Unix with `mmap` support)
 
 ## Install
