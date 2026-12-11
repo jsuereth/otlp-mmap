@@ -173,7 +173,8 @@ jobs:
       - name: Populate Maven repository cache (cache miss only)
         if: steps.m2.outputs.cache-hit != 'true'
         run: |
-          (cd sdk/java && mvn install)
+          (cd sdk/java && mvn deploy -DaltDeploymentRepository="warmup::file:${RUNNER_TEMP}/m2-deploy-warmup")
+          rm -rf "${RUNNER_TEMP}/m2-deploy-warmup"
           (cd demos/vs-pure-sdk/java-server && mvn -DskipTests package)
           rm -rf "${HOME}/.m2/repository/com/github/jsuereth"
           find "${HOME}/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete

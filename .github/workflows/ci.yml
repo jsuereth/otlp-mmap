@@ -142,10 +142,11 @@ jobs:
         working-directory: sdk/java
         run: mvn -o test || mvn test
 
-      - name: Pre-warm shared Maven cache for Docker benchmark server
+      - name: Pre-warm shared Maven cache for Docker & release builds
         if: steps.m2.outputs.cache-hit != 'true'
         run: |
-          (cd sdk/java && mvn -DskipTests install)
+          (cd sdk/java && mvn -DskipTests deploy -DaltDeploymentRepository="warmup::file:${RUNNER_TEMP}/m2-deploy-warmup")
+          rm -rf "${RUNNER_TEMP}/m2-deploy-warmup"
           (cd demos/vs-pure-sdk/java-server && mvn -DskipTests package)
           rm -rf "${HOME}/.m2/repository/com/github/jsuereth"
           find "${HOME}/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete

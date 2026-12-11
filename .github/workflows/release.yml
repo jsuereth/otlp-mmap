@@ -56,29 +56,10 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${REF_NAME}}"
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "ERROR: Invalid release tag '${TAG}' (expected vX.Y.Z)" >&2
-            exit 1
-          fi
+          python3 .github/scripts/verify_release_version.py \
+            --tag "${TAG}" \
+            --cargo-toml rust/Cargo.toml
           VERSION="${TAG#v}"
-
-          TAG="${TAG}" VERSION="${VERSION}" python3 - <<'PYEOF'
-          import os, sys, tomllib
-
-          with open("rust/Cargo.toml", "rb") as fh:
-              data = tomllib.load(fh)
-          cargo_ver = data.get("workspace", {}).get("package", {}).get("version")
-          expected = os.environ["VERSION"]
-          if cargo_ver != expected:
-              print(
-                  f"ERROR: rust/Cargo.toml [workspace.package].version is '{cargo_ver}', "
-                  f"which does not match release tag '{os.environ['TAG']}' (expected '{expected}'). "
-                  "Update rust/Cargo.toml before cutting this release.",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          print(f"Verified rust/Cargo.toml [workspace.package].version == {cargo_ver}")
-          PYEOF
 
           PRERELEASE="false"
           if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
@@ -178,47 +159,24 @@ jobs:
         with:
           save: "true"
 
-      - name: Build, test & stage static Maven repository
+      - name: Build, test & deploy to local Maven staging repository
         working-directory: sdk/java
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          python3 - <<'PYEOF'
-          import os, pathlib, re
-          pom = pathlib.Path("pom.xml")
-          ver = os.environ["RELEASE_VERSION"]
-          txt = pom.read_text(encoding="utf-8")
-          updated, n = re.subn(
-              r"(<artifactId>otlp-mmap-sdk</artifactId>\s*<version>)[^<]+(</version>)",
-              rf"\g<1>{ver}\g<2>",
-              txt,
-              count=1,
-          )
-          assert n == 1, "Failed to update project version in sdk/java/pom.xml"
-          pom.write_text(updated, encoding="utf-8")
-          PYEOF
-          mvn -o package || mvn package
-          python3 - <<'PYEOF'
-          import hashlib, os, pathlib, shutil
-          ver = os.environ["RELEASE_VERSION"]
-          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
-          stage = ws / "dist-maven" / "com" / "github" / "jsuereth" / "otlp-mmap-sdk" / ver
-          rel = ws / "dist-release-java"
-          stage.mkdir(parents=True, exist_ok=True)
-          rel.mkdir(parents=True, exist_ok=True)
-          for src, name in [
-              (pathlib.Path("target/otlp-mmap-sdk.jar"), f"otlp-mmap-sdk-{ver}.jar"),
-              (pathlib.Path("pom.xml"), f"otlp-mmap-sdk-{ver}.pom"),
-          ]:
-              dst = stage / name
-              shutil.copy2(src, dst)
-              shutil.copy2(src, rel / name)
-              data = dst.read_bytes()
-              for algo in ("md5", "sha1", "sha256"):
-                  dst.with_name(f"{name}.{algo}").write_text(
-                      hashlib.new(algo, data).hexdigest() + "\n", encoding="utf-8"
-                  )
-          PYEOF
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/set_package_version.py" \
+            maven --pom pom.xml --version "${RELEASE_VERSION}"
+          mvn -o test || mvn test
+          # Note: maven-deploy-plugin refuses -o even for file:// URLs, so we
+          # pre-warm maven-deploy-plugin in the shared maven-repo-v3 cache so
+          # this invocation resolves all plugins locally with zero network calls.
+          mvn deploy -DskipTests \
+            -DaltDeploymentRepository="gh-pages::file:${PWD}/target/staging-repo"
+          rm -rf "${GITHUB_WORKSPACE}/dist-maven"
+          mv target/staging-repo "${GITHUB_WORKSPACE}/dist-maven"
+          mkdir -p "${GITHUB_WORKSPACE}/dist-release-java"
+          cp "${GITHUB_WORKSPACE}/dist-maven/com/github/jsuereth/otlp-mmap-sdk/${RELEASE_VERSION}/otlp-mmap-sdk-${RELEASE_VERSION}.jar" "${GITHUB_WORKSPACE}/dist-release-java/"
+          cp "${GITHUB_WORKSPACE}/dist-maven/com/github/jsuereth/otlp-mmap-sdk/${RELEASE_VERSION}/otlp-mmap-sdk-${RELEASE_VERSION}.pom" "${GITHUB_WORKSPACE}/dist-release-java/"
 
       - name: Upload static Maven repository artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -298,14 +256,8 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           python3 -m pip install --no-cache-dir --require-hashes --no-deps -r sdk/python/requirements-build.txt
-          python3 - <<'PYEOF'
-          import os, pathlib, re
-          p = pathlib.Path("sdk/python/pyproject.toml")
-          ver = os.environ["RELEASE_VERSION"]
-          txt = p.read_text(encoding="utf-8")
-          txt = re.sub(r'^version\s*=\s*"[^"]+"', f'version = "{ver}"', txt, count=1, flags=re.M)
-          p.write_text(txt, encoding="utf-8")
-          PYEOF
+          python3 .github/scripts/set_package_version.py \
+            pyproject --file sdk/python/pyproject.toml --version "${RELEASE_VERSION}"
           mkdir -p dist-python-sdk
           python3 -m pip wheel --no-deps --no-build-isolation sdk/python -w dist-python-sdk
 

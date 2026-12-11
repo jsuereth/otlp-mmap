@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Validate a release tag and verify it matches the Rust workspace version.
+
+Used by `.github/workflows/release.yml` (`resolve-version` job) before creating
+tags or building release artifacts. Checking `rust/Cargo.toml` up front ensures
+Rust git-tag consumers (`tag = "vX.Y.Z"`) and native PyO3 wheels
+(`otlp-mmap-pybindings`, which inherits `version.workspace = true`) always
+match the release tag.
+
+Example:
+    python3 .github/scripts/verify_release_version.py \\
+        --tag v0.2.0 \\
+        --cargo-toml rust/Cargo.toml
+"""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import sys
+import tomllib
+
+SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$")
+
+
+def verify_release_version(tag: str, cargo_toml: pathlib.Path) -> str:
+    """Validate `tag` syntax and confirm `cargo_toml` workspace version matches.
+
+    Returns the normalized version string without the leading ``v``.
+    Raises ``ValueError`` with an actionable message on mismatch.
+    """
+    if not SEMVER_TAG_RE.match(tag):
+        raise ValueError(f"Invalid release tag '{tag}' (expected vX.Y.Z)")
+
+    expected = tag[1:]
+    with cargo_toml.open("rb") as fh:
+        data = tomllib.load(fh)
+
+    cargo_ver = data.get("workspace", {}).get("package", {}).get("version")
+    if cargo_ver != expected:
+        raise ValueError(
+            f"{cargo_toml} [workspace.package].version is '{cargo_ver}', "
+            f"which does not match release tag '{tag}' (expected '{expected}'). "
+            f"Update {cargo_toml} before cutting this release."
+        )
+    return expected
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Validate release tag format and Rust workspace version parity."
+    )
+    parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.2.0)")
+    parser.add_argument(
+        "--cargo-toml",
+        default="rust/Cargo.toml",
+        type=pathlib.Path,
+        help="Path to workspace Cargo.toml (default: rust/Cargo.toml)",
+    )
+    args = parser.parse_args()
+
+    try:
+        version = verify_release_version(args.tag, args.cargo_toml)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Verified {args.cargo_toml} [workspace.package].version == {version}")
+
+
+if __name__ == "__main__":
+    main()
