@@ -5,7 +5,7 @@
 #   docker build --build-context m2=$HOME/.m2/repository -f demos/vs-pure-sdk/java-server/Dockerfile .
 FROM scratch AS m2
 
-FROM maven:3.9-eclipse-temurin-25 AS builder
+FROM maven:3.10-eclipse-temurin-25 AS builder
 
 WORKDIR /build
 
@@ -22,8 +22,10 @@ RUN --mount=type=bind,from=m2,target=/tmp/m2-seed,ro \
     --mount=type=cache,target=/root/.m2/repository \
     set -eu; \
     if [ -n "$(ls -A /tmp/m2-seed 2>/dev/null)" ]; then \
-      tar -C /tmp/m2-seed -cf - . | tar -C /root/.m2/repository -x --skip-old-files -f -; \
+      tar -C /tmp/m2-seed --exclude='_remote.repositories' --exclude='*.lastUpdated' -cf - . | \
+        tar -C /root/.m2/repository -x --skip-old-files -f -; \
     fi; \
+    find /root/.m2/repository \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete; \
     (cd /build/sdk/java && (mvn -o -DskipTests install || mvn -DskipTests install)); \
     (cd /build/server && (mvn -o -DskipTests package || mvn -DskipTests package))
 
