@@ -242,6 +242,11 @@ cd sdk/nodejs && npm install && npm run build && npm test
 
 ---
 
+## Security & Releasing
+
+- **Security**: See [`SECURITY.md`](SECURITY.md) for supported versions, private vulnerability reporting, and deployment hardening.
+- **Releasing**: See [`RELEASING.md`](RELEASING.md) for cutting and verifying releases.
+
 ## License
 
 Apache-2.0 — see [`LICENSE.md`](LICENSE.md).
