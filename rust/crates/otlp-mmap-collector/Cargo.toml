@@ -12,6 +12,7 @@ anyhow.workspace = true
 clap.workspace = true
 opentelemetry-proto.workspace = true
 otel-arrow-dfe-pdata.workspace = true
+otel-arrow-dfe-pdata-views.workspace = true
 otlp-mmap-core.workspace = true
 parking_lot.workspace = true
 prost.workspace = true

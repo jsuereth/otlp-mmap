@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+use crate::compact::{CompactLogsBatch, CompactTracesBatch};
 use crate::otap::{IpcCompression, OtapGrpcExporter};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::{
@@ -155,10 +156,24 @@ impl TelemetryExporter {
         }
     }
 
+    pub async fn export_traces_compact(&self, batch: CompactTracesBatch) -> Result<()> {
+        match self {
+            Self::Otlp(e) => e.export_traces(batch.into_proto()).await,
+            Self::Otap(e) => e.export_traces_compact(batch).await,
+        }
+    }
+
     pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
         match self {
             Self::Otlp(e) => e.export_logs(req).await,
             Self::Otap(e) => e.export_logs(req).await,
+        }
+    }
+
+    pub async fn export_logs_compact(&self, batch: CompactLogsBatch) -> Result<()> {
+        match self {
+            Self::Otlp(e) => e.export_logs(batch.into_proto()).await,
+            Self::Otap(e) => e.export_logs_compact(batch).await,
         }
     }
 

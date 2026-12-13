@@ -1,11 +1,11 @@
 #![deny(unsafe_code)]
 
-use crate::convert::{
-    any_value_view_to_proto, resource_entry_to_proto, scope_entry_to_proto, tlv_attr_view_to_proto,
+use crate::compact::{
+    CompactAnyValue, CompactAttr, CompactAttrVec, CompactLogRecord, CompactLogsBatch,
+    CompactResource, CompactResourceLogs, CompactScope, CompactScopeLogs, CompactStr,
 };
 use ahash::{AHashMap, RandomState};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use otlp_mmap_core::codec01::LogEventView;
 use otlp_mmap_core::codec02::{LogAuxView, LogsBatchView};
 use otlp_mmap_core::dict::DictionaryReader;
@@ -16,10 +16,11 @@ pub const DEFAULT_MAX_SCOPE_BUCKETS: usize = 256;
 const LINEAR_BUCKET_THRESHOLD: usize = 8;
 
 /// Flat per-scope bucket collector with a single-scope fast path (ADR-004),
-/// O(1) indexed lookup above 8 scopes, and strict batch/bucket caps (`R-11`).
+/// O(1) indexed lookup above 8 scopes, compact dictionary-interned records, and strict
+/// batch/bucket caps (`R-11`).
 pub struct EventCollector {
-    /// `(scope_ref, Vec<LogRecord>)` buckets. Fast path checks `last_scope_idx` first.
-    buckets: Vec<(u32, Vec<LogRecord>)>,
+    /// `(scope_ref, Vec<CompactLogRecord>)` buckets. Fast path checks `last_scope_idx` first.
+    buckets: Vec<(u32, Vec<CompactLogRecord>)>,
     /// Seeded O(1) scope index activated once `buckets.len() > LINEAR_BUCKET_THRESHOLD`.
     bucket_index: Option<HashMap<u32, usize, RandomState>>,
     last_scope_ref: u32,
@@ -79,7 +80,7 @@ impl EventCollector {
     }
 
     #[inline]
-    fn push_record(&mut self, scope_ref: u32, record: LogRecord) {
+    fn push_record(&mut self, scope_ref: u32, record: CompactLogRecord) {
         if self.total_records >= self.max_batch_size {
             self.dropped_records = self.dropped_records.saturating_add(1);
             return;
@@ -110,7 +111,7 @@ impl EventCollector {
         }
 
         let idx = self.buckets.len();
-        let mut vec = Vec::with_capacity(4);
+        let mut vec = Vec::with_capacity(64.min(self.max_batch_size));
         vec.push(record);
         self.buckets.push((scope_ref, vec));
         if let Some(ref mut index) = self.bucket_index {
@@ -128,7 +129,7 @@ impl EventCollector {
         self.total_records += 1;
     }
 
-    /// Ingests a Codec `0x01` `LogEventView` directly into `ScopeLogBuckets`.
+    /// Ingests a Codec `0x01` `LogEventView` directly into compact per-scope buckets.
     pub fn record_log_view(&mut self, view: &LogEventView<'_>, dict: &DictionaryReader) {
         if self.total_records >= self.max_batch_size {
             self.dropped_records = self.dropped_records.saturating_add(1);
@@ -136,25 +137,30 @@ impl EventCollector {
         }
         let event_name = view
             .event_name_ref
-            .and_then(|r| dict.get_string(r).ok())
-            .map(|a| a.as_str().to_owned())
-            .unwrap_or_default();
-        let body = view.body.as_ref().map(|b| any_value_view_to_proto(b, dict));
-        let attributes = view
+            .map(|r| CompactStr::from_dict_ref(dict, r))
+            .unwrap_or(CompactStr::Empty);
+        let body = view
+            .body
+            .as_ref()
+            .map(|b| CompactAnyValue::from_tlv_view(b, dict));
+        let attributes: CompactAttrVec = view
             .attrs()
             .flatten()
-            .map(|a| tlv_attr_view_to_proto(&a, dict))
+            .map(|a| CompactAttr::from_tlv_view(&a, dict))
             .collect();
         let (flags, trace_id, span_id) = match view.span_context {
-            Some(ctx) => (ctx.flags, ctx.trace_id.to_vec(), ctx.span_id.to_vec()),
-            None => (0, Vec::new(), Vec::new()),
+            Some(ctx) => (ctx.flags, Some(ctx.trace_id), Some(ctx.span_id)),
+            None => (0, None, None),
         };
 
-        let record = LogRecord {
+        let record = CompactLogRecord {
             time_unix_nano: view.time_unix_nano,
             observed_time_unix_nano: view.observed_time_unix_nano.unwrap_or(0),
             severity_number: view.severity_number as i32,
-            severity_text: view.severity_text.unwrap_or("").to_owned(),
+            severity_text: view
+                .severity_text
+                .map(CompactStr::from_severity_text)
+                .unwrap_or(CompactStr::Empty),
             body,
             attributes,
             dropped_attributes_count: view.dropped_attributes_count,
@@ -166,7 +172,7 @@ impl EventCollector {
         self.push_record(view.scope_ref, record);
     }
 
-    /// Ingests a Codec `0x02` `LogsBatchView` directly into `ScopeLogBuckets`.
+    /// Ingests a Codec `0x02` `LogsBatchView` directly into compact per-scope buckets.
     pub fn record_logs_batch(&mut self, batch: &LogsBatchView<'_>, dict: &DictionaryReader) {
         if self.total_records >= self.max_batch_size {
             self.dropped_records = self
@@ -174,7 +180,12 @@ impl EventCollector {
                 .saturating_add(batch.row_count() as u64);
             return;
         }
-        let aux_entries: Vec<LogAuxView<'_>> = batch.aux_iter().flatten().collect();
+        let mut aux_iter = batch.aux_iter().flatten().peekable();
+        let aux_entries: Vec<LogAuxView<'_>> = if aux_iter.peek().is_some() {
+            aux_iter.collect()
+        } else {
+            Vec::new()
+        };
 
         for row in 0..batch.row_count() {
             if self.total_records >= self.max_batch_size {
@@ -184,23 +195,16 @@ impl EventCollector {
                 break;
             }
             let scope_ref = batch.scope_ref(row);
-            let event_name_ref = batch.event_name_ref(row);
-            let event_name = if event_name_ref != 0 {
-                dict.get_string(event_name_ref)
-                    .map(|a| a.as_str().to_owned())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let event_name = CompactStr::from_dict_ref(dict, batch.event_name_ref(row));
             let body = batch
                 .body(row)
                 .ok()
-                .map(|b| any_value_view_to_proto(&b, dict));
-            let attributes = batch
+                .map(|b| CompactAnyValue::from_tlv_view(&b, dict));
+            let attributes: CompactAttrVec = batch
                 .csr
                 .row_attrs(row)
                 .flatten()
-                .map(|a| tlv_attr_view_to_proto(&a, dict))
+                .map(|a| CompactAttr::from_tlv_view(&a, dict))
                 .collect();
 
             let aux = if batch.row_flags(row) != 0 {
@@ -219,22 +223,24 @@ impl EventCollector {
             ) = match aux {
                 Some(a) => {
                     let (fl, tid, sid) = match a.span_context {
-                        Some(ctx) => (ctx.flags, ctx.trace_id.to_vec(), ctx.span_id.to_vec()),
-                        None => (0, Vec::new(), Vec::new()),
+                        Some(ctx) => (ctx.flags, Some(ctx.trace_id), Some(ctx.span_id)),
+                        None => (0, None, None),
                     };
                     (
                         a.observed_time_unix_nano.unwrap_or(0),
-                        a.severity_text.unwrap_or("").to_owned(),
+                        a.severity_text
+                            .map(CompactStr::from_severity_text)
+                            .unwrap_or(CompactStr::Empty),
                         a.dropped_attributes_count,
                         fl,
                         tid,
                         sid,
                     )
                 }
-                None => (0, String::new(), 0, 0, Vec::new(), Vec::new()),
+                None => (0, CompactStr::Empty, 0, 0, None, None),
             };
 
-            let record = LogRecord {
+            let record = CompactLogRecord {
                 time_unix_nano: batch.timestamp_ns(row),
                 observed_time_unix_nano,
                 severity_number: batch.severity_number(row) as i32,
@@ -251,8 +257,9 @@ impl EventCollector {
         }
     }
 
-    /// Drains all buffered log records into an OTLP `ExportLogsServiceRequest`.
-    pub fn take_batch_otlp(&mut self, dict: &DictionaryReader) -> Option<ExportLogsServiceRequest> {
+    /// Drains all buffered log records into a zero-protobuf [`CompactLogsBatch`] suitable for
+    /// direct OTAP Arrow encoding via `encode_logs_otap_batch`.
+    pub fn take_batch_compact(&mut self, dict: &DictionaryReader) -> Option<CompactLogsBatch> {
         if self.total_records == 0 {
             return None;
         }
@@ -262,22 +269,22 @@ impl EventCollector {
         self.last_scope_ref = 0;
         self.last_bucket_idx = usize::MAX;
 
-        let mut by_resource: AHashMap<u32, Vec<ScopeLogs>> = AHashMap::new();
+        let mut by_resource: AHashMap<u32, Vec<CompactScopeLogs>> = AHashMap::new();
         for (scope_ref, log_records) in buckets {
             if log_records.is_empty() {
                 continue;
             }
             let (resource_ref, scope, schema_url) = match dict.get_scope(scope_ref) {
                 Ok(s) => {
-                    let (ps, su) = scope_entry_to_proto(&s, dict);
-                    (s.resource_ref, Some(ps), su)
+                    let (cs, su) = CompactScope::from_entry(&s, dict);
+                    (s.resource_ref, Some(cs), su)
                 }
-                Err(_) => (0, None, String::new()),
+                Err(_) => (0, None, CompactStr::Empty),
             };
             by_resource
                 .entry(resource_ref)
                 .or_default()
-                .push(ScopeLogs {
+                .push(CompactScopeLogs {
                     scope,
                     log_records,
                     schema_url,
@@ -288,19 +295,25 @@ impl EventCollector {
         for (res_ref, scope_logs) in by_resource {
             let (resource, schema_url) = if res_ref != 0 {
                 dict.get_resource(res_ref)
-                    .map(|r| resource_entry_to_proto(&r, dict))
+                    .map(|r| CompactResource::from_entry(&r, dict))
                     .map(|(r, u)| (Some(r), u))
-                    .unwrap_or((None, String::new()))
+                    .unwrap_or((None, CompactStr::Empty))
             } else {
-                (None, String::new())
+                (None, CompactStr::Empty)
             };
-            resource_logs.push(ResourceLogs {
+            resource_logs.push(CompactResourceLogs {
                 resource,
                 scope_logs,
                 schema_url,
             });
         }
 
-        Some(ExportLogsServiceRequest { resource_logs })
+        Some(CompactLogsBatch { resource_logs })
+    }
+
+    /// Drains all buffered log records into an OTLP `ExportLogsServiceRequest`.
+    pub fn take_batch_otlp(&mut self, dict: &DictionaryReader) -> Option<ExportLogsServiceRequest> {
+        self.take_batch_compact(dict)
+            .map(CompactLogsBatch::into_proto)
     }
 }

@@ -63,7 +63,7 @@ NODE_COLLECTOR_MEM="${NODE_COLLECTOR_MEM:-512m}"
 NODE_EXPORT_CONCURRENCY="${NODE_EXPORT_CONCURRENCY:-8}"
 NODE_EXPORT_CONNECTIONS="${NODE_EXPORT_CONNECTIONS:-0}"
 NODE_EXPORT_BACKPRESSURE="${NODE_EXPORT_BACKPRESSURE:-block}"
-NODE_EXPORT_QUEUE_CAP="${NODE_EXPORT_QUEUE_CAP:-128}"
+NODE_EXPORT_QUEUE_CAP="${NODE_EXPORT_QUEUE_CAP:-24}"
 NODE_PRIORITY_SIGNALS="${NODE_PRIORITY_SIGNALS:-}"
 APP_OVERFLOW_POLICY="${APP_OVERFLOW_POLICY:-block}"
 APP_OVERFLOW_TIMEOUT_MS="${APP_OVERFLOW_TIMEOUT_MS:-5}"
@@ -643,22 +643,36 @@ run_trial() {
   local t_start_ns
   t_start_ns="$("${PYTHON_BIN}" -c 'import time; print(time.monotonic_ns())')"
 
-  # Phase 2: Run measured window concurrently with background RAM sampling
+  # Phase 2: Run measured window concurrently with background RAM sampling (aggregate + per-pod)
   local mem_samples="${TMP_DIR}/mem_samples.jsonl"
   : > "${mem_samples}"
   (
     while true; do
       local app_cur=0 app_anon=0 col_cur=0 col_anon=0
-      for c in "${app_cnames[@]}"; do
-        app_cur=$(( app_cur + $(read_mem_current_bytes "${c}") ))
-        app_anon=$(( app_anon + $(read_mem_anon_bytes "${c}") ))
+      local pod_cur_java=0 pod_cur_python=0 pod_cur_nodejs=0 pod_cur_go=0
+      local pod_anon_java=0 pod_anon_python=0 pod_anon_nodejs=0 pod_anon_go=0
+      for l in "${ALL_LANGS[@]}"; do
+        local c="${RUN_ID}-pod-${l}"
+        local mc ma
+        mc="$(read_mem_current_bytes "${c}")"
+        ma="$(read_mem_anon_bytes "${c}")"
+        app_cur=$(( app_cur + mc ))
+        app_anon=$(( app_anon + ma ))
+        case "${l}" in
+          java)   pod_cur_java="${mc}";   pod_anon_java="${ma}" ;;
+          python) pod_cur_python="${mc}"; pod_anon_python="${ma}" ;;
+          nodejs) pod_cur_nodejs="${mc}"; pod_anon_nodejs="${ma}" ;;
+          go)     pod_cur_go="${mc}";     pod_anon_go="${ma}" ;;
+        esac
       done
       for c in "${col_cnames[@]}"; do
         col_cur=$(( col_cur + $(read_mem_current_bytes "${c}") ))
         col_anon=$(( col_anon + $(read_mem_anon_bytes "${c}") ))
       done
-      printf '{"app_cur":%d,"app_anon":%d,"col_cur":%d,"col_anon":%d}\n' \
-        "${app_cur}" "${app_anon}" "${col_cur}" "${col_anon}" >> "${mem_samples}"
+      printf '{"app_cur":%d,"app_anon":%d,"col_cur":%d,"col_anon":%d,"cur_java":%d,"cur_python":%d,"cur_nodejs":%d,"cur_go":%d,"anon_java":%d,"anon_python":%d,"anon_nodejs":%d,"anon_go":%d}\n' \
+        "${app_cur}" "${app_anon}" "${col_cur}" "${col_anon}" \
+        "${pod_cur_java}" "${pod_cur_python}" "${pod_cur_nodejs}" "${pod_cur_go}" \
+        "${pod_anon_java}" "${pod_anon_python}" "${pod_anon_nodejs}" "${pod_anon_go}" >> "${mem_samples}"
       sleep 1
     done
   ) &
@@ -672,21 +686,51 @@ run_trial() {
   local t_end_ns
   t_end_ns="$("${PYTHON_BIN}" -c 'import time; print(time.monotonic_ns())')"
 
-  # Snapshot end CPU & peak RAM
+  # Snapshot end CPU & peak RAM (aggregate + per-pod + per-sidecar)
   local app_cpu_usec=0 col_cpu_usec=0 app_peak=0 col_peak=0
-  for c in "${app_cnames[@]}"; do
-    local end_u peak_b
+  local cpu_java=0 cpu_python=0 cpu_nodejs=0 cpu_go=0
+  local sc_cpu_java=0 sc_cpu_python=0 sc_cpu_nodejs=0 sc_cpu_go=0
+  for l in "${ALL_LANGS[@]}"; do
+    local c="${RUN_ID}-pod-${l}"
+    local end_u peak_b delta_u
     end_u="$(read_cpu_usec "${c}")"
     peak_b="$(read_mem_peak_bytes "${c}")"
-    app_cpu_usec=$(( app_cpu_usec + end_u - cpu_start["${c}"] ))
+    delta_u=$(( end_u - cpu_start["${c}"] ))
+    app_cpu_usec=$(( app_cpu_usec + delta_u ))
     app_peak=$(( app_peak + peak_b ))
+    case "${l}" in
+      java)   cpu_java="${delta_u}" ;;
+      python) cpu_python="${delta_u}" ;;
+      nodejs) cpu_nodejs="${delta_u}" ;;
+      go)     cpu_go="${delta_u}" ;;
+    esac
   done
   for c in "${col_cnames[@]}"; do
-    local end_u peak_b
+    local end_u peak_b delta_u
     end_u="$(read_cpu_usec "${c}")"
     peak_b="$(read_mem_peak_bytes "${c}")"
-    col_cpu_usec=$(( col_cpu_usec + end_u - cpu_start["${c}"] ))
+    delta_u=$(( end_u - cpu_start["${c}"] ))
+    col_cpu_usec=$(( col_cpu_usec + delta_u ))
     col_peak=$(( col_peak + peak_b ))
+    case "${c}" in
+      *-sidecar-java)   sc_cpu_java="${delta_u}" ;;
+      *-sidecar-python) sc_cpu_python="${delta_u}" ;;
+      *-sidecar-nodejs) sc_cpu_nodejs="${delta_u}" ;;
+      *-sidecar-go)     sc_cpu_go="${delta_u}" ;;
+    esac
+  done
+  printf '{"java":%d,"python":%d,"nodejs":%d,"go":%d,"collector":%d,"sidecar_java":%d,"sidecar_python":%d,"sidecar_nodejs":%d,"sidecar_go":%d}\n' \
+    "${cpu_java}" "${cpu_python}" "${cpu_nodejs}" "${cpu_go}" "${col_cpu_usec}" \
+    "${sc_cpu_java}" "${sc_cpu_python}" "${sc_cpu_nodejs}" "${sc_cpu_go}" > "${TMP_DIR}/per_container_cpu.json"
+
+  # Verify no collector or app container OOM-killed or exited during the measured window
+  for c in "${app_cnames[@]}" "${col_cnames[@]}"; do
+    local oom running
+    oom="$(docker inspect -f '{{.State.OOMKilled}}' "${c}" 2>/dev/null || echo unknown)"
+    running="$(docker inspect -f '{{.State.Running}}' "${c}" 2>/dev/null || echo false)"
+    if [[ "${oom}" == "true" || "${running}" != "true" ]]; then
+      log "WARNING: container ${c} exited/OOMKilled during ${scenario}/${topo} (running=${running}, oom=${oom})"
+    fi
   done
 
   # Flush all 4 pods and wait 2.5s for final export drain
@@ -819,11 +863,46 @@ with open(f"{tmp_dir}/mem_samples.jsonl", encoding="utf-8") as f:
     for line in f:
         if line.strip():
             samples.append(json.loads(line))
-avg = lambda k: (sum(s[k] for s in samples) / len(samples)) if samples else 0.0
+avg = lambda k: (sum(s.get(k, 0) for s in samples) / len(samples)) if samples else 0.0
 
+with open(f"{tmp_dir}/per_container_cpu.json", encoding="utf-8") as f:
+    pc_cpu = json.load(f)
+
+cpu_pct = lambda usec: round((usec / (wall_s * 1e6)) * 100.0, 2)
 app_cpu_pct = (app_cpu_usec / (wall_s * 1e6)) * 100.0
 col_cpu_pct = (col_cpu_usec / (wall_s * 1e6)) * 100.0
 tot_cpu_pct = app_cpu_pct + col_cpu_pct
+cpu_ms_per_1k = round((tot_cpu_pct * 10000.0) / total_rps, 2) if total_rps > 0 else 0.0
+app_cpu_ms_per_1k = round((app_cpu_pct * 10000.0) / total_rps, 2) if total_rps > 0 else 0.0
+col_cpu_ms_per_1k = round((col_cpu_pct * 10000.0) / total_rps, 2) if total_rps > 0 else 0.0
+
+per_pod_cpu_pct = {
+    "go": cpu_pct(pc_cpu.get("go", 0)),
+    "java": cpu_pct(pc_cpu.get("java", 0)),
+    "nodejs": cpu_pct(pc_cpu.get("nodejs", 0)),
+    "python": cpu_pct(pc_cpu.get("python", 0)),
+    "collector": cpu_pct(pc_cpu.get("collector", 0)),
+}
+per_sidecar_cpu_pct = {
+    "go": cpu_pct(pc_cpu.get("sidecar_go", 0)),
+    "java": cpu_pct(pc_cpu.get("sidecar_java", 0)),
+    "nodejs": cpu_pct(pc_cpu.get("sidecar_nodejs", 0)),
+    "python": cpu_pct(pc_cpu.get("sidecar_python", 0)),
+}
+per_pod_ram_avg_mib = {
+    "go": round(avg("cur_go") / 1048576.0, 2),
+    "java": round(avg("cur_java") / 1048576.0, 2),
+    "nodejs": round(avg("cur_nodejs") / 1048576.0, 2),
+    "python": round(avg("cur_python") / 1048576.0, 2),
+    "collector": round(avg("col_cur") / 1048576.0, 2),
+}
+per_pod_anon_avg_mib = {
+    "go": round(avg("anon_go") / 1048576.0, 2),
+    "java": round(avg("anon_java") / 1048576.0, 2),
+    "nodejs": round(avg("anon_nodejs") / 1048576.0, 2),
+    "python": round(avg("anon_python") / 1048576.0, 2),
+    "collector": round(avg("col_anon") / 1048576.0, 2),
+}
 
 rec = {
     "scenario": scenario,
@@ -836,6 +915,13 @@ rec = {
     "app_cpu_pct": round(app_cpu_pct, 2),
     "collector_cpu_pct": round(col_cpu_pct, 2),
     "total_cpu_pct": round(tot_cpu_pct, 2),
+    "cpu_ms_per_1k_req": cpu_ms_per_1k,
+    "app_cpu_ms_per_1k_req": app_cpu_ms_per_1k,
+    "collector_cpu_ms_per_1k_req": col_cpu_ms_per_1k,
+    "per_pod_cpu_pct": per_pod_cpu_pct,
+    "per_sidecar_cpu_pct": per_sidecar_cpu_pct,
+    "per_pod_ram_avg_mib": per_pod_ram_avg_mib,
+    "per_pod_anon_avg_mib": per_pod_anon_avg_mib,
     "app_ram_avg_mib": round(avg("app_cur") / 1048576.0, 2),
     "app_anon_avg_mib": round(avg("app_anon") / 1048576.0, 2),
     "collector_ram_avg_mib": round(avg("col_cur") / 1048576.0, 2),
@@ -944,6 +1030,20 @@ for t in trials:
         f"{tram:.1f} ({tanon:.1f}) | "
         f"{sd:.2f}% / {ld:.2f}% / {md:.2f}% | {mmap_drops:,} ({lane_str}) / {q_drops} | {flag} |"
     )
+
+print("\n=== Per-Pod CPU% & Normalized Efficiency Breakdown ===\n")
+print("| Scenario | Topology | Go CPU% | Java CPU% | Node.js CPU% | Python CPU% | Collector CPU% | Total CPU% | CPU ms / 1k req |")
+print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+for t in trials:
+    pp = t.get("per_pod_cpu_pct", {})
+    ms1k = t.get("cpu_ms_per_1k_req", 0.0)
+    print(
+        f"| {t['scenario']} | {t['topology']} | "
+        f"{pp.get('go', 0.0):.1f}% | {pp.get('java', 0.0):.1f}% | "
+        f"{pp.get('nodejs', 0.0):.1f}% | {pp.get('python', 0.0):.1f}% | "
+        f"{pp.get('collector', 0.0):.1f}% | {t['total_cpu_pct']:.1f}% | {ms1k:.2f} |"
+    )
+
 if drop_alerts:
     print("\n=== Telemetry Drop Alerts ===")
     for a in drop_alerts:

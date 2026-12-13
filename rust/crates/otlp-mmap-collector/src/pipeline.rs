@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+use crate::compact::{CompactLogsBatch, CompactTracesBatch};
 use crate::exporter::{ExportProtocol, OtlpCompression, TelemetryExporter};
 use crate::logs::EventCollector;
 use crate::metrics::MetricStorage;
@@ -67,8 +68,8 @@ impl PrioritySignals {
     pub fn matches(&self, msg: &ExportMessage) -> bool {
         match msg {
             ExportMessage::Metrics(_) => self.metrics,
-            ExportMessage::Traces(_) => self.traces,
-            ExportMessage::Logs(_) => self.logs,
+            ExportMessage::Traces(_) | ExportMessage::OtapTraces(_) => self.traces,
+            ExportMessage::Logs(_) | ExportMessage::OtapLogs(_) => self.logs,
         }
     }
 }
@@ -660,11 +661,15 @@ impl Default for CollectorConfig {
     }
 }
 
-/// Export payload queued from a blocking mmap reader thread to the async OTLP/gRPC exporter task.
+/// Export payload queued from a blocking mmap reader thread to the async exporter tasks.
 pub enum ExportMessage {
     Metrics(ExportMetricsServiceRequest),
     Traces(ExportTraceServiceRequest),
     Logs(ExportLogsServiceRequest),
+    /// Native compact traces batch for direct `mmap -> Arrow` OTAP encoding (zero protobuf).
+    OtapTraces(CompactTracesBatch),
+    /// Native compact logs batch for direct `mmap -> Arrow` OTAP encoding (zero protobuf).
+    OtapLogs(CompactLogsBatch),
 }
 
 /// Synchronous single-file processor combining `MetricStorage`, `ActiveSpans`, and `EventCollector`.
@@ -673,6 +678,7 @@ pub struct FileProcessor {
     metrics: MetricStorage,
     traces: ActiveSpans,
     logs: EventCollector,
+    export_protocol: ExportProtocol,
     last_trace_log_flush: Instant,
     last_metric_flush: Instant,
     last_gc: Instant,
@@ -709,6 +715,7 @@ impl FileProcessor {
             metrics,
             traces: ActiveSpans::new(cfg.max_inflight_spans, cfg.span_stale_timeout),
             logs: EventCollector::new(cfg.max_log_batch_size),
+            export_protocol: cfg.export_protocol,
             last_trace_log_flush: now,
             last_metric_flush: now,
             last_gc: now,
@@ -757,6 +764,7 @@ impl FileProcessor {
         let metrics = &mut self.metrics;
         let traces = &mut self.traces;
         let logs = &mut self.logs;
+        let export_protocol = self.export_protocol;
         let dropped_exports = &mut self.dropped_exports;
         let last_trace_log_flush = &mut self.last_trace_log_flush;
 
@@ -770,42 +778,24 @@ impl FileProcessor {
                     && codec == CodecId::ColumnarSoa
                     && !logs.is_empty()
                     && logs.remaining_capacity() < 256
-                    && let Some(req) = logs.take_batch_otlp(&dict)
+                    && let Some(msg) = take_logs_export_msg(logs, &dict, export_protocol)
                 {
-                    send_export_bounded_raw(
-                        tx,
-                        &path,
-                        dropped_exports,
-                        ExportMessage::Logs(req),
-                        force,
-                    );
+                    send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
                     *last_trace_log_flush = now;
                 }
 
                 dispatch_frame(codec, signal, payload, &dict, metrics, traces, logs, now);
 
                 if logs.is_full()
-                    && let Some(req) = logs.take_batch_otlp(&dict)
+                    && let Some(msg) = take_logs_export_msg(logs, &dict, export_protocol)
                 {
-                    send_export_bounded_raw(
-                        tx,
-                        &path,
-                        dropped_exports,
-                        ExportMessage::Logs(req),
-                        force,
-                    );
+                    send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
                     *last_trace_log_flush = now;
                 }
                 if traces.is_completed_full()
-                    && let Some(req) = traces.take_completed_otlp(&dict)
+                    && let Some(msg) = take_traces_export_msg(traces, &dict, export_protocol)
                 {
-                    send_export_bounded_raw(
-                        tx,
-                        &path,
-                        dropped_exports,
-                        ExportMessage::Traces(req),
-                        force,
-                    );
+                    send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
                     *last_trace_log_flush = now;
                 }
             },
@@ -875,11 +865,12 @@ impl FileProcessor {
             || now.duration_since(self.last_trace_log_flush) >= self.flush_interval
         {
             let dict = Arc::clone(self.reader.dict());
-            if let Some(req) = self.traces.take_completed_otlp(&dict) {
-                self.send_export_bounded(tx, ExportMessage::Traces(req), force);
+            let proto = self.export_protocol;
+            if let Some(msg) = take_traces_export_msg(&mut self.traces, &dict, proto) {
+                self.send_export_bounded(tx, msg, force);
             }
-            if let Some(req) = self.logs.take_batch_otlp(&dict) {
-                self.send_export_bounded(tx, ExportMessage::Logs(req), force);
+            if let Some(msg) = take_logs_export_msg(&mut self.logs, &dict, proto) {
+                self.send_export_bounded(tx, msg, force);
             }
             self.last_trace_log_flush = now;
         }
@@ -937,6 +928,32 @@ impl FileProcessor {
         }
         self.traces.flush_inflight_on_shutdown();
         self.flush_exports(tx, true);
+    }
+}
+
+#[inline]
+fn take_logs_export_msg(
+    logs: &mut EventCollector,
+    dict: &otlp_mmap_core::dict::DictionaryReader,
+    protocol: ExportProtocol,
+) -> Option<ExportMessage> {
+    match protocol {
+        ExportProtocol::Otap => logs.take_batch_compact(dict).map(ExportMessage::OtapLogs),
+        ExportProtocol::Otlp => logs.take_batch_otlp(dict).map(ExportMessage::Logs),
+    }
+}
+
+#[inline]
+fn take_traces_export_msg(
+    traces: &mut ActiveSpans,
+    dict: &otlp_mmap_core::dict::DictionaryReader,
+    protocol: ExportProtocol,
+) -> Option<ExportMessage> {
+    match protocol {
+        ExportProtocol::Otap => traces
+            .take_completed_compact(dict)
+            .map(ExportMessage::OtapTraces),
+        ExportProtocol::Otlp => traces.take_completed_otlp(dict).map(ExportMessage::Traces),
     }
 }
 
@@ -1084,6 +1101,16 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                     ExportMessage::Logs(req) => {
                         if let Err(e) = exp.export_logs(req).await {
                             tracing::warn!(error = %e, "logs export error");
+                        }
+                    }
+                    ExportMessage::OtapTraces(batch) => {
+                        if let Err(e) = exp.export_traces_compact(batch).await {
+                            tracing::warn!(error = %e, "compact OTAP traces export error");
+                        }
+                    }
+                    ExportMessage::OtapLogs(batch) => {
+                        if let Err(e) = exp.export_logs_compact(batch).await {
+                            tracing::warn!(error = %e, "compact OTAP logs export error");
                         }
                     }
                 }

@@ -3,14 +3,17 @@
 //! `otlp-mmap-collector`: Zero-allocation OTLP-MMAP v2 collector daemon with OTLP/gRPC and
 //! OTAP (OpenTelemetry with Apache Arrow) exporters.
 
+pub mod compact;
 pub mod convert;
 pub mod exporter;
 pub mod logs;
 pub mod metrics;
 pub mod otap;
+pub mod otap_views;
 pub mod pipeline;
 pub mod traces;
 
+pub use compact::{CompactLogsBatch, CompactTracesBatch};
 pub use exporter::{ExportProtocol, OtlpCompression, OtlpGrpcExporter, TelemetryExporter};
 pub use logs::EventCollector;
 pub use metrics::MetricStorage;

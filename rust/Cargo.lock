@@ -2742,6 +2742,7 @@ dependencies = [
  "criterion",
  "opentelemetry-proto",
  "otel-arrow-dfe-pdata",
+ "otel-arrow-dfe-pdata-views",
  "otlp-mmap-core",
  "otlp-mmap-sdk",
  "parking_lot",

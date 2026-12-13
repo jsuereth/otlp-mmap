@@ -23,6 +23,7 @@ libc = "0.2"
 memmap2 = "0.9"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "metrics", "trace", "logs"] }
 otel-arrow-dfe-pdata = "0.68.0"
+otel-arrow-dfe-pdata-views = "0.54.1"
 parking_lot = "0.12"
 prost = "0.14"
 smallvec = "1"
