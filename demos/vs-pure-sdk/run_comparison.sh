@@ -303,12 +303,13 @@ wait_http_ready() {
 
 scrape_otelcol_counts() {
   local net="$1"
-  local metrics_text
-  metrics_text="$(docker run --rm --user 10001:10001 --network "${net}" "${CURL_IMAGE}" -sf "http://${RUN_ID}-otelcol:8888/metrics" 2>/dev/null || true)"
-  python3 -c '
-import sys, json
-txt = sys.stdin.read()
-def sum_metric(prefix):
+  local metrics_8888 metrics_8889
+  metrics_8888="$(docker run --rm --user 10001:10001 --network "${net}" "${CURL_IMAGE}" -sf "http://${RUN_ID}-otelcol:8888/metrics" 2>/dev/null || true)"
+  metrics_8889="$(docker run --rm --user 10001:10001 --network "${net}" "${CURL_IMAGE}" -sf "http://${RUN_ID}-otelcol:8889/metrics" 2>/dev/null || true)"
+  python3 - "${metrics_8888}" "${metrics_8889}" <<'PYEOF'
+import json, re, sys
+txt8888, txt8889 = sys.argv[1], sys.argv[2]
+def sum_metric(txt, prefix):
     total = 0.0
     for line in txt.splitlines():
         if line.startswith("#") or not line.strip():
@@ -321,12 +322,30 @@ def sum_metric(prefix):
                 except ValueError:
                     pass
     return int(round(total))
+
+counter_obs = 0
+hist_obs = 0
+for line in txt8889.splitlines():
+    if line.startswith("#") or not line.strip():
+        continue
+    sline = line.strip()
+    mc = re.match(r"^http_server_requests[a-z_]*_total\{[^}]*\}\s+([0-9eE.+-]+)$", sline)
+    if mc:
+        counter_obs += int(round(float(mc.group(1))))
+        continue
+    mh = re.match(r"^http_server_duration_ms[a-z_]*_count\{[^}]*\}\s+([0-9eE.+-]+)$", sline)
+    if mh:
+        hist_obs += int(round(float(mh.group(1))))
+
 print(json.dumps({
-    "spans": sum_metric("otelcol_receiver_accepted_spans"),
-    "metric_points": sum_metric("otelcol_receiver_accepted_metric_points"),
-    "logs": sum_metric("otelcol_receiver_accepted_log_records"),
+    "spans": sum_metric(txt8888, "otelcol_receiver_accepted_spans"),
+    "metric_points": sum_metric(txt8888, "otelcol_receiver_accepted_metric_points"),
+    "logs": sum_metric(txt8888, "otelcol_receiver_accepted_log_records"),
+    "metric_counter_obs": counter_obs,
+    "metric_hist_obs": hist_obs,
+    "metric_observations": counter_obs + hist_obs,
 }))
-' <<< "${metrics_text}"
+PYEOF
 }
 
 run_single_trial() {
@@ -558,10 +577,17 @@ run_single_trial() {
   otelcol_counts="$(scrape_otelcol_counts "${net}")"
 
   local dropped_frames=0
+  local dropped_lanes_json='{"metrics":0,"traces":0,"logs":0}'
   if is_mmap_mode "${mode}"; then
-    dropped_frames="$(docker run --rm --user 10001:10001 -v "${vol}:/otlp/export:ro" \
-      "${HELPER_IMAGE}" sh -c "od -An -tu8 -j88 -N8 ${mmap_file} 2>/dev/null | tr -d ' '" || echo 0)"
-    dropped_frames="${dropped_frames:-0}"
+    dropped_lanes_json="$(docker run --rm --user 10001:10001 -v "${vol}:/otlp/export:ro" \
+      "${HELPER_IMAGE}" sh -c "
+        tot=\$(od -An -tu8 -j88 -N8 ${mmap_file} 2>/dev/null | tr -d ' ')
+        lm=\$(od -An -tu8 -j312 -N8 ${mmap_file} 2>/dev/null | tr -d ' ')
+        lt=\$(od -An -tu8 -j376 -N8 ${mmap_file} 2>/dev/null | tr -d ' ')
+        ll=\$(od -An -tu8 -j440 -N8 ${mmap_file} 2>/dev/null | tr -d ' ')
+        printf '{\"total\":%s,\"metrics\":%s,\"traces\":%s,\"logs\":%s}' \"\${tot:-0}\" \"\${lm:-0}\" \"\${lt:-0}\" \"\${ll:-0}\"
+      " || echo '{"total":0,"metrics":0,"traces":0,"logs":0}')"
+    dropped_frames="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("total",0))' "${dropped_lanes_json}" 2>/dev/null || echo 0)"
   fi
 
   # 7. Record complete trial result as one JSON line
@@ -571,7 +597,7 @@ run_single_trial() {
     "${app_cpu0}" "${app_cpu1}" "${app_peak}" \
     "${col_cpu0}" "${col_cpu1}" "${col_peak}" \
     "${otel_rx0}" "${otel_rx1}" "${otel_tx0}" "${otel_tx1}" \
-    "${dropped_frames}" "${warmup_json_file}" "${load_json_file}" "${mem_log}" "${otelcol_counts}" >> "${RESULTS_JSONL}" <<'PYEOF'
+    "${dropped_frames}" "${dropped_lanes_json}" "${warmup_json_file}" "${load_json_file}" "${mem_log}" "${otelcol_counts}" >> "${RESULTS_JSONL}" <<'PYEOF'
 import json, sys
 
 (
@@ -581,8 +607,8 @@ import json, sys
     app_cpu0, app_cpu1, app_peak,
     col_cpu0, col_cpu1, col_peak,
     otel_rx0, otel_rx1, otel_tx0, otel_tx1,
-    dropped_frames, warmup_json_file, load_json_file, mem_log, otelcol_counts_str,
-) = sys.argv[1:24]
+    dropped_frames, dropped_lanes_str, warmup_json_file, load_json_file, mem_log, otelcol_counts_str,
+) = sys.argv[1:25]
 
 with open(warmup_json_file, "r", encoding="utf-8") as fh:
     warmup_load = json.load(fh)
@@ -627,6 +653,21 @@ def delivery_pct(received, expected):
 
 span_drop = drop_pct(otelcol["spans"], expected_events)
 log_drop = drop_pct(otelcol["logs"], expected_events)
+expected_metric_obs = 2 * expected_events
+received_metric_obs = int(otelcol.get("metric_observations", 0))
+metric_drop = drop_pct(received_metric_obs, expected_metric_obs)
+dropped_lanes = json.loads(dropped_lanes_str)
+dropped_lanes_clean = {
+    "metrics": int(dropped_lanes.get("metrics", 0)),
+    "traces": int(dropped_lanes.get("traces", 0)),
+    "logs": int(dropped_lanes.get("logs", 0)),
+}
+has_drops = (
+    span_drop > 0.1
+    or log_drop > 0.1
+    or metric_drop > 0.1
+    or int(dropped_frames) > 0
+)
 
 record = {
     "lang": lang,
@@ -675,11 +716,16 @@ record = {
     "otelcol_received": otelcol,
     "expected_spans": expected_events,
     "expected_logs": expected_events,
+    "expected_metric_observations": expected_metric_obs,
     "span_drop_pct": span_drop,
     "log_drop_pct": log_drop,
+    "metric_drop_pct": metric_drop,
     "span_delivery_pct": delivery_pct(otelcol["spans"], expected_events),
     "log_delivery_pct": delivery_pct(otelcol["logs"], expected_events),
+    "metric_delivery_pct": delivery_pct(received_metric_obs, expected_metric_obs),
     "mmap_dropped_frames": int(dropped_frames),
+    "mmap_dropped_lanes": dropped_lanes_clean,
+    "has_drops": has_drops,
 }
 
 print(json.dumps(record))
@@ -696,6 +742,8 @@ l = last["load"]
 a = last["app"]
 t = last["total"]
 n = last["network"]
+lanes = last.get("mmap_dropped_lanes", {})
+flag = " [DROP ALERT]" if last.get("has_drops") else ""
 print(
     f"  verified [{lang}/{mode}/{case_name}/c={conc}] "
     f"rps={l['throughput_rps']:,.1f}, p99={l['latency_p99_ms']:.2f}ms, "
@@ -704,8 +752,13 @@ print(
     f"net={n['rx_mib']:.2f}MiB ({n['rx_bytes_per_req']:.1f}B/req) | "
     f"spans={c['spans']:,}/{last['expected_spans']:,} (drop {last['span_drop_pct']:.2f}%), "
     f"logs={c['logs']:,}/{last['expected_logs']:,} (drop {last['log_drop_pct']:.2f}%), "
-    f"metrics={c['metric_points']:,}"
-    + (f", mmap_dropped_frames={last['mmap_dropped_frames']}" if mode in ("mmap", "mmap-otap") else ""),
+    f"metrics_obs={c.get('metric_observations',0):,}/{last.get('expected_metric_observations',0):,} (drop {last.get('metric_drop_pct',0.0):.2f}%, pts={c['metric_points']:,})"
+    + (
+        f", mmap_drops={last['mmap_dropped_frames']:,} (M={lanes.get('metrics',0)}/T={lanes.get('traces',0)}/L={lanes.get('logs',0)})"
+        if mode in ("mmap", "mmap-otap")
+        else ""
+    )
+    + flag,
     file=sys.stderr,
 )
 if c["spans"] <= 0 or c["metric_points"] <= 0 or c["logs"] <= 0:
@@ -933,7 +986,7 @@ for case_name in cases:
     print("")
     print("### Raw Measured Metrics (OTel SDK OTLP vs OTLP-MMAP OTLP vs OTLP-MMAP OTAP)")
     print("")
-    print("| Language | Component | Throughput (req/s) | p50 (ms) | p99 (ms) | Avg CPU% | CPU ms/1k | RAM Avg (MiB) | Anon RSS (MiB) | Net MiB | Net B/req | Spans / Metrics / Logs | Span/Log Drop % | MMap Drops |")
+    print("| Language | Component | Throughput (req/s) | p50 (ms) | p99 (ms) | Avg CPU% | CPU ms/1k | RAM Avg (MiB) | Anon RSS (MiB) | Net MiB | Net B/req | Spans / Metrics / Logs | Span / Log / Metric Drop % | MMap Drops (M/T/L) |")
     print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
     for lang in langs:
         for mode in ("pure", "mmap", "mmap-otap"):
@@ -947,31 +1000,34 @@ for case_name in cases:
             n = rec["network"]
             oc = rec["otelcol_received"]
             d = rec["mmap_dropped_frames"]
+            dl = rec.get("mmap_dropped_lanes", {})
+            d_str = f"{d:,} ({dl.get('metrics',0)}/{dl.get('traces',0)}/{dl.get('logs',0)})" if dl else f"{d:,}"
+            md_pct = rec.get("metric_drop_pct", 0.0)
             if mode == "pure":
                 print(
                     f"| {lang} | {mode_titles[mode]} | {l['throughput_rps']:,.1f} | {l['latency_p50_ms']:.2f} | {l['latency_p99_ms']:.2f} "
                     f"| {a['cpu_pct']:.1f}% | {a['cpu_ms_per_1k_req']:.2f} | {a['ram_avg_mib']:.1f} | {a['anon_avg_mib']:.1f} "
                     f"| {n['rx_mib']:.2f} | {n['rx_bytes_per_req']:.1f} "
-                    f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}% | - |"
+                    f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}% / {md_pct:.2f}% | - |"
                 )
             else:
                 tag = "OTLP" if mode == "mmap" else "OTAP"
                 print(
                     f"| {lang} | MMAP ({tag}) App only | {l['throughput_rps']:,.1f} | {l['latency_p50_ms']:.2f} | {l['latency_p99_ms']:.2f} "
                     f"| {a['cpu_pct']:.1f}% | {a['cpu_ms_per_1k_req']:.2f} | {a['ram_avg_mib']:.1f} | {a['anon_avg_mib']:.1f} "
-                    f"| *(via sidecar)* | *(via sidecar)* | *(via sidecar)* | *(via sidecar)* | {d:,} |"
+                    f"| *(via sidecar)* | *(via sidecar)* | *(via sidecar)* | *(via sidecar)* | {d_str} |"
                 )
                 print(
                     f"| {lang} | MMAP ({tag}) Sidecar | - | - | - "
                     f"| {c['cpu_pct']:.1f}% | {c['cpu_ms_per_1k_req']:.2f} | {c['ram_avg_mib']:.1f} | {c['anon_avg_mib']:.1f} "
                     f"| {n['rx_mib']:.2f} | {n['rx_bytes_per_req']:.1f} "
-                    f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}% | - |"
+                    f"| {oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,} | {rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}% / {md_pct:.2f}% | - |"
                 )
                 print(
                     f"| {lang} | **{mode_titles[mode]} Total** | **{l['throughput_rps']:,.1f}** | **{l['latency_p50_ms']:.2f}** | **{l['latency_p99_ms']:.2f}** "
                     f"| **{t['cpu_pct']:.1f}%** | **{t['cpu_ms_per_1k_req']:.2f}** | **{t['ram_avg_mib']:.1f}** | **{t['anon_avg_mib']:.1f}** "
                     f"| **{n['rx_mib']:.2f}** | **{n['rx_bytes_per_req']:.1f}** "
-                    f"| **{oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,}** | **{rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}%** | **{d:,}** |"
+                    f"| **{oc['spans']:,} / {oc['metric_points']:,} / {oc['logs']:,}** | **{rec['span_drop_pct']:.2f}% / {rec['log_drop_pct']:.2f}% / {md_pct:.2f}%** | **{d_str}** |"
                 )
 
     lang_labels = {"java": "Java", "python": "Python", "go": "Go", "nodejs": "Node.js"}
@@ -1004,7 +1060,7 @@ if sweep_rows:
     concs = sorted({int(r["concurrency"]) for r in sweep_rows})
     for lang in langs:
         print(f"\n### {lang.upper()} Concurrency Scaling")
-        print("| c | Mode | Throughput (req/s) | p99 (ms) | App CPU% | Sidecar CPU% | Total CPU% | Total CPU ms/1k | Total RAM | Net MiB | Net B/req | Span/Log Drop % | MMap Drops |")
+        print("| c | Mode | Throughput (req/s) | p99 (ms) | App CPU% | Sidecar CPU% | Total CPU% | Total CPU ms/1k | Total RAM | Net MiB | Net B/req | Span/Log/Metric Drop % | MMap Drops |")
         print("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for c in concs:
             for mode in ("pure", "mmap", "mmap-otap"):
@@ -1017,8 +1073,26 @@ if sweep_rows:
                     f"| {r['app']['cpu_pct']:.1f}% | {r['collector']['cpu_pct']:.1f}% | {r['total']['cpu_pct']:.1f}% "
                     f"| {r['total']['cpu_ms_per_1k_req']:.1f} | {r['total']['ram_avg_mib']:.1f} "
                     f"| {n['rx_mib']:.2f} | {n['rx_bytes_per_req']:.1f} "
-                    f"| {r['span_drop_pct']:.1f}% / {r['log_drop_pct']:.1f}% | {r['mmap_dropped_frames']:,} |"
+                    f"| {r['span_drop_pct']:.1f}% / {r['log_drop_pct']:.1f}% / {r.get('metric_drop_pct', 0.0):.1f}% | {r['mmap_dropped_frames']:,} |"
                 )
+
+drop_alerts = []
+for r in rows:
+    sd = float(r.get("span_drop_pct", 0.0))
+    ld = float(r.get("log_drop_pct", 0.0))
+    md = float(r.get("metric_drop_pct", 0.0))
+    mm = int(r.get("mmap_dropped_frames", 0))
+    if sd > 0.1 or ld > 0.1 or md > 0.1 or mm > 0:
+        dl = r.get("mmap_dropped_lanes", {})
+        drop_alerts.append(
+            f"  [DROP ALERT] {r['case']}/{r['lang']}/{r['mode']}/c={r['concurrency']}: "
+            f"span_drop={sd:.2f}%, log_drop={ld:.2f}%, metric_drop={md:.2f}%, "
+            f"mmap_drops={mm:,} (M={dl.get('metrics',0)}/T={dl.get('traces',0)}/L={dl.get('logs',0)})"
+        )
+if drop_alerts:
+    print("\n### Telemetry Drop Alerts")
+    for a in drop_alerts:
+        print(a)
 PYEOF
 }
 

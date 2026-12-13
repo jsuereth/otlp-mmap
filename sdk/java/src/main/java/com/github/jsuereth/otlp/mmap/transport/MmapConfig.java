@@ -34,6 +34,7 @@ public final class MmapConfig {
     private final long startTimeUnixNano;
     private final long fileGeneration;
     private final int producerPid;
+    private final OverflowConfig overflowConfig;
 
     private MmapConfig(Builder b) {
         this.numSpscShards = b.numSpscShards;
@@ -64,6 +65,7 @@ public final class MmapConfig {
         }
         this.fileGeneration = gen;
         this.producerPid = b.producerPid >= 0 ? b.producerPid : (int) ProcessHandle.current().pid();
+        this.overflowConfig = b.overflowConfig != null ? b.overflowConfig : OverflowConfig.fromEnv();
         validate();
     }
 
@@ -236,6 +238,7 @@ public final class MmapConfig {
     public long startTimeUnixNano() { return startTimeUnixNano; }
     public long fileGeneration() { return fileGeneration; }
     public int producerPid() { return producerPid; }
+    public OverflowConfig overflowConfig() { return overflowConfig; }
 
     public int featureFlags() {
         int flags = 0;
@@ -270,6 +273,7 @@ public final class MmapConfig {
         private long startTimeUnixNano = 0L;
         private long fileGeneration = 0L;
         private int producerPid = -1;
+        private OverflowConfig overflowConfig = null;
 
         public Builder numSpscShards(int v) { this.numSpscShards = v; return this; }
         public Builder metricsSpscCap(long v) { this.metricsSpscCap = v; return this; }
@@ -294,6 +298,7 @@ public final class MmapConfig {
         public Builder startTimeUnixNano(long v) { this.startTimeUnixNano = v; return this; }
         public Builder fileGeneration(long v) { this.fileGeneration = v; return this; }
         public Builder producerPid(int v) { this.producerPid = v; return this; }
+        public Builder overflowConfig(OverflowConfig v) { this.overflowConfig = v; return this; }
 
         public MmapConfig build() {
             return new MmapConfig(this);

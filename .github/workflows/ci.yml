@@ -38,8 +38,10 @@ jobs:
         run: |
           bash -n demos/bench-compare.sh
           bash -n demos/vs-pure-sdk/run_comparison.sh
+          bash -n demos/node-daemon/run_flood_comparison.sh
           bash -n deploy/e2e/test_docker_e2e.sh
           bash -n deploy/e2e/test_k8s_e2e.sh
+          python3 -m py_compile demos/node-daemon/generate_charts.py
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
           python3 -m py_compile .github/scripts/build_gh_pages_index.py
 
@@ -49,12 +51,15 @@ jobs:
           python3 - <<'PYEOF'
           import glob, json, re, yaml
           yaml_files = sorted(
-              glob.glob("demos/**/*.yaml", recursive=True)
-              + glob.glob("demos/**/*.yml", recursive=True)
-              + glob.glob("deploy/**/*.yaml", recursive=True)
-              + glob.glob("deploy/**/*.yml", recursive=True)
-              + glob.glob(".github/workflows/*.yml")
-              + glob.glob(".github/actions/**/*.yml", recursive=True)
+              p for p in (
+                  glob.glob("demos/**/*.yaml", recursive=True)
+                  + glob.glob("demos/**/*.yml", recursive=True)
+                  + glob.glob("deploy/**/*.yaml", recursive=True)
+                  + glob.glob("deploy/**/*.yml", recursive=True)
+                  + glob.glob(".github/workflows/*.yml")
+                  + glob.glob(".github/actions/**/*.yml", recursive=True)
+              )
+              if "/templates/" not in p.replace("\\", "/")
           )
           assert yaml_files, "No YAML files found"
           for path in yaml_files:
@@ -86,6 +91,7 @@ jobs:
       - name: Validate Kubernetes Kustomize rendering
         run: |
           kubectl kustomize deploy/k8s/ >/dev/null
+          kubectl kustomize deploy/k8s/node-daemonset/ >/dev/null
 
   rust-tests:
     name: Rust Core, Collector & SDK

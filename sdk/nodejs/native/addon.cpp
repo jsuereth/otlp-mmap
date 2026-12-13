@@ -2810,6 +2810,8 @@ napi_value js_get_stats(napi_env env, napi_callback_info info) {
     check_napi(env, napi_create_object(env, &obj), "obj");
     set_prop(env, obj, "droppedFrames", make_u64_bigint(env, st.dropped_frames));
     set_prop(env, obj, "droppedBytes", make_u64_bigint(env, st.dropped_bytes));
+    set_prop(env, obj, "backpressureWaits", make_u64_bigint(env, st.backpressure_waits));
+    set_prop(env, obj, "shedFrames", make_u64_bigint(env, st.shed_frames));
     napi_value ld = nullptr;
     check_napi(env, napi_create_array_with_length(env, NUM_LANES, &ld), "ld");
     for (size_t i = 0; i < NUM_LANES; ++i) {

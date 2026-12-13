@@ -16,6 +16,8 @@ pub use logs::EventCollector;
 pub use metrics::MetricStorage;
 pub use otap::{IpcCompression, OtapDecoder, OtapEncoder, OtapError, OtapGrpcExporter};
 pub use pipeline::{
-    CollectorConfig, ExportMessage, FileProcessor, SYNC_DRAIN_BURST, run_collector,
+    CollectorConfig, DEFAULT_MAX_ACTIVE_FILES, DEFAULT_MAX_FILES_PER_SUBDIR,
+    DEFAULT_PER_FILE_EXPORT_QUEUE_CAP, ExportBackpressure, ExportMessage, ExportSink,
+    FileProcessor, SYNC_DRAIN_BURST, discover_candidate_paths, run_collector,
 };
 pub use traces::ActiveSpans;

@@ -248,7 +248,7 @@ impl OtlpGrpcExporter {
     pub async fn export_metrics(&self, req: ExportMetricsServiceRequest) -> Result<()> {
         let mut client = MetricsServiceClient::new(self.channel.clone());
         if let Some(enc) = self.compression.to_tonic_encoding() {
-            client = client.send_compressed(enc);
+            client = client.send_compressed(enc).accept_compressed(enc);
         }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
@@ -284,7 +284,7 @@ impl OtlpGrpcExporter {
     pub async fn export_traces(&self, req: ExportTraceServiceRequest) -> Result<()> {
         let mut client = TraceServiceClient::new(self.channel.clone());
         if let Some(enc) = self.compression.to_tonic_encoding() {
-            client = client.send_compressed(enc);
+            client = client.send_compressed(enc).accept_compressed(enc);
         }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
@@ -319,7 +319,7 @@ impl OtlpGrpcExporter {
     pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
         let mut client = LogsServiceClient::new(self.channel.clone());
         if let Some(enc) = self.compression.to_tonic_encoding() {
-            client = client.send_compressed(enc);
+            client = client.send_compressed(enc).accept_compressed(enc);
         }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {

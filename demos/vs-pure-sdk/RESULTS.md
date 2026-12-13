@@ -14,6 +14,8 @@ All results were collected live by [`./run_comparison.sh --sweep`](./run_compari
 
 ![Throughput & Concurrency Scaling Comparison](charts/throughput-comparison.svg)
 
+![3-Signal Telemetry Lossiness & Delivery Rate](charts/delivery-comparison.svg)
+
 ![CPU Utilization & Scaling Efficiency Comparison](charts/cpu-comparison.svg)
 
 ![Memory Footprint & Concurrency Scaling Comparison](charts/memory-comparison.svg)

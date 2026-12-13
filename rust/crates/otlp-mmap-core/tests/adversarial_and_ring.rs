@@ -227,7 +227,7 @@ fn adversarial_header_lane_and_columnar_rejections() {
     let mut raw_hdr = FileHeader {
         magic: *b"OTLPMMP2",
         version: 2,
-        feature_flags: 0x0000_0020, // reserved bit 5
+        feature_flags: 0x0000_0040, // reserved bit 6 (bit 5 is HAS_BACKPRESSURE_WAKEUP)
         start_time_unix_nano: 1,
         lane_dir_offset: 256,
         dict_offset: 13_312,
@@ -241,8 +241,12 @@ fn adversarial_header_lane_and_columnar_rejections() {
         collector_heartbeat_ns: 0,
         dropped_frames: 0,
         dropped_bytes: 0,
+        backpressure_waits: 0,
+        shed_frames: 0,
         wait_state: 0,
         wake_epoch: 0,
+        producer_waiters: 0,
+        space_epoch: 0,
     }
     .encode();
     assert!(matches!(

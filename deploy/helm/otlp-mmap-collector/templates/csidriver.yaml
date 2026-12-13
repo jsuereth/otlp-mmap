@@ -1,0 +1,13 @@
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: {{ .Values.csiDriver.name }}
+  labels:
+    {{- include "otlp-mmap-collector.labels" . | nindent 4 }}
+spec:
+  # Standard Kubernetes GA CSI Ephemeral driver: no PersistentVolumes or attach controller required.
+  attachRequired: false
+  podInfoOnMount: true
+  fsGroupPolicy: None
+  volumeLifecycleModes:
+    - Ephemeral

@@ -1,0 +1,49 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "otlp-mmap-collector.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otlp-mmap-collector.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "otlp-mmap-collector.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  # No ingress ports needed: telemetry enters solely via node-local isolated shared memory.
+  ingress: []
+  egress:
+    # Allow OTLP/OTAP export strictly to the downstream collector target
+    - to:
+        - {{- if .Values.networkPolicy.downstreamNamespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.downstreamNamespace | quote }}
+          {{- end }}
+          podSelector:
+            {{- if .Values.networkPolicy.downstreamPodSelector }}
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.downstreamPodSelector | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.egressGrpcPort }}
+    # Allow DNS resolution strictly to cluster CoreDNS (prevents external DNS exfiltration)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dnsPodSelector | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/otlp-mmap-core",
     "crates/otlp-mmap-collector",
+    "crates/otlp-mmap-csi-driver",
     "crates/otlp-mmap-sdk",
     "crates/otlp-mmap-pybindings",
 ]
@@ -30,6 +31,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", features = ["gzip", "zstd"] }
+tonic-prost = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

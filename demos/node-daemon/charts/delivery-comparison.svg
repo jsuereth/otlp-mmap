@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img">
+<style>text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;fill:#0f172a;}.sub{fill:#475569;font-size:12px;}.lbl{font-size:10.5px;fill:#334155;}.ok{font-size:10px;font-weight:700;fill:#15803d;}.loss{font-size:10px;font-weight:700;fill:#b91c1c;}</style>
+<rect x="0.5" y="0.5" width="1199" height="559" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+<text x="28" y="32" font-size="18" font-weight="700">Per-Node Collector: 3-Signal Telemetry Delivery &amp; Loss Rate</text>
+<text x="28" y="51" class="sub">Solid bar = delivered % (100% = lossless) · Red shaded remainder = dropped telemetry % (explicitly labeled on every row)</text>
+<rect x="28" y="64" width="12" height="12" rx="2.5" fill="#64748b"/>
+<text x="45" y="74" class="lbl" font-weight="500">Pure OTel SDKs</text>
+<rect x="263" y="64" width="12" height="12" rx="2.5" fill="#f59e0b"/>
+<text x="280" y="74" class="lbl" font-weight="500">4x Sidecar (OTLP+gzip)</text>
+<rect x="498" y="64" width="12" height="12" rx="2.5" fill="#2563eb"/>
+<text x="515" y="74" class="lbl" font-weight="500">1x Node Daemon (OTLP+gzip)</text>
+<rect x="733" y="64" width="12" height="12" rx="2.5" fill="#10b981"/>
+<text x="750" y="74" class="lbl" font-weight="500">1x Node Daemon (OTAP+zstd)</text>
+<rect x="968" y="64" width="14" height="12" rx="2" fill="#fee2e2" stroke="#f87171" stroke-dasharray="2.5,1.5"/>
+<text x="988" y="74" class="lbl" fill="#b91c1c" font-weight="600">Dropped %</text>
+<rect x="28.0" y="92.0" width="369.3" height="446.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+<text x="212.7" y="116.0" text-anchor="middle" font-size="14" font-weight="700">Traces (Spans)</text>
+<text x="42.0" y="145.0" font-size="11.5" font-weight="700" fill="#1e293b">Sustained (10.8k RPS)</text>
+<text x="104.0" y="168.0" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="112.0" y="156.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="112.0" y="156.0" width="169.3" height="16" rx="3" fill="#64748b"/>
+<text x="289.3" y="168.0" class="ok">100% (0% loss)</text>
+<text x="104.0" y="192.0" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="112.0" y="180.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="112.0" y="180.0" width="169.3" height="16" rx="3" fill="#f59e0b"/>
+<text x="289.3" y="192.0" class="ok">100% (0% loss)</text>
+<text x="104.0" y="216.0" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="112.0" y="204.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="112.0" y="204.0" width="169.3" height="16" rx="3" fill="#2563eb"/>
+<text x="289.3" y="216.0" class="ok">100% (0% loss)</text>
+<text x="104.0" y="240.0" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="112.0" y="228.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="112.0" y="228.0" width="169.3" height="16" rx="3" fill="#10b981"/>
+<text x="289.3" y="240.0" class="ok">100% (0% loss)</text>
+<line x1="40.0" y1="258.7" x2="385.3" y2="258.7" stroke="#e2e8f0"/>
+<text x="42.0" y="275.7" font-size="11.5" font-weight="700" fill="#1e293b">4-Pod Max Flood</text>
+<text x="104.0" y="298.7" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="112.0" y="286.7" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="112.0" y="286.7" width="169.3" height="16" rx="3" fill="#64748b"/>
+<text x="289.3" y="298.7" class="ok">100% (0% loss)</text>
+<text x="104.0" y="322.7" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="112.0" y="310.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="112.0" y="310.7" width="157.9" height="16" rx="3" fill="#f59e0b"/>
+<text x="289.3" y="322.7" class="loss">93.2% (-6.8%)</text>
+<text x="104.0" y="346.7" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="112.0" y="334.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="112.0" y="334.7" width="78.4" height="16" rx="3" fill="#2563eb"/>
+<text x="289.3" y="346.7" class="loss">46.3% (-53.7%)</text>
+<text x="104.0" y="370.7" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="112.0" y="358.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="112.0" y="358.7" width="119.0" height="16" rx="3" fill="#10b981"/>
+<text x="289.3" y="370.7" class="loss">70.3% (-29.7%)</text>
+<line x1="40.0" y1="389.3" x2="385.3" y2="389.3" stroke="#e2e8f0"/>
+<text x="42.0" y="406.3" font-size="11.5" font-weight="700" fill="#1e293b">Fairness (Py 200 + 3-Pod Flood)</text>
+<text x="104.0" y="429.3" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="112.0" y="417.3" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="112.0" y="417.3" width="169.3" height="16" rx="3" fill="#64748b"/>
+<text x="289.3" y="429.3" class="ok">100% (0% loss)</text>
+<text x="104.0" y="453.3" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="112.0" y="441.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="112.0" y="441.3" width="143.7" height="16" rx="3" fill="#f59e0b"/>
+<text x="289.3" y="453.3" class="loss">84.9% (-15.1%)</text>
+<text x="104.0" y="477.3" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="112.0" y="465.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="112.0" y="465.3" width="67.4" height="16" rx="3" fill="#2563eb"/>
+<text x="289.3" y="477.3" class="loss">39.8% (-60.2%)</text>
+<text x="104.0" y="501.3" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="112.0" y="489.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="112.0" y="489.3" width="77.5" height="16" rx="3" fill="#10b981"/>
+<text x="289.3" y="501.3" class="loss">45.8% (-54.2%)</text>
+<rect x="415.3" y="92.0" width="369.3" height="446.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+<text x="600.0" y="116.0" text-anchor="middle" font-size="14" font-weight="700">Logs</text>
+<text x="429.3" y="145.0" font-size="11.5" font-weight="700" fill="#1e293b">Sustained (10.8k RPS)</text>
+<text x="491.3" y="168.0" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="499.3" y="156.0" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="156.0" width="145.8" height="16" rx="3" fill="#64748b"/>
+<text x="676.7" y="168.0" class="loss">86.1% (-13.9%)</text>
+<text x="491.3" y="192.0" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="499.3" y="180.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="499.3" y="180.0" width="169.3" height="16" rx="3" fill="#f59e0b"/>
+<text x="676.7" y="192.0" class="ok">100% (0% loss)</text>
+<text x="491.3" y="216.0" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="499.3" y="204.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="499.3" y="204.0" width="169.3" height="16" rx="3" fill="#2563eb"/>
+<text x="676.7" y="216.0" class="ok">100% (0% loss)</text>
+<text x="491.3" y="240.0" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="499.3" y="228.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="499.3" y="228.0" width="169.3" height="16" rx="3" fill="#10b981"/>
+<text x="676.7" y="240.0" class="ok">100% (0% loss)</text>
+<line x1="427.3" y1="258.7" x2="772.7" y2="258.7" stroke="#e2e8f0"/>
+<text x="429.3" y="275.7" font-size="11.5" font-weight="700" fill="#1e293b">4-Pod Max Flood</text>
+<text x="491.3" y="298.7" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="499.3" y="286.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="286.7" width="131.8" height="16" rx="3" fill="#64748b"/>
+<text x="676.7" y="298.7" class="loss">77.8% (-22.2%)</text>
+<text x="491.3" y="322.7" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="499.3" y="310.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="310.7" width="167.7" height="16" rx="3" fill="#f59e0b"/>
+<text x="676.7" y="322.7" class="loss">99.0% (-1.0%)</text>
+<text x="491.3" y="346.7" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="499.3" y="334.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="334.7" width="102.1" height="16" rx="3" fill="#2563eb"/>
+<text x="676.7" y="346.7" class="loss">60.3% (-39.7%)</text>
+<text x="491.3" y="370.7" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="499.3" y="358.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="358.7" width="128.5" height="16" rx="3" fill="#10b981"/>
+<text x="676.7" y="370.7" class="loss">75.9% (-24.1%)</text>
+<line x1="427.3" y1="389.3" x2="772.7" y2="389.3" stroke="#e2e8f0"/>
+<text x="429.3" y="406.3" font-size="11.5" font-weight="700" fill="#1e293b">Fairness (Py 200 + 3-Pod Flood)</text>
+<text x="491.3" y="429.3" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="499.3" y="417.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="417.3" width="135.1" height="16" rx="3" fill="#64748b"/>
+<text x="676.7" y="429.3" class="loss">79.8% (-20.2%)</text>
+<text x="491.3" y="453.3" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="499.3" y="441.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="441.3" width="156.3" height="16" rx="3" fill="#f59e0b"/>
+<text x="676.7" y="453.3" class="loss">92.3% (-7.7%)</text>
+<text x="491.3" y="477.3" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="499.3" y="465.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="465.3" width="88.7" height="16" rx="3" fill="#2563eb"/>
+<text x="676.7" y="477.3" class="loss">52.4% (-47.6%)</text>
+<text x="491.3" y="501.3" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="499.3" y="489.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="499.3" y="489.3" width="114.5" height="16" rx="3" fill="#10b981"/>
+<text x="676.7" y="501.3" class="loss">67.6% (-32.4%)</text>
+<rect x="802.7" y="92.0" width="369.3" height="446.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+<text x="987.3" y="116.0" text-anchor="middle" font-size="14" font-weight="700">Metrics (Counter + Hist)</text>
+<text x="816.7" y="145.0" font-size="11.5" font-weight="700" fill="#1e293b">Sustained (10.8k RPS)</text>
+<text x="878.7" y="168.0" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="886.7" y="156.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="156.0" width="169.3" height="16" rx="3" fill="#64748b"/>
+<text x="1064.0" y="168.0" class="ok">100% (0% loss)</text>
+<text x="878.7" y="192.0" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="886.7" y="180.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="180.0" width="169.3" height="16" rx="3" fill="#f59e0b"/>
+<text x="1064.0" y="192.0" class="ok">100% (0% loss)</text>
+<text x="878.7" y="216.0" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="886.7" y="204.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="204.0" width="169.3" height="16" rx="3" fill="#2563eb"/>
+<text x="1064.0" y="216.0" class="ok">100% (0% loss)</text>
+<text x="878.7" y="240.0" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="886.7" y="228.0" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="228.0" width="169.3" height="16" rx="3" fill="#10b981"/>
+<text x="1064.0" y="240.0" class="ok">100% (0% loss)</text>
+<line x1="814.7" y1="258.7" x2="1160.0" y2="258.7" stroke="#e2e8f0"/>
+<text x="816.7" y="275.7" font-size="11.5" font-weight="700" fill="#1e293b">4-Pod Max Flood</text>
+<text x="878.7" y="298.7" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="886.7" y="286.7" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="286.7" width="169.3" height="16" rx="3" fill="#64748b"/>
+<text x="1064.0" y="298.7" class="ok">100% (0% loss)</text>
+<text x="878.7" y="322.7" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="886.7" y="310.7" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="310.7" width="169.3" height="16" rx="3" fill="#f59e0b"/>
+<text x="1064.0" y="322.7" class="ok">100% (0% loss)</text>
+<text x="878.7" y="346.7" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="886.7" y="334.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="886.7" y="334.7" width="153.2" height="16" rx="3" fill="#2563eb"/>
+<text x="1064.0" y="346.7" class="loss">90.5% (-9.5%)</text>
+<text x="878.7" y="370.7" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="886.7" y="358.7" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="886.7" y="358.7" width="162.4" height="16" rx="3" fill="#10b981"/>
+<text x="1064.0" y="370.7" class="loss">95.9% (-4.1%)</text>
+<line x1="814.7" y1="389.3" x2="1160.0" y2="389.3" stroke="#e2e8f0"/>
+<text x="816.7" y="406.3" font-size="11.5" font-weight="700" fill="#1e293b">Fairness (Py 200 + 3-Pod Flood)</text>
+<text x="878.7" y="429.3" text-anchor="end" class="lbl" font-weight="600">Pure OTel</text>
+<rect x="886.7" y="417.3" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="417.3" width="169.3" height="16" rx="3" fill="#64748b"/>
+<text x="1064.0" y="429.3" class="ok">100% (0% loss)</text>
+<text x="878.7" y="453.3" text-anchor="end" class="lbl" font-weight="600">4x Sidecar</text>
+<rect x="886.7" y="441.3" width="169.3" height="16" rx="3" fill="#e2e8f0"/>
+<rect x="886.7" y="441.3" width="169.3" height="16" rx="3" fill="#f59e0b"/>
+<text x="1064.0" y="453.3" class="ok">100% (0% loss)</text>
+<text x="878.7" y="477.3" text-anchor="end" class="lbl" font-weight="600">Node OTLP</text>
+<rect x="886.7" y="465.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="886.7" y="465.3" width="151.3" height="16" rx="3" fill="#2563eb"/>
+<text x="1064.0" y="477.3" class="loss">89.3% (-10.7%)</text>
+<text x="878.7" y="501.3" text-anchor="end" class="lbl" font-weight="600">Node OTAP</text>
+<rect x="886.7" y="489.3" width="169.3" height="16" rx="3" fill="#fee2e2" stroke="#f87171" stroke-width="1" stroke-dasharray="3,2"/>
+<rect x="886.7" y="489.3" width="151.1" height="16" rx="3" fill="#10b981"/>
+<text x="1064.0" y="501.3" class="loss">89.2% (-10.8%)</text>
+</svg>

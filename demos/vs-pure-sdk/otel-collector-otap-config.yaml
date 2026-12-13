@@ -16,9 +16,14 @@ processors:
   batch:
     timeout: 500ms
     send_batch_size: 2048
+  deltatocumulative: {}
 
 exporters:
   nop: {}
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    resource_to_telemetry_conversion:
+      enabled: true
 
 service:
   extensions: [health_check]
@@ -40,8 +45,8 @@ service:
       exporters: [nop]
     metrics:
       receivers: [otelarrow]
-      processors: [batch]
-      exporters: [nop]
+      processors: [batch, deltatocumulative]
+      exporters: [nop, prometheus]
     logs:
       receivers: [otelarrow]
       processors: [batch]

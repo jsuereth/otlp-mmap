@@ -46,7 +46,7 @@ OTLP-MMAP v2 separates telemetry production from collection across two independe
 | :--- | :--- | :--- | :--- |
 | **1. Producer Process Crash (`SIGKILL`/`SIGSEGV`/OOM)** | 100% of frames committed prior to signal delivery. | **Codec `0x01`** (default for Traces & Logs): **0 committed events**.<br>**Codec `0x02`** (process-local staging): at most `N - 1` rows per active writer (`N <= 256`, flush interval `<= 2 ms`).<br>**Codec `0x02` + MMap-Staged SPSC**: **0 committed rows** (salvaged from shard staging slab). | Crash-immediate commits on `0x01`; strict row/time bounds or mmap-backed staging slab on `0x02`. |
 | **2. Single Producer Thread Dies Mid-Write** | All other shards and all previously and subsequently committed frames. | At most **1 in-flight event** from the dead thread. **0 torn reads; 0 permanent Head-of-Line (HoL) stalls.** | SPSC shards publish `tail` strictly *after* writing the complete frame. MPSC shards use 2-phase negative-length reservation (`frame_len = -aligned_len`), allowing tombstone skip after `tombstone_timeout_ms` or dead PID detection. |
-| **3. Collector Crash, Restart, or Downstream Outage** | Entire mmap ring acts as an isolated shock absorber while the producer continues non-blocking. | **0 events** while `outage_duration <= T_survive`. Once a lane is full, tail-drop increments `dropped_frames`, `dropped_bytes`, and `lane_dropped_frames`. | 3 signal-isolated lanes (Metrics, Traces, Logs) so metric bursts cannot evict crash-critical traces/logs; byte-stream packing + SoA + `AttributeSet` interning. |
+| **3. Collector Crash, Restart, or Downstream Outage** | Entire mmap ring acts as an isolated shock absorber while the producer applies its configured overflow policy (non-blocking tail-drop by default; optional bounded/lossless backpressure or watermark shedding, Section 10.3). | **0 events** while `outage_duration <= T_survive`. Once a lane is full (or watermark shedding triggers), dropped/shed frames increment `dropped_frames`, `dropped_bytes`, `lane_dropped_frames` (and `shed_frames` when enabled). Blocking modes fail open once `collector_heartbeat_ns` goes stale. | 3 signal-isolated lanes (Metrics, Traces, Logs) so metric bursts cannot evict crash-critical traces/logs; byte-stream packing + SoA + `AttributeSet` interning; optional `HAS_BACKPRESSURE_WAKEUP` and per-file collector backpressure (Section 10.3–10.4). |
 | **4. Collector Crash Holding Unexported State** | Unconsumed frames and optionally un-acknowledged frames `[acked_head..tail)`. | At most 1 export flush window, or **0 events (at-least-once)** when checkpointed `acked_head` is used. | Optional deferred `head` / `acked_head` advancement after OTLP/OTAP export ACK. |
 
 ### 2.2 Strict Security & Memory-Safety Boundaries
@@ -62,7 +62,7 @@ Implementations **MUST** enforce all of the following hard limits on both write 
 5. **Bounded File, Ring & Dictionary Growth**: Readers **MUST** enforce collector-side hard ceilings before mapping rings or dictionary regions: `file_len <= 256 MiB`, total ring data bytes across all 3 lanes `<= 128 MiB`, `max_dict_bytes <= 128 MiB` (default `64 MiB` when `0`), and single dictionary entry size `<= 64 KiB`. When an append would exceed `max_dict_bytes`, the producer **SHOULD** initiate file rotation (transitioning `producer_state` to `DRAINING (2)` on the old file and opening a new file with a fresh `file_generation`).
 6. **Histogram & Summary Bounds**: `MetricRef` (`entry_kind = 4`) **MUST** enforce `boundary_count <= 1024` for `ExplicitHistogram` and `quantile_count <= 64` for `Summary`.
 7. **Snapshot-Copy Decoding & File Hygiene**: Collectors treating shared memory as an untrusted boundary **MUST** copy frame payloads and dictionary entries from `MAP_SHARED` pages into consumer-private memory via relaxed atomic loads before validation/decoding (preventing TOCTOU mutation and aliasing UB), open files with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, and verify `S_ISREG` on the opened file descriptor.
-8. **POSIX `SIGBUS` Boundary (`ftruncate` Truncation)**: On POSIX `tmpfs` / regular-file mappings, if a compromised process with write permission shrinks an actively mapped `.otlp` file via `ftruncate()`, the kernel delivers `SIGBUS` to any mapped reader on the next page fault. To eliminate **accidental** truncation, producers **MUST** create new `.otlp` files atomically via a unique temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, mode `0600` or `0660`) initialized to `ACTIVE` and published via `rename()`, **NEVER** calling `O_TRUNC` on an existing path. For **adversarial multi-tenancy**, deployments **SHOULD** isolate each untrusted workload with a dedicated sidecar collector (or use Linux `memfd_create` + `F_SEAL_SHRINK | F_SEAL_SEAL` passed over `SCM_RIGHTS`).
+8. **POSIX `SIGBUS` Boundary (`ftruncate` Truncation)**: On POSIX `tmpfs` / regular-file mappings, if a compromised process with write permission shrinks an actively mapped `.otlp` file via `ftruncate()`, the kernel delivers `SIGBUS` to any mapped reader on the next page fault. To eliminate **accidental** truncation, producers **MUST** create new `.otlp` files atomically via a unique temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, mode `0600` or `0660`) initialized to `ACTIVE` and published via `rename()`, **NEVER** calling `O_TRUNC` on an existing path. Shared multi-pod collectors **SHOULD** install an async-signal-safe `SA_SIGINFO` `SIGBUS` → `mmap(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED)` quarantine guard so a malicious truncation quarantines only the offending `(path, generation)` without crashing the daemon. For **adversarial multi-tenancy** requiring kernel-level enforcement, deployments **SHOULD** isolate each untrusted workload with a dedicated sidecar collector (or use Linux `memfd_create` + `F_SEAL_SHRINK | F_SEAL_SEAL` passed over `SCM_RIGHTS`).
 
 ---
 
@@ -117,12 +117,16 @@ Total size: **`256` bytes** (`4` cache lines).
 | | `72` | 4 | `AtomicU32` | `producer_state` | Lifecycle state: `0 = INIT`, `1 = ACTIVE`, `2 = DRAINING`, `3 = CLOSED` (`Acquire`/`Release`). |
 | | `76` | 4 | `AtomicU32` | `collector_pid` | OS PID of active collector (`0` if detached; `Relaxed`). |
 | | `80` | 8 | `AtomicU64` | `collector_heartbeat_ns` | UNIX epoch ns updated periodically by collector (`Relaxed`). |
-| | `88` | 8 | `AtomicU64` | `dropped_frames` | Cumulative frames dropped across all lanes due to full ring or oversize (`Relaxed`). |
+| | `88` | 8 | `AtomicU64` | `dropped_frames` | Cumulative frames dropped (including watermark-shed frames) across all lanes due to full ring, shedding, or oversize (`Relaxed`). |
 | | `96` | 8 | `AtomicU64` | `dropped_bytes` | Cumulative payload bytes dropped across all lanes (`Relaxed`). |
-| | `104` | 24 | `[u8; 24]` | `_pad_cl1` | **MUST** be `0`. |
-| **CL2** *(Global Wakeup)* | `128` | 4 | `AtomicU32` | `wait_state` | `0 = RUNNING`, `1 = SLEEPING`. Linux shared `futex` word (Section 10). |
-| | `132` | 4 | `AtomicU32` | `wake_epoch` | Monotonic wakeup counter (`fetch_add(1, Release)` on doorbell notify). |
-| | `136` | 56 | `[u8; 56]` | `_pad_cl2` | **MUST** be `0`. |
+| | `104` | 8 | `AtomicU64` | `backpressure_waits` | Cumulative producer writes that entered backpressure wait (`Relaxed`; `0` when `HAS_BACKPRESSURE_WAKEUP` is unset). |
+| | `112` | 8 | `AtomicU64` | `shed_frames` | Cumulative frames proactively shed by adaptive watermark policy (`Relaxed`; subset of `dropped_frames`; `0` when unused). |
+| | `120` | 8 | `[u8; 8]` | `_pad_cl1` | **MUST** be `0`. |
+| **CL2** *(Global Wakeup)* | `128` | 4 | `AtomicU32` | `wait_state` | `0 = RUNNING`, `1 = SLEEPING`. Linux shared `futex` word for Producer→Consumer wakeup (Section 10.1). |
+| | `132` | 4 | `AtomicU32` | `wake_epoch` | Monotonic Producer→Consumer wakeup counter (`fetch_add(1, Release)` on doorbell notify). |
+| | `136` | 4 | `AtomicU32` | `producer_waiters` | Active count of producer threads waiting for ring space (`SeqCst` Dekker paired with `space_epoch`; `0` when `HAS_BACKPRESSURE_WAKEUP` is unset, Section 10.3). |
+| | `140` | 4 | `AtomicU32` | `space_epoch` | Monotonic Consumer→Producer space-available `futex` word (`fetch_add(1, Release)` + `FUTEX_WAKE` when `head` advances and `producer_waiters > 0`; `0` when unset, Section 10.3). |
+| | `144` | 48 | `[u8; 48]` | `_pad_cl2` | **MUST** be `0`. |
 | **CL3** *(Reserved)* | `192` | 64 | `[u8; 64]` | `_reserved_cl3` | **MUST** be `0`. |
 
 ### 4.1 `feature_flags` Bit Definitions
@@ -134,7 +138,8 @@ Total size: **`256` bytes** (`4` cache lines).
 | `2` | `0x0000_0004` | `HAS_MMAP_STAGED_SOA` | Each SPSC shard includes a `4096 B` staging slab immediately after its data buffer (Section 6.1). |
 | `3` | `0x0000_0008` | `HAS_ATTR_SET_DICT` | Producer MAY write Dictionary v2 `AttributeSet` (`kind = 5`) entries and reference them in Measurements. |
 | `4` | `0x0000_0010` | `HAS_UDS_DOORBELL` | Companion `AF_UNIX` `SOCK_DGRAM` doorbell (`<mmap_path>.sock`) is enabled (Section 10.2). |
-| `5..31` | `0xFFFF_FFE0` | Reserved | **MUST** be `0`. |
+| `5` | `0x0000_0020` | `HAS_BACKPRESSURE_WAKEUP` | Producer and collector use `producer_waiters` and `space_epoch` (CL2 offsets `136..144`) for Consumer→Producer `futex` backpressure wakeup (Section 10.3). |
+| `6..31` | `0xFFFF_FFC0` | Reserved | **MUST** be `0`. |
 
 ---
 
@@ -207,9 +212,10 @@ Let `cap = spsc_shard_capacity`, `mask = cap - 1`. The single producer thread ma
    - If `aligned_len <= remaining`: `pad_bytes = 0`, `write_off = off`, `needed = aligned_len`.
    - Else (`aligned_len > remaining`): `pad_bytes = remaining` (guaranteed multiple of 8, `8 <= pad_bytes < max_frame_size`), `write_off = 0`, `needed = pad_bytes + aligned_len`.
 4. Capacity check (overflow-safe):
+   - Optional watermark shedding check (Section 10.3.3): if `shed_watermark_pct > 0` and estimated fill `(local_tail - cached_head) / cap >= shed_watermark_pct / 100`, refresh `cached_head = head.load(Acquire)` and evaluate priority shedding before writing.
    - If `local_tail + needed > cached_head + cap`:
      - Refresh `cached_head = head.load(Acquire)`.
-     - If still `local_tail + needed > cached_head + cap`, try MPSC overflow spill (Section 5.2); if overflow is also full, increment drop counters and return `Full`.
+     - If still `local_tail + needed > cached_head + cap`, try MPSC overflow spill (Section 5.2); if overflow is also full, execute the lane's configured overflow policy (`drop`, `block_timeout`, or `block`, Section 10.3). In `drop` mode (default), increment drop counters and return `Full`.
 5. If `pad_bytes > 0`, write a wraparound padding header at `data[off..off+8]`: `frame_len = pad_bytes as i32`, `codec_id = 0xFF`, `signal_kind = 0`, `frame_flags = 0`.
 6. Write frame at `data[write_off .. write_off + aligned_len]`:
    - Bytes `0..4`: `frame_len as i32` (positive, `8 + payload_len`)
@@ -273,9 +279,10 @@ Let `cap = mpsc_capacity`, `mask = cap - 1`. Each producer handle maintains a lo
    - If `aligned_len <= remaining`: `pad_bytes = 0`, `write_off = off`, `needed = aligned_len`.
    - Else: `pad_bytes = remaining`, `write_off = 0`, `needed = pad_bytes + aligned_len`.
    - Capacity check (overflow-safe — **MUST NOT** subtract `cur - cached_head` due to unsigned underflow when preempted!):
+     - Optional watermark shedding check (Section 10.3.3): if `shed_watermark_pct > 0` and estimated fill reaches the watermark, evaluate priority shedding *before* advancing `tail`.
      - If `cur + needed > cached_head + cap`:
        - Refresh `cached_head = head.load(Acquire)`.
-       - If still `cur + needed > cached_head + cap`, increment drop counters and return `Full`.
+       - If still `cur + needed > cached_head + cap`, execute the lane's configured overflow policy (`drop`, `block_timeout`, or `block`, Section 10.3) **before** performing the reservation CAS (never hold an uncommitted negative-length slot while waiting). In `drop` mode (default), increment drop counters and return `Full`.
    - Attempt `tail.compare_exchange_weak(cur, cur + needed, AcqRel, Relaxed)`. On failure, loop with updated `cur`.
 3. **Phase 1 — Negative-Length Reservation (Crash-Recovery Fence)**:
    - Immediately store the negative aligned length into the reserved data slot so a post-mortem or timeout consumer knows the exact byte span to skip if this thread dies mid-copy:
@@ -789,6 +796,63 @@ For non-Linux OSes (macOS, BSD) or runtimes without direct `SYS_futex` downcalls
 - The collector binds a non-blocking `AF_UNIX` `SOCK_DGRAM` socket at `<mmap_path>.sock` (unlinking stale sockets on startup) and polls it alongside its drain loop with a `250 ms` timeout.
 - When the producer's empty-transition guard fires and `wait_state.load(Relaxed) == 1`, it sends a 1-byte non-blocking datagram (`MSG_DONTWAIT`, ignoring `EAGAIN`/`ENOENT`/`ECONNREFUSED`) to `<mmap_path>.sock` and increments `wake_epoch`.
 
+### 10.3 Configurable Producer Overflow Policies & Backpressure
+
+Producers **MAY** be configured globally or per signal lane (`Metrics`, `Traces`, `Logs`) with one of four overflow policies trading telemetry completeness against application tail latency (see [ADR-010](../design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md)):
+
+| Policy | Environment Value | Behavior When Ring Is Full (or Above Watermark) |
+| :--- | :--- | :--- |
+| **Non-Blocking Tail-Drop** *(Default)* | `drop` | Immediately increments `dropped_frames`, `dropped_bytes`, `lane_dropped_frames` and returns `Full` (`0` stall). |
+| **Bounded-Timeout Backpressure** | `block_timeout` | Wakes the collector and waits up to `overflow_timeout_ms` (default `2 ms`, `1..=60000`) for space to free; if the deadline expires or the collector is stale/dead, fails open to tail-drop. |
+| **Lossless Blocking Backpressure** | `block` | Wakes the collector and waits until space frees (throttling application RPS to match collector drain rate), subject to the `overflow_dead_collector_ms` liveness watchdog (default `5000 ms` fail-open; explicit `0` = block indefinitely for batch/audit workloads). |
+| **Adaptive Watermark Shedding** | `shed` *(or orthogonal `shed_watermark_pct`)* | At `fill_pct >= shed_watermark_pct` (default `75%`, `50..=95%`), proactively sheds low-priority telemetry (logs `< WARN`, routine non-error traces) to reserve remaining headroom for `ERROR` signals and Metrics. Composes orthogonally with `drop`, `block_timeout`, or `block`. |
+
+#### 10.3.1 Mandatory Backpressure Safety Invariants
+
+Any producer implementing `block_timeout` or `block` **MUST** uphold all four invariants:
+
+1. **Pre-Reservation Wait Only (MPSC Deadlock Prevention)**: When waiting on an MPSC shard, a producer **MUST** wait *before* committing a negative-length reservation (`frame_len = -aligned_len`). Holding an uncommitted reservation while blocked would stall the consumer and trigger spurious tombstone skips.
+2. **Immediate Consumer Wakeup**: Before entering a backpressure wait loop, the producer **MUST** wake the collector (`notify()`, bypassing the empty-transition guard) and increment `backpressure_waits` (CL1 offset `104`, when enabled).
+3. **Dead-Collector Fast-Fail**: When `overflow_dead_collector_ms > 0`, the producer **MUST** inspect `collector_pid` (offset `76`) and `collector_heartbeat_ns` (offset `80`) prior to sleeping. If `collector_pid == 0`, the collector PID is confirmed dead, or `(now_ns - collector_heartbeat_ns) > overflow_dead_collector_ms * 1_000_000`, the producer **MUST** fail open immediately to tail-drop.
+4. **Shutdown & Cancellation Unblock**: Observing `producer_state >= DRAINING (2)` or caller context cancellation/thread interruption **MUST** exit the wait loop promptly and fail open to tail-drop.
+
+#### 10.3.2 Consumer→Producer Backpressure Wakeup (`HAS_BACKPRESSURE_WAKEUP`, Bit `5`)
+
+When `feature_flags` bit `5` (`0x0000_0020`) is set on Linux:
+
+- **Producer Wait Path**:
+  1. Perform a short adaptive spin (RECOMMENDED up to `64` `spin_loop`/`yield_now` iterations) re-checking `head.load(Acquire)`.
+  2. Increment `producer_waiters.fetch_add(1, SeqCst)` (CL2 offset `136`).
+  3. Snapshot `epoch = space_epoch.load(SeqCst)` (CL2 offset `140`).
+  4. Re-check ring capacity (`head.load(Acquire)`). If space is now available, decrement `producer_waiters.fetch_sub(1, Release)` and retry the write.
+  5. Otherwise invoke `syscall(SYS_futex, &space_epoch, FUTEX_WAIT, epoch, &timeout, NULL, 0)` **WITHOUT** `FUTEX_PRIVATE_FLAG`, clamping `timeout` to the remaining `overflow_timeout_ms` deadline (and `<= 10 ms` per wait slice in `block` mode so liveness and cancellation checks run promptly).
+  6. On return, decrement `producer_waiters.fetch_sub(1, Release)` and loop.
+- **Collector Space-Available Notify Path** *(Zero steady-state cost when `producer_waiters == 0`)*:
+  1. After advancing one or more shard `head.store(new_head, Release)` cursors in a drain batch, execute `fence(SeqCst)` only when `HAS_BACKPRESSURE_WAKEUP` is set on the file.
+  2. If `producer_waiters.load(Relaxed) > 0`:
+     - Increment `space_epoch.fetch_add(1, Release)`.
+     - Invoke `syscall(SYS_futex, &space_epoch, FUTEX_WAKE, INT_MAX, NULL, NULL, 0)` (without `FUTEX_PRIVATE_FLAG`).
+- **Backward-Compatible Fallback (Bit `5` Unset or Non-Linux)**: Producers running `block_timeout` or `block` without `HAS_BACKPRESSURE_WAKEUP` use short adaptive spin followed by bounded sleep backoff (`100 µs → 250 µs → 500 µs → 1 ms`, clamped to remaining deadline and `<= 10 ms`) polling `head.load(Acquire)`.
+
+#### 10.3.3 Adaptive Watermark Shedding Semantics
+
+When `shed_watermark_pct > 0`:
+- Producers estimate fill ratio via `(local_tail - cached_head) / capacity` (refreshing `cached_head` only when the estimate meets or exceeds the watermark).
+- Once `fill_pct >= shed_watermark_pct`:
+  - **Logs**: Shed records with `severity_number < shed_min_log_severity` (default `13 = WARN`).
+  - **Traces**: Shed routine `SpanStart` events according to `shed_trace_sample_rate` (default `0.0`), marking the SDK span handle as shed so subsequent `AddEvent`/`SetStatus`/`SpanEnd` frames for that span are suppressed cleanly (avoiding orphan partial spans in the collector).
+  - **Metrics**: Retain counter/histogram observations; SDKs **MAY** omit optional exemplars above the watermark.
+- Every shed event **MUST** increment `dropped_frames`, `lane_dropped_frames`, and (when enabled) `shed_frames` (CL1 offset `112`).
+
+### 10.4 Collector-Side Per-File Backpressure & Metrics Queue Priority
+
+Collectors watching one or more `.otlp` files **SHOULD** enforce two export-queue guarantees so producer overflow policies remain accurate end-to-end:
+
+1. **Metrics Priority Slot**: Within each file's bounded export queue, periodic `ExportMetricsServiceRequest` batches **SHOULD** occupy a dedicated priority slot separate from Trace/Log batches so Trace/Log floods cannot evict metric flushes.
+2. **Configurable Per-File Export Backpressure (`drop` vs. `block`)**:
+   - In `drop` mode (default), full per-file export queues drop excess batches non-blocking and emit queue-drop metrics/logs.
+   - In `block` mode, a full per-file export queue pauses **only that file's drain worker** (never affecting sibling files in multi-pod DaemonSets), propagating backpressure cleanly back into that file's mmap ring where the producer's configured Section 10.3 policy governs dropping, shedding, or throttling.
+
 ---
 
 ## 11. File Sizing, Cache Utilization & Outage-Survival Formulas
@@ -832,4 +896,5 @@ An implementation is **OTLP-MMAP v2 Compliant** if and only if it satisfies ever
 - [ ] **Codec `0x01`**: Implements `Measurement` (with optional `attr_set_ref` and `SpanContext`, without `start_time_unix_nano`), all 7 `SpanEvent` kinds, and `LogEvent` (with recursive `AnyValue` depth cap `64`).
 - [ ] **Codec `0x02`** *(required for collectors; optional for minimal SDKs)*: Implements 32 B Batch Header, natural column alignment, CSR attribute validation (monotonic offsets, bounds checks, single-pass UTF-8 validation on `string_arena`), and `row_count <= 256`, `total_attrs <= 4096`, `frame_len <= 8192`.
 - [ ] **Wakeup Protocol**: Implements empty-transition-guarded `wait_state` wakeup (`FUTEX_WAIT`/`FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG` on Linux with `<= 250 ms` timeout, and/or `AF_UNIX` `SOCK_DGRAM` doorbell fallback).
+- [ ] **Configurable Overflow & Backpressure** *(optional extension, `HAS_BACKPRESSURE_WAKEUP`)*: If implementing `block_timeout`, `block`, or `shed` (Section 10.3), upholds pre-reservation MPSC wait ordering, dead-collector `collector_heartbeat_ns` fast-fail, shutdown unblock, and accurate `dropped_frames` / `lane_dropped_frames` / `shed_frames` accounting.
 - [ ] **Conformance Vectors**: Passes byte-for-byte encode and decode verification against every vector in [`CONFORMANCE_VECTORS.md`](./CONFORMANCE_VECTORS.md) and zero-panic truncation/fuzz sweeps.

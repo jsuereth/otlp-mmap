@@ -80,6 +80,40 @@ impl SpscProducer {
             .store(tid, Ordering::Relaxed);
     }
 
+    /// Estimates ring occupancy percentage (`0..=100`), refreshing `cached_head` only when
+    /// the cached estimate meets or exceeds `refresh_threshold_pct` (`0 ns` overhead when below).
+    #[inline]
+    pub fn fill_pct(&mut self, shm: &ShmMapping, refresh_threshold_pct: u8) -> u8 {
+        if self.capacity == 0 {
+            return 100;
+        }
+        let est = ((self.local_tail.saturating_sub(self.cached_head) * 100) / self.capacity)
+            .min(100) as u8;
+        if est < refresh_threshold_pct {
+            return est;
+        }
+        self.cached_head = shm
+            .atomic_u64(self.shard_offset + SPSC_HEAD_OFF)
+            .load(Ordering::Acquire);
+        ((self.local_tail.saturating_sub(self.cached_head) * 100) / self.capacity).min(100) as u8
+    }
+
+    /// Refreshes `head` and returns `true` iff this SPSC shard has room for `aligned_len` bytes.
+    #[inline]
+    pub fn has_space_for(&mut self, shm: &ShmMapping, aligned_len: usize) -> bool {
+        self.cached_head = shm
+            .atomic_u64(self.shard_offset + SPSC_HEAD_OFF)
+            .load(Ordering::Acquire);
+        let off = (self.local_tail & self.mask) as usize;
+        let remaining = (self.capacity as usize) - off;
+        let needed = if aligned_len <= remaining {
+            aligned_len as u64
+        } else {
+            (remaining + aligned_len) as u64
+        };
+        self.local_tail + needed <= self.cached_head + self.capacity
+    }
+
     /// Writes a pre-encoded payload into this SPSC shard (zero CAS).
     pub fn try_write(
         &mut self,
@@ -463,6 +497,45 @@ impl MpscProducer {
         }
     }
 
+    /// Estimates MPSC ring occupancy percentage (`0..=100`), refreshing `cached_head` only when
+    /// the cached estimate meets or exceeds `refresh_threshold_pct`.
+    #[inline]
+    pub fn fill_pct(&mut self, shm: &ShmMapping, refresh_threshold_pct: u8) -> u8 {
+        if self.capacity == 0 {
+            return 100;
+        }
+        let cur = shm
+            .atomic_u64(self.shard_offset + MPSC_TAIL_OFF)
+            .load(Ordering::Relaxed);
+        let est = ((cur.saturating_sub(self.cached_head) * 100) / self.capacity).min(100) as u8;
+        if est < refresh_threshold_pct {
+            return est;
+        }
+        self.cached_head = shm
+            .atomic_u64(self.shard_offset + MPSC_HEAD_OFF)
+            .load(Ordering::Acquire);
+        ((cur.saturating_sub(self.cached_head) * 100) / self.capacity).min(100) as u8
+    }
+
+    /// Refreshes `head` and returns `true` iff this MPSC shard currently has room for `aligned_len`.
+    #[inline]
+    pub fn has_space_for(&mut self, shm: &ShmMapping, aligned_len: usize) -> bool {
+        let cur = shm
+            .atomic_u64(self.shard_offset + MPSC_TAIL_OFF)
+            .load(Ordering::Relaxed);
+        self.cached_head = shm
+            .atomic_u64(self.shard_offset + MPSC_HEAD_OFF)
+            .load(Ordering::Acquire);
+        let off = (cur & self.mask) as usize;
+        let remaining = (self.capacity as usize) - off;
+        let needed = if aligned_len <= remaining {
+            aligned_len as u64
+        } else {
+            (remaining + aligned_len) as u64
+        };
+        cur + needed <= self.cached_head + self.capacity
+    }
+
     /// Writes a pre-encoded payload into the shared Aeron MPSC shard.
     pub fn try_write(
         &mut self,
@@ -718,8 +791,11 @@ impl MpscConsumer {
         let mut cur = start_head;
         let mut frames = 0usize;
         let cap = self.capacity as usize;
+        // Never drain more than one full ring capacity before zeroing and advancing `head`;
+        // otherwise `cur` would wrap onto unzeroed frames already read earlier in this batch.
+        let max_batch_bytes = (batch_bytes as u64).min(self.capacity);
 
-        while frames < max_frames && (cur - start_head) < batch_bytes as u64 {
+        while frames < max_frames && (cur - start_head) < max_batch_bytes {
             let off = (cur & self.mask) as usize;
             if off
                 .checked_add(FRAME_ENVELOPE_SIZE)

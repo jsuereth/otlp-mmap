@@ -20,7 +20,7 @@ use otlp_mmap_core::dict_codec::{
     AggregationConfig, AttributeSetEntry, MetricRefEntry, ResourceEntry, ScopeEntry, Temporality,
 };
 use otlp_mmap_core::error::{CoreError, RingWriteError};
-use otlp_mmap_core::file::{MmapWriter, SpscShardLease};
+use otlp_mmap_core::file::{MmapWriter, OverflowConfig, SpscShardLease};
 use otlp_mmap_core::layout::{CodecId, FileConfig, SignalKind, SizingPreset};
 use otlp_mmap_core::shm::now_unix_nanos;
 use otlp_mmap_core::tlv::{AnyValueRef, OwnedAnyValue, OwnedTlvAttr, SpanContext, TlvAttrRef};
@@ -111,6 +111,8 @@ pub struct SdkConfig {
     pub metrics_flush_interval: Duration,
     /// Whether to use Codec `0x02` micro-batching for metrics (default `true`).
     pub use_columnar_metrics: bool,
+    /// Configurable per-lane overflow, backpressure, and watermark shedding policy (ADR-010).
+    pub overflow_config: OverflowConfig,
 }
 
 impl SdkConfig {
@@ -122,6 +124,7 @@ impl SdkConfig {
             metrics_batch_rows: 16,
             metrics_flush_interval: Duration::from_millis(2),
             use_columnar_metrics: true,
+            overflow_config: OverflowConfig::from_env(),
         }
     }
 }
@@ -410,7 +413,11 @@ pub struct OtlpMmapSdk {
 impl OtlpMmapSdk {
     /// Creates a new OTLP-MMAP v2 file and initializes the SDK with background metric batch flushing.
     pub fn create(path: impl AsRef<Path>, config: SdkConfig) -> Result<Self, CoreError> {
-        let writer = Arc::new(MmapWriter::create(path, config.file_config.clone())?);
+        let writer = Arc::new(MmapWriter::create_with_overflow(
+            path,
+            config.file_config.clone(),
+            config.overflow_config.clone(),
+        )?);
         let d = writer.dict();
 
         let mut res_attrs = Vec::with_capacity(1 + config.resource_attributes.len());
@@ -608,13 +615,44 @@ impl Tracer {
         parent: Option<SpanContext>,
         attrs: &[(&str, AttrValue)],
     ) -> Result<Span, CoreError> {
-        let (trace_id, span_id, parent_span_id) = with_tl_leases(&self.inner.writer, |tl| {
+        let (trace_id, span_id, parent_span_id, shed) = with_tl_leases(&self.inner.writer, |tl| {
             let sid = tl.next_span_id();
-            match parent {
-                Some(p) => (p.trace_id, sid, Some(p.span_id)),
-                None => (tl.next_trace_id(), sid, None),
-            }
+            let (tid, psid) = match parent {
+                Some(p) => (p.trace_id, Some(p.span_id)),
+                None => (tl.next_trace_id(), None),
+            };
+            let ov = self.inner.writer.overflow_config();
+            let should_shed = if ov.shed_watermark_pct > 0
+                && self
+                    .inner
+                    .writer
+                    .is_above_shed_watermark(tl.traces.as_mut(), SignalKind::Traces)
+            {
+                let rate = ov.shed_trace_sample_rate;
+                if rate <= 0.0 {
+                    true
+                } else if rate >= 1.0 {
+                    false
+                } else {
+                    let frac = (tl.next_u64() as f64) / (u64::MAX as f64);
+                    frac >= rate
+                }
+            } else {
+                false
+            };
+            (tid, sid, psid, should_shed)
         });
+        if shed {
+            self.inner.writer.record_shed(SignalKind::Traces, 64);
+            return Ok(Span {
+                inner: Arc::clone(&self.inner),
+                scope_ref: self.scope_ref,
+                trace_id,
+                span_id,
+                ended: true,
+                shed: true,
+            });
+        }
         let start_ns = now_unix_nanos();
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
@@ -654,6 +692,7 @@ impl Tracer {
             trace_id,
             span_id,
             ended: false,
+            shed: false,
         })
     }
 }
@@ -665,6 +704,7 @@ pub struct Span {
     trace_id: [u8; 16],
     span_id: [u8; 8],
     ended: bool,
+    shed: bool,
 }
 
 impl Span {
@@ -677,6 +717,9 @@ impl Span {
     }
 
     pub fn set_name(&self, name: &str) -> Result<(), CoreError> {
+        if self.shed {
+            return Ok(());
+        }
         let mut buf = [0u8; 1024];
         let len = encode_span_event(
             &mut buf,
@@ -693,6 +736,9 @@ impl Span {
     }
 
     pub fn set_attributes(&self, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
+        if self.shed {
+            return Ok(());
+        }
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
             resolved.push((self.inner.intern_key(k)?, v));
@@ -721,6 +767,9 @@ impl Span {
     }
 
     pub fn add_event(&self, name: &str, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
+        if self.shed {
+            return Ok(());
+        }
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
             resolved.push((self.inner.intern_key(k)?, v));
@@ -750,6 +799,9 @@ impl Span {
     }
 
     pub fn add_link(&self, ctx: SpanContext, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
+        if self.shed {
+            return Ok(());
+        }
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
             resolved.push((self.inner.intern_key(k)?, v));
@@ -783,6 +835,9 @@ impl Span {
     }
 
     pub fn set_status(&self, status: SpanStatus, message: Option<&str>) -> Result<(), CoreError> {
+        if self.shed {
+            return Ok(());
+        }
         let mut buf = [0u8; 1024];
         let len = encode_span_event(
             &mut buf,
@@ -807,6 +862,9 @@ impl Span {
         message: Option<&str>,
     ) -> Result<(), CoreError> {
         self.ended = true;
+        if self.shed {
+            return Ok(());
+        }
         let mut buf = [0u8; 1024];
         let len = encode_span_event(
             &mut buf,
@@ -1073,6 +1131,18 @@ impl Logger {
         span_context: Option<SpanContext>,
         attrs: &[(&str, AttrValue)],
     ) -> Result<(), CoreError> {
+        let ov = self.inner.writer.overflow_config();
+        if ov.shed_watermark_pct > 0 && severity_number < ov.shed_min_log_severity {
+            let above = with_tl_leases(&self.inner.writer, |tl| {
+                self.inner
+                    .writer
+                    .is_above_shed_watermark(tl.logs.as_mut(), SignalKind::Logs)
+            });
+            if above {
+                self.inner.writer.record_shed(SignalKind::Logs, 64);
+                return Ok(());
+            }
+        }
         let now = now_unix_nanos();
         let event_name_ref = match event_name {
             Some(s) if !s.is_empty() => Some(self.inner.intern_key(s)?),

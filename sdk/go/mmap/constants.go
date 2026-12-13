@@ -51,12 +51,13 @@ const (
 
 // Feature flags in FileHeader.FeatureFlags (Spec §4.1).
 const (
-	FeatureFutexWakeup   uint32 = 1 << 0 // 0x0000_0001
-	FeatureColumnarSoA   uint32 = 1 << 1 // 0x0000_0002
-	FeatureMmapStagedSoA uint32 = 1 << 2 // 0x0000_0004
-	FeatureAttrSetDict   uint32 = 1 << 3 // 0x0000_0008
-	FeatureUDSDoorbell   uint32 = 1 << 4 // 0x0000_0010
-	FeatureValidMask     uint32 = 0x0000_001F
+	FeatureFutexWakeup        uint32 = 1 << 0 // 0x0000_0001
+	FeatureColumnarSoA        uint32 = 1 << 1 // 0x0000_0002
+	FeatureMmapStagedSoA      uint32 = 1 << 2 // 0x0000_0004
+	FeatureAttrSetDict        uint32 = 1 << 3 // 0x0000_0008
+	FeatureUDSDoorbell        uint32 = 1 << 4 // 0x0000_0010
+	FeatureBackpressureWakeup uint32 = 1 << 5 // 0x0000_0020
+	FeatureValidMask          uint32 = 0x0000_003F
 )
 
 // ProducerState lifecycle values in FileHeader CL1 (Spec §3.1, §4).

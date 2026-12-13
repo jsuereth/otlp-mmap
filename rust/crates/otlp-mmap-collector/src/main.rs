@@ -3,7 +3,8 @@
 use anyhow::Result;
 use clap::Parser;
 use otlp_mmap_collector::{
-    CollectorConfig, ExportProtocol, IpcCompression, OtlpCompression, run_collector,
+    CollectorConfig, ExportBackpressure, ExportProtocol, IpcCompression, OtlpCompression,
+    run_collector,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,6 +80,35 @@ struct Args {
     /// Maximum gRPC export retry attempts.
     #[arg(long, env = "OTLP_MMAP_MAX_RETRIES", default_value_t = 3)]
     max_retries: usize,
+
+    /// Also scan immediate depth-1 subdirectories of `--dir` (non-symlink) for per-pod isolation.
+    #[arg(long, env = "OTLP_MMAP_WATCH_SUBDIRS", default_value_t = false)]
+    watch_subdirs: bool,
+
+    /// Maximum active `.otlp` files accepted per subdirectory when `--watch-subdirs` is enabled.
+    #[arg(long, env = "OTLP_MMAP_MAX_FILES_PER_SUBDIR", default_value_t = 4)]
+    max_files_per_subdir: usize,
+
+    /// Number of concurrent async downstream export worker tasks (1..=16).
+    #[arg(long, env = "OTLP_MMAP_EXPORT_CONCURRENCY", default_value_t = 1)]
+    export_concurrency: usize,
+
+    /// Number of independent downstream HTTP/2 / OTAP connections (`0` = match `--export-concurrency`).
+    #[arg(long, env = "OTLP_MMAP_EXPORT_CONNECTIONS", default_value_t = 0)]
+    export_connections: usize,
+
+    /// Per-file export queue backpressure policy (`drop` or `block`, ADR-010).
+    #[arg(
+        long,
+        env = "OTLP_MMAP_EXPORT_BACKPRESSURE",
+        value_enum,
+        default_value_t = ExportBackpressure::Drop
+    )]
+    export_backpressure: ExportBackpressure,
+
+    /// Enable the POSIX `SIGBUS` quarantine guard against concurrent `ftruncate()` attacks (`R-04`).
+    #[arg(long, env = "OTLP_MMAP_SIGBUS_GUARD", default_value_t = true, action = clap::ArgAction::Set)]
+    sigbus_guard: bool,
 }
 
 #[tokio::main]
@@ -109,12 +139,24 @@ async fn main() -> Result<()> {
         flush_interval: Duration::from_millis(args.flush_interval_ms.max(10)),
         metric_interval: Duration::from_millis(args.metric_interval_ms.max(10)),
         max_retries: args.max_retries,
+        watch_subdirs: args.watch_subdirs,
+        max_files_per_subdir: args.max_files_per_subdir.max(1),
+        export_concurrency: args.export_concurrency.clamp(1, 16),
+        export_connections: args.export_connections,
+        export_backpressure: args.export_backpressure,
+        enable_sigbus_guard: args.sigbus_guard,
         ..CollectorConfig::default()
     };
 
     tracing::info!(
         file = ?cfg.mmap_file,
         dir = ?cfg.mmap_dir,
+        watch_subdirs = cfg.watch_subdirs,
+        max_files_per_subdir = cfg.max_files_per_subdir,
+        export_concurrency = cfg.export_concurrency,
+        export_connections = cfg.effective_export_connections(),
+        export_backpressure = %cfg.export_backpressure,
+        sigbus_guard = cfg.enable_sigbus_guard,
         endpoint = %cfg.otlp_endpoint,
         protocol = %cfg.export_protocol,
         otlp_compression = %cfg.otlp_compression,

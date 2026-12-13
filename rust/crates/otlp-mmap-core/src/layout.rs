@@ -79,11 +79,13 @@ pub mod feature_flags {
     pub const HAS_MMAP_STAGED_SOA: u32 = 0x0000_0004;
     pub const HAS_ATTR_SET_DICT: u32 = 0x0000_0008;
     pub const HAS_UDS_DOORBELL: u32 = 0x0000_0010;
+    pub const HAS_BACKPRESSURE_WAKEUP: u32 = 0x0000_0020;
     pub const ALL_KNOWN_MASK: u32 = HAS_FUTEX_WAKEUP
         | HAS_COLUMNAR_SOA
         | HAS_MMAP_STAGED_SOA
         | HAS_ATTR_SET_DICT
-        | HAS_UDS_DOORBELL;
+        | HAS_UDS_DOORBELL
+        | HAS_BACKPRESSURE_WAKEUP;
 }
 
 /// Producer lifecycle state stored in `FileHeader.producer_state` (offset `72`).
@@ -224,8 +226,12 @@ pub struct FileHeader {
     pub collector_heartbeat_ns: u64,
     pub dropped_frames: u64,
     pub dropped_bytes: u64,
+    pub backpressure_waits: u64,
+    pub shed_frames: u64,
     pub wait_state: u32,
     pub wake_epoch: u32,
+    pub producer_waiters: u32,
+    pub space_epoch: u32,
 }
 
 impl FileHeader {
@@ -250,9 +256,13 @@ impl FileHeader {
         buf[80..88].copy_from_slice(&self.collector_heartbeat_ns.to_le_bytes());
         buf[88..96].copy_from_slice(&self.dropped_frames.to_le_bytes());
         buf[96..104].copy_from_slice(&self.dropped_bytes.to_le_bytes());
+        buf[104..112].copy_from_slice(&self.backpressure_waits.to_le_bytes());
+        buf[112..120].copy_from_slice(&self.shed_frames.to_le_bytes());
         // CL2 (128..192)
         buf[128..132].copy_from_slice(&self.wait_state.to_le_bytes());
         buf[132..136].copy_from_slice(&self.wake_epoch.to_le_bytes());
+        buf[136..140].copy_from_slice(&self.producer_waiters.to_le_bytes());
+        buf[140..144].copy_from_slice(&self.space_epoch.to_le_bytes());
         buf
     }
 
@@ -305,8 +315,12 @@ impl FileHeader {
         let collector_heartbeat_ns = read_u64_le(buf, 80);
         let dropped_frames = read_u64_le(buf, 88);
         let dropped_bytes = read_u64_le(buf, 96);
+        let backpressure_waits = read_u64_le(buf, 104);
+        let shed_frames = read_u64_le(buf, 112);
         let wait_state = read_u32_le(buf, 128);
         let wake_epoch = read_u32_le(buf, 132);
+        let producer_waiters = read_u32_le(buf, 136);
+        let space_epoch = read_u32_le(buf, 140);
 
         Ok(Self {
             magic,
@@ -325,8 +339,12 @@ impl FileHeader {
             collector_heartbeat_ns,
             dropped_frames,
             dropped_bytes,
+            backpressure_waits,
+            shed_frames,
             wait_state,
             wake_epoch,
+            producer_waiters,
+            space_epoch,
         })
     }
 

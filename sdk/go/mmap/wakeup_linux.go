@@ -5,6 +5,7 @@ package mmap
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -21,25 +22,31 @@ const (
 // notifier implements Spec §10 cross-process wakeup via Linux shared SYS_FUTEX
 // and optional AF_UNIX SOCK_DGRAM doorbell fallback.
 type notifier struct {
-	waitState  *atomic.Uint32
-	wakeEpoch  *atomic.Uint32
-	useFutex   bool
-	useUDS     bool
-	closed     atomic.Bool
-	udsMu      sync.Mutex
-	udsFD      int
-	udsAddr    *unix.SockaddrUnix
-	oneByteBuf [1]byte
+	waitState       *atomic.Uint32
+	wakeEpoch       *atomic.Uint32
+	producerWaiters *atomic.Uint32
+	spaceEpoch      *atomic.Uint32
+	useFutex        bool
+	useBackpressure bool
+	useUDS          bool
+	closed          atomic.Bool
+	udsMu           sync.Mutex
+	udsFD           int
+	udsAddr         *unix.SockaddrUnix
+	oneByteBuf      [1]byte
 }
 
 func newNotifier(hdr headerAtomics, mmapPath string, featureFlags uint32) *notifier {
 	n := &notifier{
-		waitState:  hdr.waitState,
-		wakeEpoch:  hdr.wakeEpoch,
-		useFutex:   (featureFlags & FeatureFutexWakeup) != 0,
-		useUDS:     (featureFlags & FeatureUDSDoorbell) != 0,
-		udsFD:      -1,
-		oneByteBuf: [1]byte{1},
+		waitState:       hdr.waitState,
+		wakeEpoch:       hdr.wakeEpoch,
+		producerWaiters: hdr.producerWaiters,
+		spaceEpoch:      hdr.spaceEpoch,
+		useFutex:        (featureFlags & FeatureFutexWakeup) != 0,
+		useBackpressure: (featureFlags & FeatureBackpressureWakeup) != 0,
+		useUDS:          (featureFlags & FeatureUDSDoorbell) != 0,
+		udsFD:           -1,
+		oneByteBuf:      [1]byte{1},
 	}
 	if n.useUDS && mmapPath != "" {
 		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
@@ -80,6 +87,42 @@ func (n *notifier) Notify() {
 		}
 		n.udsMu.Unlock()
 	}
+}
+
+// WaitForSpace sleeps on space_epoch via shared Linux SYS_FUTEX when HAS_BACKPRESSURE_WAKEUP
+// is active, or falls back to bounded backoff sleep otherwise (ADR-010, Spec §10.3.2).
+func (n *notifier) WaitForSpace(maxWait time.Duration, backoff time.Duration, hasSpace func() bool) {
+	if n == nil || n.closed.Load() {
+		return
+	}
+	if maxWait > 10*time.Millisecond {
+		maxWait = 10 * time.Millisecond
+	}
+	if maxWait < 100*time.Microsecond {
+		maxWait = 100 * time.Microsecond
+	}
+	if n.useBackpressure && n.producerWaiters != nil && n.spaceEpoch != nil {
+		n.producerWaiters.Add(1)
+		epoch := n.spaceEpoch.Load()
+		if !hasSpace() {
+			ts := unix.NsecToTimespec(maxWait.Nanoseconds())
+			_, _, _ = unix.Syscall6(
+				unix.SYS_FUTEX,
+				uintptr(unsafe.Pointer(n.spaceEpoch)),
+				futexWait,
+				uintptr(epoch),
+				uintptr(unsafe.Pointer(&ts)),
+				0,
+				0,
+			)
+		}
+		n.producerWaiters.Add(^uint32(0))
+		return
+	}
+	if backoff > maxWait {
+		backoff = maxWait
+	}
+	time.Sleep(backoff)
 }
 
 // Close releases the optional UDS socket descriptor.

@@ -80,6 +80,9 @@ pub enum ProtocolError {
 
     #[error("producer still in INIT state")]
     ProducerInitializing,
+
+    #[error("shared-memory mapping truncated concurrently (SIGBUS quarantined)")]
+    MappingTruncated,
 }
 
 /// Errors encountered during Dictionary v2 reads or writes.

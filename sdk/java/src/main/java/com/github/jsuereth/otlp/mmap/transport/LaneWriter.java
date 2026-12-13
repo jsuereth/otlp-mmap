@@ -9,6 +9,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.StampedLock;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
@@ -34,6 +35,11 @@ public final class LaneWriter implements AutoCloseable {
     private final WakeupNotifier wakeup;
     private final StampedLock lifecycleLock;
     private final AtomicBoolean unmapped;
+    private final OverflowConfig overflowConfig;
+    private final OverflowConfig.OverflowMode overflowMode;
+    private final long startTimeUnixNano;
+    private final long mpscOffset;
+    private final long mpscCapacity;
 
     // Strong references live in activePlatformStates (cleared on close()); ThreadLocal holds only WeakReference
     // so closed MmapFile buffers and SPSC shards are immediately GC-able in long-lived thread pools.
@@ -65,6 +71,19 @@ public final class LaneWriter implements AutoCloseable {
             WakeupNotifier wakeup,
             StampedLock lifecycleLock,
             AtomicBoolean unmapped) {
+        this(fileSegment, desc, tombstoneTimeoutMs, wakeup, lifecycleLock, unmapped,
+                OverflowConfig.dropDefault(), MmapConfig.currentEpochNanos());
+    }
+
+    LaneWriter(
+            MemorySegment fileSegment,
+            FileHeaderLayout.LaneDescriptorData desc,
+            int tombstoneTimeoutMs,
+            WakeupNotifier wakeup,
+            StampedLock lifecycleLock,
+            AtomicBoolean unmapped,
+            OverflowConfig overflowConfig,
+            long startTimeUnixNano) {
         this.fileSegment = fileSegment;
         this.laneDescOffset = FileHeaderLayout.laneDescriptorOffset(desc.signalKind());
         this.signalKind = desc.signalKind();
@@ -73,6 +92,11 @@ public final class LaneWriter implements AutoCloseable {
         this.wakeup = wakeup;
         this.lifecycleLock = lifecycleLock;
         this.unmapped = unmapped;
+        this.overflowConfig = overflowConfig != null ? overflowConfig : OverflowConfig.dropDefault();
+        this.overflowMode = this.overflowConfig.modeForSignal(this.signalKind);
+        this.startTimeUnixNano = startTimeUnixNano;
+        this.mpscOffset = desc.mpscOffset();
+        this.mpscCapacity = desc.mpscCapacity();
 
         int numSpsc = desc.numSpscShards();
         this.spscShards = new SpscShard[numSpsc];
@@ -578,6 +602,54 @@ public final class LaneWriter implements AutoCloseable {
         return writeEncodedVirtual(codecId, payloadSrc, payloadOffset, payloadLen);
     }
 
+    private boolean isDrainingLocked() {
+        return Atomics.getIntAcquire(fileSegment, HDR_PRODUCER_STATE_OFF) >= STATE_DRAINING;
+    }
+
+    private boolean isCollectorAliveLocked() {
+        long deadMs = overflowConfig.deadCollectorMs();
+        if (deadMs <= 0L) {
+            return true;
+        }
+        long hb = Atomics.getLongAcquire(fileSegment, HDR_COLLECTOR_HEARTBEAT_NS_OFF);
+        long now = MmapConfig.currentEpochNanos();
+        long threshNs = deadMs * 1_000_000L;
+        if (hb == 0L) {
+            return now >= startTimeUnixNano && (now - startTimeUnixNano) <= threshNs;
+        }
+        return now <= hb || (now - hb) <= threshNs;
+    }
+
+    /**
+     * Returns {@code true} if adaptive shedding is configured and this lane's MPSC ring fill
+     * meets or exceeds {@link OverflowConfig#shedWatermarkPct()}.
+     */
+    public boolean isAboveShedWatermark() {
+        int wm = overflowConfig.shedWatermarkPct();
+        if (wm <= 0 || unmapped.get() || mpscCapacity <= 0L) {
+            return false;
+        }
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return false;
+            }
+            long tail = Atomics.getLongOpaque(fileSegment, mpscOffset + MPSC_TAIL_OFF);
+            long head = Atomics.getLongAcquire(fileSegment, mpscOffset + MPSC_HEAD_OFF);
+            if (tail <= head) {
+                return false;
+            }
+            long used = tail - head;
+            return (used * 100L) / mpscCapacity >= wm;
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
+    }
+
+    public OverflowConfig overflowConfig() {
+        return overflowConfig;
+    }
+
     private boolean writeEncodedVirtual(int codecId, MemorySegment payloadSrc, long payloadOffset, int payloadLen) {
         if (unmapped.get()) {
             return false;
@@ -593,11 +665,19 @@ public final class LaneWriter implements AutoCloseable {
             if (res == SpscShard.WriteResult.OK) {
                 return true;
             }
-            recordDropLocked(payloadLen);
-            return false;
+            if (res == SpscShard.WriteResult.MESSAGE_TOO_LARGE
+                    || overflowMode == OverflowConfig.OverflowMode.DROP
+                    || isDrainingLocked()
+                    || !isCollectorAliveLocked()) {
+                recordDropLocked(payloadLen);
+                return false;
+            }
+            Atomics.addLong(fileSegment, HDR_BACKPRESSURE_WAITS_OFF, 1L);
+            wakeup.notifyIfSleepingLocked();
         } finally {
             lifecycleLock.unlockRead(stamp);
         }
+        return retryWriteWithBackpressure(null, codecId, payloadSrc, payloadOffset, payloadLen);
     }
 
     private boolean writeEncodedPlatform(
@@ -610,27 +690,110 @@ public final class LaneWriter implements AutoCloseable {
             if (unmapped.get()) {
                 return false;
             }
-            if (state.leasedShard != null) {
-                SpscShard.WriteResult res = state.leasedShard.tryWriteLocked(
-                        codecId, signalKind, payloadSrc, payloadOffset, payloadLen, wakeup);
-                if (res == SpscShard.WriteResult.OK) {
-                    return true;
-                }
-                if (res == SpscShard.WriteResult.MESSAGE_TOO_LARGE) {
-                    recordDropLocked(payloadLen);
-                    return false;
-                }
-                // Full-shard overflow spill to MPSC (Spec Section 5.2)
-            }
-            SpscShard.WriteResult res = mpscShard.tryWriteLocked(
-                    codecId, signalKind, payloadSrc, payloadOffset, payloadLen, state.mpscCachedHead, wakeup);
+            SpscShard.WriteResult res = tryWritePlatformOnceLocked(state, codecId, payloadSrc, payloadOffset, payloadLen);
             if (res == SpscShard.WriteResult.OK) {
                 return true;
             }
-            recordDropLocked(payloadLen);
-            return false;
+            if (res == SpscShard.WriteResult.MESSAGE_TOO_LARGE
+                    || overflowMode == OverflowConfig.OverflowMode.DROP
+                    || isDrainingLocked()
+                    || !isCollectorAliveLocked()) {
+                recordDropLocked(payloadLen);
+                return false;
+            }
+            Atomics.addLong(fileSegment, HDR_BACKPRESSURE_WAITS_OFF, 1L);
+            wakeup.notifyIfSleepingLocked();
         } finally {
             lifecycleLock.unlockRead(stamp);
+        }
+        return retryWriteWithBackpressure(state, codecId, payloadSrc, payloadOffset, payloadLen);
+    }
+
+    private SpscShard.WriteResult tryWritePlatformOnceLocked(
+            PlatformThreadState state, int codecId, MemorySegment payloadSrc, long payloadOffset, int payloadLen) {
+        if (state.leasedShard != null) {
+            SpscShard.WriteResult res = state.leasedShard.tryWriteLocked(
+                    codecId, signalKind, payloadSrc, payloadOffset, payloadLen, wakeup);
+            if (res == SpscShard.WriteResult.OK || res == SpscShard.WriteResult.MESSAGE_TOO_LARGE) {
+                return res;
+            }
+            // Full-shard overflow spill to MPSC (Spec Section 5.2)
+        }
+        return mpscShard.tryWriteLocked(
+                codecId, signalKind, payloadSrc, payloadOffset, payloadLen, state.mpscCachedHead, wakeup);
+    }
+
+    /**
+     * ADR-010 backpressure retry loop. Releases {@link #lifecycleLock} between attempts so
+     * {@link MmapFile#close()} and dictionary growth never stall waiting on a parked writer,
+     * and uses virtual-thread-friendly {@link LockSupport#parkNanos(long)} (never pinning carriers).
+     */
+    private boolean retryWriteWithBackpressure(
+            PlatformThreadState state, int codecId, MemorySegment payloadSrc, long payloadOffset, int payloadLen) {
+        boolean hasDeadline = overflowMode == OverflowConfig.OverflowMode.BLOCK_TIMEOUT;
+        long deadlineNs = hasDeadline ? System.nanoTime() + overflowConfig.timeoutMs() * 1_000_000L : 0L;
+
+        // Short spin phase to absorb transient collector drain stalls without parking
+        for (int spin = 0; spin < 32; spin++) {
+            if (unmapped.get()) {
+                return false;
+            }
+            long stamp = lifecycleLock.readLock();
+            try {
+                if (unmapped.get()) {
+                    return false;
+                }
+                SpscShard.WriteResult res = (state != null)
+                        ? tryWritePlatformOnceLocked(state, codecId, payloadSrc, payloadOffset, payloadLen)
+                        : mpscShard.tryWriteLocked(codecId, signalKind, payloadSrc, payloadOffset, payloadLen, null, wakeup);
+                if (res == SpscShard.WriteResult.OK) {
+                    return true;
+                }
+            } finally {
+                lifecycleLock.unlockRead(stamp);
+            }
+            Thread.onSpinWait();
+        }
+
+        long backoffNs = 50_000L; // 50 us -> 1 ms cap
+        while (true) {
+            if (unmapped.get()) {
+                return false;
+            }
+            long sleepNs = backoffNs;
+            if (hasDeadline) {
+                long remNs = deadlineNs - System.nanoTime();
+                if (remNs <= 0L) {
+                    recordDrop(payloadLen);
+                    return false;
+                }
+                if (remNs < sleepNs) {
+                    sleepNs = remNs;
+                }
+            }
+            LockSupport.parkNanos(sleepNs);
+            if (backoffNs < 1_000_000L) {
+                backoffNs = Math.min(1_000_000L, backoffNs * 2L);
+            }
+            long stamp = lifecycleLock.readLock();
+            try {
+                if (unmapped.get()) {
+                    return false;
+                }
+                if (isDrainingLocked() || !isCollectorAliveLocked()) {
+                    recordDropLocked(payloadLen);
+                    return false;
+                }
+                SpscShard.WriteResult res = (state != null)
+                        ? tryWritePlatformOnceLocked(state, codecId, payloadSrc, payloadOffset, payloadLen)
+                        : mpscShard.tryWriteLocked(codecId, signalKind, payloadSrc, payloadOffset, payloadLen, null, wakeup);
+                if (res == SpscShard.WriteResult.OK) {
+                    return true;
+                }
+                wakeup.notifyIfSleepingLocked();
+            } finally {
+                lifecycleLock.unlockRead(stamp);
+            }
         }
     }
 
@@ -638,6 +801,22 @@ public final class LaneWriter implements AutoCloseable {
         Atomics.addLong(fileSegment, laneDescOffset + LANE_DROPPED_FRAMES_OFF, 1L);
         Atomics.addLong(fileSegment, HDR_DROPPED_FRAMES_OFF, 1L);
         Atomics.addLong(fileSegment, HDR_DROPPED_BYTES_OFF, Math.max(0, payloadBytes));
+    }
+
+    public void recordShed(int payloadBytes) {
+        if (unmapped.get()) {
+            return;
+        }
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return;
+            }
+            recordDropLocked(payloadBytes);
+            Atomics.addLong(fileSegment, HDR_SHED_FRAMES_OFF, 1L);
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
     }
 
     public void recordDrop(int payloadBytes) {

@@ -20,6 +20,14 @@ Configure `otlp-mmap-collector` with command-line flags or environment variables
 | `--flush-interval-ms` | `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | Trace and log flush interval in milliseconds (minimum `10`). |
 | `--metric-interval-ms` | `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | Aggregated metric export interval in milliseconds (minimum `10`). |
 | `--max-retries` | `OTLP_MMAP_MAX_RETRIES` | `3` | Maximum retry attempts when the downstream endpoint is temporarily unavailable. |
+| `--watch-subdirs` | `OTLP_MMAP_WATCH_SUBDIRS` | `false` | Also scan immediate depth-1 non-symlink subdirectories of `--dir` (for isolated per-pod DaemonSet mounts). |
+| `--max-files-per-subdir` | `OTLP_MMAP_MAX_FILES_PER_SUBDIR` | `4` | Per-subdirectory `.otlp` file cap when `--watch-subdirs` is enabled. |
+| `--export-concurrency` | `OTLP_MMAP_EXPORT_CONCURRENCY` | `1` | Concurrent downstream async export workers (`1..=16`) pulling round-robin from fair per-file queues. |
+| `--export-connections` | `OTLP_MMAP_EXPORT_CONNECTIONS` | `0` | Downstream gRPC/OTAP connection pool size (`0..=16`). `0` automatically matches `--export-concurrency` so each worker gets its own HTTP/2 channel and OTAP stream session; set `1` to share a single connection. |
+| `--export-backpressure` | `OTLP_MMAP_EXPORT_BACKPRESSURE` | `drop` | Per-file export queue overflow policy (`drop` or `block`). `block` pauses only the saturated file's drain thread, propagating backpressure back into that pod's mmap ring without affecting sibling pods (ADR-010). |
+| `--sigbus-guard` | `OTLP_MMAP_SIGBUS_GUARD` | `true` | Enable the POSIX `SIGBUS` → `MAP_FIXED \| MAP_ANONYMOUS` quarantine guard against concurrent `ftruncate()` attacks. |
+
+> **Kubernetes users**: See the dedicated [Kubernetes Deployment Guide](kubernetes-deployment.md) for a full comparison and Helm/Kustomize setup for both **Native Sidecars** and the **Per-Node DaemonSet + CSI Ephemeral Driver (`mmap-collector.otlp.io`)**.
 
 ## Option 1: Kubernetes Sidecar (Recommended)
 

@@ -35,7 +35,7 @@ pub use dict_codec::{
     EntityRefEntry, MetricRefEntry, ResourceEntry, ScopeEntry, Temporality,
 };
 pub use error::{CoreError, DictError, ProtocolError, RingWriteError};
-pub use file::{FileStats, MmapReader, MmapWriter, SpscShardLease};
+pub use file::{FileStats, MmapReader, MmapWriter, OverflowConfig, OverflowMode, SpscShardLease};
 pub use layout::{
     CodecId, ComputedLayout, FileConfig, FileHeader, LaneConfig, LaneDescriptor, ProducerState,
     SignalKind, SizingPreset, align_up, feature_flags,

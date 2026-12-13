@@ -1,0 +1,97 @@
+# Default values for otlp-mmap-collector (Per-Node DaemonSet + CSI Ephemeral tmpfs).
+# Install into the default `observability` namespace (or override `-n <namespace>`):
+#   helm install otlp-mmap deploy/helm/otlp-mmap-collector --namespace observability --create-namespace
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+csiDriver:
+  # Standard Kubernetes CSIDriver.metadata.name referenced by workload Pods:
+  #   volumes:
+  #     - name: otlp-shm
+  #       csi:
+  #         driver: mmap-collector.otlp.io
+  #         volumeAttributes:
+  #           sizeLimit: "64Mi"
+  name: mmap-collector.otlp.io
+  image:
+    repository: ghcr.io/jsuereth/otlp-mmap-csi-driver
+    tag: v0.2.0
+    pullPolicy: IfNotPresent
+  registrarImage:
+    repository: registry.k8s.io/sig-storage/csi-node-driver-registrar
+    tag: v2.13.0
+    pullPolicy: IfNotPresent
+  kubeletDir: /var/lib/kubelet
+  podsHostRoot: /run/otlp-mmap/pods
+  defaultSizeBytes: 67108864     # 64 MiB default per-pod tmpfs
+  maxSizeBytes: 268435456        # 256 MiB hard per-pod ceiling
+  defaultUid: 10001
+  collectorGid: 10001
+  maxVolumesPerNode: 128
+  unpublishDrainMs: 250
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+      ephemeral-storage: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+      ephemeral-storage: 64Mi
+
+collector:
+  image:
+    repository: ghcr.io/jsuereth/otlp-mmap-collector
+    tag: v0.2.0
+    pullPolicy: IfNotPresent
+  runAsUser: 10001
+  runAsGroup: 10001
+  endpoint: http://otel-collector.observability.svc.cluster.local:4317
+  # `otap` (Apache Arrow streaming) or `otlp` (standard OTLP/gRPC)
+  exportProtocol: otap
+  otlpCompression: gzip
+  otapIpcCompression: none
+  otapGrpcCompression: zstd
+  flushIntervalMs: 1000
+  metricIntervalMs: 1000
+  maxRetries: 3
+  maxFilesPerSubdir: 4
+  exportConcurrency: 4
+  # 0 = auto-match exportConcurrency (each worker gets its own HTTP/2 & OTAP stream connection)
+  exportConnections: 0
+  # `drop` (default, non-blocking) or `block` (per-file backpressure propagating to that pod's mmap ring)
+  exportBackpressure: drop
+  sigbusGuard: true
+  logLevel: info
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+      ephemeral-storage: 16Mi
+    limits:
+      cpu: "2"
+      memory: 512Mi
+      ephemeral-storage: 64Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+networkPolicy:
+  enabled: true
+  # Downstream collector destination scoped to same-namespace pods by default
+  # (set downstreamPodSelector: {} or add downstreamNamespace to widen/customize)
+  downstreamNamespace: ""
+  downstreamPodSelector:
+    app.kubernetes.io/name: otel-collector
+  egressGrpcPort: 4317
+  # Cluster DNS destination (prevents arbitrary external port-53 DNS exfiltration)
+  dnsNamespace: kube-system
+  dnsPodSelector:
+    k8s-app: kube-dns

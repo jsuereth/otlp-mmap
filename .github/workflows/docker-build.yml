@@ -46,6 +46,9 @@ jobs:
           - image: otlp-mmap-collector
             dockerfile: ./rust/collector.Dockerfile
             context: ./rust
+          - image: otlp-mmap-csi-driver
+            dockerfile: ./rust/csi-driver.Dockerfile
+            context: ./rust
           - image: otlp-mmap-demo-rust
             dockerfile: ./rust/sdk-demo.Dockerfile
             context: ./rust

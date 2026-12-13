@@ -1,0 +1,471 @@
+# Per-Node `otlp-mmap-collector` Demo (Option C: Isolated Per-Pod tmpfs + SIGBUS Guard)
+#
+# Emulates a single Kubernetes Node running 4 polyglot pods (Java, Python, Node.js, Go)
+# with strict per-pod mount-namespace & UID/GID isolation:
+#   - java   runs as UID/GID 10011:10011 and mounts ONLY `shm-java`   (64 MiB tmpfs, 0770)
+#   - python runs as UID/GID 10012:10012 and mounts ONLY `shm-python` (64 MiB tmpfs, 0770)
+#   - nodejs runs as UID/GID 10013:10013 and mounts ONLY `shm-nodejs` (64 MiB tmpfs, 0770)
+#   - go     runs as UID/GID 10014:10014 and mounts ONLY `shm-go`     (64 MiB tmpfs, 0770)
+#   - The single `otlp-mmap-collector` runs non-root (10001:10001) with supplementary
+#     groups [10011, 10012, 10013, 10014], watching `/otlp/pods/*/*.otlp` via
+#     `OTLP_MMAP_WATCH_SUBDIRS=true`, `OTLP_MMAP_MAX_FILES_PER_SUBDIR=4`,
+#     `OTLP_MMAP_EXPORT_CONCURRENCY=4`, and `OTLP_MMAP_SIGBUS_GUARD=true`.
+#
+# Profiles (pick one topology to run interactively):
+#   docker compose -f demos/node-daemon/docker-compose.yml --profile node-daemon up --build
+#   docker compose -f demos/node-daemon/docker-compose.yml --profile node-daemon-otap up --build
+#   docker compose -f demos/node-daemon/docker-compose.yml --profile sidecar up --build
+#   docker compose -f demos/node-daemon/docker-compose.yml --profile pure up --build
+#
+# Endpoints (bound to 127.0.0.1):
+#   Java   : http://127.0.0.1:8081/hello  |  http://127.0.0.1:8081/fib?n=15
+#   Python : http://127.0.0.1:8082/hello  |  http://127.0.0.1:8082/fib?n=15
+#   Nodejs : http://127.0.0.1:8083/hello  |  http://127.0.0.1:8083/fib?n=15
+#   Go     : http://127.0.0.1:8084/hello  |  http://127.0.0.1:8084/fib?n=15
+#   OTel Collector aggregate metrics   : http://127.0.0.1:8888/metrics
+#   OTel Collector per-service counts  : http://127.0.0.1:8889/metrics
+#
+# For the automated 4-pod flood comparison, isolation & SIGBUS chaos suite:
+#   ./demos/node-daemon/run_flood_comparison.sh
+
+x-hardened-common: &hardened-common
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  # ==========================================================================
+  # Downstream OpenTelemetry Collector (OTLP/gRPC vs OTAP/Arrow)
+  # ==========================================================================
+  otel-collector:
+    <<: *hardened-common
+    profiles: ["node-daemon", "sidecar", "pure"]
+    user: "10001:10001"
+    image: otel/opentelemetry-collector-contrib:0.161.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:13133:13133"
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    networks:
+      - node-net
+
+  otel-collector-otap:
+    <<: *hardened-common
+    profiles: ["node-daemon-otap"]
+    user: "10001:10001"
+    image: otel/opentelemetry-collector-contrib:0.161.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:13133:13133"
+    volumes:
+      - ./otel-collector-otap-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    networks:
+      - node-net
+
+  # ==========================================================================
+  # Topology 1: Per-Node DaemonSet Collector (1 collector for all 4 pods)
+  # ==========================================================================
+  otlp-mmap-node-collector:
+    <<: *hardened-common
+    profiles: ["node-daemon"]
+    user: "10001:10001"
+    group_add:
+      - "10011"
+      - "10012"
+      - "10013"
+      - "10014"
+    build:
+      context: ../../rust
+      dockerfile: collector.Dockerfile
+    image: otlp-mmap-collector:v2
+    depends_on:
+      - otel-collector
+    environment:
+      OTLP_MMAP_DIR: /otlp/pods
+      OTLP_MMAP_WATCH_SUBDIRS: "true"
+      OTLP_MMAP_MAX_FILES_PER_SUBDIR: "4"
+      OTLP_MMAP_EXPORT_CONCURRENCY: "4"
+      OTLP_MMAP_EXPORT_CONNECTIONS: "0"
+      OTLP_MMAP_SIGBUS_GUARD: "true"
+      OTLP_MMAP_EXPORT_PROTOCOL: otlp
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+      OTLP_MMAP_FLUSH_INTERVAL_MS: "1000"
+      OTLP_MMAP_METRIC_INTERVAL_MS: "1000"
+    volumes:
+      - type: volume
+        source: shm-java
+        target: /otlp/pods/java
+        volume:
+          nocopy: true
+      - type: volume
+        source: shm-python
+        target: /otlp/pods/python
+        volume:
+          nocopy: true
+      - type: volume
+        source: shm-nodejs
+        target: /otlp/pods/nodejs
+        volume:
+          nocopy: true
+      - type: volume
+        source: shm-go
+        target: /otlp/pods/go
+        volume:
+          nocopy: true
+    networks:
+      - node-net
+
+  otlp-mmap-node-collector-otap:
+    <<: *hardened-common
+    profiles: ["node-daemon-otap"]
+    user: "10001:10001"
+    group_add:
+      - "10011"
+      - "10012"
+      - "10013"
+      - "10014"
+    build:
+      context: ../../rust
+      dockerfile: collector.Dockerfile
+    image: otlp-mmap-collector:v2
+    depends_on:
+      - otel-collector-otap
+    environment:
+      OTLP_MMAP_DIR: /otlp/pods
+      OTLP_MMAP_WATCH_SUBDIRS: "true"
+      OTLP_MMAP_MAX_FILES_PER_SUBDIR: "4"
+      OTLP_MMAP_EXPORT_CONCURRENCY: "4"
+      OTLP_MMAP_EXPORT_CONNECTIONS: "0"
+      OTLP_MMAP_SIGBUS_GUARD: "true"
+      OTLP_MMAP_EXPORT_PROTOCOL: otap
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector-otap:4317
+      OTLP_MMAP_OTAP_IPC_COMPRESSION: none
+      OTLP_MMAP_OTAP_GRPC_COMPRESSION: zstd
+      OTLP_MMAP_FLUSH_INTERVAL_MS: "1000"
+      OTLP_MMAP_METRIC_INTERVAL_MS: "1000"
+    volumes:
+      - type: volume
+        source: shm-java
+        target: /otlp/pods/java
+        volume:
+          nocopy: true
+      - type: volume
+        source: shm-python
+        target: /otlp/pods/python
+        volume:
+          nocopy: true
+      - type: volume
+        source: shm-nodejs
+        target: /otlp/pods/nodejs
+        volume:
+          nocopy: true
+      - type: volume
+        source: shm-go
+        target: /otlp/pods/go
+        volume:
+          nocopy: true
+    networks:
+      - node-net
+
+  # ==========================================================================
+  # Topology 2: 4x Per-Pod Native Sidecar Collectors (1 collector per pod)
+  # ==========================================================================
+  sidecar-java:
+    <<: *hardened-common
+    profiles: ["sidecar"]
+    user: "10011:10011"
+    image: otlp-mmap-collector:v2
+    depends_on: [otel-collector]
+    environment:
+      OTLP_MMAP_DIR: /otlp/export
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+    volumes:
+      - type: volume
+        source: shm-java
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  sidecar-python:
+    <<: *hardened-common
+    profiles: ["sidecar"]
+    user: "10012:10012"
+    image: otlp-mmap-collector:v2
+    depends_on: [otel-collector]
+    environment:
+      OTLP_MMAP_DIR: /otlp/export
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+    volumes:
+      - type: volume
+        source: shm-python
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  sidecar-nodejs:
+    <<: *hardened-common
+    profiles: ["sidecar"]
+    user: "10013:10013"
+    image: otlp-mmap-collector:v2
+    depends_on: [otel-collector]
+    environment:
+      OTLP_MMAP_DIR: /otlp/export
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+    volumes:
+      - type: volume
+        source: shm-nodejs
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  sidecar-go:
+    <<: *hardened-common
+    profiles: ["sidecar"]
+    user: "10014:10014"
+    image: otlp-mmap-collector:v2
+    depends_on: [otel-collector]
+    environment:
+      OTLP_MMAP_DIR: /otlp/export
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+    volumes:
+      - type: volume
+        source: shm-go
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  # ==========================================================================
+  # 4 Isolated Polyglot Demo Pods (MMAP mode: shared across node-daemon & sidecar)
+  # Each pod mounts ONLY its own bounded 64 MiB tmpfs under its own UID/GID.
+  # ==========================================================================
+  pod-java:
+    <<: *hardened-common
+    profiles: ["node-daemon", "node-daemon-otap", "sidecar"]
+    user: "10011:10011"
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/java-server/Dockerfile
+    image: otlp-mmap-vs-pure-java:v2
+    tmpfs:
+      - /tmp:size=16m,uid=10011,gid=10011,mode=0700
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-java
+      OTLP_MMAP_FILE: /otlp/export/java.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "16"
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - type: volume
+        source: shm-java
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  pod-python:
+    <<: *hardened-common
+    profiles: ["node-daemon", "node-daemon-otap", "sidecar"]
+    user: "10012:10012"
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/python-server/Dockerfile
+    image: otlp-mmap-vs-pure-python:v2
+    tmpfs:
+      - /tmp:size=16m,uid=10012,gid=10012,mode=0700
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-python
+      OTLP_MMAP_FILE: /otlp/export/python.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "8"
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - type: volume
+        source: shm-python
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  pod-nodejs:
+    <<: *hardened-common
+    profiles: ["node-daemon", "node-daemon-otap", "sidecar"]
+    user: "10013:10013"
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/nodejs-server/Dockerfile
+    image: otlp-mmap-vs-pure-nodejs:v2
+    tmpfs:
+      - /tmp:size=16m,uid=10013,gid=10013,mode=0700
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-nodejs
+      OTLP_MMAP_FILE: /otlp/export/nodejs.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+    ports:
+      - "127.0.0.1:8083:8080"
+    volumes:
+      - type: volume
+        source: shm-nodejs
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  pod-go:
+    <<: *hardened-common
+    profiles: ["node-daemon", "node-daemon-otap", "sidecar"]
+    user: "10014:10014"
+    build:
+      context: ../..
+      dockerfile: demos/vs-pure-sdk/go-server/Dockerfile
+    image: otlp-mmap-vs-pure-go:v2
+    tmpfs:
+      - /tmp:size=16m,uid=10014,gid=10014,mode=0700
+    environment:
+      OTEL_MODE: mmap
+      OTEL_SERVICE_NAME: bench-go
+      OTLP_MMAP_FILE: /otlp/export/go.otlp
+      OTLP_MMAP_PRESET: standard
+      HTTP_PORT: "8080"
+    ports:
+      - "127.0.0.1:8084:8080"
+    volumes:
+      - type: volume
+        source: shm-go
+        target: /otlp/export
+        volume:
+          nocopy: true
+    networks: [node-net]
+
+  # ==========================================================================
+  # Topology 3: Pure Traditional OTel SDK Baseline (no mmap collector)
+  # ==========================================================================
+  pod-java-pure:
+    <<: *hardened-common
+    profiles: ["pure"]
+    user: "10011:10011"
+    image: otlp-mmap-vs-pure-java:v2
+    depends_on: [otel-collector]
+    tmpfs:
+      - /tmp:size=16m,uid=10011,gid=10011,mode=0700
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-java
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "16"
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks: [node-net]
+
+  pod-python-pure:
+    <<: *hardened-common
+    profiles: ["pure"]
+    user: "10012:10012"
+    image: otlp-mmap-vs-pure-python:v2
+    depends_on: [otel-collector]
+    tmpfs:
+      - /tmp:size=16m,uid=10012,gid=10012,mode=0700
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-python
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+      HTTP_PORT: "8080"
+      HTTP_THREADS: "8"
+    ports:
+      - "127.0.0.1:8082:8080"
+    networks: [node-net]
+
+  pod-nodejs-pure:
+    <<: *hardened-common
+    profiles: ["pure"]
+    user: "10013:10013"
+    image: otlp-mmap-vs-pure-nodejs:v2
+    depends_on: [otel-collector]
+    tmpfs:
+      - /tmp:size=16m,uid=10013,gid=10013,mode=0700
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-nodejs
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+      HTTP_PORT: "8080"
+    ports:
+      - "127.0.0.1:8083:8080"
+    networks: [node-net]
+
+  pod-go-pure:
+    <<: *hardened-common
+    profiles: ["pure"]
+    user: "10014:10014"
+    image: otlp-mmap-vs-pure-go:v2
+    depends_on: [otel-collector]
+    tmpfs:
+      - /tmp:size=16m,uid=10014,gid=10014,mode=0700
+    environment:
+      OTEL_MODE: pure
+      OTEL_SERVICE_NAME: bench-go
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_COMPRESSION: gzip
+      HTTP_PORT: "8080"
+    ports:
+      - "127.0.0.1:8084:8080"
+    networks: [node-net]
+
+networks:
+  node-net:
+    driver: bridge
+
+volumes:
+  # 4 isolated bounded tmpfs volumes — 1:1 emulation of CSI Ephemeral per-pod tmpfs mounts
+  shm-java:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=10011,gid=10011,mode=0770"
+  shm-python:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=10012,gid=10012,mode=0770"
+  shm-nodejs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=10013,gid=10013,mode=0770"
+  shm-go:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=10014,gid=10014,mode=0770"

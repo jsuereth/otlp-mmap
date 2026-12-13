@@ -1,0 +1,72 @@
+# Downstream OpenTelemetry Collector config (OTLP/gRPC) for Per-Node Flood Demo.
+# Uses the `count` connector + `prometheus` exporter (:8889/metrics) with
+# resource_to_telemetry_conversion enabled so we obtain exact per-service
+# (bench-java, bench-python, bench-nodejs, bench-go) accepted spans, logs, and
+# metric datapoints even when all 4 pods flood simultaneously.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: 500ms
+    send_batch_size: 2048
+  deltatocumulative: {}
+
+connectors:
+  count:
+    spans:
+      otlp_demo.spans:
+        description: "Accepted spans per service"
+    logs:
+      otlp_demo.logs:
+        description: "Accepted log records per service"
+    datapoints:
+      otlp_demo.metric_points:
+        description: "Accepted metric data points per service"
+
+exporters:
+  nop: {}
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    resource_to_telemetry_conversion:
+      enabled: true
+
+service:
+  extensions: [health_check]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nop, count]
+    metrics:
+      receivers: [otlp]
+      processors: [batch, deltatocumulative]
+      exporters: [nop, count, prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nop, count]
+    metrics/counts:
+      receivers: [count]
+      processors: [deltatocumulative]
+      exporters: [prometheus]
