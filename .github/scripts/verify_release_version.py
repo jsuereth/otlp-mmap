@@ -42,8 +42,29 @@ def verify_release_version(tag: str, cargo_toml: pathlib.Path) -> str:
         raise ValueError(
             f"{cargo_toml} [workspace.package].version is '{cargo_ver}', "
             f"which does not match release tag '{tag}' (expected '{expected}'). "
-            f"Update {cargo_toml} before cutting this release."
+            f"Run `python3 scripts/bump_version.py --set {expected}` before cutting this release."
         )
+
+    # Also verify full multi-SDK, Helm, Kustomize, and documentation parity against root VERSION.
+    repo_root = cargo_toml.resolve().parent.parent
+    bump_script = repo_root / "scripts" / "bump_version.py"
+    if bump_script.is_file():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("bump_version", bump_script)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        results = mod.sync_all(expected, root=repo_root, apply=False)
+        failures = [r for r in results if not r.ok]
+        if failures:
+            details = "\n".join(f"  - {r.path}: {r.message}" for r in failures)
+            raise ValueError(
+                f"Version parity check failed for tag '{tag}' (expected '{expected}'):\n"
+                f"{details}\n"
+                f"Run `python3 scripts/bump_version.py --set {expected}` before cutting this release."
+            )
     return expected
 
 

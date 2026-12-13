@@ -3,8 +3,8 @@
 use anyhow::Result;
 use clap::Parser;
 use otlp_mmap_collector::{
-    CollectorConfig, ExportBackpressure, ExportProtocol, IpcCompression, OtlpCompression,
-    run_collector,
+    CollectorConfig, DEFAULT_PER_FILE_EXPORT_QUEUE_CAP, ExportBackpressure, ExportProtocol,
+    FilePriorityScope, IpcCompression, OtlpCompression, PrioritySignals, run_collector,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,6 +106,28 @@ struct Args {
     )]
     export_backpressure: ExportBackpressure,
 
+    /// Per-file bounded export queue depth (default `64`).
+    #[arg(
+        long,
+        env = "OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP",
+        default_value_t = DEFAULT_PER_FILE_EXPORT_QUEUE_CAP
+    )]
+    per_file_export_queue_cap: usize,
+
+    /// Optional comma-separated signals (`metrics,traces,logs`) prioritized within a single file's queue
+    /// (default empty = no hard-coded signal hierarchy, ADR-010).
+    #[arg(long, env = "OTLP_MMAP_PRIORITY_SIGNALS", default_value = "")]
+    priority_signals: String,
+
+    /// Scope for multi-file `HAS_FILE_PRIORITY` scheduling (`pod` default or `global`, ADR-010).
+    #[arg(
+        long,
+        env = "OTLP_MMAP_FILE_PRIORITY_SCOPE",
+        value_enum,
+        default_value_t = FilePriorityScope::Pod
+    )]
+    file_priority_scope: FilePriorityScope,
+
     /// Enable the POSIX `SIGBUS` quarantine guard against concurrent `ftruncate()` attacks (`R-04`).
     #[arg(long, env = "OTLP_MMAP_SIGBUS_GUARD", default_value_t = true, action = clap::ArgAction::Set)]
     sigbus_guard: bool,
@@ -143,7 +165,10 @@ async fn main() -> Result<()> {
         max_files_per_subdir: args.max_files_per_subdir.max(1),
         export_concurrency: args.export_concurrency.clamp(1, 16),
         export_connections: args.export_connections,
+        per_file_export_queue_cap: args.per_file_export_queue_cap.max(1),
         export_backpressure: args.export_backpressure,
+        priority_signals: PrioritySignals::parse_csv(&args.priority_signals),
+        file_priority_scope: args.file_priority_scope,
         enable_sigbus_guard: args.sigbus_guard,
         ..CollectorConfig::default()
     };
@@ -155,7 +180,10 @@ async fn main() -> Result<()> {
         max_files_per_subdir = cfg.max_files_per_subdir,
         export_concurrency = cfg.export_concurrency,
         export_connections = cfg.effective_export_connections(),
+        per_file_export_queue_cap = cfg.per_file_export_queue_cap,
         export_backpressure = %cfg.export_backpressure,
+        priority_signals = %cfg.priority_signals,
+        file_priority_scope = %cfg.file_priority_scope,
         sigbus_guard = cfg.enable_sigbus_guard,
         endpoint = %cfg.otlp_endpoint,
         protocol = %cfg.export_protocol,

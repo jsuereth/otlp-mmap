@@ -41,6 +41,12 @@ spec:
               value: "0"
             - name: OTLP_MMAP_EXPORT_BACKPRESSURE
               value: "drop"
+            - name: OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP
+              value: "64"
+            - name: OTLP_MMAP_PRIORITY_SIGNALS
+              value: ""
+            - name: OTLP_MMAP_FILE_PRIORITY_SCOPE
+              value: "pod"
             - name: OTLP_MMAP_SIGBUS_GUARD
               value: "true"
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

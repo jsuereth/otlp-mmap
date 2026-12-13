@@ -169,3 +169,39 @@ fn watermark_shedding_detects_fill_and_tracks_shed_frames() {
     assert_eq!(st.dropped_frames, 1);
     assert_eq!(st.lane_dropped_frames[2], 1);
 }
+
+#[test]
+fn multi_file_priority_metadata_round_trips_and_validates() {
+    use otlp_mmap_core::layout::{FileHeader, FilePriority};
+
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.otlp");
+    let mut cfg = FileConfig::minimal_conformance();
+    cfg.file_priority = FilePriority::Critical;
+    cfg.request_collector_backpressure_block = true;
+
+    let writer = MmapWriter::create(&audit_path, cfg).unwrap();
+    assert_ne!(
+        writer.header().feature_flags & feature_flags::HAS_FILE_PRIORITY,
+        0
+    );
+    assert_eq!(writer.header().file_priority(), FilePriority::Critical);
+    assert!(writer.header().requests_collector_backpressure_block());
+
+    let reader = MmapReader::open(&audit_path).unwrap();
+    assert_eq!(reader.header().file_priority(), FilePriority::Critical);
+    assert!(reader.header().requests_collector_backpressure_block());
+
+    // Invalid priority byte (>= 4) MUST be rejected by FileHeader::decode
+    let mut bad = writer.header().clone();
+    bad.reserved_0 = 9;
+    let raw = bad.encode();
+    assert!(FileHeader::decode(&raw).is_err());
+
+    // Non-zero reserved_0 when HAS_FILE_PRIORITY is unset MUST still be rejected
+    let mut legacy_bad = writer.header().clone();
+    legacy_bad.feature_flags &= !feature_flags::HAS_FILE_PRIORITY;
+    legacy_bad.reserved_0 = 1;
+    let raw2 = legacy_bad.encode();
+    assert!(FileHeader::decode(&raw2).is_err());
+}

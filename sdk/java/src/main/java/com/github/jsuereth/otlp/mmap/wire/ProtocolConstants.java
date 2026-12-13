@@ -62,7 +62,8 @@ public final class ProtocolConstants {
     public static final int FEATURE_HAS_ATTR_SET_DICT = 0x0000_0008;
     public static final int FEATURE_HAS_UDS_DOORBELL = 0x0000_0010;
     public static final int FEATURE_HAS_BACKPRESSURE_WAKEUP = 0x0000_0020;
-    public static final int FEATURE_KNOWN_MASK = 0x0000_003F;
+    public static final int FEATURE_HAS_FILE_PRIORITY = 0x0000_0040;
+    public static final int FEATURE_KNOWN_MASK = 0x0000_007F;
 
     // Producer states
     public static final int STATE_INIT = 0;

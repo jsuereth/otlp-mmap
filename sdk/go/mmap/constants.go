@@ -57,7 +57,8 @@ const (
 	FeatureAttrSetDict        uint32 = 1 << 3 // 0x0000_0008
 	FeatureUDSDoorbell        uint32 = 1 << 4 // 0x0000_0010
 	FeatureBackpressureWakeup uint32 = 1 << 5 // 0x0000_0020
-	FeatureValidMask          uint32 = 0x0000_003F
+	FeatureFilePriority       uint32 = 1 << 6 // 0x0000_0040
+	FeatureValidMask          uint32 = 0x0000_007F
 )
 
 // ProducerState lifecycle values in FileHeader CL1 (Spec §3.1, §4).

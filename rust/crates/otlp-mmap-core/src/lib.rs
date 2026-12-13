@@ -37,8 +37,8 @@ pub use dict_codec::{
 pub use error::{CoreError, DictError, ProtocolError, RingWriteError};
 pub use file::{FileStats, MmapReader, MmapWriter, OverflowConfig, OverflowMode, SpscShardLease};
 pub use layout::{
-    CodecId, ComputedLayout, FileConfig, FileHeader, LaneConfig, LaneDescriptor, ProducerState,
-    SignalKind, SizingPreset, align_up, feature_flags,
+    CodecId, ComputedLayout, FileConfig, FileHeader, FilePriority, LaneConfig, LaneDescriptor,
+    ProducerState, SignalKind, SizingPreset, align_up, feature_flags, file_policy_flags,
 };
 pub use tlv::{
     AnyValueRef, AnyValueView, OwnedAnyValue, OwnedTlvAttr, SliceReader, SliceWriter, SpanContext,

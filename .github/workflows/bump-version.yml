@@ -1,0 +1,90 @@
+name: Bump Version & Open Release Prep PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver increment (ignored if exact version is provided)"
+        required: false
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: "Optional exact target semver (e.g. 0.3.0 — overrides bump)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump-version:
+    name: Bump Version Across All SDKs, Charts & Docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Setup Rust toolchain (for Cargo.lock refresh)
+        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+
+      - name: Bump VERSION and all manifests, charts, and docs
+        id: bump
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            python3 scripts/bump_version.py --set "${INPUT_VERSION}"
+          else
+            python3 scripts/bump_version.py --bump "${INPUT_BUMP}"
+          fi
+          NEW_VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "version=${NEW_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Refresh rust/Cargo.lock and verify parity
+        run: |
+          set -euo pipefail
+          (cd rust && cargo update --workspace)
+          python3 scripts/bump_version.py --check
+
+      - name: Create release prep branch and pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          BRANCH="release/v${NEW_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit (already at ${NEW_VERSION})."
+            exit 0
+          fi
+          git commit -m "chore(release): bump version to v${NEW_VERSION}"
+          git push --force-with-lease origin "${BRANCH}"
+          if gh pr view "${BRANCH}" >/dev/null 2>&1; then
+            echo "Release prep PR already open for ${BRANCH}."
+          else
+            gh pr create \
+              --title "chore(release): prepare v${NEW_VERSION}" \
+              --body "Automated version bump across \`VERSION\`, all 5 SDKs, Helm chart, Kustomize manifests, and documentation via \`scripts/bump_version.py\`.\n\nOnce CI passes and this PR is merged, cut the release via **Actions → Release Packages → Run workflow** with \`tag: v${NEW_VERSION}\`." \
+              --base main \
+              --head "${BRANCH}"
+          fi

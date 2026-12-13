@@ -67,6 +67,12 @@ collector:
   exportConnections: 0
   # `drop` (default, non-blocking) or `block` (per-file backpressure propagating to that pod's mmap ring)
   exportBackpressure: drop
+  # Per-file bounded export queue depth
+  perFileExportQueueCap: 64
+  # Optional comma-separated intra-file priority signals (`metrics,traces,logs`); empty = no assumption
+  prioritySignals: ""
+  # Multi-file HAS_FILE_PRIORITY scope: `pod` (default, multi-tenant safe) or `global`
+  filePriorityScope: pod
   sigbusGuard: true
   logLevel: info
   resources:

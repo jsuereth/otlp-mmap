@@ -3,109 +3,537 @@
     {
       "scenario": "sustained",
       "topology": "pure",
-      "node_collector_cpus": 2.0,
+      "node_collector_cpus": 3.0,
       "export_connections": 0,
-      "wall_secs": 10.759,
-      "aggregate_rps": 10798.3,
-      "measured_requests": 86390,
-      "app_cpu_pct": 104.75,
+      "wall_secs": 9.8,
+      "aggregate_rps": 10798.2,
+      "measured_requests": 86391,
+      "app_cpu_pct": 113.06,
       "collector_cpu_pct": 0.0,
-      "total_cpu_pct": 104.75,
-      "app_ram_avg_mib": 468.39,
-      "app_anon_avg_mib": 222.59,
+      "total_cpu_pct": 113.06,
+      "app_ram_avg_mib": 262.58,
+      "app_anon_avg_mib": 195.03,
       "collector_ram_avg_mib": 0.0,
       "collector_anon_avg_mib": 0.0,
-      "total_ram_avg_mib": 468.39,
-      "total_anon_avg_mib": 222.59,
+      "total_ram_avg_mib": 262.58,
+      "total_anon_avg_mib": 195.03,
       "collector_ram_peak_mib": 0.0,
-      "net_rx_bytes": 6730000,
+      "net_rx_bytes": 7150000,
       "per_lang": {
         "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
+          "target": "http://nodedemo-2033-pod-java:8080",
           "mode": "fixed-rate",
           "concurrency": 24,
           "target_rps": 3000,
           "warmup_secs": 0,
-          "duration_secs": 8.00077161,
-          "total_requests": 23999,
-          "success_requests": 23999,
+          "duration_secs": 8.000334468,
+          "total_requests": 23997,
+          "success_requests": 23997,
           "error_requests": 0,
-          "throughput_rps": 2999.585686211083,
-          "latency_mean_ms": 0.164,
-          "latency_p50_ms": 0.152,
-          "latency_p95_ms": 0.232,
-          "latency_p99_ms": 0.477
+          "throughput_rps": 2999.499595421165,
+          "latency_mean_ms": 0.157,
+          "latency_p50_ms": 0.141,
+          "latency_p95_ms": 0.234,
+          "latency_p99_ms": 0.646
         },
         "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
+          "target": "http://nodedemo-2033-pod-python:8080",
           "mode": "fixed-rate",
           "concurrency": 12,
           "target_rps": 300,
           "warmup_secs": 0,
-          "duration_secs": 8.000453291,
+          "duration_secs": 8.000218283,
           "total_requests": 2399,
           "success_requests": 2399,
           "error_requests": 0,
-          "throughput_rps": 299.8580096328695,
-          "latency_mean_ms": 2.881,
-          "latency_p50_ms": 0.669,
-          "latency_p95_ms": 17.863,
-          "latency_p99_ms": 42.758
+          "throughput_rps": 299.8668180214202,
+          "latency_mean_ms": 3.044,
+          "latency_p50_ms": 0.619,
+          "latency_p95_ms": 19.172,
+          "latency_p99_ms": 59.343
         },
         "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
           "mode": "fixed-rate",
           "concurrency": 24,
           "target_rps": 1500,
           "warmup_secs": 0,
-          "duration_secs": 8.000602619,
-          "total_requests": 11999,
-          "success_requests": 11999,
+          "duration_secs": 8.000177522,
+          "total_requests": 11998,
+          "success_requests": 11998,
           "error_requests": 0,
-          "throughput_rps": 1499.7620268633916,
-          "latency_mean_ms": 0.266,
-          "latency_p50_ms": 0.235,
-          "latency_p95_ms": 0.4,
-          "latency_p99_ms": 0.656
+          "throughput_rps": 1499.716720911034,
+          "latency_mean_ms": 0.269,
+          "latency_p50_ms": 0.209,
+          "latency_p95_ms": 0.379,
+          "latency_p99_ms": 1.279
         },
         "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
+          "target": "http://nodedemo-2033-pod-go:8080",
           "mode": "fixed-rate",
           "concurrency": 24,
           "target_rps": 6000,
           "warmup_secs": 0,
-          "duration_secs": 8.00003963,
-          "total_requests": 47993,
-          "success_requests": 47993,
+          "duration_secs": 8.000665312,
+          "total_requests": 47997,
+          "success_requests": 47997,
           "error_requests": 0,
-          "throughput_rps": 5999.095281981747,
-          "latency_mean_ms": 0.147,
-          "latency_p50_ms": 0.139,
-          "latency_p95_ms": 0.224,
-          "latency_p99_ms": 0.382
+          "throughput_rps": 5999.126088677961,
+          "latency_mean_ms": 0.134,
+          "latency_p50_ms": 0.126,
+          "latency_p95_ms": 0.209,
+          "latency_p99_ms": 0.351
         }
       },
       "otelcol_counts": {
         "aggregate": {
-          "expected": 86390,
-          "expected_metric_observations": 172780,
+          "expected": 86391,
+          "expected_metric_observations": 172782,
           "spans": 86394,
-          "logs": 74394,
-          "metric_points": 523,
+          "logs": 86394,
+          "metric_points": 400,
           "metric_observations": 172788,
           "metric_counter_obs": 86394,
           "metric_hist_obs": 86394,
           "span_drop_pct": 0.0,
-          "log_drop_pct": 13.89,
+          "log_drop_pct": 0.0,
           "metric_drop_pct": 0.0
         },
         "per_service": {
           "bench-java": {
-            "expected": 23999,
-            "expected_metric_observations": 47998,
+            "expected": 23997,
+            "expected_metric_observations": 47994,
+            "spans": 23998,
+            "logs": 23998,
+            "metric_points": 115,
+            "metric_observations": 47996,
+            "metric_counter_obs": 23998,
+            "metric_hist_obs": 23998,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 2399,
+            "expected_metric_observations": 4798,
+            "spans": 2400,
+            "logs": 2400,
+            "metric_points": 96,
+            "metric_observations": 4800,
+            "metric_counter_obs": 2400,
+            "metric_hist_obs": 2400,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 11998,
+            "expected_metric_observations": 23996,
+            "spans": 11999,
+            "logs": 11999,
+            "metric_points": 96,
+            "metric_observations": 23998,
+            "metric_counter_obs": 11999,
+            "metric_hist_obs": 11999,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-go": {
+            "expected": 47997,
+            "expected_metric_observations": 95994,
+            "spans": 47997,
+            "logs": 47997,
+            "metric_points": 92,
+            "metric_observations": 95994,
+            "metric_counter_obs": 47997,
+            "metric_hist_obs": 47997,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          }
+        }
+      },
+      "mmap_dropped_frames": {
+        "java": 0,
+        "python": 0,
+        "nodejs": 0,
+        "go": 0
+      },
+      "mmap_dropped_lanes": {
+        "java": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "python": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "nodejs": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "go": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        }
+      },
+      "mmap_dropped_lanes_total": {
+        "metrics": 0,
+        "traces": 0,
+        "logs": 0
+      },
+      "collector_queue_drop_events": 0,
+      "has_drops": false
+    },
+    {
+      "scenario": "sustained",
+      "topology": "sidecar-4x",
+      "node_collector_cpus": 3.0,
+      "export_connections": 0,
+      "wall_secs": 9.186,
+      "aggregate_rps": 10798.3,
+      "measured_requests": 86391,
+      "app_cpu_pct": 98.91,
+      "collector_cpu_pct": 22.69,
+      "total_cpu_pct": 121.6,
+      "app_ram_avg_mib": 138.16,
+      "app_anon_avg_mib": 114.53,
+      "collector_ram_avg_mib": 44.23,
+      "collector_anon_avg_mib": 32.22,
+      "total_ram_avg_mib": 182.39,
+      "total_anon_avg_mib": 146.75,
+      "collector_ram_peak_mib": 57.16,
+      "net_rx_bytes": 7080000,
+      "per_lang": {
+        "java": {
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "fixed-rate",
+          "concurrency": 24,
+          "target_rps": 3000,
+          "warmup_secs": 0,
+          "duration_secs": 8.000003439,
+          "total_requests": 23996,
+          "success_requests": 23996,
+          "error_requests": 0,
+          "throughput_rps": 2999.4987105904916,
+          "latency_mean_ms": 0.165,
+          "latency_p50_ms": 0.152,
+          "latency_p95_ms": 0.255,
+          "latency_p99_ms": 0.465
+        },
+        "python": {
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "fixed-rate",
+          "concurrency": 12,
+          "target_rps": 300,
+          "warmup_secs": 0,
+          "duration_secs": 8.000578837,
+          "total_requests": 2399,
+          "success_requests": 2399,
+          "error_requests": 0,
+          "throughput_rps": 299.85330422661764,
+          "latency_mean_ms": 0.61,
+          "latency_p50_ms": 0.607,
+          "latency_p95_ms": 0.764,
+          "latency_p99_ms": 0.913
+        },
+        "nodejs": {
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "fixed-rate",
+          "concurrency": 24,
+          "target_rps": 1500,
+          "warmup_secs": 0,
+          "duration_secs": 8.000551731,
+          "total_requests": 11999,
+          "success_requests": 11999,
+          "error_requests": 0,
+          "throughput_rps": 1499.7715661917516,
+          "latency_mean_ms": 0.215,
+          "latency_p50_ms": 0.199,
+          "latency_p95_ms": 0.337,
+          "latency_p99_ms": 0.454
+        },
+        "go": {
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "fixed-rate",
+          "concurrency": 24,
+          "target_rps": 6000,
+          "warmup_secs": 0,
+          "duration_secs": 8.000573174,
+          "total_requests": 47997,
+          "success_requests": 47997,
+          "error_requests": 0,
+          "throughput_rps": 5999.195177162941,
+          "latency_mean_ms": 0.132,
+          "latency_p50_ms": 0.123,
+          "latency_p95_ms": 0.209,
+          "latency_p99_ms": 0.373
+        }
+      },
+      "otelcol_counts": {
+        "aggregate": {
+          "expected": 86391,
+          "expected_metric_observations": 172782,
+          "spans": 86395,
+          "logs": 86395,
+          "metric_points": 364,
+          "metric_observations": 172790,
+          "metric_counter_obs": 86395,
+          "metric_hist_obs": 86395,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
+        },
+        "per_service": {
+          "bench-java": {
+            "expected": 23996,
+            "expected_metric_observations": 47992,
+            "spans": 23998,
+            "logs": 23998,
+            "metric_points": 68,
+            "metric_observations": 47996,
+            "metric_counter_obs": 23998,
+            "metric_hist_obs": 23998,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 2399,
+            "expected_metric_observations": 4798,
+            "spans": 2400,
+            "logs": 2400,
+            "metric_points": 96,
+            "metric_observations": 4800,
+            "metric_counter_obs": 2400,
+            "metric_hist_obs": 2400,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 11999,
+            "expected_metric_observations": 23998,
+            "spans": 12000,
+            "logs": 12000,
+            "metric_points": 96,
+            "metric_observations": 24000,
+            "metric_counter_obs": 12000,
+            "metric_hist_obs": 12000,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-go": {
+            "expected": 47997,
+            "expected_metric_observations": 95994,
+            "spans": 47997,
+            "logs": 47997,
+            "metric_points": 100,
+            "metric_observations": 95994,
+            "metric_counter_obs": 47997,
+            "metric_hist_obs": 47997,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          }
+        }
+      },
+      "mmap_dropped_frames": {
+        "java": 0,
+        "python": 0,
+        "nodejs": 0,
+        "go": 0
+      },
+      "mmap_dropped_lanes": {
+        "java": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "python": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "nodejs": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "go": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        }
+      },
+      "mmap_dropped_lanes_total": {
+        "metrics": 0,
+        "traces": 0,
+        "logs": 0
+      },
+      "collector_queue_drop_events": 0,
+      "has_drops": false
+    },
+    {
+      "scenario": "sustained",
+      "topology": "node-daemon",
+      "node_collector_cpus": 3.0,
+      "export_connections": 0,
+      "wall_secs": 9.157,
+      "aggregate_rps": 10798.3,
+      "measured_requests": 86387,
+      "app_cpu_pct": 96.98,
+      "collector_cpu_pct": 22.09,
+      "total_cpu_pct": 119.07,
+      "app_ram_avg_mib": 146.06,
+      "app_anon_avg_mib": 126.02,
+      "collector_ram_avg_mib": 23.15,
+      "collector_anon_avg_mib": 17.51,
+      "total_ram_avg_mib": 169.21,
+      "total_anon_avg_mib": 143.54,
+      "collector_ram_peak_mib": 27.67,
+      "net_rx_bytes": 7100000,
+      "per_lang": {
+        "java": {
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "fixed-rate",
+          "concurrency": 24,
+          "target_rps": 3000,
+          "warmup_secs": 0,
+          "duration_secs": 8.000007073,
+          "total_requests": 23996,
+          "success_requests": 23996,
+          "error_requests": 0,
+          "throughput_rps": 2999.497348069407,
+          "latency_mean_ms": 0.159,
+          "latency_p50_ms": 0.145,
+          "latency_p95_ms": 0.247,
+          "latency_p99_ms": 0.455
+        },
+        "python": {
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "fixed-rate",
+          "concurrency": 12,
+          "target_rps": 300,
+          "warmup_secs": 0,
+          "duration_secs": 8.000716592,
+          "total_requests": 2399,
+          "success_requests": 2399,
+          "error_requests": 0,
+          "throughput_rps": 299.84814140258203,
+          "latency_mean_ms": 0.551,
+          "latency_p50_ms": 0.538,
+          "latency_p95_ms": 0.721,
+          "latency_p99_ms": 0.853
+        },
+        "nodejs": {
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "fixed-rate",
+          "concurrency": 24,
+          "target_rps": 1500,
+          "warmup_secs": 0,
+          "duration_secs": 8.000084448,
+          "total_requests": 11999,
+          "success_requests": 11999,
+          "error_requests": 0,
+          "throughput_rps": 1499.859167486628,
+          "latency_mean_ms": 0.198,
+          "latency_p50_ms": 0.181,
+          "latency_p95_ms": 0.313,
+          "latency_p99_ms": 0.415
+        },
+        "go": {
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "fixed-rate",
+          "concurrency": 24,
+          "target_rps": 6000,
+          "warmup_secs": 0,
+          "duration_secs": 8.000020308,
+          "total_requests": 47993,
+          "success_requests": 47993,
+          "error_requests": 0,
+          "throughput_rps": 5999.109771259846,
+          "latency_mean_ms": 0.127,
+          "latency_p50_ms": 0.119,
+          "latency_p95_ms": 0.194,
+          "latency_p99_ms": 0.341
+        }
+      },
+      "otelcol_counts": {
+        "aggregate": {
+          "expected": 86387,
+          "expected_metric_observations": 172774,
+          "spans": 86394,
+          "logs": 86394,
+          "metric_points": 320,
+          "metric_observations": 172788,
+          "metric_counter_obs": 86394,
+          "metric_hist_obs": 86394,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
+        },
+        "per_service": {
+          "bench-java": {
+            "expected": 23996,
+            "expected_metric_observations": 47992,
             "spans": 24000,
             "logs": 24000,
-            "metric_points": 155,
+            "metric_points": 62,
             "metric_observations": 48000,
             "metric_counter_obs": 24000,
             "metric_hist_obs": 24000,
@@ -124,7 +552,7 @@
             "expected_metric_observations": 4798,
             "spans": 2400,
             "logs": 2400,
-            "metric_points": 120,
+            "metric_points": 84,
             "metric_observations": 4800,
             "metric_counter_obs": 2400,
             "metric_hist_obs": 2400,
@@ -142,13 +570,13 @@
             "expected": 11999,
             "expected_metric_observations": 23998,
             "spans": 12000,
-            "logs": 0,
-            "metric_points": 120,
+            "logs": 12000,
+            "metric_points": 88,
             "metric_observations": 24000,
             "metric_counter_obs": 12000,
             "metric_hist_obs": 12000,
             "span_drop_pct": 0.0,
-            "log_drop_pct": 100.0,
+            "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
             "mmap_drops": 0,
             "mmap_drops_by_lane": {
@@ -162,7 +590,7 @@
             "expected_metric_observations": 95986,
             "spans": 47994,
             "logs": 47994,
-            "metric_points": 116,
+            "metric_points": 84,
             "metric_observations": 95988,
             "metric_counter_obs": 47994,
             "metric_hist_obs": 47994,
@@ -212,103 +640,103 @@
         "logs": 0
       },
       "collector_queue_drop_events": 0,
-      "has_drops": true
+      "has_drops": false
     },
     {
       "scenario": "sustained",
-      "topology": "sidecar-4x",
-      "node_collector_cpus": 2.0,
+      "topology": "node-daemon-otap",
+      "node_collector_cpus": 3.0,
       "export_connections": 0,
-      "wall_secs": 9.191,
-      "aggregate_rps": 10798.1,
-      "measured_requests": 86393,
-      "app_cpu_pct": 125.68,
-      "collector_cpu_pct": 24.24,
-      "total_cpu_pct": 149.92,
-      "app_ram_avg_mib": 138.95,
-      "app_anon_avg_mib": 119.81,
-      "collector_ram_avg_mib": 62.37,
-      "collector_anon_avg_mib": 34.12,
-      "total_ram_avg_mib": 201.31,
-      "total_anon_avg_mib": 153.93,
-      "collector_ram_peak_mib": 73.56,
-      "net_rx_bytes": 7200000,
+      "wall_secs": 9.168,
+      "aggregate_rps": 10798.2,
+      "measured_requests": 86392,
+      "app_cpu_pct": 95.05,
+      "collector_cpu_pct": 16.38,
+      "total_cpu_pct": 111.43,
+      "app_ram_avg_mib": 146.19,
+      "app_anon_avg_mib": 127.27,
+      "collector_ram_avg_mib": 23.14,
+      "collector_anon_avg_mib": 19.54,
+      "total_ram_avg_mib": 169.33,
+      "total_anon_avg_mib": 146.82,
+      "collector_ram_peak_mib": 28.38,
+      "net_rx_bytes": 6210000,
       "per_lang": {
         "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
+          "target": "http://nodedemo-2033-pod-java:8080",
           "mode": "fixed-rate",
           "concurrency": 24,
           "target_rps": 3000,
           "warmup_secs": 0,
-          "duration_secs": 8.000325534,
+          "duration_secs": 8.000195786,
           "total_requests": 23997,
           "success_requests": 23997,
           "error_requests": 0,
-          "throughput_rps": 2999.5029449760386,
-          "latency_mean_ms": 0.231,
-          "latency_p50_ms": 0.204,
-          "latency_p95_ms": 0.401,
-          "latency_p99_ms": 0.69
+          "throughput_rps": 2999.55159122402,
+          "latency_mean_ms": 0.157,
+          "latency_p50_ms": 0.145,
+          "latency_p95_ms": 0.237,
+          "latency_p99_ms": 0.451
         },
         "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
+          "target": "http://nodedemo-2033-pod-python:8080",
           "mode": "fixed-rate",
           "concurrency": 12,
           "target_rps": 300,
           "warmup_secs": 0,
-          "duration_secs": 8.000832558,
+          "duration_secs": 8.000041536,
           "total_requests": 2399,
           "success_requests": 2399,
           "error_requests": 0,
-          "throughput_rps": 299.8437953311808,
-          "latency_mean_ms": 0.703,
-          "latency_p50_ms": 0.671,
-          "latency_p95_ms": 0.96,
-          "latency_p99_ms": 1.195
+          "throughput_rps": 299.87344305708365,
+          "latency_mean_ms": 0.543,
+          "latency_p50_ms": 0.535,
+          "latency_p95_ms": 0.714,
+          "latency_p99_ms": 0.844
         },
         "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
           "mode": "fixed-rate",
           "concurrency": 24,
           "target_rps": 1500,
           "warmup_secs": 0,
-          "duration_secs": 8.000783952,
-          "total_requests": 11999,
-          "success_requests": 11999,
+          "duration_secs": 8.000380214,
+          "total_requests": 11998,
+          "success_requests": 11998,
           "error_requests": 0,
-          "throughput_rps": 1499.7280356508743,
-          "latency_mean_ms": 0.274,
-          "latency_p50_ms": 0.248,
-          "latency_p95_ms": 0.474,
-          "latency_p99_ms": 0.642
+          "throughput_rps": 1499.67872514415,
+          "latency_mean_ms": 0.196,
+          "latency_p50_ms": 0.179,
+          "latency_p95_ms": 0.31,
+          "latency_p99_ms": 0.406
         },
         "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
+          "target": "http://nodedemo-2033-pod-go:8080",
           "mode": "fixed-rate",
           "concurrency": 24,
           "target_rps": 6000,
           "warmup_secs": 0,
-          "duration_secs": 8.000923627,
+          "duration_secs": 8.000832878,
           "total_requests": 47998,
           "success_requests": 47998,
           "error_requests": 0,
-          "throughput_rps": 5999.057388577669,
-          "latency_mean_ms": 0.176,
-          "latency_p50_ms": 0.158,
-          "latency_p95_ms": 0.313,
-          "latency_p99_ms": 0.515
+          "throughput_rps": 5999.125432550998,
+          "latency_mean_ms": 0.126,
+          "latency_p50_ms": 0.119,
+          "latency_p95_ms": 0.194,
+          "latency_p99_ms": 0.309
         }
       },
       "otelcol_counts": {
         "aggregate": {
-          "expected": 86393,
-          "expected_metric_observations": 172786,
-          "spans": 86397,
-          "logs": 86397,
-          "metric_points": 342,
-          "metric_observations": 172794,
-          "metric_counter_obs": 86397,
-          "metric_hist_obs": 86397,
+          "expected": 86392,
+          "expected_metric_observations": 172784,
+          "spans": 86396,
+          "logs": 86396,
+          "metric_points": 332,
+          "metric_observations": 172792,
+          "metric_counter_obs": 86396,
+          "metric_hist_obs": 86396,
           "span_drop_pct": 0.0,
           "log_drop_pct": 0.0,
           "metric_drop_pct": 0.0
@@ -318,13 +746,13 @@
             "expected": 23997,
             "expected_metric_observations": 47994,
             "spans": 23998,
-            "logs": 23998,
+            "logs": 23933,
             "metric_points": 64,
             "metric_observations": 47996,
             "metric_counter_obs": 23998,
             "metric_hist_obs": 23998,
             "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
+            "log_drop_pct": 0.27,
             "metric_drop_pct": 0.0,
             "mmap_drops": 0,
             "mmap_drops_by_lane": {
@@ -338,221 +766,7 @@
             "expected_metric_observations": 4798,
             "spans": 2400,
             "logs": 2400,
-            "metric_points": 92,
-            "metric_observations": 4800,
-            "metric_counter_obs": 2400,
-            "metric_hist_obs": 2400,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 11999,
-            "expected_metric_observations": 23998,
-            "spans": 12000,
-            "logs": 12000,
-            "metric_points": 96,
-            "metric_observations": 24000,
-            "metric_counter_obs": 12000,
-            "metric_hist_obs": 12000,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-go": {
-            "expected": 47998,
-            "expected_metric_observations": 95996,
-            "spans": 47999,
-            "logs": 46848,
-            "metric_points": 92,
-            "metric_observations": 95998,
-            "metric_counter_obs": 47999,
-            "metric_hist_obs": 47999,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 2.4,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          }
-        }
-      },
-      "mmap_dropped_frames": {
-        "java": 0,
-        "python": 0,
-        "nodejs": 0,
-        "go": 0
-      },
-      "mmap_dropped_lanes": {
-        "java": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "python": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "nodejs": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "go": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        }
-      },
-      "mmap_dropped_lanes_total": {
-        "metrics": 0,
-        "traces": 0,
-        "logs": 0
-      },
-      "collector_queue_drop_events": 0,
-      "has_drops": false
-    },
-    {
-      "scenario": "sustained",
-      "topology": "node-daemon",
-      "node_collector_cpus": 2.0,
-      "export_connections": 0,
-      "wall_secs": 9.25,
-      "aggregate_rps": 10799.0,
-      "measured_requests": 86394,
-      "app_cpu_pct": 125.09,
-      "collector_cpu_pct": 24.92,
-      "total_cpu_pct": 150.01,
-      "app_ram_avg_mib": 142.3,
-      "app_anon_avg_mib": 123.88,
-      "collector_ram_avg_mib": 21.57,
-      "collector_anon_avg_mib": 18.82,
-      "total_ram_avg_mib": 163.88,
-      "total_anon_avg_mib": 142.71,
-      "collector_ram_peak_mib": 29.32,
-      "net_rx_bytes": 7200000,
-      "per_lang": {
-        "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "fixed-rate",
-          "concurrency": 24,
-          "target_rps": 3000,
-          "warmup_secs": 0,
-          "duration_secs": 8.000701616,
-          "total_requests": 23998,
-          "success_requests": 23998,
-          "error_requests": 0,
-          "throughput_rps": 2999.486938996476,
-          "latency_mean_ms": 0.225,
-          "latency_p50_ms": 0.2,
-          "latency_p95_ms": 0.389,
-          "latency_p99_ms": 0.672
-        },
-        "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "fixed-rate",
-          "concurrency": 12,
-          "target_rps": 300,
-          "warmup_secs": 0,
-          "duration_secs": 8.000629519,
-          "total_requests": 2399,
-          "success_requests": 2399,
-          "error_requests": 0,
-          "throughput_rps": 299.85140473044316,
-          "latency_mean_ms": 0.71,
-          "latency_p50_ms": 0.679,
-          "latency_p95_ms": 0.971,
-          "latency_p99_ms": 1.2
-        },
-        "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "fixed-rate",
-          "concurrency": 24,
-          "target_rps": 1500,
-          "warmup_secs": 0,
-          "duration_secs": 8.000033136,
-          "total_requests": 11998,
-          "success_requests": 11998,
-          "error_requests": 0,
-          "throughput_rps": 1499.7437880612297,
-          "latency_mean_ms": 0.277,
-          "latency_p50_ms": 0.253,
-          "latency_p95_ms": 0.479,
-          "latency_p99_ms": 0.638
-        },
-        "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "fixed-rate",
-          "concurrency": 24,
-          "target_rps": 6000,
-          "warmup_secs": 0,
-          "duration_secs": 8.000003002,
-          "total_requests": 47999,
-          "success_requests": 47999,
-          "error_requests": 0,
-          "throughput_rps": 5999.872748547751,
-          "latency_mean_ms": 0.175,
-          "latency_p50_ms": 0.158,
-          "latency_p95_ms": 0.311,
-          "latency_p99_ms": 0.507
-        }
-      },
-      "otelcol_counts": {
-        "aggregate": {
-          "expected": 86394,
-          "expected_metric_observations": 172788,
-          "spans": 86398,
-          "logs": 86398,
-          "metric_points": 316,
-          "metric_observations": 172796,
-          "metric_counter_obs": 86398,
-          "metric_hist_obs": 86398,
-          "span_drop_pct": 0.0,
-          "log_drop_pct": 0.0,
-          "metric_drop_pct": 0.0
-        },
-        "per_service": {
-          "bench-java": {
-            "expected": 23998,
-            "expected_metric_observations": 47996,
-            "spans": 23999,
-            "logs": 23487,
-            "metric_points": 60,
-            "metric_observations": 47998,
-            "metric_counter_obs": 23999,
-            "metric_hist_obs": 23999,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 2.13,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 2399,
-            "expected_metric_observations": 4798,
-            "spans": 2400,
-            "logs": 2400,
-            "metric_points": 84,
+            "metric_points": 88,
             "metric_observations": 4800,
             "metric_counter_obs": 2400,
             "metric_hist_obs": 2400,
@@ -586,16 +800,16 @@
             }
           },
           "bench-go": {
-            "expected": 47999,
-            "expected_metric_observations": 95998,
-            "spans": 48000,
-            "logs": 46976,
-            "metric_points": 84,
-            "metric_observations": 96000,
-            "metric_counter_obs": 48000,
-            "metric_hist_obs": 48000,
+            "expected": 47998,
+            "expected_metric_observations": 95996,
+            "spans": 47999,
+            "logs": 47999,
+            "metric_points": 88,
+            "metric_observations": 95998,
+            "metric_counter_obs": 47999,
+            "metric_hist_obs": 47999,
             "span_drop_pct": 0.0,
-            "log_drop_pct": 2.13,
+            "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
             "mmap_drops": 0,
             "mmap_drops_by_lane": {
@@ -643,116 +857,116 @@
       "has_drops": false
     },
     {
-      "scenario": "sustained",
-      "topology": "node-daemon-otap",
-      "node_collector_cpus": 2.0,
+      "scenario": "flood",
+      "topology": "pure",
+      "node_collector_cpus": 3.0,
       "export_connections": 0,
-      "wall_secs": 9.202,
-      "aggregate_rps": 10798.2,
-      "measured_requests": 86390,
-      "app_cpu_pct": 123.74,
-      "collector_cpu_pct": 21.32,
-      "total_cpu_pct": 145.05,
-      "app_ram_avg_mib": 140.83,
-      "app_anon_avg_mib": 123.16,
-      "collector_ram_avg_mib": 21.33,
-      "collector_anon_avg_mib": 19.55,
-      "total_ram_avg_mib": 162.16,
-      "total_anon_avg_mib": 142.71,
-      "collector_ram_peak_mib": 29.12,
-      "net_rx_bytes": 6510000,
+      "wall_secs": 9.06,
+      "aggregate_rps": 107283.4,
+      "measured_requests": 858276,
+      "app_cpu_pct": 385.32,
+      "collector_cpu_pct": 0.0,
+      "total_cpu_pct": 385.32,
+      "app_ram_avg_mib": 340.11,
+      "app_anon_avg_mib": 329.44,
+      "collector_ram_avg_mib": 0.0,
+      "collector_anon_avg_mib": 0.0,
+      "total_ram_avg_mib": 340.11,
+      "total_anon_avg_mib": 329.44,
+      "collector_ram_peak_mib": 0.0,
+      "net_rx_bytes": 67000000,
       "per_lang": {
         "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "fixed-rate",
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "saturation",
           "concurrency": 24,
-          "target_rps": 3000,
+          "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000285423,
-          "total_requests": 23997,
-          "success_requests": 23997,
+          "duration_secs": 8.000077312,
+          "total_requests": 306944,
+          "success_requests": 306944,
           "error_requests": 0,
-          "throughput_rps": 2999.517983572322,
-          "latency_mean_ms": 0.229,
-          "latency_p50_ms": 0.201,
-          "latency_p95_ms": 0.397,
-          "latency_p99_ms": 0.722
+          "throughput_rps": 38367.62921523126,
+          "latency_mean_ms": 0.625,
+          "latency_p50_ms": 0.397,
+          "latency_p95_ms": 1.744,
+          "latency_p99_ms": 3.449
         },
         "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "fixed-rate",
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "saturation",
           "concurrency": 12,
-          "target_rps": 300,
+          "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000543455,
-          "total_requests": 2399,
-          "success_requests": 2399,
+          "duration_secs": 8.000005736,
+          "total_requests": 9291,
+          "success_requests": 9291,
           "error_requests": 0,
-          "throughput_rps": 299.8546303127354,
-          "latency_mean_ms": 0.709,
-          "latency_p50_ms": 0.677,
-          "latency_p95_ms": 0.959,
-          "latency_p99_ms": 1.196
+          "throughput_rps": 1161.374167294722,
+          "latency_mean_ms": 10.328,
+          "latency_p50_ms": 5.38,
+          "latency_p95_ms": 29.975,
+          "latency_p99_ms": 152.587
         },
         "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "fixed-rate",
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "saturation",
           "concurrency": 24,
-          "target_rps": 1500,
+          "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000319755,
-          "total_requests": 11998,
-          "success_requests": 11998,
+          "duration_secs": 8.000007251,
+          "total_requests": 152895,
+          "success_requests": 152895,
           "error_requests": 0,
-          "throughput_rps": 1499.6900583256752,
-          "latency_mean_ms": 0.276,
-          "latency_p50_ms": 0.251,
-          "latency_p95_ms": 0.478,
-          "latency_p99_ms": 0.669
+          "throughput_rps": 19111.85767749,
+          "latency_mean_ms": 1.256,
+          "latency_p50_ms": 1.007,
+          "latency_p95_ms": 3.763,
+          "latency_p99_ms": 5.372
         },
         "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "fixed-rate",
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "saturation",
           "concurrency": 24,
-          "target_rps": 6000,
+          "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000535491,
-          "total_requests": 47996,
-          "success_requests": 47996,
+          "duration_secs": 8.00011802,
+          "total_requests": 389146,
+          "success_requests": 389146,
           "error_requests": 0,
-          "throughput_rps": 5999.098442097017,
-          "latency_mean_ms": 0.176,
-          "latency_p50_ms": 0.158,
-          "latency_p95_ms": 0.31,
-          "latency_p99_ms": 0.526
+          "throughput_rps": 48642.53240104075,
+          "latency_mean_ms": 0.493,
+          "latency_p50_ms": 0.245,
+          "latency_p95_ms": 1.899,
+          "latency_p99_ms": 3.872
         }
       },
       "otelcol_counts": {
         "aggregate": {
-          "expected": 86390,
-          "expected_metric_observations": 172780,
-          "spans": 86392,
-          "logs": 86392,
-          "metric_points": 320,
-          "metric_observations": 172784,
-          "metric_counter_obs": 86392,
-          "metric_hist_obs": 86392,
+          "expected": 858276,
+          "expected_metric_observations": 1716552,
+          "spans": 858361,
+          "logs": 858361,
+          "metric_points": 357,
+          "metric_observations": 1716722,
+          "metric_counter_obs": 858361,
+          "metric_hist_obs": 858361,
           "span_drop_pct": 0.0,
           "log_drop_pct": 0.0,
           "metric_drop_pct": 0.0
         },
         "per_service": {
           "bench-java": {
-            "expected": 23997,
-            "expected_metric_observations": 47994,
-            "spans": 23998,
-            "logs": 23486,
-            "metric_points": 62,
-            "metric_observations": 47996,
-            "metric_counter_obs": 23998,
-            "metric_hist_obs": 23998,
+            "expected": 306944,
+            "expected_metric_observations": 613888,
+            "spans": 306968,
+            "logs": 306968,
+            "metric_points": 110,
+            "metric_observations": 613936,
+            "metric_counter_obs": 306968,
+            "metric_hist_obs": 306968,
             "span_drop_pct": 0.0,
-            "log_drop_pct": 2.13,
+            "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
             "mmap_drops": 0,
             "mmap_drops_by_lane": {
@@ -762,14 +976,14 @@
             }
           },
           "bench-python": {
-            "expected": 2399,
-            "expected_metric_observations": 4798,
-            "spans": 2400,
-            "logs": 2400,
-            "metric_points": 88,
-            "metric_observations": 4800,
-            "metric_counter_obs": 2400,
-            "metric_hist_obs": 2400,
+            "expected": 9291,
+            "expected_metric_observations": 18582,
+            "spans": 9303,
+            "logs": 9303,
+            "metric_points": 84,
+            "metric_observations": 18606,
+            "metric_counter_obs": 9303,
+            "metric_hist_obs": 9303,
             "span_drop_pct": 0.0,
             "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
@@ -781,14 +995,14 @@
             }
           },
           "bench-nodejs": {
-            "expected": 11998,
-            "expected_metric_observations": 23996,
-            "spans": 11998,
-            "logs": 11998,
-            "metric_points": 84,
-            "metric_observations": 23996,
-            "metric_counter_obs": 11998,
-            "metric_hist_obs": 11998,
+            "expected": 152895,
+            "expected_metric_observations": 305790,
+            "spans": 152920,
+            "logs": 152920,
+            "metric_points": 88,
+            "metric_observations": 305840,
+            "metric_counter_obs": 152920,
+            "metric_hist_obs": 152920,
             "span_drop_pct": 0.0,
             "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
@@ -800,16 +1014,16 @@
             }
           },
           "bench-go": {
-            "expected": 47996,
-            "expected_metric_observations": 95992,
-            "spans": 47996,
-            "logs": 44412,
-            "metric_points": 88,
-            "metric_observations": 95992,
-            "metric_counter_obs": 47996,
-            "metric_hist_obs": 47996,
+            "expected": 389146,
+            "expected_metric_observations": 778292,
+            "spans": 389170,
+            "logs": 389170,
+            "metric_points": 84,
+            "metric_observations": 778340,
+            "metric_counter_obs": 389170,
+            "metric_hist_obs": 389170,
             "span_drop_pct": 0.0,
-            "log_drop_pct": 7.47,
+            "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
             "mmap_drops": 0,
             "mmap_drops_by_lane": {
@@ -858,1437 +1072,153 @@
     },
     {
       "scenario": "flood",
-      "topology": "pure",
-      "node_collector_cpus": 2.0,
-      "export_connections": 0,
-      "wall_secs": 9.248,
-      "aggregate_rps": 85417.1,
-      "measured_requests": 683353,
-      "app_cpu_pct": 370.61,
-      "collector_cpu_pct": 0.0,
-      "total_cpu_pct": 370.61,
-      "app_ram_avg_mib": 363.62,
-      "app_anon_avg_mib": 352.27,
-      "collector_ram_avg_mib": 0.0,
-      "collector_anon_avg_mib": 0.0,
-      "total_ram_avg_mib": 363.62,
-      "total_anon_avg_mib": 352.27,
-      "collector_ram_peak_mib": 0.0,
-      "net_rx_bytes": 48610000,
-      "per_lang": {
-        "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000358242,
-          "total_requests": 220988,
-          "success_requests": 220988,
-          "error_requests": 0,
-          "throughput_rps": 27622.26306815424,
-          "latency_mean_ms": 0.869,
-          "latency_p50_ms": 0.536,
-          "latency_p95_ms": 2.501,
-          "latency_p99_ms": 4.784
-        },
-        "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "saturation",
-          "concurrency": 12,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.002787273,
-          "total_requests": 8201,
-          "success_requests": 8201,
-          "error_requests": 0,
-          "throughput_rps": 1024.767961491209,
-          "latency_mean_ms": 11.586,
-          "latency_p50_ms": 5.971,
-          "latency_p95_ms": 32.035,
-          "latency_p99_ms": 167.115
-        },
-        "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000166149,
-          "total_requests": 151701,
-          "success_requests": 151701,
-          "error_requests": 0,
-          "throughput_rps": 18962.23118053145,
-          "latency_mean_ms": 1.265,
-          "latency_p50_ms": 0.894,
-          "latency_p95_ms": 3.532,
-          "latency_p99_ms": 5.976
-        },
-        "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000002778,
-          "total_requests": 302463,
-          "success_requests": 302463,
-          "error_requests": 0,
-          "throughput_rps": 37807.86187121996,
-          "latency_mean_ms": 0.635,
-          "latency_p50_ms": 0.305,
-          "latency_p95_ms": 2.471,
-          "latency_p99_ms": 4.811
-        }
-      },
-      "otelcol_counts": {
-        "aggregate": {
-          "expected": 683353,
-          "expected_metric_observations": 1366706,
-          "spans": 683439,
-          "logs": 531714,
-          "metric_points": 357,
-          "metric_observations": 1366878,
-          "metric_counter_obs": 683439,
-          "metric_hist_obs": 683439,
-          "span_drop_pct": 0.0,
-          "log_drop_pct": 22.19,
-          "metric_drop_pct": 0.0
-        },
-        "per_service": {
-          "bench-java": {
-            "expected": 220988,
-            "expected_metric_observations": 441976,
-            "spans": 221012,
-            "logs": 221012,
-            "metric_points": 105,
-            "metric_observations": 442024,
-            "metric_counter_obs": 221012,
-            "metric_hist_obs": 221012,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 8201,
-            "expected_metric_observations": 16402,
-            "spans": 8213,
-            "logs": 8213,
-            "metric_points": 84,
-            "metric_observations": 16426,
-            "metric_counter_obs": 8213,
-            "metric_hist_obs": 8213,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 151701,
-            "expected_metric_observations": 303402,
-            "spans": 151725,
-            "logs": 0,
-            "metric_points": 84,
-            "metric_observations": 303450,
-            "metric_counter_obs": 151725,
-            "metric_hist_obs": 151725,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 100.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-go": {
-            "expected": 302463,
-            "expected_metric_observations": 604926,
-            "spans": 302489,
-            "logs": 302489,
-            "metric_points": 84,
-            "metric_observations": 604978,
-            "metric_counter_obs": 302489,
-            "metric_hist_obs": 302489,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          }
-        }
-      },
-      "mmap_dropped_frames": {
-        "java": 0,
-        "python": 0,
-        "nodejs": 0,
-        "go": 0
-      },
-      "mmap_dropped_lanes": {
-        "java": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "python": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "nodejs": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "go": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        }
-      },
-      "mmap_dropped_lanes_total": {
-        "metrics": 0,
-        "traces": 0,
-        "logs": 0
-      },
-      "collector_queue_drop_events": 0,
-      "has_drops": true
-    },
-    {
-      "scenario": "flood",
       "topology": "sidecar-4x",
-      "node_collector_cpus": 2.0,
+      "node_collector_cpus": 3.0,
       "export_connections": 0,
-      "wall_secs": 8.904,
-      "aggregate_rps": 100931.8,
-      "measured_requests": 807585,
-      "app_cpu_pct": 291.67,
-      "collector_cpu_pct": 125.39,
-      "total_cpu_pct": 417.06,
-      "app_ram_avg_mib": 163.67,
-      "app_anon_avg_mib": 132.33,
-      "collector_ram_avg_mib": 92.33,
-      "collector_anon_avg_mib": 75.62,
-      "total_ram_avg_mib": 256.0,
-      "total_anon_avg_mib": 207.95,
-      "collector_ram_peak_mib": 127.83,
-      "net_rx_bytes": 62400000,
+      "wall_secs": 9.165,
+      "aggregate_rps": 109301.4,
+      "measured_requests": 874453,
+      "app_cpu_pct": 282.51,
+      "collector_cpu_pct": 137.51,
+      "total_cpu_pct": 420.02,
+      "app_ram_avg_mib": 175.64,
+      "app_anon_avg_mib": 133.14,
+      "collector_ram_avg_mib": 138.95,
+      "collector_anon_avg_mib": 139.67,
+      "total_ram_avg_mib": 314.59,
+      "total_anon_avg_mib": 272.81,
+      "collector_ram_peak_mib": 259.43,
+      "net_rx_bytes": 69600000,
       "per_lang": {
         "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
+          "target": "http://nodedemo-2033-pod-java:8080",
           "mode": "saturation",
           "concurrency": 24,
           "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.002669146,
-          "total_requests": 249536,
-          "success_requests": 249536,
+          "duration_secs": 8.001166607,
+          "total_requests": 274181,
+          "success_requests": 274181,
           "error_requests": 0,
-          "throughput_rps": 31181.59647081329,
-          "latency_mean_ms": 0.77,
-          "latency_p50_ms": 0.562,
-          "latency_p95_ms": 1.959,
-          "latency_p99_ms": 3.966
+          "throughput_rps": 34267.6278931783,
+          "latency_mean_ms": 0.699,
+          "latency_p50_ms": 0.5,
+          "latency_p95_ms": 1.73,
+          "latency_p99_ms": 3.695
         },
         "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
+          "target": "http://nodedemo-2033-pod-python:8080",
           "mode": "saturation",
           "concurrency": 12,
           "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000920977,
-          "total_requests": 20223,
-          "success_requests": 20223,
+          "duration_secs": 8.000160848,
+          "total_requests": 20458,
+          "success_requests": 20458,
           "error_requests": 0,
-          "throughput_rps": 2527.5840191565985,
-          "latency_mean_ms": 4.746,
-          "latency_p50_ms": 4.012,
-          "latency_p95_ms": 10.045,
-          "latency_p99_ms": 15.083
+          "throughput_rps": 2557.1985849652506,
+          "latency_mean_ms": 4.691,
+          "latency_p50_ms": 4.044,
+          "latency_p95_ms": 9.76,
+          "latency_p99_ms": 15.368
         },
         "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
           "mode": "saturation",
           "concurrency": 24,
           "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000435159,
-          "total_requests": 196572,
-          "success_requests": 196572,
+          "duration_secs": 8.000046437,
+          "total_requests": 201502,
+          "success_requests": 201502,
           "error_requests": 0,
-          "throughput_rps": 24570.163509027196,
-          "latency_mean_ms": 0.977,
-          "latency_p50_ms": 0.886,
-          "latency_p95_ms": 2.142,
-          "latency_p99_ms": 3.517
+          "throughput_rps": 25187.60379540532,
+          "latency_mean_ms": 0.953,
+          "latency_p50_ms": 0.93,
+          "latency_p95_ms": 1.847,
+          "latency_p99_ms": 3.108
         },
         "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
+          "target": "http://nodedemo-2033-pod-go:8080",
           "mode": "saturation",
           "concurrency": 24,
           "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000801312,
-          "total_requests": 341254,
-          "success_requests": 341254,
+          "duration_secs": 8.000005918,
+          "total_requests": 378312,
+          "success_requests": 378312,
           "error_requests": 0,
-          "throughput_rps": 42652.47775721792,
-          "latency_mean_ms": 0.562,
-          "latency_p50_ms": 0.284,
-          "latency_p95_ms": 1.848,
-          "latency_p99_ms": 4.381
+          "throughput_rps": 47288.96501798813,
+          "latency_mean_ms": 0.507,
+          "latency_p50_ms": 0.269,
+          "latency_p95_ms": 1.644,
+          "latency_p99_ms": 3.958
         }
       },
       "otelcol_counts": {
         "aggregate": {
-          "expected": 807585,
-          "expected_metric_observations": 1615170,
-          "spans": 752815,
-          "logs": 799708,
-          "metric_points": 292,
-          "metric_observations": 1615340,
-          "metric_counter_obs": 807670,
-          "metric_hist_obs": 807670,
-          "span_drop_pct": 6.78,
-          "log_drop_pct": 0.98,
-          "metric_drop_pct": 0.0
-        },
-        "per_service": {
-          "bench-java": {
-            "expected": 249536,
-            "expected_metric_observations": 499072,
-            "spans": 245464,
-            "logs": 221696,
-            "metric_points": 54,
-            "metric_observations": 499120,
-            "metric_counter_obs": 249560,
-            "metric_hist_obs": 249560,
-            "span_drop_pct": 1.63,
-            "log_drop_pct": 11.16,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 20223,
-            "expected_metric_observations": 40446,
-            "spans": 20235,
-            "logs": 20235,
-            "metric_points": 80,
-            "metric_observations": 40470,
-            "metric_counter_obs": 20235,
-            "metric_hist_obs": 20235,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 196572,
-            "expected_metric_observations": 393144,
-            "spans": 196597,
-            "logs": 196597,
-            "metric_points": 80,
-            "metric_observations": 393194,
-            "metric_counter_obs": 196597,
-            "metric_hist_obs": 196597,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-go": {
-            "expected": 341254,
-            "expected_metric_observations": 682508,
-            "spans": 286423,
-            "logs": 316932,
-            "metric_points": 76,
-            "metric_observations": 682556,
-            "metric_counter_obs": 341278,
-            "metric_hist_obs": 341278,
-            "span_drop_pct": 16.07,
-            "log_drop_pct": 7.13,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 155409,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 154615,
-              "logs": 794
-            }
-          }
-        }
-      },
-      "mmap_dropped_frames": {
-        "java": 0,
-        "python": 0,
-        "nodejs": 0,
-        "go": 155409
-      },
-      "mmap_dropped_lanes": {
-        "java": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "python": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "nodejs": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "go": {
-          "metrics": 0,
-          "traces": 154615,
-          "logs": 794
-        }
-      },
-      "mmap_dropped_lanes_total": {
-        "metrics": 0,
-        "traces": 154615,
-        "logs": 794
-      },
-      "collector_queue_drop_events": 1,
-      "has_drops": true
-    },
-    {
-      "scenario": "flood",
-      "topology": "node-daemon",
-      "node_collector_cpus": 2.0,
-      "export_connections": 0,
-      "wall_secs": 8.919,
-      "aggregate_rps": 108728.6,
-      "measured_requests": 869839,
-      "app_cpu_pct": 301.24,
-      "collector_cpu_pct": 127.4,
-      "total_cpu_pct": 428.64,
-      "app_ram_avg_mib": 177.48,
-      "app_anon_avg_mib": 144.15,
-      "collector_ram_avg_mib": 118.85,
-      "collector_anon_avg_mib": 113.74,
-      "total_ram_avg_mib": 296.33,
-      "total_anon_avg_mib": 257.89,
-      "collector_ram_peak_mib": 163.32,
-      "net_rx_bytes": 37000000,
-      "per_lang": {
-        "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000237575,
-          "total_requests": 274885,
-          "success_requests": 274885,
-          "error_requests": 0,
-          "throughput_rps": 34359.60462711634,
-          "latency_mean_ms": 0.698,
-          "latency_p50_ms": 0.486,
-          "latency_p95_ms": 1.738,
-          "latency_p99_ms": 3.757
-        },
-        "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "saturation",
-          "concurrency": 12,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000040763,
-          "total_requests": 21342,
-          "success_requests": 21342,
-          "error_requests": 0,
-          "throughput_rps": 2667.736406882606,
-          "latency_mean_ms": 4.495,
-          "latency_p50_ms": 3.854,
-          "latency_p95_ms": 9.175,
-          "latency_p99_ms": 12.917
-        },
-        "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000002967,
-          "total_requests": 195622,
-          "success_requests": 195622,
-          "error_requests": 0,
-          "throughput_rps": 24452.740931089706,
-          "latency_mean_ms": 0.981,
-          "latency_p50_ms": 0.973,
-          "latency_p95_ms": 1.977,
-          "latency_p99_ms": 3.305
-        },
-        "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.00003082,
-          "total_requests": 377990,
-          "success_requests": 377990,
-          "error_requests": 0,
-          "throughput_rps": 47248.567974891885,
-          "latency_mean_ms": 0.508,
-          "latency_p50_ms": 0.276,
-          "latency_p95_ms": 1.666,
-          "latency_p99_ms": 3.943
-        }
-      },
-      "otelcol_counts": {
-        "aggregate": {
-          "expected": 869839,
-          "expected_metric_observations": 1739678,
-          "spans": 402692,
-          "logs": 524324,
-          "metric_points": 236,
-          "metric_observations": 1574484,
-          "metric_counter_obs": 704560,
-          "metric_hist_obs": 869924,
-          "span_drop_pct": 53.7,
-          "log_drop_pct": 39.72,
-          "metric_drop_pct": 9.5
-        },
-        "per_service": {
-          "bench-java": {
-            "expected": 274885,
-            "expected_metric_observations": 549770,
-            "spans": 114688,
-            "logs": 152541,
-            "metric_points": 42,
-            "metric_observations": 384454,
-            "metric_counter_obs": 109545,
-            "metric_hist_obs": 274909,
-            "span_drop_pct": 58.28,
-            "log_drop_pct": 44.51,
-            "metric_drop_pct": 30.07,
-            "mmap_drops": 39951,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 39951,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 21342,
-            "expected_metric_observations": 42684,
-            "spans": 21354,
-            "logs": 21354,
-            "metric_points": 76,
-            "metric_observations": 42708,
-            "metric_counter_obs": 21354,
-            "metric_hist_obs": 21354,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 195622,
-            "expected_metric_observations": 391244,
-            "spans": 146494,
-            "logs": 156734,
-            "metric_points": 68,
-            "metric_observations": 391292,
-            "metric_counter_obs": 195646,
-            "metric_hist_obs": 195646,
-            "span_drop_pct": 25.11,
-            "log_drop_pct": 19.88,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-go": {
-            "expected": 377990,
-            "expected_metric_observations": 755980,
-            "spans": 106555,
-            "logs": 174239,
-            "metric_points": 56,
-            "metric_observations": 756030,
-            "metric_counter_obs": 378015,
-            "metric_hist_obs": 378015,
-            "span_drop_pct": 71.81,
-            "log_drop_pct": 53.9,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 392038,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 392038,
-              "logs": 0
-            }
-          }
-        }
-      },
-      "mmap_dropped_frames": {
-        "java": 39951,
-        "python": 0,
-        "nodejs": 0,
-        "go": 392038
-      },
-      "mmap_dropped_lanes": {
-        "java": {
-          "metrics": 0,
-          "traces": 39951,
-          "logs": 0
-        },
-        "python": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "nodejs": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "go": {
-          "metrics": 0,
-          "traces": 392038,
-          "logs": 0
-        }
-      },
-      "mmap_dropped_lanes_total": {
-        "metrics": 0,
-        "traces": 431989,
-        "logs": 0
-      },
-      "collector_queue_drop_events": 9,
-      "has_drops": true
-    },
-    {
-      "scenario": "flood",
-      "topology": "node-daemon-otap",
-      "node_collector_cpus": 2.0,
-      "export_connections": 0,
-      "wall_secs": 8.964,
-      "aggregate_rps": 102093.4,
-      "measured_requests": 816748,
-      "app_cpu_pct": 294.41,
-      "collector_cpu_pct": 134.15,
-      "total_cpu_pct": 428.56,
-      "app_ram_avg_mib": 161.87,
-      "app_anon_avg_mib": 130.1,
-      "collector_ram_avg_mib": 122.3,
-      "collector_anon_avg_mib": 116.29,
-      "total_ram_avg_mib": 284.17,
-      "total_anon_avg_mib": 246.39,
-      "collector_ram_peak_mib": 175.72,
-      "net_rx_bytes": 43000000,
-      "per_lang": {
-        "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000004188,
-          "total_requests": 252649,
-          "success_requests": 252649,
-          "error_requests": 0,
-          "throughput_rps": 31581.108467289716,
-          "latency_mean_ms": 0.76,
-          "latency_p50_ms": 0.57,
-          "latency_p95_ms": 1.885,
-          "latency_p99_ms": 3.643
-        },
-        "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "saturation",
-          "concurrency": 12,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000229869,
-          "total_requests": 22109,
-          "success_requests": 22109,
-          "error_requests": 0,
-          "throughput_rps": 2763.545593317251,
-          "latency_mean_ms": 4.342,
-          "latency_p50_ms": 3.633,
-          "latency_p95_ms": 9.119,
-          "latency_p99_ms": 13.398
-        },
-        "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000004612,
-          "total_requests": 168729,
-          "success_requests": 168729,
-          "error_requests": 0,
-          "throughput_rps": 21091.11284097345,
-          "latency_mean_ms": 1.138,
-          "latency_p50_ms": 1.041,
-          "latency_p95_ms": 2.28,
-          "latency_p99_ms": 3.864
-        },
-        "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000004886,
-          "total_requests": 373261,
-          "success_requests": 373261,
-          "error_requests": 0,
-          "throughput_rps": 46657.59650387294,
-          "latency_mean_ms": 0.514,
-          "latency_p50_ms": 0.271,
-          "latency_p95_ms": 1.655,
-          "latency_p99_ms": 3.8
-        }
-      },
-      "otelcol_counts": {
-        "aggregate": {
-          "expected": 816748,
-          "expected_metric_observations": 1633496,
-          "spans": 573890,
-          "logs": 619712,
-          "metric_points": 272,
-          "metric_observations": 1566982,
-          "metric_counter_obs": 750150,
-          "metric_hist_obs": 816832,
-          "span_drop_pct": 29.73,
-          "log_drop_pct": 24.12,
-          "metric_drop_pct": 4.07
-        },
-        "per_service": {
-          "bench-java": {
-            "expected": 252649,
-            "expected_metric_observations": 505298,
-            "spans": 180224,
-            "logs": 188673,
-            "metric_points": 48,
-            "metric_observations": 438664,
-            "metric_counter_obs": 185991,
-            "metric_hist_obs": 252673,
-            "span_drop_pct": 28.67,
-            "log_drop_pct": 25.32,
-            "metric_drop_pct": 13.19,
-            "mmap_drops": 10878,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 10878,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 22109,
-            "expected_metric_observations": 44218,
-            "spans": 22121,
-            "logs": 22121,
-            "metric_points": 84,
-            "metric_observations": 44242,
-            "metric_counter_obs": 22121,
-            "metric_hist_obs": 22121,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 168729,
-            "expected_metric_observations": 337458,
-            "spans": 168753,
-            "logs": 166705,
-            "metric_points": 80,
-            "metric_observations": 337506,
-            "metric_counter_obs": 168753,
-            "metric_hist_obs": 168753,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 1.2,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-go": {
-            "expected": 373261,
-            "expected_metric_observations": 746522,
-            "spans": 192512,
-            "logs": 212517,
-            "metric_points": 68,
-            "metric_observations": 746570,
-            "metric_counter_obs": 373285,
-            "metric_hist_obs": 373285,
-            "span_drop_pct": 48.42,
-            "log_drop_pct": 43.06,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 212816,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 212816,
-              "logs": 0
-            }
-          }
-        }
-      },
-      "mmap_dropped_frames": {
-        "java": 10878,
-        "python": 0,
-        "nodejs": 0,
-        "go": 212816
-      },
-      "mmap_dropped_lanes": {
-        "java": {
-          "metrics": 0,
-          "traces": 10878,
-          "logs": 0
-        },
-        "python": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "nodejs": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "go": {
-          "metrics": 0,
-          "traces": 212816,
-          "logs": 0
-        }
-      },
-      "mmap_dropped_lanes_total": {
-        "metrics": 0,
-        "traces": 223694,
-        "logs": 0
-      },
-      "collector_queue_drop_events": 6,
-      "has_drops": true
-    },
-    {
-      "scenario": "fairness",
-      "topology": "pure",
-      "node_collector_cpus": 2.0,
-      "export_connections": 0,
-      "wall_secs": 9.132,
-      "aggregate_rps": 109097.6,
-      "measured_requests": 872814,
-      "app_cpu_pct": 338.47,
-      "collector_cpu_pct": 0.0,
-      "total_cpu_pct": 338.47,
-      "app_ram_avg_mib": 383.39,
-      "app_anon_avg_mib": 369.08,
-      "collector_ram_avg_mib": 0.0,
-      "collector_anon_avg_mib": 0.0,
-      "total_ram_avg_mib": 383.39,
-      "total_anon_avg_mib": 369.08,
-      "collector_ram_peak_mib": 0.0,
-      "net_rx_bytes": 62600000,
-      "per_lang": {
-        "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000842058,
-          "total_requests": 294540,
-          "success_requests": 294540,
-          "error_requests": 0,
-          "throughput_rps": 36813.62509905954,
-          "latency_mean_ms": 0.652,
-          "latency_p50_ms": 0.382,
-          "latency_p95_ms": 1.803,
-          "latency_p99_ms": 3.651
-        },
-        "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "fixed-rate",
-          "concurrency": 8,
-          "target_rps": 200,
-          "warmup_secs": 0,
-          "duration_secs": 8.000249093,
-          "total_requests": 1599,
-          "success_requests": 1599,
-          "error_requests": 0,
-          "throughput_rps": 199.86877676084876,
-          "latency_mean_ms": 2.665,
-          "latency_p50_ms": 0.827,
-          "latency_p95_ms": 12.208,
-          "latency_p99_ms": 44.683
-        },
-        "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000003321,
-          "total_requests": 176283,
-          "success_requests": 176283,
-          "error_requests": 0,
-          "throughput_rps": 22035.365852568753,
-          "latency_mean_ms": 1.089,
-          "latency_p50_ms": 0.829,
-          "latency_p95_ms": 2.883,
-          "latency_p99_ms": 4.384
-        },
-        "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000039669,
-          "total_requests": 400392,
-          "success_requests": 400392,
-          "error_requests": 0,
-          "throughput_rps": 50048.751827007974,
-          "latency_mean_ms": 0.479,
-          "latency_p50_ms": 0.239,
-          "latency_p95_ms": 1.859,
-          "latency_p99_ms": 3.728
-        }
-      },
-      "otelcol_counts": {
-        "aggregate": {
-          "expected": 872814,
-          "expected_metric_observations": 1745628,
-          "spans": 872887,
-          "logs": 696580,
-          "metric_points": 352,
-          "metric_observations": 1745774,
-          "metric_counter_obs": 872887,
-          "metric_hist_obs": 872887,
+          "expected": 874453,
+          "expected_metric_observations": 1748906,
+          "spans": 874537,
+          "logs": 874537,
+          "metric_points": 346,
+          "metric_observations": 1749074,
+          "metric_counter_obs": 874537,
+          "metric_hist_obs": 874537,
           "span_drop_pct": 0.0,
-          "log_drop_pct": 20.19,
+          "log_drop_pct": 0.0,
           "metric_drop_pct": 0.0
         },
         "per_service": {
           "bench-java": {
-            "expected": 294540,
-            "expected_metric_observations": 589080,
-            "spans": 294564,
-            "logs": 294564,
-            "metric_points": 105,
-            "metric_observations": 589128,
-            "metric_counter_obs": 294564,
-            "metric_hist_obs": 294564,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 1599,
-            "expected_metric_observations": 3198,
-            "spans": 1600,
-            "logs": 1600,
-            "metric_points": 84,
-            "metric_observations": 3200,
-            "metric_counter_obs": 1600,
-            "metric_hist_obs": 1600,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 176283,
-            "expected_metric_observations": 352566,
-            "spans": 176307,
-            "logs": 0,
-            "metric_points": 84,
-            "metric_observations": 352614,
-            "metric_counter_obs": 176307,
-            "metric_hist_obs": 176307,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 100.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-go": {
-            "expected": 400392,
-            "expected_metric_observations": 800784,
-            "spans": 400416,
-            "logs": 400416,
-            "metric_points": 84,
-            "metric_observations": 800832,
-            "metric_counter_obs": 400416,
-            "metric_hist_obs": 400416,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          }
-        }
-      },
-      "mmap_dropped_frames": {
-        "java": 0,
-        "python": 0,
-        "nodejs": 0,
-        "go": 0
-      },
-      "mmap_dropped_lanes": {
-        "java": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "python": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "nodejs": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "go": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        }
-      },
-      "mmap_dropped_lanes_total": {
-        "metrics": 0,
-        "traces": 0,
-        "logs": 0
-      },
-      "collector_queue_drop_events": 0,
-      "has_drops": true
-    },
-    {
-      "scenario": "fairness",
-      "topology": "sidecar-4x",
-      "node_collector_cpus": 2.0,
-      "export_connections": 0,
-      "wall_secs": 9.56,
-      "aggregate_rps": 114323.8,
-      "measured_requests": 914591,
-      "app_cpu_pct": 237.05,
-      "collector_cpu_pct": 124.68,
-      "total_cpu_pct": 361.74,
-      "app_ram_avg_mib": 161.2,
-      "app_anon_avg_mib": 133.59,
-      "collector_ram_avg_mib": 83.03,
-      "collector_anon_avg_mib": 88.62,
-      "total_ram_avg_mib": 244.23,
-      "total_anon_avg_mib": 222.21,
-      "collector_ram_peak_mib": 131.21,
-      "net_rx_bytes": 64900000,
-      "per_lang": {
-        "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000002891,
-          "total_requests": 286541,
-          "success_requests": 286541,
-          "error_requests": 0,
-          "throughput_rps": 35817.61205641045,
-          "latency_mean_ms": 0.67,
-          "latency_p50_ms": 0.469,
-          "latency_p95_ms": 1.699,
-          "latency_p99_ms": 3.368
-        },
-        "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "fixed-rate",
-          "concurrency": 8,
-          "target_rps": 200,
-          "warmup_secs": 0,
-          "duration_secs": 8.000895008,
-          "total_requests": 1599,
-          "success_requests": 1599,
-          "error_requests": 0,
-          "throughput_rps": 199.85264128590347,
-          "latency_mean_ms": 1.003,
-          "latency_p50_ms": 0.723,
-          "latency_p95_ms": 2.283,
-          "latency_p99_ms": 5.167
-        },
-        "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000004473,
-          "total_requests": 222400,
-          "success_requests": 222400,
-          "error_requests": 0,
-          "throughput_rps": 27799.98445633369,
-          "latency_mean_ms": 0.863,
-          "latency_p50_ms": 0.718,
-          "latency_p95_ms": 1.888,
-          "latency_p99_ms": 3.171
-        },
-        "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000006039,
-          "total_requests": 404051,
-          "success_requests": 404051,
-          "error_requests": 0,
-          "throughput_rps": 50506.33687402895,
-          "latency_mean_ms": 0.475,
-          "latency_p50_ms": 0.276,
-          "latency_p95_ms": 1.524,
-          "latency_p99_ms": 3.288
-        }
-      },
-      "otelcol_counts": {
-        "aggregate": {
-          "expected": 914591,
-          "expected_metric_observations": 1829182,
-          "spans": 776280,
-          "logs": 844227,
-          "metric_points": 304,
-          "metric_observations": 1829020,
-          "metric_counter_obs": 914510,
-          "metric_hist_obs": 914510,
-          "span_drop_pct": 15.12,
-          "log_drop_pct": 7.69,
-          "metric_drop_pct": 0.01
-        },
-        "per_service": {
-          "bench-java": {
-            "expected": 286541,
-            "expected_metric_observations": 573082,
-            "spans": 282624,
-            "logs": 255845,
-            "metric_points": 54,
-            "metric_observations": 573130,
-            "metric_counter_obs": 286565,
-            "metric_hist_obs": 286565,
-            "span_drop_pct": 1.37,
-            "log_drop_pct": 10.71,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 1599,
-            "expected_metric_observations": 3198,
-            "spans": 1600,
-            "logs": 1600,
-            "metric_points": 80,
-            "metric_observations": 3200,
-            "metric_counter_obs": 1600,
-            "metric_hist_obs": 1600,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 222400,
-            "expected_metric_observations": 444800,
-            "spans": 222425,
-            "logs": 222425,
-            "metric_points": 84,
-            "metric_observations": 444850,
-            "metric_counter_obs": 222425,
-            "metric_hist_obs": 222425,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-go": {
-            "expected": 404051,
-            "expected_metric_observations": 808102,
-            "spans": 262144,
-            "logs": 318277,
-            "metric_points": 76,
-            "metric_observations": 807840,
-            "metric_counter_obs": 403920,
-            "metric_hist_obs": 403920,
-            "span_drop_pct": 35.12,
-            "log_drop_pct": 21.23,
-            "metric_drop_pct": 0.03,
-            "mmap_drops": 316257,
-            "mmap_drops_by_lane": {
-              "metrics": 3,
-              "traces": 309302,
-              "logs": 6952
-            }
-          }
-        }
-      },
-      "mmap_dropped_frames": {
-        "java": 0,
-        "python": 0,
-        "nodejs": 0,
-        "go": 316257
-      },
-      "mmap_dropped_lanes": {
-        "java": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "python": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "nodejs": {
-          "metrics": 0,
-          "traces": 0,
-          "logs": 0
-        },
-        "go": {
-          "metrics": 3,
-          "traces": 309302,
-          "logs": 6952
-        }
-      },
-      "mmap_dropped_lanes_total": {
-        "metrics": 3,
-        "traces": 309302,
-        "logs": 6952
-      },
-      "collector_queue_drop_events": 2,
-      "has_drops": true
-    },
-    {
-      "scenario": "fairness",
-      "topology": "node-daemon",
-      "node_collector_cpus": 2.0,
-      "export_connections": 0,
-      "wall_secs": 9.017,
-      "aggregate_rps": 123067.9,
-      "measured_requests": 984620,
-      "app_cpu_pct": 254.77,
-      "collector_cpu_pct": 174.65,
-      "total_cpu_pct": 429.42,
-      "app_ram_avg_mib": 163.13,
-      "app_anon_avg_mib": 135.95,
-      "collector_ram_avg_mib": 137.99,
-      "collector_anon_avg_mib": 133.82,
-      "total_ram_avg_mib": 301.12,
-      "total_anon_avg_mib": 269.77,
-      "collector_ram_peak_mib": 173.98,
-      "net_rx_bytes": 36100000,
-      "per_lang": {
-        "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000113547,
-          "total_requests": 307503,
-          "success_requests": 307503,
-          "error_requests": 0,
-          "throughput_rps": 38437.32944456919,
-          "latency_mean_ms": 0.624,
-          "latency_p50_ms": 0.445,
-          "latency_p95_ms": 1.53,
-          "latency_p99_ms": 3.001
-        },
-        "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "fixed-rate",
-          "concurrency": 8,
-          "target_rps": 200,
-          "warmup_secs": 0,
-          "duration_secs": 8.000977494,
-          "total_requests": 1599,
-          "success_requests": 1599,
-          "error_requests": 0,
-          "throughput_rps": 199.85058090703333,
-          "latency_mean_ms": 0.885,
-          "latency_p50_ms": 0.686,
-          "latency_p95_ms": 1.869,
-          "latency_p99_ms": 4.085
-        },
-        "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.000355738,
-          "total_requests": 247338,
-          "success_requests": 247338,
-          "error_requests": 0,
-          "throughput_rps": 30915.875256046023,
-          "latency_mean_ms": 0.776,
-          "latency_p50_ms": 0.657,
-          "latency_p95_ms": 1.71,
-          "latency_p99_ms": 2.576
-        },
-        "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
-          "mode": "saturation",
-          "concurrency": 24,
-          "target_rps": 0,
-          "warmup_secs": 0,
-          "duration_secs": 8.001148607,
-          "total_requests": 428180,
-          "success_requests": 428180,
-          "error_requests": 0,
-          "throughput_rps": 53514.816563386456,
-          "latency_mean_ms": 0.448,
-          "latency_p50_ms": 0.271,
-          "latency_p95_ms": 1.417,
-          "latency_p99_ms": 2.934
-        }
-      },
-      "otelcol_counts": {
-        "aggregate": {
-          "expected": 984620,
-          "expected_metric_observations": 1969240,
-          "spans": 391969,
-          "logs": 515700,
-          "metric_points": 244,
-          "metric_observations": 1759251,
-          "metric_counter_obs": 774559,
-          "metric_hist_obs": 984692,
-          "span_drop_pct": 60.19,
-          "log_drop_pct": 47.62,
-          "metric_drop_pct": 10.66
-        },
-        "per_service": {
-          "bench-java": {
-            "expected": 307503,
-            "expected_metric_observations": 615006,
-            "spans": 126976,
-            "logs": 165703,
-            "metric_points": 36,
-            "metric_observations": 404921,
-            "metric_counter_obs": 97394,
-            "metric_hist_obs": 307527,
-            "span_drop_pct": 58.71,
-            "log_drop_pct": 46.11,
-            "metric_drop_pct": 34.16,
-            "mmap_drops": 208971,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 208971,
-              "logs": 0
-            }
-          },
-          "bench-python": {
-            "expected": 1599,
-            "expected_metric_observations": 3198,
-            "spans": 1599,
-            "logs": 1599,
-            "metric_points": 76,
-            "metric_observations": 3198,
-            "metric_counter_obs": 1599,
-            "metric_hist_obs": 1599,
-            "span_drop_pct": 0.0,
-            "log_drop_pct": 0.0,
-            "metric_drop_pct": 0.0,
-            "mmap_drops": 0,
-            "mmap_drops_by_lane": {
-              "metrics": 0,
-              "traces": 0,
-              "logs": 0
-            }
-          },
-          "bench-nodejs": {
-            "expected": 247338,
-            "expected_metric_observations": 494676,
-            "spans": 147456,
-            "logs": 168514,
+            "expected": 274181,
+            "expected_metric_observations": 548362,
+            "spans": 274205,
+            "logs": 274205,
             "metric_points": 60,
-            "metric_observations": 494724,
-            "metric_counter_obs": 247362,
-            "metric_hist_obs": 247362,
-            "span_drop_pct": 40.38,
-            "log_drop_pct": 31.87,
+            "metric_observations": 548410,
+            "metric_counter_obs": 274205,
+            "metric_hist_obs": 274205,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 20458,
+            "expected_metric_observations": 40916,
+            "spans": 20470,
+            "logs": 20470,
+            "metric_points": 92,
+            "metric_observations": 40940,
+            "metric_counter_obs": 20470,
+            "metric_hist_obs": 20470,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 201502,
+            "expected_metric_observations": 403004,
+            "spans": 201526,
+            "logs": 201526,
+            "metric_points": 96,
+            "metric_observations": 403052,
+            "metric_counter_obs": 201526,
+            "metric_hist_obs": 201526,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
             "mmap_drops": 0,
             "mmap_drops_by_lane": {
@@ -2298,36 +1228,36 @@
             }
           },
           "bench-go": {
-            "expected": 428180,
-            "expected_metric_observations": 856360,
-            "spans": 90112,
-            "logs": 172204,
-            "metric_points": 64,
-            "metric_observations": 856408,
-            "metric_counter_obs": 428204,
-            "metric_hist_obs": 428204,
-            "span_drop_pct": 78.95,
-            "log_drop_pct": 59.78,
+            "expected": 378312,
+            "expected_metric_observations": 756624,
+            "spans": 376832,
+            "logs": 351712,
+            "metric_points": 92,
+            "metric_observations": 756672,
+            "metric_counter_obs": 378336,
+            "metric_hist_obs": 378336,
+            "span_drop_pct": 0.39,
+            "log_drop_pct": 7.03,
             "metric_drop_pct": 0.0,
-            "mmap_drops": 1015324,
+            "mmap_drops": 0,
             "mmap_drops_by_lane": {
               "metrics": 0,
-              "traces": 1015324,
+              "traces": 0,
               "logs": 0
             }
           }
         }
       },
       "mmap_dropped_frames": {
-        "java": 208971,
+        "java": 0,
         "python": 0,
         "nodejs": 0,
-        "go": 1015324
+        "go": 0
       },
       "mmap_dropped_lanes": {
         "java": {
           "metrics": 0,
-          "traces": 208971,
+          "traces": 0,
           "logs": 0
         },
         "python": {
@@ -2342,134 +1272,562 @@
         },
         "go": {
           "metrics": 0,
-          "traces": 1015324,
+          "traces": 0,
           "logs": 0
         }
       },
       "mmap_dropped_lanes_total": {
         "metrics": 0,
-        "traces": 1224295,
+        "traces": 0,
         "logs": 0
       },
-      "collector_queue_drop_events": 12,
-      "has_drops": true
+      "collector_queue_drop_events": 0,
+      "has_drops": false
     },
     {
-      "scenario": "fairness",
-      "topology": "node-daemon-otap",
-      "node_collector_cpus": 2.0,
+      "scenario": "flood",
+      "topology": "node-daemon",
+      "node_collector_cpus": 3.0,
       "export_connections": 0,
-      "wall_secs": 9.117,
-      "aggregate_rps": 130145.8,
-      "measured_requests": 1041181,
-      "app_cpu_pct": 247.72,
-      "collector_cpu_pct": 158.82,
-      "total_cpu_pct": 406.54,
-      "app_ram_avg_mib": 165.08,
-      "app_anon_avg_mib": 138.33,
-      "collector_ram_avg_mib": 105.03,
-      "collector_anon_avg_mib": 115.78,
-      "total_ram_avg_mib": 270.11,
-      "total_anon_avg_mib": 254.11,
-      "collector_ram_peak_mib": 149.88,
-      "net_rx_bytes": 42400000,
+      "wall_secs": 9.074,
+      "aggregate_rps": 105285.4,
+      "measured_requests": 842286,
+      "app_cpu_pct": 303.04,
+      "collector_cpu_pct": 154.69,
+      "total_cpu_pct": 457.73,
+      "app_ram_avg_mib": 189.48,
+      "app_anon_avg_mib": 138.95,
+      "collector_ram_avg_mib": 261.07,
+      "collector_anon_avg_mib": 272.55,
+      "total_ram_avg_mib": 450.54,
+      "total_anon_avg_mib": 411.49,
+      "collector_ram_peak_mib": 512.0,
+      "net_rx_bytes": 67100000,
       "per_lang": {
         "java": {
-          "target": "http://nodedemo-1970-pod-java:8080",
+          "target": "http://nodedemo-2033-pod-java:8080",
           "mode": "saturation",
           "concurrency": 24,
           "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000011872,
-          "total_requests": 333394,
-          "success_requests": 333394,
+          "duration_secs": 8.000044898,
+          "total_requests": 270577,
+          "success_requests": 270577,
           "error_requests": 0,
-          "throughput_rps": 41674.18815550478,
-          "latency_mean_ms": 0.576,
-          "latency_p50_ms": 0.413,
-          "latency_p95_ms": 1.414,
-          "latency_p99_ms": 2.832
+          "throughput_rps": 33821.93518284427,
+          "latency_mean_ms": 0.709,
+          "latency_p50_ms": 0.481,
+          "latency_p95_ms": 1.765,
+          "latency_p99_ms": 4.292
         },
         "python": {
-          "target": "http://nodedemo-1970-pod-python:8080",
-          "mode": "fixed-rate",
-          "concurrency": 8,
-          "target_rps": 200,
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "saturation",
+          "concurrency": 12,
+          "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.003088382,
-          "total_requests": 1599,
-          "success_requests": 1599,
+          "duration_secs": 8.000299003,
+          "total_requests": 21070,
+          "success_requests": 21070,
           "error_requests": 0,
-          "throughput_rps": 199.79786848241758,
-          "latency_mean_ms": 0.942,
-          "latency_p50_ms": 0.662,
-          "latency_p95_ms": 2.207,
-          "latency_p99_ms": 5.839
+          "throughput_rps": 2633.6515662850907,
+          "latency_mean_ms": 4.551,
+          "latency_p50_ms": 3.968,
+          "latency_p95_ms": 9.288,
+          "latency_p99_ms": 13.253
         },
         "nodejs": {
-          "target": "http://nodedemo-1970-pod-nodejs:8080",
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
           "mode": "saturation",
           "concurrency": 24,
           "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000032392,
-          "total_requests": 245358,
-          "success_requests": 245358,
+          "duration_secs": 8.000011672,
+          "total_requests": 210522,
+          "success_requests": 210522,
           "error_requests": 0,
-          "throughput_rps": 30669.62581868506,
-          "latency_mean_ms": 0.782,
-          "latency_p50_ms": 0.682,
-          "latency_p95_ms": 1.571,
-          "latency_p99_ms": 2.44
+          "throughput_rps": 26315.21160610627,
+          "latency_mean_ms": 0.912,
+          "latency_p50_ms": 0.879,
+          "latency_p95_ms": 1.767,
+          "latency_p99_ms": 3.187
         },
         "go": {
-          "target": "http://nodedemo-1970-pod-go:8080",
+          "target": "http://nodedemo-2033-pod-go:8080",
           "mode": "saturation",
           "concurrency": 24,
           "target_rps": 0,
           "warmup_secs": 0,
-          "duration_secs": 8.000212056,
-          "total_requests": 460830,
-          "success_requests": 460830,
+          "duration_secs": 8.000004116,
+          "total_requests": 340117,
+          "success_requests": 340117,
           "error_requests": 0,
-          "throughput_rps": 57602.22313787128,
-          "latency_mean_ms": 0.417,
-          "latency_p50_ms": 0.256,
-          "latency_p95_ms": 1.319,
-          "latency_p99_ms": 2.873
+          "throughput_rps": 42514.603126236696,
+          "latency_mean_ms": 0.564,
+          "latency_p50_ms": 0.248,
+          "latency_p95_ms": 1.813,
+          "latency_p99_ms": 6.063
         }
       },
       "otelcol_counts": {
         "aggregate": {
-          "expected": 1041181,
-          "expected_metric_observations": 2082362,
-          "spans": 476759,
-          "logs": 703858,
-          "metric_points": 266,
-          "metric_observations": 1858453,
-          "metric_counter_obs": 817197,
-          "metric_hist_obs": 1041256,
-          "span_drop_pct": 54.21,
-          "log_drop_pct": 32.4,
-          "metric_drop_pct": 10.75
+          "expected": 842286,
+          "expected_metric_observations": 1684572,
+          "spans": 842372,
+          "logs": 842372,
+          "metric_points": 314,
+          "metric_observations": 1684744,
+          "metric_counter_obs": 842372,
+          "metric_hist_obs": 842372,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
         },
         "per_service": {
           "bench-java": {
-            "expected": 333394,
-            "expected_metric_observations": 666788,
-            "spans": 143432,
-            "logs": 221802,
-            "metric_points": 42,
-            "metric_observations": 442777,
-            "metric_counter_obs": 109359,
-            "metric_hist_obs": 333418,
-            "span_drop_pct": 56.98,
-            "log_drop_pct": 33.47,
-            "metric_drop_pct": 33.6,
-            "mmap_drops": 230237,
+            "expected": 270577,
+            "expected_metric_observations": 541154,
+            "spans": 262409,
+            "logs": 251904,
+            "metric_points": 60,
+            "metric_observations": 541202,
+            "metric_counter_obs": 270601,
+            "metric_hist_obs": 270601,
+            "span_drop_pct": 3.02,
+            "log_drop_pct": 6.9,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
             "mmap_drops_by_lane": {
               "metrics": 0,
-              "traces": 230237,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 21070,
+            "expected_metric_observations": 42140,
+            "spans": 21082,
+            "logs": 21082,
+            "metric_points": 84,
+            "metric_observations": 42164,
+            "metric_counter_obs": 21082,
+            "metric_hist_obs": 21082,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 210522,
+            "expected_metric_observations": 421044,
+            "spans": 206452,
+            "logs": 202356,
+            "metric_points": 84,
+            "metric_observations": 421096,
+            "metric_counter_obs": 210548,
+            "metric_hist_obs": 210548,
+            "span_drop_pct": 1.93,
+            "log_drop_pct": 3.88,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-go": {
+            "expected": 340117,
+            "expected_metric_observations": 680234,
+            "spans": 307373,
+            "logs": 313517,
+            "metric_points": 80,
+            "metric_observations": 680282,
+            "metric_counter_obs": 340141,
+            "metric_hist_obs": 340141,
+            "span_drop_pct": 9.63,
+            "log_drop_pct": 7.82,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          }
+        }
+      },
+      "mmap_dropped_frames": {
+        "java": 0,
+        "python": 0,
+        "nodejs": 0,
+        "go": 0
+      },
+      "mmap_dropped_lanes": {
+        "java": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "python": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "nodejs": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "go": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        }
+      },
+      "mmap_dropped_lanes_total": {
+        "metrics": 0,
+        "traces": 0,
+        "logs": 0
+      },
+      "collector_queue_drop_events": 0,
+      "has_drops": false
+    },
+    {
+      "scenario": "flood",
+      "topology": "node-daemon-otap",
+      "node_collector_cpus": 3.0,
+      "export_connections": 0,
+      "wall_secs": 9.182,
+      "aggregate_rps": 109779.6,
+      "measured_requests": 878243,
+      "app_cpu_pct": 287.06,
+      "collector_cpu_pct": 144.46,
+      "total_cpu_pct": 431.52,
+      "app_ram_avg_mib": 192.57,
+      "app_anon_avg_mib": 140.44,
+      "collector_ram_avg_mib": 64.68,
+      "collector_anon_avg_mib": 62.62,
+      "total_ram_avg_mib": 257.25,
+      "total_anon_avg_mib": 203.06,
+      "collector_ram_peak_mib": 160.4,
+      "net_rx_bytes": 59900000,
+      "per_lang": {
+        "java": {
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000058534,
+          "total_requests": 310139,
+          "success_requests": 310139,
+          "error_requests": 0,
+          "throughput_rps": 38767.09135088435,
+          "latency_mean_ms": 0.619,
+          "latency_p50_ms": 0.43,
+          "latency_p95_ms": 1.513,
+          "latency_p99_ms": 3.353
+        },
+        "python": {
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "saturation",
+          "concurrency": 12,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000030126,
+          "total_requests": 21762,
+          "success_requests": 21762,
+          "error_requests": 0,
+          "throughput_rps": 2720.2397562571377,
+          "latency_mean_ms": 4.409,
+          "latency_p50_ms": 3.998,
+          "latency_p95_ms": 8.682,
+          "latency_p99_ms": 12.484
+        },
+        "nodejs": {
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000004113,
+          "total_requests": 191708,
+          "success_requests": 191708,
+          "error_requests": 0,
+          "throughput_rps": 23963.487679771897,
+          "latency_mean_ms": 1.001,
+          "latency_p50_ms": 0.995,
+          "latency_p95_ms": 1.698,
+          "latency_p99_ms": 2.889
+        },
+        "go": {
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000085307,
+          "total_requests": 354634,
+          "success_requests": 354634,
+          "error_requests": 0,
+          "throughput_rps": 44328.777305624295,
+          "latency_mean_ms": 0.541,
+          "latency_p50_ms": 0.239,
+          "latency_p95_ms": 1.833,
+          "latency_p99_ms": 5.257
+        }
+      },
+      "otelcol_counts": {
+        "aggregate": {
+          "expected": 878243,
+          "expected_metric_observations": 1756486,
+          "spans": 878339,
+          "logs": 878339,
+          "metric_points": 322,
+          "metric_observations": 1756678,
+          "metric_counter_obs": 878339,
+          "metric_hist_obs": 878339,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
+        },
+        "per_service": {
+          "bench-java": {
+            "expected": 310139,
+            "expected_metric_observations": 620278,
+            "spans": 273300,
+            "logs": 283540,
+            "metric_points": 60,
+            "metric_observations": 620328,
+            "metric_counter_obs": 310164,
+            "metric_hist_obs": 310164,
+            "span_drop_pct": 11.88,
+            "log_drop_pct": 8.58,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 21762,
+            "expected_metric_observations": 43524,
+            "spans": 21774,
+            "logs": 21774,
+            "metric_points": 88,
+            "metric_observations": 43548,
+            "metric_counter_obs": 21774,
+            "metric_hist_obs": 21774,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 191708,
+            "expected_metric_observations": 383416,
+            "spans": 191743,
+            "logs": 187647,
+            "metric_points": 92,
+            "metric_observations": 383486,
+            "metric_counter_obs": 191743,
+            "metric_hist_obs": 191743,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 2.12,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-go": {
+            "expected": 354634,
+            "expected_metric_observations": 709268,
+            "spans": 315392,
+            "logs": 323584,
+            "metric_points": 88,
+            "metric_observations": 709316,
+            "metric_counter_obs": 354658,
+            "metric_hist_obs": 354658,
+            "span_drop_pct": 11.07,
+            "log_drop_pct": 8.76,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          }
+        }
+      },
+      "mmap_dropped_frames": {
+        "java": 0,
+        "python": 0,
+        "nodejs": 0,
+        "go": 0
+      },
+      "mmap_dropped_lanes": {
+        "java": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "python": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "nodejs": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "go": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        }
+      },
+      "mmap_dropped_lanes_total": {
+        "metrics": 0,
+        "traces": 0,
+        "logs": 0
+      },
+      "collector_queue_drop_events": 0,
+      "has_drops": false
+    },
+    {
+      "scenario": "fairness",
+      "topology": "pure",
+      "node_collector_cpus": 3.0,
+      "export_connections": 0,
+      "wall_secs": 9.119,
+      "aggregate_rps": 116698.9,
+      "measured_requests": 933630,
+      "app_cpu_pct": 343.71,
+      "collector_cpu_pct": 0.0,
+      "total_cpu_pct": 343.71,
+      "app_ram_avg_mib": 326.11,
+      "app_anon_avg_mib": 315.71,
+      "collector_ram_avg_mib": 0.0,
+      "collector_anon_avg_mib": 0.0,
+      "total_ram_avg_mib": 326.11,
+      "total_anon_avg_mib": 315.71,
+      "collector_ram_peak_mib": 0.0,
+      "net_rx_bytes": 72800000,
+      "per_lang": {
+        "java": {
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000004569,
+          "total_requests": 332029,
+          "success_requests": 332029,
+          "error_requests": 0,
+          "throughput_rps": 41503.601296255714,
+          "latency_mean_ms": 0.578,
+          "latency_p50_ms": 0.354,
+          "latency_p95_ms": 1.592,
+          "latency_p99_ms": 3.173
+        },
+        "python": {
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "fixed-rate",
+          "concurrency": 8,
+          "target_rps": 200,
+          "warmup_secs": 0,
+          "duration_secs": 8.00005599,
+          "total_requests": 1599,
+          "success_requests": 1599,
+          "error_requests": 0,
+          "throughput_rps": 199.87360113463407,
+          "latency_mean_ms": 2.176,
+          "latency_p50_ms": 0.832,
+          "latency_p95_ms": 10.826,
+          "latency_p99_ms": 29.559
+        },
+        "nodejs": {
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000016792,
+          "total_requests": 163769,
+          "success_requests": 163769,
+          "error_requests": 0,
+          "throughput_rps": 20471.082031198817,
+          "latency_mean_ms": 1.172,
+          "latency_p50_ms": 0.893,
+          "latency_p95_ms": 3.558,
+          "latency_p99_ms": 4.973
+        },
+        "go": {
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000705713,
+          "total_requests": 436233,
+          "success_requests": 436233,
+          "error_requests": 0,
+          "throughput_rps": 54524.315185244704,
+          "latency_mean_ms": 0.44,
+          "latency_p50_ms": 0.222,
+          "latency_p95_ms": 1.725,
+          "latency_p99_ms": 3.417
+        }
+      },
+      "otelcol_counts": {
+        "aggregate": {
+          "expected": 933630,
+          "expected_metric_observations": 1867260,
+          "spans": 933703,
+          "logs": 933703,
+          "metric_points": 370,
+          "metric_observations": 1867406,
+          "metric_counter_obs": 933703,
+          "metric_hist_obs": 933703,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
+        },
+        "per_service": {
+          "bench-java": {
+            "expected": 332029,
+            "expected_metric_observations": 664058,
+            "spans": 332053,
+            "logs": 332053,
+            "metric_points": 110,
+            "metric_observations": 664106,
+            "metric_counter_obs": 332053,
+            "metric_hist_obs": 332053,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
               "logs": 0
             }
           },
@@ -2493,55 +1851,55 @@
             }
           },
           "bench-nodejs": {
-            "expected": 245358,
-            "expected_metric_observations": 490716,
-            "spans": 207909,
-            "logs": 214150,
-            "metric_points": 80,
-            "metric_observations": 490764,
-            "metric_counter_obs": 245382,
-            "metric_hist_obs": 245382,
-            "span_drop_pct": 15.26,
-            "log_drop_pct": 12.72,
+            "expected": 163769,
+            "expected_metric_observations": 327538,
+            "spans": 163793,
+            "logs": 163793,
+            "metric_points": 84,
+            "metric_observations": 327586,
+            "metric_counter_obs": 163793,
+            "metric_hist_obs": 163793,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
-            "mmap_drops": 2143,
+            "mmap_drops": 0,
             "mmap_drops_by_lane": {
               "metrics": 0,
-              "traces": 2143,
+              "traces": 0,
               "logs": 0
             }
           },
           "bench-go": {
-            "expected": 460830,
-            "expected_metric_observations": 921660,
-            "spans": 106554,
-            "logs": 253697,
-            "metric_points": 64,
-            "metric_observations": 921712,
-            "metric_counter_obs": 460856,
-            "metric_hist_obs": 460856,
-            "span_drop_pct": 76.88,
-            "log_drop_pct": 44.95,
+            "expected": 436233,
+            "expected_metric_observations": 872466,
+            "spans": 436257,
+            "logs": 436257,
+            "metric_points": 88,
+            "metric_observations": 872514,
+            "metric_counter_obs": 436257,
+            "metric_hist_obs": 436257,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
             "metric_drop_pct": 0.0,
-            "mmap_drops": 1062888,
+            "mmap_drops": 0,
             "mmap_drops_by_lane": {
               "metrics": 0,
-              "traces": 1060850,
-              "logs": 2038
+              "traces": 0,
+              "logs": 0
             }
           }
         }
       },
       "mmap_dropped_frames": {
-        "java": 230237,
+        "java": 0,
         "python": 0,
-        "nodejs": 2143,
-        "go": 1062888
+        "nodejs": 0,
+        "go": 0
       },
       "mmap_dropped_lanes": {
         "java": {
           "metrics": 0,
-          "traces": 230237,
+          "traces": 0,
           "logs": 0
         },
         "python": {
@@ -2551,22 +1909,664 @@
         },
         "nodejs": {
           "metrics": 0,
-          "traces": 2143,
+          "traces": 0,
           "logs": 0
         },
         "go": {
           "metrics": 0,
-          "traces": 1060850,
-          "logs": 2038
+          "traces": 0,
+          "logs": 0
         }
       },
       "mmap_dropped_lanes_total": {
         "metrics": 0,
-        "traces": 1293230,
-        "logs": 2038
+        "traces": 0,
+        "logs": 0
       },
-      "collector_queue_drop_events": 9,
-      "has_drops": true
+      "collector_queue_drop_events": 0,
+      "has_drops": false
+    },
+    {
+      "scenario": "fairness",
+      "topology": "sidecar-4x",
+      "node_collector_cpus": 3.0,
+      "export_connections": 0,
+      "wall_secs": 9.169,
+      "aggregate_rps": 118822.6,
+      "measured_requests": 950588,
+      "app_cpu_pct": 259.85,
+      "collector_cpu_pct": 145.42,
+      "total_cpu_pct": 405.28,
+      "app_ram_avg_mib": 175.45,
+      "app_anon_avg_mib": 132.31,
+      "collector_ram_avg_mib": 213.79,
+      "collector_anon_avg_mib": 190.77,
+      "total_ram_avg_mib": 389.24,
+      "total_anon_avg_mib": 323.08,
+      "collector_ram_peak_mib": 318.05,
+      "net_rx_bytes": 75500000,
+      "per_lang": {
+        "java": {
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000005051,
+          "total_requests": 326584,
+          "success_requests": 326584,
+          "error_requests": 0,
+          "throughput_rps": 40822.974225394646,
+          "latency_mean_ms": 0.588,
+          "latency_p50_ms": 0.416,
+          "latency_p95_ms": 1.487,
+          "latency_p99_ms": 2.831
+        },
+        "python": {
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "fixed-rate",
+          "concurrency": 8,
+          "target_rps": 200,
+          "warmup_secs": 0,
+          "duration_secs": 8.001119512,
+          "total_requests": 1599,
+          "success_requests": 1599,
+          "error_requests": 0,
+          "throughput_rps": 199.84703360596419,
+          "latency_mean_ms": 0.949,
+          "latency_p50_ms": 0.697,
+          "latency_p95_ms": 2.117,
+          "latency_p99_ms": 4.832
+        },
+        "nodejs": {
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000002717,
+          "total_requests": 246900,
+          "success_requests": 246900,
+          "error_requests": 0,
+          "throughput_rps": 30862.489518327002,
+          "latency_mean_ms": 0.777,
+          "latency_p50_ms": 0.652,
+          "latency_p95_ms": 1.639,
+          "latency_p99_ms": 2.623
+        },
+        "go": {
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000144848,
+          "total_requests": 375505,
+          "success_requests": 375505,
+          "error_requests": 0,
+          "throughput_rps": 46937.27515369607,
+          "latency_mean_ms": 0.511,
+          "latency_p50_ms": 0.243,
+          "latency_p95_ms": 1.424,
+          "latency_p99_ms": 3.426
+        }
+      },
+      "otelcol_counts": {
+        "aggregate": {
+          "expected": 950588,
+          "expected_metric_observations": 1901176,
+          "spans": 950664,
+          "logs": 950664,
+          "metric_points": 350,
+          "metric_observations": 1901328,
+          "metric_counter_obs": 950664,
+          "metric_hist_obs": 950664,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
+        },
+        "per_service": {
+          "bench-java": {
+            "expected": 326584,
+            "expected_metric_observations": 653168,
+            "spans": 326609,
+            "logs": 319488,
+            "metric_points": 62,
+            "metric_observations": 653218,
+            "metric_counter_obs": 326609,
+            "metric_hist_obs": 326609,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 2.17,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 1599,
+            "expected_metric_observations": 3198,
+            "spans": 1600,
+            "logs": 1600,
+            "metric_points": 96,
+            "metric_observations": 3200,
+            "metric_counter_obs": 1600,
+            "metric_hist_obs": 1600,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 246900,
+            "expected_metric_observations": 493800,
+            "spans": 246925,
+            "logs": 246925,
+            "metric_points": 96,
+            "metric_observations": 493850,
+            "metric_counter_obs": 246925,
+            "metric_hist_obs": 246925,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-go": {
+            "expected": 375505,
+            "expected_metric_observations": 751010,
+            "spans": 355050,
+            "logs": 369386,
+            "metric_points": 96,
+            "metric_observations": 751060,
+            "metric_counter_obs": 375530,
+            "metric_hist_obs": 375530,
+            "span_drop_pct": 5.45,
+            "log_drop_pct": 1.63,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          }
+        }
+      },
+      "mmap_dropped_frames": {
+        "java": 0,
+        "python": 0,
+        "nodejs": 0,
+        "go": 0
+      },
+      "mmap_dropped_lanes": {
+        "java": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "python": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "nodejs": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "go": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        }
+      },
+      "mmap_dropped_lanes_total": {
+        "metrics": 0,
+        "traces": 0,
+        "logs": 0
+      },
+      "collector_queue_drop_events": 0,
+      "has_drops": false
+    },
+    {
+      "scenario": "fairness",
+      "topology": "node-daemon",
+      "node_collector_cpus": 3.0,
+      "export_connections": 0,
+      "wall_secs": 9.239,
+      "aggregate_rps": 113063.7,
+      "measured_requests": 905346,
+      "app_cpu_pct": 262.64,
+      "collector_cpu_pct": 190.84,
+      "total_cpu_pct": 453.48,
+      "app_ram_avg_mib": 192.06,
+      "app_anon_avg_mib": 143.02,
+      "collector_ram_avg_mib": 255.55,
+      "collector_anon_avg_mib": 269.42,
+      "total_ram_avg_mib": 447.61,
+      "total_anon_avg_mib": 412.45,
+      "collector_ram_peak_mib": 512.0,
+      "net_rx_bytes": 72000000,
+      "per_lang": {
+        "java": {
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000233691,
+          "total_requests": 336850,
+          "success_requests": 336850,
+          "error_requests": 0,
+          "throughput_rps": 42105.02005446981,
+          "latency_mean_ms": 0.568,
+          "latency_p50_ms": 0.36,
+          "latency_p95_ms": 1.353,
+          "latency_p99_ms": 4.413
+        },
+        "python": {
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "fixed-rate",
+          "concurrency": 8,
+          "target_rps": 200,
+          "warmup_secs": 0,
+          "duration_secs": 8.001015432,
+          "total_requests": 1599,
+          "success_requests": 1599,
+          "error_requests": 0,
+          "throughput_rps": 199.84963328589663,
+          "latency_mean_ms": 1.024,
+          "latency_p50_ms": 0.702,
+          "latency_p95_ms": 2.144,
+          "latency_p99_ms": 5.235
+        },
+        "nodejs": {
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000002957,
+          "total_requests": 238448,
+          "success_requests": 238448,
+          "error_requests": 0,
+          "throughput_rps": 29805.988982961324,
+          "latency_mean_ms": 0.805,
+          "latency_p50_ms": 0.718,
+          "latency_p95_ms": 1.56,
+          "latency_p99_ms": 2.463
+        },
+        "go": {
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.020180307,
+          "total_requests": 328449,
+          "success_requests": 328449,
+          "error_requests": 0,
+          "throughput_rps": 40952.81994013654,
+          "latency_mean_ms": 0.584,
+          "latency_p50_ms": 0.258,
+          "latency_p95_ms": 2.268,
+          "latency_p99_ms": 5.619
+        }
+      },
+      "otelcol_counts": {
+        "aggregate": {
+          "expected": 905346,
+          "expected_metric_observations": 1810692,
+          "spans": 905419,
+          "logs": 905419,
+          "metric_points": 322,
+          "metric_observations": 1810838,
+          "metric_counter_obs": 905419,
+          "metric_hist_obs": 905419,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
+        },
+        "per_service": {
+          "bench-java": {
+            "expected": 336850,
+            "expected_metric_observations": 673700,
+            "spans": 304106,
+            "logs": 309248,
+            "metric_points": 62,
+            "metric_observations": 673748,
+            "metric_counter_obs": 336874,
+            "metric_hist_obs": 336874,
+            "span_drop_pct": 9.72,
+            "log_drop_pct": 8.19,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 1599,
+            "expected_metric_observations": 3198,
+            "spans": 1600,
+            "logs": 1600,
+            "metric_points": 84,
+            "metric_observations": 3200,
+            "metric_counter_obs": 1600,
+            "metric_hist_obs": 1600,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 238448,
+            "expected_metric_observations": 476896,
+            "spans": 238472,
+            "logs": 234376,
+            "metric_points": 88,
+            "metric_observations": 476944,
+            "metric_counter_obs": 238472,
+            "metric_hist_obs": 238472,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 1.71,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-go": {
+            "expected": 328449,
+            "expected_metric_observations": 656898,
+            "spans": 303104,
+            "logs": 305945,
+            "metric_points": 84,
+            "metric_observations": 656946,
+            "metric_counter_obs": 328473,
+            "metric_hist_obs": 328473,
+            "span_drop_pct": 7.72,
+            "log_drop_pct": 6.85,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          }
+        }
+      },
+      "mmap_dropped_frames": {
+        "java": 0,
+        "python": 0,
+        "nodejs": 0,
+        "go": 0
+      },
+      "mmap_dropped_lanes": {
+        "java": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "python": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "nodejs": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "go": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        }
+      },
+      "mmap_dropped_lanes_total": {
+        "metrics": 0,
+        "traces": 0,
+        "logs": 0
+      },
+      "collector_queue_drop_events": 0,
+      "has_drops": false
+    },
+    {
+      "scenario": "fairness",
+      "topology": "node-daemon-otap",
+      "node_collector_cpus": 3.0,
+      "export_connections": 0,
+      "wall_secs": 9.19,
+      "aggregate_rps": 121626.3,
+      "measured_requests": 973027,
+      "app_cpu_pct": 241.14,
+      "collector_cpu_pct": 163.54,
+      "total_cpu_pct": 404.68,
+      "app_ram_avg_mib": 188.34,
+      "app_anon_avg_mib": 139.3,
+      "collector_ram_avg_mib": 68.69,
+      "collector_anon_avg_mib": 70.21,
+      "total_ram_avg_mib": 257.03,
+      "total_anon_avg_mib": 209.52,
+      "collector_ram_peak_mib": 113.42,
+      "net_rx_bytes": 66200000,
+      "per_lang": {
+        "java": {
+          "target": "http://nodedemo-2033-pod-java:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000002737,
+          "total_requests": 332066,
+          "success_requests": 332066,
+          "error_requests": 0,
+          "throughput_rps": 41508.23579899482,
+          "latency_mean_ms": 0.578,
+          "latency_p50_ms": 0.408,
+          "latency_p95_ms": 1.417,
+          "latency_p99_ms": 2.791
+        },
+        "python": {
+          "target": "http://nodedemo-2033-pod-python:8080",
+          "mode": "fixed-rate",
+          "concurrency": 8,
+          "target_rps": 200,
+          "warmup_secs": 0,
+          "duration_secs": 8.001132183,
+          "total_requests": 1599,
+          "success_requests": 1599,
+          "error_requests": 0,
+          "throughput_rps": 199.84671711803415,
+          "latency_mean_ms": 1.019,
+          "latency_p50_ms": 0.686,
+          "latency_p95_ms": 2.503,
+          "latency_p99_ms": 7.748
+        },
+        "nodejs": {
+          "target": "http://nodedemo-2033-pod-nodejs:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000592094,
+          "total_requests": 214178,
+          "success_requests": 214178,
+          "error_requests": 0,
+          "throughput_rps": 26770.26868556661,
+          "latency_mean_ms": 0.896,
+          "latency_p50_ms": 0.913,
+          "latency_p95_ms": 1.615,
+          "latency_p99_ms": 2.659
+        },
+        "go": {
+          "target": "http://nodedemo-2033-pod-go:8080",
+          "mode": "saturation",
+          "concurrency": 24,
+          "target_rps": 0,
+          "warmup_secs": 0,
+          "duration_secs": 8.000002345,
+          "total_requests": 425184,
+          "success_requests": 425184,
+          "error_requests": 0,
+          "throughput_rps": 53147.98442099706,
+          "latency_mean_ms": 0.451,
+          "latency_p50_ms": 0.244,
+          "latency_p95_ms": 1.512,
+          "latency_p99_ms": 3.703
+        }
+      },
+      "otelcol_counts": {
+        "aggregate": {
+          "expected": 973027,
+          "expected_metric_observations": 1946054,
+          "spans": 973100,
+          "logs": 973100,
+          "metric_points": 312,
+          "metric_observations": 1946200,
+          "metric_counter_obs": 973100,
+          "metric_hist_obs": 973100,
+          "span_drop_pct": 0.0,
+          "log_drop_pct": 0.0,
+          "metric_drop_pct": 0.0
+        },
+        "per_service": {
+          "bench-java": {
+            "expected": 332066,
+            "expected_metric_observations": 664132,
+            "spans": 323898,
+            "logs": 311610,
+            "metric_points": 60,
+            "metric_observations": 664180,
+            "metric_counter_obs": 332090,
+            "metric_hist_obs": 332090,
+            "span_drop_pct": 2.46,
+            "log_drop_pct": 6.16,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-python": {
+            "expected": 1599,
+            "expected_metric_observations": 3198,
+            "spans": 1600,
+            "logs": 1600,
+            "metric_points": 88,
+            "metric_observations": 3200,
+            "metric_counter_obs": 1600,
+            "metric_hist_obs": 1600,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-nodejs": {
+            "expected": 214178,
+            "expected_metric_observations": 428356,
+            "spans": 214202,
+            "logs": 214202,
+            "metric_points": 88,
+            "metric_observations": 428404,
+            "metric_counter_obs": 214202,
+            "metric_hist_obs": 214202,
+            "span_drop_pct": 0.0,
+            "log_drop_pct": 0.0,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          },
+          "bench-go": {
+            "expected": 425184,
+            "expected_metric_observations": 850368,
+            "spans": 388344,
+            "logs": 392440,
+            "metric_points": 84,
+            "metric_observations": 850416,
+            "metric_counter_obs": 425208,
+            "metric_hist_obs": 425208,
+            "span_drop_pct": 8.66,
+            "log_drop_pct": 7.7,
+            "metric_drop_pct": 0.0,
+            "mmap_drops": 0,
+            "mmap_drops_by_lane": {
+              "metrics": 0,
+              "traces": 0,
+              "logs": 0
+            }
+          }
+        }
+      },
+      "mmap_dropped_frames": {
+        "java": 0,
+        "python": 0,
+        "nodejs": 0,
+        "go": 0
+      },
+      "mmap_dropped_lanes": {
+        "java": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "python": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "nodejs": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        },
+        "go": {
+          "metrics": 0,
+          "traces": 0,
+          "logs": 0
+        }
+      },
+      "mmap_dropped_lanes_total": {
+        "metrics": 0,
+        "traces": 0,
+        "logs": 0
+      },
+      "collector_queue_drop_events": 0,
+      "has_drops": false
     }
   ]
 }

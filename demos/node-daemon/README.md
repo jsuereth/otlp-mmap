@@ -61,7 +61,7 @@ python3 demos/node-daemon/generate_charts.py
 
 ## Measured Live Results (4 Pods Simultaneously on One Host)
 
-Captured with `WARMUP_SECS=2 DURATION_SECS=8 NODE_EXPORT_CONCURRENCY=4 NODE_EXPORT_CONNECTIONS=0 ./demos/node-daemon/run_flood_comparison.sh` (all 4 pods — Java 25, Python 3.14, Node.js 24, Go 1.26 — running concurrently under identical `1.5 vCPU / 768 MiB` app limits, `4 × 0.5 vCPU` sidecars vs. `1 × 2 vCPU` node collector with 4 pooled downstream gRPC/OTAP connections).
+Captured with `WARMUP_SECS=2 DURATION_SECS=8 ./demos/node-daemon/run_flood_comparison.sh` using the tuned **lossless** defaults (`APP_OVERFLOW_POLICY=block`, `NODE_EXPORT_BACKPRESSURE=block`, `MMAP_PRESET=high_throughput`, `NODE_COLLECTOR_CPUS=3`, `NODE_EXPORT_CONCURRENCY=8`, `NODE_EXPORT_CONNECTIONS=0`, `NODE_EXPORT_QUEUE_CAP=128`; all 4 pods — Java 25, Python 3.14, Node.js 24, Go 1.26 — running concurrently under identical `1.5 vCPU / 768 MiB` app limits).
 
 > **3-Signal Drop Detection Methodology**: The harness runs warmup separately, snapshots baseline Prometheus counters on the downstream OTel Collector, then measures **exact Trace (Span), Log, and Metric observation (`http.server.requests` counter + `http.server.duration_ms` histogram count) deltas over the 8-second measured window** against exact HTTP requests (1 span + 1 log + 2 metric observations/req), plus per-lane ring-buffer `mmap_drops` (`M/T/L`) and collector `queue_drop_events`. Any trial with drop rate `> 0.1%`, `mmap_drops > 0`, or `queue_drop_events > 0` is explicitly flagged as **`DROP ALERT`** in CLI output, `results.json` (`has_drops: true`), and red-bordered chart bars.
 
@@ -72,40 +72,40 @@ Captured with `WARMUP_SECS=2 DURATION_SECS=8 NODE_EXPORT_CONCURRENCY=4 NODE_EXPO
 
 | Scenario | Topology | Aggregate RPS | App CPU% | Collector CPU% | Total CPU% | Collector RAM (Anon) MiB | Total RAM (Anon) MiB | Span / Log / Metric Drop % | MMap Drops (M/T/L) / Q | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|---:|---|
-| **sustained** *(10.8k RPS)* | `pure` | 10,798.3 | 104.8% | 0.0% | 104.8% | 0.0 (0.0) | 468.4 (222.6) | `0.00%` / **`13.89%`** / `0.00%` | 0 (0/0/0) / 0 | **DROP ALERT** *(Node.js 100% log drop)* |
-| **sustained** *(10.8k RPS)* | `sidecar-4x` | 10,798.1 | 125.7% | 24.2% | 149.9% | 62.4 (34.1) | 201.3 (153.9) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
-| **sustained** *(10.8k RPS)* | **`node-daemon` (OTLP+gzip)** | **10,799.0** | **125.1%** | **24.9%** | **150.0%** | **21.6 (18.8)** | **163.9 (142.7)** | **`0.00%` / `0.00%` / `0.00%`** | **0 (0/0/0) / 0** | **OK (0 drops)** |
-| **sustained** *(10.8k RPS)* | **`node-daemon-otap` (OTAP+zstd)** | **10,798.2** | **123.7%** | **21.3%** | **145.1%** | **21.3 (19.6)** | **162.2 (142.7)** | **`0.00%` / `0.00%` / `0.00%`** | **0 (0/0/0) / 0** | **OK (0 drops)** |
-| **flood** *(4-pod max RPS)* | `pure` | 85,417.1 | 370.6% | 0.0% | 370.6% | 0.0 (0.0) | 363.6 (352.3) | `0.00%` / **`22.19%`** / `0.00%` | 0 (0/0/0) / 0 | **DROP ALERT** *(Node.js 100% log drop)* |
-| **flood** *(4-pod max RPS)* | `sidecar-4x` | 100,931.8 | 291.7% | 125.4% | 417.1% | 92.3 (75.6) | 256.0 (207.9) | **`6.78%`** / **`0.98%`** / `0.00%` | 155,409 (0/154k/794) / 1 | **DROP ALERT** *(Go 16.1% span drop)* |
-| **flood** *(4-pod max RPS)* | `node-daemon` (OTLP+gzip) | 108,728.6 | 301.2% | 127.4% | 428.6% | 118.8 (113.7) | 296.3 (257.9) | **`53.70%` / `39.72%` / `9.50%`** | 431,989 (0/432k/0) / 9 | **DROP ALERT** *(Python 0/0/0%)* |
-| **flood** *(4-pod max RPS)* | `node-daemon-otap` (OTAP+zstd) | 102,093.4 | 294.4% | 134.2% | 428.6% | 122.3 (116.3) | 284.2 (246.4) | **`29.73%` / `24.12%` / `4.07%`** | 223,694 (0/224k/0) / 6 | **DROP ALERT** *(−45% fewer drops vs OTLP; Py 0/0/0%)* |
-| **fairness** *(Python 200 RPS + 3-pod flood)* | `pure` | 109,097.6 | 338.5% | 0.0% | 338.5% | 0.0 (0.0) | 383.4 (369.1) | `0.00%` / **`20.19%`** / `0.00%` | 0 (0/0/0) / 0 | **DROP ALERT** *(Node.js 100% log drop; Py 0/0/0%)* |
-| **fairness** *(Python 200 RPS + 3-pod flood)* | `sidecar-4x` | 114,323.8 | 237.1% | 124.7% | 361.7% | 83.0 (88.6) | 244.2 (222.2) | **`15.12%`** / **`7.69%`** / `0.01%` | 316,257 (3/309k/7k) / 2 | **DROP ALERT** *(Go 35.1% span drop; Py 0/0/0%)* |
-| **fairness** *(Python 200 RPS + 3-pod flood)* | `node-daemon` (OTLP+gzip) | 123,067.9 | 254.8% | 174.7% | 429.4% | 138.0 (133.8) | 301.1 (269.8) | **`60.19%` / `47.62%` / `10.66%`** | 1,224,295 (0/1.22M/0) / 12 | **DROP ALERT** *(Python **0/0/0%**, 0 drops)* |
-| **fairness** *(Python 200 RPS + 3-pod flood)* | `node-daemon-otap` (OTAP+zstd) | 130,145.8 | 247.7% | 158.8% | 406.5% | 105.0 (115.8) | 270.1 (254.1) | **`54.21%` / `32.40%` / `10.75%`** | 1,295,268 (0/1.29M/2k) / 9 | **DROP ALERT** *(Python **0/0/0%**, 0 drops)* |
+| **sustained** *(10.8k RPS)* | `pure` | 10,798.2 | 113.1% | 0.0% | 113.1% | 0.0 (0.0) | 262.6 (195.0) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **sustained** *(10.8k RPS)* | `sidecar-4x` | 10,798.3 | 98.9% | 22.7% | 121.6% | 44.2 (32.2) | 182.4 (146.8) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **sustained** *(10.8k RPS)* | **`node-daemon` (OTLP+gzip)** | **10,798.3** | **97.0%** | **22.1%** | **119.1%** | **23.1 (17.5)** | **169.2 (143.5)** | **`0.00%` / `0.00%` / `0.00%`** | **0 (0/0/0) / 0** | **OK (0 drops)** |
+| **sustained** *(10.8k RPS)* | **`node-daemon-otap` (OTAP+zstd)** | **10,798.2** | **95.0%** | **16.4%** | **111.4%** | **23.1 (19.5)** | **169.3 (146.8)** | **`0.00%` / `0.00%` / `0.00%`** | **0 (0/0/0) / 0** | **OK (0 drops)** |
+| **flood** *(4-pod max RPS, lossless)* | `pure` | 107,283.4 | 385.3% | 0.0% | 385.3% | 0.0 (0.0) | 340.1 (329.4) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **flood** *(4-pod max RPS, lossless)* | `sidecar-4x` | 109,301.4 | 282.5% | 137.5% | 420.0% | 138.9 (139.7) | 314.6 (272.8) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **flood** *(4-pod max RPS, lossless)* | `node-daemon` (OTLP+gzip) | 105,285.4 | 303.0% | 154.7% | 457.7% | 261.1 (272.6) | 450.5 (411.5) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **flood** *(4-pod max RPS, lossless)* | **`node-daemon-otap` (OTAP+zstd)** | **109,779.6** | **287.1%** | **144.5%** | **431.5%** | **64.7 (62.6)** | **257.2 (203.1)** | **`0.00%` / `0.00%` / `0.00%`** | **0 (0/0/0) / 0** | **OK (0 drops)** |
+| **fairness** *(Python 200 RPS + 3-pod flood)* | `pure` | 116,698.9 | 343.7% | 0.0% | 343.7% | 0.0 (0.0) | 326.1 (315.7) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **fairness** *(Python 200 RPS + 3-pod flood)* | `sidecar-4x` | 118,822.6 | 259.9% | 145.4% | 405.3% | 213.8 (190.8) | 389.2 (323.1) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **fairness** *(Python 200 RPS + 3-pod flood)* | `node-daemon` (OTLP+gzip) | 113,063.7 | 262.6% | 190.8% | 453.5% | 255.6 (269.4) | 447.6 (412.4) | `0.00%` / `0.00%` / `0.00%` | 0 (0/0/0) / 0 | **OK (0 drops)** |
+| **fairness** *(Python 200 RPS + 3-pod flood)* | **`node-daemon-otap` (OTAP+zstd)** | **121,626.3** | **241.1%** | **163.5%** | **404.7%** | **68.7 (70.2)** | **257.0 (209.5)** | **`0.00%` / `0.00%` / `0.00%`** | **0 (0/0/0) / 0** | **OK (0 drops)** |
 
-### 3-Signal Telemetry Drop Alerts & Root-Cause Breakdown
+### Per-Language Flood Breakdown (`0.00% / 0.00% / 0.00%` Loss Across All Topologies)
 
-1. **`pure` OTel SDK drops 100% of Node.js logs even at steady state (`10.8k req/s`)**: `@opentelemetry/sdk-logs` dropped **100.0%** of `bench-nodejs` logs across `sustained` (`13.89%` aggregate log drop), `flood` (`22.19%`), and `fairness` (`20.19%`), while delivering `0.00%` span and metric drops. All OTLP-MMAP modes delivered **`0.00% / 0.00% / 0.00%`** drops across all 3 signals at steady state.
-2. **Per-lane ring isolation vs. collector export-queue drops under >100k RPS flood**:
-   - **MMap ring drops were almost 100% isolated to the Trace lane (`M=0 / T=224k–1.29M / L=0–2k`)**: The Metrics lane dropped **`0` frames** across every `node-daemon` trial (Go, Node.js, and Python all achieved **`0.00%` metric loss** even at `130k req/s`!).
-   - **Where log & Java metric drops occurred**: When the 2-vCPU collector's 64-slot per-file `FairExportHub` queue filled with Trace/Log batches (`queue_drop_events=6..12`), whole export batches were dropped — including 1–2 periodic 1-second `ExportMetricsServiceRequest` flushes for Java (`metric_drop=13–34%` for Java, `4–11%` aggregate).
-   - **Connection pooling + `OTAP+zstd` nearly halved flood drops**: At matched `>102k req/s` 4-pod flood, `node-daemon-otap` (`--export-connections 0` → 4 Arrow streams) cut span drops from `53.70% → 29.73%`, log drops from `39.72% → 24.12%`, metric drops from `9.50% → 4.07%`, and mmap drops by **`-48.2%`** vs. `OTLP+gzip`.
-3. **Quiet sibling protection (`FairExportHub`)**: Even while Go, Java, and Node.js flooded at `130.1k req/s`, quiet sibling **Python (`200 req/s` in fairness; full saturation in flood)** achieved **`0.00%` span drop, `0.00%` log drop, `0.00%` metric drop, and `0` mmap drops** in every single `node-daemon` and `node-daemon-otap` trial.
+| Flood Topology (All `0.00%` Drops) | Aggregate RPS | App CPU% | Collector RAM MiB | Total RAM (Anon) MiB | Go p99 / RPS | Java p99 / RPS | Node.js p99 / RPS | Python p99 / RPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`pure`** *(In-process OTel SDKs)* | 107,283.4 | 385.3% | 0.0 | 340.1 (329.4) | `3.87 ms` / `48.6k` | `3.45 ms` / `38.4k` | `5.37 ms` / `19.1k` | `152.59 ms` / `1.2k` |
+| **`sidecar-4x`** *(4× OTLP+gzip, lossless)* | 109,301.4 | **282.5%** | 138.9 | 314.6 (272.8) | `3.96 ms` / `47.3k` | `3.69 ms` / `34.3k` | `3.11 ms` / `25.2k` | `15.37 ms` / `2.6k` |
+| **`node-daemon`** *(1× OTLP+gzip, lossless)* | 105,285.4 | 303.0% | 261.1 | 450.5 (411.5) | `6.06 ms` / `42.5k` | `4.29 ms` / `33.8k` | `3.19 ms` / `26.3k` | `13.25 ms` / `2.6k` |
+| **`node-daemon-otap`** *(1× OTAP+zstd, lossless)* | **109,779.6** | **287.1%** | **64.7** | **257.2 (203.1)** | `5.26 ms` / `44.3k` | **`3.35 ms` / `38.8k`** | **`2.89 ms` / `24.0k`** | **`12.48 ms` / `2.7k`** |
 
-### Key Takeaways
-1. **Steady-State Node Consolidation (`10,800 req/s`)**: A single `node-daemon` / `node-daemon-otap` cuts **collector RAM by `-65.4%` to `-65.9%`** vs. 4 sidecars (`21.3–21.6 MiB` vs. `62.4 MiB`), cuts **total node RAM by `-65.4%` RSS (`-35.9%` anon)** vs. pure OTel SDKs (`162.2` vs. `468.4 MiB`), and delivers **`0.00%` drops across Traces, Logs, and Metrics**.
-2. **Connection Pooling (`--export-connections 0`) + OTAP**: Giving each export worker its own gRPC `Channel` / OTAP stream cut flood collector RAM by `~20–40%` (`175 → 105–122 MiB`) and halved `flood` drop rates under `OTAP+zstd` vs. `OTLP+gzip`.
+### Key Takeaways & Engineering Root Causes Fixed
+
+1. **`node-daemon-otap` wins every scenario at `0.00%` data loss**:
+   - **Steady State (`10.8k req/s`)**: Cuts **total RAM by `-35.5%`** (`169.3` vs. `262.6 MiB`), **collector RAM by `-47.7%`** vs. 4 sidecars (`23.1` vs. `44.2 MiB`), and **total CPU by `-1.5%`** (`111.4%` vs. `113.1%` for `pure` — lower total node CPU *including* the collector!).
+   - **4-Pod Saturation Flood (`109.8k req/s`, `0%` loss)**: **#1 fastest aggregate RPS** (`109,780` vs. `107,283` `pure` and `109,301` `sidecar-4x`), **`-25.5%` App CPU**, **`-53.4%` collector RAM** vs. 4 sidecars (`64.7` vs. `138.9 MiB`), **`-75.2%` collector RAM** vs. OTLP+gzip (`64.7` vs. `261.1 MiB`), and **`-38.3%` private anonymous RAM** vs. `pure` (`203.1` vs. `329.4 MiB`), while cutting **Python p99 by `-91.8%`** (`12.48` vs. `152.59 ms`) and **Node.js p99 by `-46.2%`** (`2.89` vs. `5.37 ms`).
+   - **Noisy-Neighbor Fairness (`121.6k req/s`, `0%` loss)**: **#1 fastest aggregate RPS** (`+4.2%` over `pure`), **`-29.9%` App CPU**, **`-67.9%` collector RAM** vs. 4 sidecars (`68.7` vs. `213.8 MiB`), with **`0.00%`** drops across all 4 pods.
+2. **Why Go initially struggled under load (and how we fixed it)**:
+   - **Shard-0 starvation in `MmapReader::drain_lane`**: Previously, draining always started at SPSC Shard `0` and stopped at `SYNC_DRAIN_BURST = 256`, starving Shards `1..S` and the shared MPSC overflow shard whenever Go's 24 goroutines produced `~150k` trace frames/s. Switching to **round-robin shard draining** across all SPSC + MPSC shards (`SYNC_DRAIN_BURST = 1024`) eliminated MPSC pileup.
+   - **Small log batch size (`512` → `2048`)**: Cut Go's per-second log export & Arrow/OTAP IPC calls by `4×`, dropping `node-daemon-otap` flood collector RAM from `129.8 → 64.7 MiB` (`-50%`).
+   - **Go goroutine-friendly backpressure**: Replacing OS-thread-pinning `SYS_FUTEX(FUTEX_WAIT)` with netpoller-backed `time.Sleep(50 µs → 500 µs)` prevented OS thread (`M`) proliferation on Go HTTP handlers, lifting Go's lossless flood RPS by **`+61%`** (`27.5k → 44.3k req/s`) and cutting Go p99 by **`-63.9%`** (`14.57 → 5.26 ms`).
 3. **`SIGBUS` Resilience & SDK Isolation**: Scenario 1 verified live that each pod sees only its own `0660` file under distinct UIDs (`10011`–`10014`), symlinks are rejected (`O_NOFOLLOW`), and a live `ftruncate(0)` on `nodejs.otlp` quarantined only `nodejs.otlp` while keeping the collector PID alive and delivering 100% of sibling Java, Python, and Go telemetry.
-4. **Configurable Backpressure vs. Forward Progress ([ADR-010](../../design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md))**: By default (`APP_OVERFLOW_POLICY=drop`), OTLP-MMAP never stalls app request threads (`113k req/s`), and the collector's dedicated Metrics priority queue guarantees **`0.00%` metric loss** even under saturation. Operators can dial exact latency-vs-loss tradeoffs via `APP_OVERFLOW_POLICY` (`drop`, `shed`, `block_timeout`, `block`) and `NODE_EXPORT_BACKPRESSURE` (`drop`, `block`):
-
-| `APP_OVERFLOW_POLICY` / `NODE_EXPORT_BACKPRESSURE` | Flood Aggregate RPS (`node-daemon-otap`) | Span / Log / Metric Drop % | MMap Drops (`M/T/L`) / Queue | Go p99 | Java p99 | Node.js p99 | Python p99 |
-|---|---:|:---:|:---:|---:|---:|---:|---:|
-| **`drop` / `drop`** *(Default + Metrics priority)* | **113,365** | `48.87% / 35.84% / 0.00%` | `550,298` (`0/550k/0`) / `9` | `3.12 ms` | `3.10 ms` | `3.19 ms` | `15.31 ms` |
-| **`shed` (`75%`) / `drop`** | **109,382** | `31.86% / 26.67% / 0.00%` | `406,057` (`0/399k/7k`) / `7` | `3.73 ms` | `3.50 ms` | `3.15 ms` | `12.47 ms` |
-| **`block_timeout` (`5 ms`) / `block`** | **83,489** | `0.55% / 0.00% / 0.00%` | `17,261` (`0/17k/0`) / `0` | `18.59 ms` | `11.10 ms` | `3.67 ms` | `14.04 ms` |
-| **`block` / `block`** *(Lossless end-to-end)* | **87,553** | **`0.00% / 0.00% / 0.00%`** | **`0` (`0/0/0`) / `0`** | `14.39 ms` | `4.59 ms` | `3.42 ms` | `14.79 ms` |
+4. **Configurable Overflow Policies & Multi-File Priority Channels ([ADR-010](../../design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md))**: Operators can choose `drop`, `shed` (with tail-sampling-safe `trace_id` hashing), `block_timeout`, or `block` per lane or per `.otlp` file — and isolate critical telemetry (such as audit logs or head-sampled traces) into a dedicated `HAS_FILE_PRIORITY` file (`audit.otlp` hard-blocking with `0%` loss alongside `app.otlp` shedding/dropping).
 
 ## Kubernetes Equivalent
 

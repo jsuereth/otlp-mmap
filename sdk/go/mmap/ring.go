@@ -710,14 +710,14 @@ func (l *hybridLane) WriteFrame(codecID uint8, payload []byte) error {
 		runtime.Gosched()
 	}
 
-	// Phase B: kernel futex wait (HAS_BACKPRESSURE_WAKEUP) or bounded backoff
-	backoff := 100 * time.Microsecond
+	// Phase B: goroutine-friendly bounded backoff (never pins OS threads M)
+	backoff := 50 * time.Microsecond
 	for {
 		if l.isProducerDraining() || !l.isCollectorAlive() {
 			l.recordDrop(len(payload))
 			return ErrRingFull
 		}
-		waitSlice := 10 * time.Millisecond
+		waitSlice := 2 * time.Millisecond
 		if hasDeadline {
 			rem := time.Until(deadline)
 			if rem <= 0 {
@@ -736,7 +736,7 @@ func (l *hybridLane) WriteFrame(codecID uint8, payload []byte) error {
 		} else {
 			time.Sleep(backoff)
 		}
-		if backoff < time.Millisecond {
+		if backoff < 500*time.Microsecond {
 			backoff *= 2
 		}
 		if shouldNotify, err := l.tryWriteOnce(codecID, payload); err == nil {

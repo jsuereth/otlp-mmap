@@ -18,6 +18,7 @@ pub use otap::{IpcCompression, OtapDecoder, OtapEncoder, OtapError, OtapGrpcExpo
 pub use pipeline::{
     CollectorConfig, DEFAULT_MAX_ACTIVE_FILES, DEFAULT_MAX_FILES_PER_SUBDIR,
     DEFAULT_PER_FILE_EXPORT_QUEUE_CAP, ExportBackpressure, ExportMessage, ExportSink,
-    FileProcessor, SYNC_DRAIN_BURST, discover_candidate_paths, run_collector,
+    FilePriorityScope, FileProcessor, PrioritySignals, SYNC_DRAIN_BURST, discover_candidate_paths,
+    run_collector,
 };
 pub use traces::ActiveSpans;

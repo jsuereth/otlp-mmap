@@ -622,6 +622,8 @@ impl Tracer {
                 None => (tl.next_trace_id(), None),
             };
             let ov = self.inner.writer.overflow_config();
+            // Tail-sampling-safe deterministic trace_id hash: 100% of spans in a trace
+            // receive the same keep/shed decision so partial broken traces are never emitted.
             let should_shed = if ov.shed_watermark_pct > 0
                 && self
                     .inner
@@ -634,8 +636,14 @@ impl Tracer {
                 } else if rate >= 1.0 {
                     false
                 } else {
-                    let frac = (tl.next_u64() as f64) / (u64::MAX as f64);
-                    frac >= rate
+                    let lo = u64::from_le_bytes(tid[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(tid[8..16].try_into().unwrap());
+                    let mut h = lo ^ hi.rotate_left(31) ^ 0x9E37_79B9_7F4A_7C15;
+                    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    h ^= h >> 31;
+                    let bucket = (h % 10_000) as f64;
+                    bucket >= (rate * 10_000.0)
                 }
             } else {
                 false

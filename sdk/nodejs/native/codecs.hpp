@@ -100,8 +100,18 @@ inline FileHeaderData decode_file_header(const uint8_t* data, size_t len) {
     h.max_dict_bytes = get_u64_le(data + 40);
     h.file_generation = get_u64_le(data + 48);
     h.producer_pid = get_u32_le(data + 56);
-    if (get_u32_le(data + 60) != 0) {
-        throw ProtocolError("Non-zero reserved_0 in FileHeader");
+    uint32_t prio_meta = get_u32_le(data + 60);
+    if ((h.feature_flags & FeatureFlags::HAS_FILE_PRIORITY) == 0) {
+        if (prio_meta != 0) {
+            throw ProtocolError("Non-zero reserved_0 in FileHeader");
+        }
+    } else {
+        uint8_t prio = static_cast<uint8_t>(prio_meta & 0xFFu);
+        uint8_t policy = static_cast<uint8_t>((prio_meta >> 8) & 0xFFu);
+        uint16_t upper = static_cast<uint16_t>(prio_meta >> 16);
+        if (prio > 3 || (policy & ~0x01u) != 0 || upper != 0) {
+            throw ProtocolError("Invalid priority_meta in FileHeader");
+        }
     }
     h.producer_heartbeat_ns = get_u64_le(data + 64);
     h.producer_state = get_u32_le(data + 72);

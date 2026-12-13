@@ -14,7 +14,7 @@ use otlp_mmap_core::codec01::{decode_log_event, decode_measurement, decode_span_
 use otlp_mmap_core::codec02::{decode_logs_batch, decode_metrics_batch, decode_traces_batch};
 use otlp_mmap_core::error::ProtocolError;
 use otlp_mmap_core::file::{MmapReader, peek_file_generation};
-use otlp_mmap_core::layout::{CodecId, SignalKind};
+use otlp_mmap_core::layout::{CodecId, FilePriority, SignalKind};
 use otlp_mmap_core::shm::{install_sigbus_guard, now_unix_nanos};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -25,16 +25,95 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 
 /// Normative synchronous burst drain limit per sweep (ADR-004).
-pub const SYNC_DRAIN_BURST: usize = 256;
-const DRAIN_BATCH_BYTES: usize = 256 * 1024;
+/// Sized generously (`1024`) so multi-shard lanes (`S` SPSC + MPSC) drain evenly every sweep.
+pub const SYNC_DRAIN_BURST: usize = 1024;
+const DRAIN_BATCH_BYTES: usize = 512 * 1024;
 /// Default maximum concurrent `.otlp` file workers watched by one collector (`R-08`).
 pub const DEFAULT_MAX_ACTIVE_FILES: usize = 128;
 /// Default maximum `.otlp` files accepted per immediate subdirectory in `--watch-subdirs` mode.
 pub const DEFAULT_MAX_FILES_PER_SUBDIR: usize = 4;
 /// Default bounded export queue depth per attached `.otlp` file (fair per-tenant isolation).
 pub const DEFAULT_PER_FILE_EXPORT_QUEUE_CAP: usize = 64;
-/// Dedicated per-file Metrics priority queue capacity so Trace/Log floods never evict metrics (ADR-010).
-const DEFAULT_PER_FILE_METRICS_PRIORITY_CAP: usize = 8;
+/// Dedicated per-file priority signal queue capacity when `--priority-signals` is configured (ADR-010).
+const DEFAULT_PER_FILE_PRIORITY_SIGNAL_CAP: usize = 8;
+
+/// Configurable intra-file signal priority mask (`--priority-signals`, ADR-010).
+///
+/// Defaults to empty (all `false`) so the collector makes zero hard-coded assumptions about
+/// whether Metrics, Logs, or Traces are more important for a given workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrioritySignals {
+    pub metrics: bool,
+    pub traces: bool,
+    pub logs: bool,
+}
+
+impl PrioritySignals {
+    /// Parses a comma-separated list of signals (`metrics`, `traces`, `logs`, or `none`/empty).
+    pub fn parse_csv(raw: &str) -> Self {
+        let mut out = Self::default();
+        for tok in raw.split(',') {
+            match tok.trim().to_ascii_lowercase().as_str() {
+                "metrics" | "metric" => out.metrics = true,
+                "traces" | "trace" => out.traces = true,
+                "logs" | "log" => out.logs = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn matches(&self, msg: &ExportMessage) -> bool {
+        match msg {
+            ExportMessage::Metrics(_) => self.metrics,
+            ExportMessage::Traces(_) => self.traces,
+            ExportMessage::Logs(_) => self.logs,
+        }
+    }
+}
+
+impl std::fmt::Display for PrioritySignals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::with_capacity(3);
+        if self.metrics {
+            parts.push("metrics");
+        }
+        if self.traces {
+            parts.push("traces");
+        }
+        if self.logs {
+            parts.push("logs");
+        }
+        if parts.is_empty() {
+            f.write_str("none")
+        } else {
+            f.write_str(&parts.join(","))
+        }
+    }
+}
+
+/// Scope at which multi-file `FilePriority` (`HAS_FILE_PRIORITY`, ADR-010) is enforced in `FairExportHub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum FilePriorityScope {
+    /// Default multi-tenant safe mode (`R-12`): round-robin fairly across pod subdirectories first,
+    /// then strictly prioritize `Critical -> High -> Normal -> BestEffort` *within* each pod.
+    /// Prevents a compromised pod from starving sibling pods by marking a flooding file `Critical`.
+    #[default]
+    Pod,
+    /// Single-tenant global priority mode: drain the globally highest-priority tier with pending
+    /// data (`Critical -> High -> Normal -> BestEffort`), round-robining within each tier.
+    Global,
+}
+
+impl std::fmt::Display for FilePriorityScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pod => f.write_str("pod"),
+            Self::Global => f.write_str("global"),
+        }
+    }
+}
 
 /// Collector-side export queue overflow policy when downstream export lags (ADR-010, Spec Section 10.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -102,10 +181,14 @@ impl ExportSink for mpsc::Sender<ExportMessage> {
 
 struct FileExportQueue {
     id: u64,
-    /// Dedicated priority queue for `ExportMessage::Metrics` so Trace/Log floods cannot evict metrics.
-    metrics_buf: VecDeque<ExportMessage>,
-    metrics_cap: usize,
-    /// Bounded queue for `Traces` and `Logs` batches.
+    /// Logical pod group (parent subdirectory name in `--watch-subdirs` mode, else `"default"`).
+    pod_group: String,
+    /// Multi-file priority declared via `HAS_FILE_PRIORITY` (`Normal` for v2.0 files).
+    priority: FilePriority,
+    /// Dedicated intra-file priority buffer for signals configured via `--priority-signals`.
+    priority_buf: VecDeque<ExportMessage>,
+    priority_cap: usize,
+    /// Bounded queue for all other batches from this file.
     buf: VecDeque<ExportMessage>,
     cap: usize,
     sender_closed: bool,
@@ -114,13 +197,12 @@ struct FileExportQueue {
 impl FileExportQueue {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.metrics_buf.is_empty() && self.buf.is_empty()
+        self.priority_buf.is_empty() && self.buf.is_empty()
     }
 
     #[inline]
     fn pop_next(&mut self) -> Option<ExportMessage> {
-        // Always prioritize periodic Metrics ahead of Trace/Log batches (ADR-010 Section 5).
-        self.metrics_buf
+        self.priority_buf
             .pop_front()
             .or_else(|| self.buf.pop_front())
     }
@@ -128,31 +210,69 @@ impl FileExportQueue {
 
 struct FairHubState {
     queues: Vec<FileExportQueue>,
-    cursor: usize,
+    /// Ordered list of active distinct `pod_group`s for inter-pod round-robin scheduling.
+    groups: Vec<String>,
+    group_cursor: usize,
+    /// Intra-group / global tie-breaking round-robin cursor across `queues`.
+    queue_cursor: usize,
     hub_closed: bool,
 }
 
-/// Fair per-file bounded export queue hub: each watched `.otlp` file gets its own bounded
-/// Trace/Log queue + dedicated Metrics priority queue, and downstream exporter tasks drain all
-/// non-empty queues in strict round-robin order.
-///
-/// This limits a flooding or misbehaving pod to affecting only its own queue (dropping in
-/// `ExportBackpressure::Drop` mode or pausing only its own drain worker in `Block` mode)
-/// without starving or dropping batches from quieter sibling pods sharing the node collector.
+impl FairHubState {
+    fn ensure_group(&mut self, pod_group: &str) {
+        if !self.groups.iter().any(|g| g == pod_group) {
+            self.groups.push(pod_group.to_owned());
+        }
+    }
+
+    fn prune_empty_groups(&mut self) {
+        self.groups
+            .retain(|g| self.queues.iter().any(|q| q.pod_group == *g));
+        if self.groups.is_empty() {
+            self.group_cursor = 0;
+        } else {
+            self.group_cursor %= self.groups.len();
+        }
+    }
+
+    fn remove_queue_at(&mut self, idx: usize) {
+        self.queues.remove(idx);
+        if self.queues.is_empty() {
+            self.queue_cursor = 0;
+        } else {
+            self.queue_cursor %= self.queues.len();
+        }
+        self.prune_empty_groups();
+    }
+}
+
+/// Fair per-file & per-pod bounded export queue hub (ADR-009, ADR-010, `R-12`):
+/// - In `FilePriorityScope::Pod` (default): round-robins fairly across pod subdirectories first,
+///   and within each pod's turn drains its highest-priority non-empty `.otlp` file strictly ahead
+///   of lower-priority sibling files (`Critical -> High -> Normal -> BestEffort`).
+/// - In `FilePriorityScope::Global`: drains the highest-priority non-empty tier globally,
+///   round-robining within that tier.
+/// - Optionally prioritizes user-configured `--priority-signals` within each file's queue.
 struct FairExportHub {
     next_id: AtomicU64,
+    priority_scope: FilePriorityScope,
+    priority_signals: PrioritySignals,
     state: Mutex<FairHubState>,
     notify: Notify,
     space_cvar: Condvar,
 }
 
 impl FairExportHub {
-    fn new() -> Self {
+    fn new(priority_scope: FilePriorityScope, priority_signals: PrioritySignals) -> Self {
         Self {
             next_id: AtomicU64::new(1),
+            priority_scope,
+            priority_signals,
             state: Mutex::new(FairHubState {
                 queues: Vec::new(),
-                cursor: 0,
+                groups: Vec::new(),
+                group_cursor: 0,
+                queue_cursor: 0,
                 hub_closed: false,
             }),
             notify: Notify::new(),
@@ -162,6 +282,8 @@ impl FairExportHub {
 
     fn register_file(
         self: &Arc<Self>,
+        pod_group: String,
+        priority: FilePriority,
         cap: usize,
         backpressure: ExportBackpressure,
         stop: Arc<AtomicBool>,
@@ -170,10 +292,13 @@ impl FairExportHub {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cap = cap.max(1);
         let mut st = self.state.lock();
+        st.ensure_group(&pod_group);
         st.queues.push(FileExportQueue {
             id,
-            metrics_buf: VecDeque::with_capacity(DEFAULT_PER_FILE_METRICS_PRIORITY_CAP),
-            metrics_cap: DEFAULT_PER_FILE_METRICS_PRIORITY_CAP,
+            pod_group,
+            priority,
+            priority_buf: VecDeque::with_capacity(DEFAULT_PER_FILE_PRIORITY_SIGNAL_CAP),
+            priority_cap: DEFAULT_PER_FILE_PRIORITY_SIGNAL_CAP,
             buf: VecDeque::with_capacity(cap.min(64)),
             cap,
             sender_closed: false,
@@ -195,6 +320,81 @@ impl FairExportHub {
         self.space_cvar.notify_all();
     }
 
+    fn pop_next_locked(&self, st: &mut FairHubState) -> Option<ExportMessage> {
+        let n = st.queues.len();
+        if n == 0 {
+            return None;
+        }
+        let chosen_idx = match self.priority_scope {
+            FilePriorityScope::Pod => {
+                let g_len = st.groups.len();
+                if g_len == 0 {
+                    return None;
+                }
+                let g_start = st.group_cursor % g_len;
+                let mut picked: Option<(usize, usize)> = None;
+                for g_step in 0..g_len {
+                    let g_idx = (g_start + g_step) % g_len;
+                    let group_name = &st.groups[g_idx];
+                    // Within this pod group, find the non-empty queue with the highest priority
+                    // (lowest `rank()`), breaking ties via `queue_cursor` round-robin.
+                    let q_start = st.queue_cursor % n;
+                    let mut best: Option<(u8, usize)> = None;
+                    for q_step in 0..n {
+                        let q_idx = (q_start + q_step) % n;
+                        let q = &st.queues[q_idx];
+                        if q.pod_group == *group_name && !q.is_empty() {
+                            let rank = q.priority.rank();
+                            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                                best = Some((rank, q_idx));
+                                if rank == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, q_idx)) = best {
+                        picked = Some((g_idx, q_idx));
+                        break;
+                    }
+                }
+                if let Some((g_idx, q_idx)) = picked {
+                    st.group_cursor = (g_idx + 1) % g_len;
+                    Some(q_idx)
+                } else {
+                    None
+                }
+            }
+            FilePriorityScope::Global => {
+                let q_start = st.queue_cursor % n;
+                let mut best: Option<(u8, usize)> = None;
+                for q_step in 0..n {
+                    let q_idx = (q_start + q_step) % n;
+                    let q = &st.queues[q_idx];
+                    if !q.is_empty() {
+                        let rank = q.priority.rank();
+                        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                            best = Some((rank, q_idx));
+                            if rank == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                best.map(|(_, q_idx)| q_idx)
+            }
+        }?;
+
+        let msg = st.queues[chosen_idx].pop_next()?;
+        let remove = st.queues[chosen_idx].sender_closed && st.queues[chosen_idx].is_empty();
+        if remove {
+            st.remove_queue_at(chosen_idx);
+        } else {
+            st.queue_cursor = (chosen_idx + 1) % st.queues.len();
+        }
+        Some(msg)
+    }
+
     async fn recv(&self) -> Option<ExportMessage> {
         loop {
             let notified = self.notify.notified();
@@ -204,33 +404,10 @@ impl FairExportHub {
 
             {
                 let mut st = self.state.lock();
-                let n = st.queues.len();
-                if n > 0 {
-                    let start = st.cursor % n;
-                    let mut found: Option<(usize, ExportMessage)> = None;
-                    for step in 0..n {
-                        let idx = (start + step) % n;
-                        if let Some(msg) = st.queues[idx].pop_next() {
-                            found = Some((idx, msg));
-                            break;
-                        }
-                    }
-                    if let Some((idx, msg)) = found {
-                        let remove = st.queues[idx].sender_closed && st.queues[idx].is_empty();
-                        if remove {
-                            st.queues.remove(idx);
-                            if !st.queues.is_empty() {
-                                st.cursor = idx % st.queues.len();
-                            } else {
-                                st.cursor = 0;
-                            }
-                        } else {
-                            st.cursor = (idx + 1) % n;
-                        }
-                        drop(st);
-                        self.space_cvar.notify_all();
-                        return Some(msg);
-                    }
+                if let Some(msg) = self.pop_next_locked(&mut st) {
+                    drop(st);
+                    self.space_cvar.notify_all();
+                    return Some(msg);
                 }
                 if st.hub_closed {
                     return None;
@@ -290,7 +467,7 @@ impl ExportSink for FairExportSender {
         &self,
         msg: ExportMessage,
     ) -> std::result::Result<(), mpsc::error::TrySendError<ExportMessage>> {
-        let is_metrics = matches!(msg, ExportMessage::Metrics(_));
+        let use_priority_slot = self.hub.priority_signals.matches(&msg);
         let mut st = self.hub.state.lock();
         loop {
             if st.hub_closed {
@@ -299,9 +476,9 @@ impl ExportSink for FairExportSender {
             let Some(q) = st.queues.iter_mut().find(|q| q.id == self.id) else {
                 return Err(mpsc::error::TrySendError::Closed(msg));
             };
-            if is_metrics {
-                if q.metrics_buf.len() < q.metrics_cap {
-                    q.metrics_buf.push_back(msg);
+            if use_priority_slot {
+                if q.priority_buf.len() < q.priority_cap {
+                    q.priority_buf.push_back(msg);
                     drop(st);
                     self.hub.notify.notify_one();
                     return Ok(());
@@ -333,12 +510,7 @@ impl Drop for FairExportSender {
         if let Some(pos) = st.queues.iter().position(|q| q.id == self.id) {
             st.queues[pos].sender_closed = true;
             if st.queues[pos].is_empty() {
-                st.queues.remove(pos);
-                if st.queues.is_empty() {
-                    st.cursor = 0;
-                } else if st.cursor >= st.queues.len() {
-                    st.cursor %= st.queues.len();
-                }
+                st.remove_queue_at(pos);
             }
         }
         drop(st);
@@ -437,6 +609,10 @@ pub struct CollectorConfig {
     pub per_file_export_queue_cap: usize,
     /// Per-file export queue overflow policy (`drop` or `block`, ADR-010).
     pub export_backpressure: ExportBackpressure,
+    /// Optional intra-file priority signal mask (default empty = no hard-coded signal assumption).
+    pub priority_signals: PrioritySignals,
+    /// Scope for multi-file `HAS_FILE_PRIORITY` scheduling (`pod` default or `global`, ADR-010).
+    pub file_priority_scope: FilePriorityScope,
     pub enable_sigbus_guard: bool,
 }
 
@@ -468,7 +644,7 @@ impl Default for CollectorConfig {
             otap_grpc_compression: OtlpCompression::None,
             flush_interval: Duration::from_millis(1000),
             metric_interval: Duration::from_millis(1000),
-            max_log_batch_size: 512,
+            max_log_batch_size: 2048,
             max_inflight_spans: 16_384,
             span_stale_timeout: Duration::from_secs(60),
             max_retries: 3,
@@ -477,6 +653,8 @@ impl Default for CollectorConfig {
             export_connections: 0,
             per_file_export_queue_cap: DEFAULT_PER_FILE_EXPORT_QUEUE_CAP,
             export_backpressure: ExportBackpressure::Drop,
+            priority_signals: PrioritySignals::default(),
+            file_priority_scope: FilePriorityScope::Pod,
             enable_sigbus_guard: true,
         }
     }
@@ -543,6 +721,14 @@ impl FileProcessor {
 
     pub fn file_generation(&self) -> u64 {
         self.reader.file_generation()
+    }
+
+    pub fn file_priority(&self) -> FilePriority {
+        self.reader.header().file_priority()
+    }
+
+    pub fn requests_collector_backpressure_block(&self) -> bool {
+        self.reader.header().requests_collector_backpressure_block()
     }
 
     #[inline]
@@ -874,7 +1060,10 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
         ));
     }
 
-    let export_hub = Arc::new(FairExportHub::new());
+    let export_hub = Arc::new(FairExportHub::new(
+        cfg.file_priority_scope,
+        cfg.priority_signals,
+    ));
     let mut export_handles = Vec::with_capacity(export_concurrency);
     for worker_idx in 0..export_concurrency {
         let exp = Arc::clone(&exporters[worker_idx % export_connections]);
@@ -987,13 +1176,18 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                 let w_mark_completed = Arc::clone(&mark_completed);
                 let w_shutdown = Arc::clone(&shutdown);
                 let w_cfg = cfg.clone();
-                let w_tx = export_hub.register_file(
-                    per_file_queue_cap,
-                    cfg.export_backpressure,
-                    Arc::clone(&stop),
-                    Arc::clone(&shutdown),
-                );
+                let w_hub = Arc::clone(&export_hub);
                 let w_path = path.clone();
+                let w_pod_group = if cfg.watch_subdirs {
+                    w_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("default")
+                        .to_owned()
+                } else {
+                    "default".to_owned()
+                };
 
                 let spawn_res = std::thread::Builder::new()
                     .name(format!("otlp-mmap-{generation:08x}"))
@@ -1003,9 +1197,25 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
 
                         match FileProcessor::open(&w_path, &w_cfg) {
                             Ok(mut proc) => {
+                                let file_prio = proc.file_priority();
+                                let effective_bp = if proc.requests_collector_backpressure_block() {
+                                    ExportBackpressure::Block
+                                } else {
+                                    w_cfg.export_backpressure
+                                };
+                                let w_tx = w_hub.register_file(
+                                    w_pod_group,
+                                    file_prio,
+                                    per_file_queue_cap,
+                                    effective_bp,
+                                    Arc::clone(&w_stop),
+                                    Arc::clone(&w_shutdown),
+                                );
                                 tracing::info!(
                                     path = %w_path.display(),
                                     generation = proc.file_generation(),
+                                    priority = ?file_prio,
+                                    export_backpressure = %effective_bp,
                                     "attached to OTLP-MMAP v2 file"
                                 );
                                 let mut idle_after_dead = 0u32;
@@ -1232,16 +1442,23 @@ mod tests {
 
     #[tokio::test]
     async fn fair_export_hub_isolates_flooding_pod_and_round_robins_quiet_pod() {
-        let hub = Arc::new(FairExportHub::new());
+        let hub = Arc::new(FairExportHub::new(
+            FilePriorityScope::Pod,
+            PrioritySignals::default(),
+        ));
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let noisy = hub.register_file(
+            "pod-a".to_owned(),
+            FilePriority::Normal,
             4,
             ExportBackpressure::Drop,
             Arc::clone(&stop),
             Arc::clone(&shutdown),
         );
         let quiet = hub.register_file(
+            "pod-b".to_owned(),
+            FilePriority::Normal,
             4,
             ExportBackpressure::Drop,
             Arc::clone(&stop),
@@ -1283,13 +1500,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fair_export_hub_prioritizes_metrics_under_trace_log_flood() {
-        let hub = Arc::new(FairExportHub::new());
+    async fn fair_export_hub_prioritizes_critical_file_within_pod_without_starving_sibling_pod() {
+        let hub = Arc::new(FairExportHub::new(
+            FilePriorityScope::Pod,
+            PrioritySignals::default(),
+        ));
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let sender = hub.register_file(2, ExportBackpressure::Drop, stop, shutdown);
 
-        // Completely flood the Trace/Log queue.
+        // Pod A opens two isolated files: normal `app.otlp` (flooding) + critical `audit.otlp`.
+        let pod_a_app = hub.register_file(
+            "pod-a".to_owned(),
+            FilePriority::Normal,
+            4,
+            ExportBackpressure::Drop,
+            Arc::clone(&stop),
+            Arc::clone(&shutdown),
+        );
+        let pod_a_audit = hub.register_file(
+            "pod-a".to_owned(),
+            FilePriority::Critical,
+            4,
+            ExportBackpressure::Block,
+            Arc::clone(&stop),
+            Arc::clone(&shutdown),
+        );
+        // Pod B has a single Normal file.
+        let pod_b_app = hub.register_file(
+            "pod-b".to_owned(),
+            FilePriority::Normal,
+            4,
+            ExportBackpressure::Drop,
+            Arc::clone(&stop),
+            Arc::clone(&shutdown),
+        );
+
+        assert!(pod_a_app.try_send_export(tagged_log_msg("a-app-0")).is_ok());
+        assert!(pod_a_app.try_send_export(tagged_log_msg("a-app-1")).is_ok());
+        assert!(
+            pod_a_audit
+                .try_send_export(tagged_log_msg("a-audit-0"))
+                .is_ok()
+        );
+        assert!(
+            pod_a_audit
+                .try_send_export(tagged_log_msg("a-audit-1"))
+                .is_ok()
+        );
+        assert!(pod_b_app.try_send_export(tagged_log_msg("b-app-0")).is_ok());
+        assert!(pod_b_app.try_send_export(tagged_log_msg("b-app-1")).is_ok());
+
+        drop(pod_a_app);
+        drop(pod_a_audit);
+        drop(pod_b_app);
+        hub.close();
+
+        let mut order = Vec::new();
+        while let Some(msg) = hub.recv().await {
+            order.push(extract_tag(msg));
+        }
+
+        // Pod A drains BOTH audit batches strictly before a-app, while interleaving fairly with Pod B!
+        assert_eq!(
+            order,
+            vec![
+                "a-audit-0",
+                "b-app-0",
+                "a-audit-1",
+                "b-app-1",
+                "a-app-0",
+                "a-app-1"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fair_export_hub_honors_configurable_priority_signals() {
+        // Explicit `--priority-signals=metrics`: Metrics jump ahead of flooded Logs.
+        let hub = Arc::new(FairExportHub::new(
+            FilePriorityScope::Pod,
+            PrioritySignals::parse_csv("metrics"),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sender = hub.register_file(
+            "default".to_owned(),
+            FilePriority::Normal,
+            2,
+            ExportBackpressure::Drop,
+            Arc::clone(&stop),
+            Arc::clone(&shutdown),
+        );
+
         assert!(sender.try_send_export(tagged_log_msg("log-0")).is_ok());
         assert!(sender.try_send_export(tagged_log_msg("log-1")).is_ok());
         assert!(
@@ -1297,36 +1599,79 @@ mod tests {
                 .try_send_export(tagged_log_msg("log-overflow"))
                 .is_err()
         );
-
-        // Metrics MUST still enqueue cleanly into the dedicated priority slot and drain FIRST.
-        let metrics_msg = ExportMessage::Metrics(ExportMetricsServiceRequest::default());
         assert!(
-            sender.try_send_export(metrics_msg).is_ok(),
-            "metrics must never be evicted by trace/log flood"
+            sender
+                .try_send_export(ExportMessage::Metrics(
+                    ExportMetricsServiceRequest::default()
+                ))
+                .is_ok()
         );
         drop(sender);
         hub.close();
 
         let first = hub.recv().await.expect("expected metrics first");
         assert!(matches!(first, ExportMessage::Metrics(_)));
-        let second = hub.recv().await.expect("expected log-0");
-        assert_eq!(extract_tag(second), "log-0");
-        let third = hub.recv().await.expect("expected log-1");
-        assert_eq!(extract_tag(third), "log-1");
+        assert_eq!(extract_tag(hub.recv().await.unwrap()), "log-0");
+        assert_eq!(extract_tag(hub.recv().await.unwrap()), "log-1");
+
+        // Explicit `--priority-signals=logs`: Logs jump ahead of flooded Metrics (no hard-coded hierarchy!).
+        let hub_logs = Arc::new(FairExportHub::new(
+            FilePriorityScope::Pod,
+            PrioritySignals::parse_csv("logs"),
+        ));
+        let sender2 = hub_logs.register_file(
+            "default".to_owned(),
+            FilePriority::Normal,
+            1,
+            ExportBackpressure::Drop,
+            stop,
+            shutdown,
+        );
+        assert!(
+            sender2
+                .try_send_export(ExportMessage::Metrics(
+                    ExportMetricsServiceRequest::default()
+                ))
+                .is_ok()
+        );
+        assert!(
+            sender2
+                .try_send_export(tagged_log_msg("audit-log-0"))
+                .is_ok()
+        );
+        drop(sender2);
+        hub_logs.close();
+
+        let first_log = hub_logs
+            .recv()
+            .await
+            .expect("expected prioritized log first");
+        assert_eq!(extract_tag(first_log), "audit-log-0");
+        assert!(matches!(
+            hub_logs.recv().await.unwrap(),
+            ExportMessage::Metrics(_)
+        ));
     }
 
     #[tokio::test]
     async fn fair_export_hub_block_backpressure_pauses_only_flooded_file() {
-        let hub = Arc::new(FairExportHub::new());
+        let hub = Arc::new(FairExportHub::new(
+            FilePriorityScope::Pod,
+            PrioritySignals::default(),
+        ));
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let flooded = hub.register_file(
+            "pod-flood".to_owned(),
+            FilePriority::Normal,
             2,
             ExportBackpressure::Block,
             Arc::clone(&stop),
             Arc::clone(&shutdown),
         );
         let sibling = hub.register_file(
+            "pod-sibling".to_owned(),
+            FilePriority::Normal,
             2,
             ExportBackpressure::Block,
             Arc::clone(&stop),

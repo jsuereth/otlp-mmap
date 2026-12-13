@@ -90,23 +90,31 @@ Reserve three fields in File Header CL2 (`offsets 136..148`, carved from `_pad_c
 
 **Zero Steady-State Cost**: When no producer is blocked (`producer_waiters == 0`, the 99.99% case and always true in `drop` mode), the collector performs a single L1-cached load and issues **zero extra atomics and zero syscalls**. When `HAS_BACKPRESSURE_WAKEUP` is `0`, files remain bit-for-bit identical to v2.0.
 
-### 4. Adaptive Watermark Shedding Semantics (`shed_watermark_pct`)
+### 4. Configurable Adaptive Watermark Shedding (`shed_watermark_pct`) — No Hard-Coded Assumptions
 
-Before encoding a frame into a shard (when `shed_watermark_pct > 0`):
+Shedding **MUST NOT** bake in fixed assumptions that Metrics outrank Logs/Traces or that `DEBUG`/`INFO` logs are always expendable (for example, `INFO`-level audit logs or head-sampled traces are frequently higher priority than metrics). Instead, shedding is strictly user-configured:
 - Estimate fill ratio from `(local_tail - cached_head) / capacity` (refreshing `cached_head` only if the cached estimate meets or exceeds the watermark).
 - If `fill_pct >= shed_watermark_pct`:
-  - **Logs**: Drop if `severity_number < shed_min_log_severity` (default `< WARN [13]`).
-  - **Traces**: At `SpanStart`, probabilistically keep only `shed_trace_sample_rate` (default `0.0`) of routine spans unless flagged as high-priority/error; if a span is shed at `SpanStart`, mark its in-SDK span handle as `shed` so subsequent `AddEvent`/`SetStatus`/`SpanEnd` calls are skipped cleanly (preventing orphan partial span events in the collector). If a shed span later records `StatusCode::ERROR`, the SDK **MAY** still emit a compact error log or promote-on-end if span attributes were retained.
-  - **Metrics**: Never drop counter/histogram updates at the watermark (metrics are compact and critical for alerting); SDKs **MAY** omit optional exemplars above the watermark.
+  - **Logs**: Shed only logs matched by user-configured policy (e.g., `severity_number < shed_min_log_severity` on a non-critical file, while audit logs route to a dedicated `Critical` `.otlp` file or are exempted by scope/attribute predicate).
+  - **Traces (Head vs. Tail Sampling)**:
+    - *Head-sampled*: Route `TraceFlags::SAMPLED` spans to a `Critical` `.otlp` file (hard-block, `0%` loss) so sampled spans are never dropped.
+    - *Tail-sampled*: Shed deterministically by **`trace_id` hash** (`hash(trace_id) mod 10000 < floor(shed_trace_sample_rate * 10000)`) so **100%** of a trace's spans are either kept or shed together (preventing broken partial traces that corrupt tail sampling). When a span is shed at `SpanStart`, mark its in-SDK span handle as `shed` so subsequent `AddEvent`/`SetStatus`/`SpanEnd` calls are suppressed cleanly.
+  - **Metrics**: Retain counter/histogram updates unless explicitly configured otherwise; SDKs **MAY** omit optional exemplars above the watermark.
 - Every shed event **MUST** increment `dropped_frames`, `lane_dropped_frames`, and (when bit `5` is enabled) `shed_frames` so benchmark harnesses and monitoring always report true end-to-end lossiness.
 
-### 5. Collector End-to-End Backpressure & Metrics Priority (`--export-backpressure`)
+### 5. Multi-File Priority Channels (`HAS_FILE_PRIORITY`) & Collector Priority Scheduling
 
-To keep producer blocking guarantees intact end-to-end in `otlp-mmap-collector`:
-1. **Metrics Priority Slot in `FairExportHub`**: Each watched `.otlp` file reserves a dedicated slot for `ExportMessage::Metrics` separate from its 64-slot Trace/Log queue, drained ahead of Traces/Logs. Trace/Log floods can never evict periodic metric exports.
-2. **Configurable `--export-backpressure` (`OTLP_MMAP_EXPORT_BACKPRESSURE = drop | block`, default `drop`)**:
-   - `drop`: Current behavior — drain threads never block on full `FairExportHub` queues and count `collector_queue_drop_events`.
-   - `block`: When a file's own `FairExportQueue` is full, **only that file's drain thread** pauses reading from its mmap rings until a queue slot opens (checked periodically for shutdown/SIGBUS). Backpressure propagates strictly back into that single pod's mmap ring (preserving full sibling-pod isolation in multi-pod DaemonSets), where the pod's configured `OverflowPolicy` (`drop`, `block_timeout`, `block`, or `shed`) governs behavior cleanly.
+Because SPSC shards are strictly single-producer per thread (`owner_tid`), reserving an SPSC shard by priority across multiple worker threads would require locks. Instead, OTLP-MMAP adopts **Option A: Multi-File Priority Channels**:
+1. **Per-Priority `.otlp` Files (`HAS_FILE_PRIORITY`, Feature Bit `6`, Header Offset `60..64`)**:
+   - A pod opens separate `.otlp` files in its isolated `/otlp/export/` directory (e.g., `audit.otlp` with `FilePriority::Critical` + `OverflowMode::Block` + `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`, alongside `app.otlp` with `FilePriority::Normal` + `drop`/`shed`).
+   - This gives critical telemetry **complete isolation**: dedicated rings, dedicated dictionary budget (noisy app logs cannot exhaust audit string interning), dedicated collector reader thread, and independent export backpressure — with zero ring-layout breaking changes (`0` in offset `60..64` remains `Normal` for v2.0 files).
+2. **Inter-Pod Fairness + Intra-Pod Strict Priority in `FairExportHub`**:
+   - The collector round-robins fairly across **pod subdirectories** first, and within each pod's turn drains its highest-priority non-empty file strictly ahead of lower-priority sibling files (`Critical → High → Normal → BestEffort`). A compromised pod cannot starve sibling pods by marking a flooding file `Critical` (single-tenant clusters may opt into `--file-priority-scope=global`).
+3. **Configurable Intra-File Signal Priority (`--priority-signals`)**:
+   - Replaces hard-coded Metrics priority with an explicit, opt-in `--priority-signals` flag (`OTLP_MMAP_PRIORITY_SIGNALS`, comma-separated subset of `metrics,traces,logs`, **default empty** so no signal hierarchy is assumed; operators using a single file who want metrics prioritized set `--priority-signals=metrics`).
+4. **Configurable Per-File Export Backpressure (`--export-backpressure = drop | block`, plus per-file `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`)**:
+   - `drop` (default): Full per-file export queues drop excess batches non-blocking (unless that specific file sets `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`) and count `collector_queue_drop_events`.
+   - `block`: When a file's own `FairExportQueue` is full, **only that file's drain thread** pauses reading from its mmap rings (while refreshing `collector_heartbeat_ns`), propagating backpressure strictly into that single file's mmap ring.
 
 ---
 
@@ -132,10 +140,22 @@ Validated end-to-end across `otlp-mmap-core`, `otlp-mmap-collector`, and all fiv
 | **`drop` / `drop`** *(Default + Metrics priority)* | **113,365** | `48.87% / 35.84% / 0.00%` | `550,298` (`0 / 550,298 / 0`) / `9` | `3.12 ms` / `50.6k` | `3.10 ms` / `35.6k` | `3.19 ms` / `24.4k` | `15.31 ms` / `2.7k` |
 | **`shed` (`75%`) / `drop`** | **109,382** | `31.86% / 26.67% / 0.00%` | `406,057` (`0 / 398,932 / 7,125`) / `7` | `3.73 ms` / `47.8k` | `3.50 ms` / `33.8k` | `3.15 ms` / `25.1k` | `12.47 ms` / `2.7k` |
 | **`block_timeout` (`5 ms`) / `block`** | **83,489** | `0.55% / 0.00% / 0.00%` | `17,261` (`0 / 17,261 / 0`) / `0` | `18.59 ms` / `28.9k` | `11.10 ms` / `28.0k` | `3.67 ms` / `24.0k` | `14.04 ms` / `2.6k` |
-| **`block` / `block`** *(Lossless end-to-end)* | **87,553** | **`0.00% / 0.00% / 0.00%`** | **`0` (`0 / 0 / 0`) / `0`** | `14.39 ms` / `29.9k` | `4.59 ms` / `27.1k` | `3.42 ms` / `28.0k` | `14.79 ms` / `2.5k` |
+| **`block` / `block`** *(Standard 8 MiB, lossless)* | **87,553** | **`0.00% / 0.00% / 0.00%`** | **`0` (`0 / 0 / 0`) / `0`** | `14.39 ms` / `29.9k` | `4.59 ms` / `27.1k` | `3.42 ms` / `28.0k` | `14.79 ms` / `2.5k` |
+| **`block` / `block`** *(Tuned: `high_throughput` 32 MiB, `c=8, q=128`)* | **89,818** | **`0.00% / 0.00% / 0.00%`** | **`0` (`0 / 0 / 0`) / `0`** | **`5.14 ms`** / `35.4k` | **`3.84 ms`** / `31.7k` | `3.92 ms` / `20.3k` | `15.13 ms` / `2.3k` |
+
+### Apples-to-Apples Zero-Loss Comparison (`pure` vs. `sidecar-4x` vs. `node-daemon`)
+
+After fixing `@opentelemetry/sdk-logs@0.223.2`'s options-object constructor in `demos/vs-pure-sdk/nodejs-server/server.mjs` AND fixing three high-load bottlenecks uncovered during Go profiling (round-robin shard draining in `MmapReader::drain_lane` with `SYNC_DRAIN_BURST=1024`, raising `max_log_batch_size` from `512 → 2048`, and netpoller-backed Go backoff avoiding OS-thread-pinning `SYS_FUTEX` waits), all 12 trials across `sustained`, `flood`, and `fairness` ran at **`0.00% / 0.00% / 0.00%` loss (`0` mmap drops, `0` queue drops)**:
+
+| Flood Topology (All `0.00%` Loss, `3 vCPU` node collector) | Aggregate RPS | App CPU% | Collector RAM MiB | Total RAM (Anon) MiB | Go p99 / RPS | Java p99 / RPS | Node.js p99 / RPS | Python p99 / RPS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`pure`** *(In-process OTel SDKs)* | 107,283 | 385.3% | 0.0 | 340.1 (329.4) | `3.87 ms` / `48.6k` | `3.45 ms` / `38.4k` | `5.37 ms` / `19.1k` | `152.59 ms` / `1.2k` |
+| **`sidecar-4x`** (`block` / `block`, `high_throughput`) | 109,301 | **282.5%** | 138.9 | 314.6 (272.8) | `3.96 ms` / `47.3k` | `3.69 ms` / `34.3k` | `3.11 ms` / `25.2k` | `15.37 ms` / `2.6k` |
+| **`node-daemon`** (`block` / `block`, `high_throughput`) | 105,285 | 303.0% | 261.1 | 450.5 (411.5) | `6.06 ms` / `42.5k` | `4.29 ms` / `33.8k` | `3.19 ms` / `26.3k` | `13.25 ms` / `2.6k` |
+| **`node-daemon-otap`** (`block` / `block`, `high_throughput`) | **109,780** | **287.1%** | **64.7** | **257.2 (203.1)** | `5.26 ms` / `44.3k` | **`3.35 ms` / `38.8k`** | **`2.89 ms` / `24.0k`** | **`12.48 ms` / `2.7k`** |
 
 Key findings verified by live measurement:
-1. **Dedicated Metrics Priority Slot eliminated metric loss across all modes**: Even under `113.4k req/s` tail-drop saturation, `metric_drop_pct` dropped from `4%–34%` (pre-ADR-010) to **`0.00%`** across every pod (`Go`, `Java`, `Node.js`, `Python`).
-2. **Per-file backpressure preserves strict sibling-pod isolation**: In `block` / `block` mode, only the flooding pods (`Go` and `Java`) experienced backpressure pacing; `Node.js` throughput actually *increased* (`24.4k → 28.0k req/s`, `p99 = 3.42 ms`) and `Python` (`p99 = 14.79 ms`, `0.0%` loss) was completely unaffected.
-3. **End-to-end lossless delivery at `87.5k req/s`**: `block` + `--export-backpressure=block` achieved **`0` mmap drops, `0` collector queue drops, and `0.00% / 0.00% / 0.00%` aggregate loss** across all three telemetry signals.
+1. **`node-daemon-otap` wins every scenario at `0.00%` data loss**: Delivered **`109.8k req/s`** on 4-pod flood and **`121.6k req/s`** on fairness (beating both `pure` and `sidecar-4x`), while cutting **App CPU by `-25.5%`**, **collector RAM by `-53.4%`** vs. 4 sidecars (`64.7` vs. `138.9 MiB`) and **`-75.2%`** vs. OTLP+gzip (`261.1 MiB`), **private anon RAM by `-38.3%`** vs. `pure`, and **Python p99 by `-91.8%`** (`12.48` vs. `152.59 ms`).
+2. **Round-robin shard draining & Go goroutine backoff lifted Go lossless RPS by `+61%`**: Eliminating SPSC Shard-0 starvation in `MmapReader::drain_lane` (`SYNC_DRAIN_BURST=1024`), raising `max_log_batch_size` to `2048`, and replacing OS-thread-pinning `SYS_FUTEX` waits in Go with netpoller-backed `time.Sleep(50 µs → 500 µs)` raised Go's lossless flood RPS from `27.5k → 44.3k req/s`, cut Go p99 from `14.57 → 5.26 ms`, and halved `node-daemon-otap` collector RAM (`129.8 → 64.7 MiB`).
+3. **Explicit `--priority-signals` & Multi-File Priority Channels (`HAS_FILE_PRIORITY`)**: By default `--priority-signals=""` (zero hard-coded signal assumptions); operators isolate critical telemetry (audit logs, head-sampled traces, SLO metrics) into dedicated `FilePriority::Critical` `.otlp` files with per-file `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`, scheduled strictly ahead of lower-priority files within each pod's fair turn (`--file-priority-scope=pod`, `R-12`).
 4. **Protocol hardening caught during testing**: The `4 KiB` ring backpressure stress test exposed and fixed a wrap-around double-read hazard in `MpscConsumer::drain` (`otlp-mmap-core`) where `batch_bytes > ring_capacity` could wrap onto unzeroed frames before advancing `head`; `max_batch_bytes` is now capped to `self.capacity`.

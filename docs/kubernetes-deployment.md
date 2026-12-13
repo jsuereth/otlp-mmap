@@ -3,7 +3,7 @@
 `otlp-mmap-collector` supports **two production Kubernetes deployment models**, depending on your cluster density, security posture, and operational preferences:
 
 1. **Deployment Mode 1: Native Sidecar (1 Collector per Pod)** — Zero cluster-level infrastructure, strongest process/memory isolation, works out of the box with standard `emptyDir: { medium: Memory }`.
-2. **Deployment Mode 2: Per-Node DaemonSet + CSI Ephemeral Shared Memory (`mmap-collector.otlp.io`)** — Consolidates telemetry export to **one** `otlp-mmap-collector` per Kubernetes node (saving `N × 8–10 MiB` RAM and collapsing `N` downstream gRPC/OTAP streams into one) while keeping every application Pod isolated, unprivileged, and **Restricted Pod Security Standards (PSS)** compliant.
+2. **Deployment Mode 2: Per-Node DaemonSet + CSI Ephemeral Shared Memory** — Consolidates telemetry export to **one** `otlp-mmap-collector` per Kubernetes node (saving `N × 8–10 MiB` RAM and collapsing `N` downstream gRPC/OTAP streams into one) while keeping every application Pod isolated, unprivileged, and **Restricted Pod Security Standards (PSS)** compliant.
 
 ---
 
@@ -102,7 +102,7 @@ Full 5-language native sidecar manifests are available in [`deploy/k8s/polyglot-
 
 ---
 
-## Mode 2: Per-Node DaemonSet + CSI Ephemeral Driver (`mmap-collector.otlp.io`)
+## Mode 2: Per-Node DaemonSet + CSI Ephemeral Driver
 
 ### How It Works on Each Node
 

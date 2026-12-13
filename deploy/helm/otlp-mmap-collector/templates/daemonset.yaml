@@ -37,6 +37,12 @@ spec:
               value: {{ printf "%.0f" (float64 .Values.collector.exportConnections) | quote }}
             - name: OTLP_MMAP_EXPORT_BACKPRESSURE
               value: {{ .Values.collector.exportBackpressure | quote }}
+            - name: OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP
+              value: {{ printf "%.0f" (float64 .Values.collector.perFileExportQueueCap) | quote }}
+            - name: OTLP_MMAP_PRIORITY_SIGNALS
+              value: {{ .Values.collector.prioritySignals | quote }}
+            - name: OTLP_MMAP_FILE_PRIORITY_SCOPE
+              value: {{ .Values.collector.filePriorityScope | quote }}
             - name: OTLP_MMAP_SIGBUS_GUARD
               value: {{ .Values.collector.sigbusGuard | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

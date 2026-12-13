@@ -112,7 +112,7 @@ Total size: **`256` bytes** (`4` cache lines).
 | | `40` | 8 | `u64` | `max_dict_bytes` | Hard dictionary size budget in bytes (`0` = default `64 MiB` = `67,108,864`). |
 | | `48` | 8 | `u64` | `file_generation` | Non-zero random 64-bit generation identifier; detects file replacement even if OS inode is reused. |
 | | `56` | 4 | `u32` | `producer_pid` | OS PID of producer process (`0` if unavailable). |
-| | `60` | 4 | `u32` | `reserved_0` | **MUST** be `0`. |
+| | `60` | 4 | `u32` | `priority_meta` *(v2.0: `reserved_0`)* | **MUST** be `0` when `HAS_FILE_PRIORITY` (bit `6`) is unset. When `HAS_FILE_PRIORITY` is set: byte `60` = `file_priority` (`0 = Normal`, `1 = Critical`, `2 = High`, `3 = BestEffort`; `>= 4` invalid); byte `61` = `file_policy_flags` (bit `0` `0x01` = `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`; bits `1..7` MUST be `0`); bytes `62..64` MUST be `0`. |
 | **CL1** *(Liveness & Stats)* | `64` | 8 | `AtomicU64` | `producer_heartbeat_ns` | UNIX epoch ns updated periodically (RECOMMENDED every 1 s) by producer (`Relaxed`). |
 | | `72` | 4 | `AtomicU32` | `producer_state` | Lifecycle state: `0 = INIT`, `1 = ACTIVE`, `2 = DRAINING`, `3 = CLOSED` (`Acquire`/`Release`). |
 | | `76` | 4 | `AtomicU32` | `collector_pid` | OS PID of active collector (`0` if detached; `Relaxed`). |
@@ -139,7 +139,8 @@ Total size: **`256` bytes** (`4` cache lines).
 | `3` | `0x0000_0008` | `HAS_ATTR_SET_DICT` | Producer MAY write Dictionary v2 `AttributeSet` (`kind = 5`) entries and reference them in Measurements. |
 | `4` | `0x0000_0010` | `HAS_UDS_DOORBELL` | Companion `AF_UNIX` `SOCK_DGRAM` doorbell (`<mmap_path>.sock`) is enabled (Section 10.2). |
 | `5` | `0x0000_0020` | `HAS_BACKPRESSURE_WAKEUP` | Producer and collector use `producer_waiters` and `space_epoch` (CL2 offsets `136..144`) for Consumer→Producer `futex` backpressure wakeup (Section 10.3). |
-| `6..31` | `0xFFFF_FFC0` | Reserved | **MUST** be `0`. |
+| `6` | `0x0000_0040` | `HAS_FILE_PRIORITY` | Header bytes `60..64` carry `file_priority` (`0 = Normal`, `1 = Critical`, `2 = High`, `3 = BestEffort`) and `file_policy_flags` for multi-file priority channels (Section 10.4). |
+| `7..31` | `0xFFFF_FF80` | Reserved | **MUST** be `0`. |
 
 ---
 
@@ -805,7 +806,7 @@ Producers **MAY** be configured globally or per signal lane (`Metrics`, `Traces`
 | **Non-Blocking Tail-Drop** *(Default)* | `drop` | Immediately increments `dropped_frames`, `dropped_bytes`, `lane_dropped_frames` and returns `Full` (`0` stall). |
 | **Bounded-Timeout Backpressure** | `block_timeout` | Wakes the collector and waits up to `overflow_timeout_ms` (default `2 ms`, `1..=60000`) for space to free; if the deadline expires or the collector is stale/dead, fails open to tail-drop. |
 | **Lossless Blocking Backpressure** | `block` | Wakes the collector and waits until space frees (throttling application RPS to match collector drain rate), subject to the `overflow_dead_collector_ms` liveness watchdog (default `5000 ms` fail-open; explicit `0` = block indefinitely for batch/audit workloads). |
-| **Adaptive Watermark Shedding** | `shed` *(or orthogonal `shed_watermark_pct`)* | At `fill_pct >= shed_watermark_pct` (default `75%`, `50..=95%`), proactively sheds low-priority telemetry (logs `< WARN`, routine non-error traces) to reserve remaining headroom for `ERROR` signals and Metrics. Composes orthogonally with `drop`, `block_timeout`, or `block`. |
+| **Adaptive Watermark Shedding** | `shed` *(or orthogonal `shed_watermark_pct`)* | At `fill_pct >= shed_watermark_pct` (default `75%`, `50..=95%`), proactively sheds telemetry matched by **user-configured** shedding rules (never assuming a fixed signal or severity hierarchy). Composes orthogonally with `drop`, `block_timeout`, or `block`. |
 
 #### 10.3.1 Mandatory Backpressure Safety Invariants
 
@@ -834,24 +835,33 @@ When `feature_flags` bit `5` (`0x0000_0020`) is set on Linux:
      - Invoke `syscall(SYS_futex, &space_epoch, FUTEX_WAKE, INT_MAX, NULL, NULL, 0)` (without `FUTEX_PRIVATE_FLAG`).
 - **Backward-Compatible Fallback (Bit `5` Unset or Non-Linux)**: Producers running `block_timeout` or `block` without `HAS_BACKPRESSURE_WAKEUP` use short adaptive spin followed by bounded sleep backoff (`100 µs → 250 µs → 500 µs → 1 ms`, clamped to remaining deadline and `<= 10 ms`) polling `head.load(Acquire)`.
 
-#### 10.3.3 Adaptive Watermark Shedding Semantics
+#### 10.3.3 Configurable Adaptive Watermark Shedding Semantics
 
-When `shed_watermark_pct > 0`:
+SDKs **MUST NOT** assume a fixed global importance order across signals or severities (for example, `INFO`-level audit logs or head-sampled traces may be strictly higher priority than metrics in many workloads). When `shed_watermark_pct > 0`:
 - Producers estimate fill ratio via `(local_tail - cached_head) / capacity` (refreshing `cached_head` only when the estimate meets or exceeds the watermark).
-- Once `fill_pct >= shed_watermark_pct`:
-  - **Logs**: Shed records with `severity_number < shed_min_log_severity` (default `13 = WARN`).
-  - **Traces**: Shed routine `SpanStart` events according to `shed_trace_sample_rate` (default `0.0`), marking the SDK span handle as shed so subsequent `AddEvent`/`SetStatus`/`SpanEnd` frames for that span are suppressed cleanly (avoiding orphan partial spans in the collector).
-  - **Metrics**: Retain counter/histogram observations; SDKs **MAY** omit optional exemplars above the watermark.
+- Once `fill_pct >= shed_watermark_pct`, shedding is governed strictly by **user-configured rules**:
+  - **Logs**: Shed only records matching the configured policy (e.g., `severity_number < shed_min_log_severity` when configured, excluding records matched by an exemption/classifier rule or routed to a dedicated `Critical` `.otlp` file).
+  - **Traces**:
+    - *Head-sampled workloads*: SDKs **SHOULD** allow preserving `TraceFlags::SAMPLED` spans (or routing them to a `Critical` `.otlp` file) so sampled traces are never partially dropped.
+    - *Tail-sampled workloads*: To avoid emitting broken/partial traces that corrupt downstream tail sampling, trace shedding **MUST** hash `trace_id` deterministically (`hash(trace_id) mod 10000 < floor(shed_trace_sample_rate * 10000)`) so either **100%** of a trace's spans are emitted or **100%** are shed cleanly. When a span is shed at `SpanStart`, mark the SDK span handle as shed so subsequent `AddEvent`/`SetStatus`/`SpanEnd` frames for that span are suppressed cleanly.
+  - **Metrics**: Retain counter/histogram observations unless explicitly configured otherwise; SDKs **MAY** omit optional exemplars above the watermark.
 - Every shed event **MUST** increment `dropped_frames`, `lane_dropped_frames`, and (when enabled) `shed_frames` (CL1 offset `112`).
 
-### 10.4 Collector-Side Per-File Backpressure & Metrics Queue Priority
+### 10.4 Multi-File Priority Channels & Collector-Side Fair Priority Queuing
 
-Collectors watching one or more `.otlp` files **SHOULD** enforce two export-queue guarantees so producer overflow policies remain accurate end-to-end:
+Because per-thread SPSC shards are strictly single-producer (`owner_tid`), sharing a single SPSC shard across multiple worker threads by priority is unsafe without locks. Instead, OTLP-MMAP provides **Multi-File Priority Channels** (`HAS_FILE_PRIORITY`, bit `6`) so a single application pod can open multiple isolated `.otlp` files inside its `/otlp/export/` directory (e.g., `audit.otlp` alongside `app.otlp`) with **independent rings, independent dictionary budgets, independent overflow policies, and independent collector reader threads**:
 
-1. **Metrics Priority Slot**: Within each file's bounded export queue, periodic `ExportMetricsServiceRequest` batches **SHOULD** occupy a dedicated priority slot separate from Trace/Log batches so Trace/Log floods cannot evict metric flushes.
-2. **Configurable Per-File Export Backpressure (`drop` vs. `block`)**:
-   - In `drop` mode (default), full per-file export queues drop excess batches non-blocking and emit queue-drop metrics/logs.
-   - In `block` mode, a full per-file export queue pauses **only that file's drain worker** (never affecting sibling files in multi-pod DaemonSets), propagating backpressure cleanly back into that file's mmap ring where the producer's configured Section 10.3 policy governs dropping, shedding, or throttling.
+1. **Per-File Priority & Policy Metadata (`HAS_FILE_PRIORITY`, Offset `60..64`)**:
+   - Byte `60` (`file_priority`): `0 = Normal` (default / v2.0), `1 = Critical` (P0 — e.g., audit logs, head-sampled traces, SLO metrics), `2 = High` (P1), `3 = BestEffort` (P3 — e.g., verbose access/debug logs).
+   - Byte `61` (`file_policy_flags`): Bit `0` (`0x01`, `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`) requests that the collector apply per-file `ExportBackpressure::Block` on *this* file even when the collector's global `--export-backpressure` default is `drop` — allowing `audit.otlp` to hard-block end-to-end with `0%` loss while `app.otlp` continues to shed or tail-drop freely.
+2. **Inter-Pod Fairness + Intra-Pod Strict Priority (`FairExportHub`, Threat `R-12`)**:
+   - In multi-pod DaemonSet mode (`--watch-subdirs`), the collector **MUST** round-robin fairly across **pod subdirectories** first, and within each pod's turn drain its highest-priority non-empty file strictly ahead of lower-priority sibling files (`Critical → High → Normal → BestEffort`).
+   - This guarantees that a pod's `Critical` file (e.g., `audit.otlp`) is never starved by its own `Normal` flood (`app.otlp`), while preventing a compromised pod from starving sibling pods on the same node by marking a flooding file `Critical`. Single-tenant deployments **MAY** opt into cross-pod global priority (`--file-priority-scope=global`).
+3. **Configurable Intra-File Signal Priority (`--priority-signals`)**:
+   - Collectors **MAY** expose `--priority-signals` (comma-separated subset of `metrics,traces,logs`; **default empty** so no signal hierarchy is assumed) to reserve a dedicated priority slot inside a single file's bounded export queue for the operator-chosen signal(s).
+4. **Configurable Per-File Export Backpressure (`--export-backpressure = drop | block`)**:
+   - In `drop` mode (default), full per-file export queues drop excess batches non-blocking (unless the file explicitly sets `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`) and emit queue-drop metrics/logs.
+   - In `block` mode, a full per-file export queue pauses **only that file's drain worker** (never affecting sibling files or sibling pods), keeping `collector_heartbeat_ns` fresh while propagating backpressure cleanly back into that file's mmap ring where the producer's configured Section 10.3 policy governs dropping, shedding, or throttling.
 
 ---
 

@@ -51,7 +51,8 @@ inline constexpr uint32_t HAS_MMAP_STAGED_SOA = 0x0000'0004u;
 inline constexpr uint32_t HAS_ATTR_SET_DICT = 0x0000'0008u;
 inline constexpr uint32_t HAS_UDS_DOORBELL = 0x0000'0010u;
 inline constexpr uint32_t HAS_BACKPRESSURE_WAKEUP = 0x0000'0020u;
-inline constexpr uint32_t KNOWN_MASK = 0x0000'003Fu;
+inline constexpr uint32_t HAS_FILE_PRIORITY = 0x0000'0040u;
+inline constexpr uint32_t KNOWN_MASK = 0x0000'007Fu;
 } // namespace FeatureFlags
 
 // Producer lifecycle states (File Header offset 72)

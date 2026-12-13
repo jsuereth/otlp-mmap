@@ -317,17 +317,31 @@ impl MmapWriter {
         // Map `[0 .. initial_file_len)` temporarily to initialize header, lanes, and dict header
         let init_shm = ShmMapping::map_mut_range(&file, 0, layout.initial_file_len as usize)?;
 
+        let mut header_flags = config.feature_flags;
+        let priority_meta = if config.file_priority != crate::layout::FilePriority::Normal
+            || config.request_collector_backpressure_block
+            || (header_flags & feature_flags::HAS_FILE_PRIORITY) != 0
+        {
+            header_flags |= feature_flags::HAS_FILE_PRIORITY;
+            FileHeader::encode_priority_meta(
+                config.file_priority,
+                config.request_collector_backpressure_block,
+            )
+        } else {
+            0
+        };
+
         let mut header = FileHeader {
             magic: MAGIC,
             version: PROTOCOL_VERSION,
-            feature_flags: config.feature_flags,
+            feature_flags: header_flags,
             start_time_unix_nano,
             lane_dir_offset: LANE_DIR_OFFSET,
             dict_offset: layout.dict_offset,
             max_dict_bytes: config.max_dict_bytes,
             file_generation,
             producer_pid,
-            reserved_0: 0,
+            reserved_0: priority_meta,
             producer_heartbeat_ns: start_time_unix_nano,
             producer_state: ProducerState::Init as u32,
             collector_pid: 0,
@@ -1000,6 +1014,9 @@ pub fn peek_file_generation(path: &Path) -> Option<u64> {
 struct LaneConsumer {
     spsc: Vec<SpscConsumer>,
     mpsc: MpscConsumer,
+    /// Round-robin cursor across `spsc[0..S]` + `mpsc` so a busy Shard 0 cannot starve
+    /// sibling SPSC shards or the shared MPSC overflow shard under heavy concurrency.
+    shard_cursor: usize,
 }
 
 impl LaneConsumer {
@@ -1153,7 +1170,11 @@ impl MmapReader {
                     lane.mpsc_capacity,
                     lane.max_frame_size,
                 )?;
-                consumer_vec.push(LaneConsumer { spsc, mpsc });
+                consumer_vec.push(LaneConsumer {
+                    spsc,
+                    mpsc,
+                    shard_cursor: 0,
+                });
             }
             let consumers: [LaneConsumer; NUM_LANES] = consumer_vec
                 .try_into()
@@ -1319,32 +1340,37 @@ impl MmapReader {
             .producer_pid_trackable
             .then_some(self.header.producer_pid);
         let consumer = &mut self.consumers[lane_idx];
+        let num_spsc = consumer.spsc.len();
+        let total_shards = num_spsc + 1; // SPSC[0..num_spsc] + MPSC at index `num_spsc`
+        let per_shard_frames = (max_frames / total_shards).max(32);
+        let per_shard_bytes = (batch_bytes / total_shards).max(16 * 1024);
+        let start_shard = consumer.shard_cursor % total_shards;
         let mut total = 0usize;
 
-        for spsc in &mut consumer.spsc {
+        for step in 0..total_shards {
             if total >= max_frames {
                 break;
             }
-            let n = spsc.drain(&self.shm, max_frames - total, batch_bytes, &mut on_frame)?;
+            let idx = (start_shard + step) % total_shards;
+            let limit = per_shard_frames.min(max_frames - total);
+            let n = if idx < num_spsc {
+                consumer.spsc[idx].drain(&self.shm, limit, per_shard_bytes, &mut on_frame)?
+            } else {
+                consumer.mpsc.drain(
+                    &self.shm,
+                    dead_check_pid,
+                    producer_closed,
+                    limit,
+                    per_shard_bytes,
+                    &mut on_frame,
+                )?
+            };
             if self.shm.is_poisoned() {
                 return Err(ProtocolError::MappingTruncated);
             }
             total += n;
         }
-        if total < max_frames {
-            let n = consumer.mpsc.drain(
-                &self.shm,
-                dead_check_pid,
-                producer_closed,
-                max_frames - total,
-                batch_bytes,
-                &mut on_frame,
-            )?;
-            if self.shm.is_poisoned() {
-                return Err(ProtocolError::MappingTruncated);
-            }
-            total += n;
-        }
+        consumer.shard_cursor = (start_shard + 1) % total_shards;
         if self.is_poisoned() {
             return Err(ProtocolError::MappingTruncated);
         }

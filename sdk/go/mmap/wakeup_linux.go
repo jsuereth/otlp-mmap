@@ -89,38 +89,24 @@ func (n *notifier) Notify() {
 	}
 }
 
-// WaitForSpace sleeps on space_epoch via shared Linux SYS_FUTEX when HAS_BACKPRESSURE_WAKEUP
-// is active, or falls back to bounded backoff sleep otherwise (ADR-010, Spec §10.3.2).
+// WaitForSpace yields the goroutine via Go's netpoller timer heap rather than pinning an OS
+// thread (`M`) inside a blocking `SYS_FUTEX(FUTEX_WAIT)` syscall (which would trigger
+// entersyscallblock / OS-thread proliferation when dozens of HTTP goroutines hit backpressure).
 func (n *notifier) WaitForSpace(maxWait time.Duration, backoff time.Duration, hasSpace func() bool) {
 	if n == nil || n.closed.Load() {
 		return
 	}
-	if maxWait > 10*time.Millisecond {
-		maxWait = 10 * time.Millisecond
-	}
-	if maxWait < 100*time.Microsecond {
-		maxWait = 100 * time.Microsecond
-	}
-	if n.useBackpressure && n.producerWaiters != nil && n.spaceEpoch != nil {
-		n.producerWaiters.Add(1)
-		epoch := n.spaceEpoch.Load()
-		if !hasSpace() {
-			ts := unix.NsecToTimespec(maxWait.Nanoseconds())
-			_, _, _ = unix.Syscall6(
-				unix.SYS_FUTEX,
-				uintptr(unsafe.Pointer(n.spaceEpoch)),
-				futexWait,
-				uintptr(epoch),
-				uintptr(unsafe.Pointer(&ts)),
-				0,
-				0,
-			)
-		}
-		n.producerWaiters.Add(^uint32(0))
+	if hasSpace != nil && hasSpace() {
 		return
+	}
+	if maxWait > 2*time.Millisecond {
+		maxWait = 2 * time.Millisecond
 	}
 	if backoff > maxWait {
 		backoff = maxWait
+	}
+	if backoff < 25*time.Microsecond {
+		backoff = 25 * time.Microsecond
 	}
 	time.Sleep(backoff)
 }
