@@ -2,7 +2,8 @@
 """Generate clean, zero-overlap SVG comparison charts for the Per-Node Collector Flood Demo.
 
 Emits 4 SVGs into `demos/node-daemon/charts/`:
-  1. throughput-comparison.svg : Aggregate 4-pod RPS + per-scenario 3-signal loss table
+  1. throughput-comparison.svg : Stacked per-language RPS (Go, Java, Node.js, Python)
+                                 with per-language breakdown cards & loss status
   2. delivery-comparison.svg   : Horizontal 3-signal (Traces, Logs, Metrics) delivery & loss bars
   3. cpu-comparison.svg        : Stacked per-pod + collector CPU% (Go, Java, Node.js, Python, Collector)
                                  with total CPU% + CPU ms/1k req + per-pod breakdown cards
@@ -57,6 +58,14 @@ STACK_SEGMENTS = [
     ("collector", "Collector(s)", "#334155"),
 ]
 
+# 4-segment stacked bar palette for per-language throughput (bottom -> top)
+LANG_SEGMENTS = [
+    ("go", "Go Pod", "#0284c7"),
+    ("java", "Java Pod", "#ea580c"),
+    ("nodejs", "Node.js Pod", "#16a34a"),
+    ("python", "Python Pod", "#9333ea"),
+]
+
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
 MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 
@@ -89,6 +98,231 @@ def fmt_drop_short(d: float) -> str:
     if d < 1.0:
         return f"-{d:.1f}%"
     return f"-{d:.0f}%"
+
+
+def fmt_rps_cell(val: float) -> str:
+    if val >= 10000.0:
+        return f"{val / 1000.0:.1f}k"
+    if val >= 1000.0:
+        return f"{val / 1000.0:.1f}k"
+    return f"{val:.0f}"
+
+
+def render_stacked_throughput_svg(
+    title: str,
+    subtitle: str,
+    scenarios: list[str],
+    trials_by_key: dict[tuple[str, str], dict],
+    out_path: Path,
+):
+    """Stacked vertical throughput bar chart breaking down each 4-pod topology into:
+    Go + Java + Node.js + Python RPS, using the exact same color palette and card layout
+    as the stacked CPU and memory charts. Guaranteed zero text collisions.
+    """
+    width = 1240
+    height = 610
+    margin_l, margin_r = 82, 26
+    plot_t = 114
+    plot_b = 376
+    plot_w = width - margin_l - margin_r
+    plot_h = plot_b - plot_t
+
+    def get_lang_rps(rec: dict) -> dict[str, float]:
+        pl = rec.get("per_lang", {})
+        return {
+            k: float(pl.get(k, {}).get("throughput_rps", 0.0))
+            for k, _, _ in LANG_SEGMENTS
+        }
+
+    raw_max = max(
+        (sum(get_lang_rps(trials_by_key[(sc, tp)]).values())
+         for sc in scenarios for tp in TOPOS if (sc, tp) in trials_by_key),
+        default=1.0,
+    )
+    max_val = nice_max(raw_max * 1.24)
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img">',
+        f'<style>'
+        f'text{{font-family:{FONT};fill:#0f172a;}}'
+        f'.sub{{fill:#475569;font-size:12px;}}'
+        f'.lbl{{font-size:11px;fill:#334155;}}'
+        f'.barlbl{{font-size:10.5px;font-weight:600;fill:#334155;}}'
+        f'.val{{font-size:11px;font-weight:700;fill:#0f172a;}}'
+        f'.oksub{{font-size:9.5px;font-weight:700;fill:#15803d;}}'
+        f'.badsub{{font-size:9.5px;font-weight:700;fill:#b91c1c;}}'
+        f'.segtxt{{font-size:9.5px;font-weight:700;fill:#ffffff;}}'
+        f'.tbl{{font-family:{MONO};font-size:9.8px;fill:#334155;}}'
+        f'.tbl-bold{{font-family:{MONO};font-size:9.8px;font-weight:700;fill:#0f172a;}}'
+        f'.tbl-hi{{font-family:{MONO};font-size:9.8px;font-weight:700;fill:#047857;}}'
+        f'.tbl-bad{{font-family:{MONO};font-size:9.8px;font-weight:700;fill:#b91c1c;}}'
+        f'</style>',
+        f'<rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="10" fill="#ffffff" stroke="#d0d7de"/>',
+        f'<text x="{margin_l}" y="32" font-size="18" font-weight="700">{escape(title)}</text>',
+        f'<text x="{margin_l}" y="51" class="sub">{escape(subtitle)}</text>',
+    ]
+
+    # Top stacked-segment legend (4 languages)
+    lx = margin_l
+    lines.append(f'<text x="{lx}" y="74" font-size="11" font-weight="700" fill="#475569">Stack (bottom → top):</text>')
+    lx += 136
+    for _, seg_lbl, seg_col in LANG_SEGMENTS:
+        lines.append(f'<rect x="{lx}" y="64" width="12" height="12" rx="2.5" fill="{seg_col}"/>')
+        lines.append(f'<text x="{lx + 17}" y="74" class="lbl" font-weight="600">{escape(seg_lbl)}</text>')
+        lx += 132
+
+    # Horizontal gridlines
+    for i in range(5):
+        frac = i / 4.0
+        y = plot_t + plot_h * (1.0 - frac)
+        v = max_val * frac
+        stroke = "#94a3b8" if i == 0 else "#e2e8f0"
+        lines.append(f'<line x1="{margin_l}" y1="{y:.1f}" x2="{width - margin_r}" y2="{y:.1f}" stroke="{stroke}"/>')
+        ylbl = f"{v / 1000:.0f}k" if v >= 1000 else "0"
+        lines.append(f'<text x="{margin_l - 10}" y="{y + 4:.1f}" text-anchor="end" class="lbl">{escape(ylbl)}</text>')
+
+    group_w = plot_w / max(len(scenarios), 1)
+    bar_w = 60.0
+    bar_gap = 20.0
+    bars_total_w = len(TOPOS) * bar_w + (len(TOPOS) - 1) * bar_gap
+
+    for gi, sc in enumerate(scenarios):
+        gx_left = margin_l + gi * group_w
+        cx = gx_left + group_w / 2.0
+        start_x = cx - bars_total_w / 2.0
+
+        if gi > 0:
+            lines.append(
+                f'<line x1="{gx_left:.1f}" y1="{plot_t - 6:.1f}" x2="{gx_left:.1f}" y2="{plot_b + 38:.1f}" stroke="#e2e8f0" stroke-dasharray="4,3"/>'
+            )
+
+        for ti, tp in enumerate(TOPOS):
+            rec = trials_by_key.get((sc, tp))
+            if not rec:
+                continue
+            segs = get_lang_rps(rec)
+            tot = sum(segs.values())
+            x = start_x + ti * (bar_w + bar_gap)
+            bx_c = x + bar_w / 2.0
+
+            agg = rec["otelcol_counts"]["aggregate"]
+            worst = max(
+                float(agg.get("span_drop_pct", 0.0)),
+                float(agg.get("log_drop_pct", 0.0)),
+                float(agg.get("metric_drop_pct", 0.0)),
+            )
+            has_drop = bool(rec.get("has_drops")) or worst > 0.1
+
+            cur_y = plot_b
+            for seg_key, _, seg_col in LANG_SEGMENTS:
+                sv = segs.get(seg_key, 0.0)
+                if sv <= 0.01:
+                    continue
+                sh = (sv / max_val) * plot_h
+                y_top = cur_y - sh
+                lines.append(
+                    f'<rect x="{x:.1f}" y="{y_top:.1f}" width="{bar_w:.1f}" height="{sh:.1f}" fill="{seg_col}" stroke="#ffffff" stroke-width="0.8"/>'
+                )
+                if sh >= 18.0:
+                    lines.append(
+                        f'<text x="{bx_c:.1f}" y="{y_top + sh / 2.0 + 3.5:.1f}" text-anchor="middle" class="segtxt">{escape(fmt_rps_cell(sv))}</text>'
+                    )
+                cur_y = y_top
+
+            if has_drop:
+                lines.append(
+                    f'<rect x="{x:.1f}" y="{cur_y:.1f}" width="{bar_w:.1f}" height="{plot_b - cur_y:.1f}" fill="none" stroke="#dc2626" stroke-width="2"/>'
+                )
+
+            # Total RPS + loss badge above each bar
+            lines.append(
+                f'<text x="{bx_c:.1f}" y="{cur_y - 17:.1f}" text-anchor="middle" class="val">{escape(fmt_bar_val(tot, "req/s"))}</text>'
+            )
+            loss_sub = fmt_drop_short(worst) if has_drop else "0% loss"
+            loss_cls = "badsub" if has_drop else "oksub"
+            lines.append(
+                f'<text x="{bx_c:.1f}" y="{cur_y - 5:.1f}" text-anchor="middle" class="{loss_cls}">{escape(loss_sub)}</text>'
+            )
+
+            lines.append(
+                f'<text x="{bx_c:.1f}" y="{plot_b + 16:.1f}" text-anchor="middle" class="barlbl">{escape(COMPACT_BAR_LABELS[tp])}</text>'
+            )
+
+        sc_title = SCENARIO_TITLES.get(sc, sc)
+        lines.append(
+            f'<text x="{cx:.1f}" y="{plot_b + 38:.1f}" text-anchor="middle" font-size="13" font-weight="700">{escape(sc_title)}</text>'
+        )
+
+        # Structured Per-Language Throughput Breakdown Card below each scenario
+        card_w = group_w - 16.0
+        card_x = cx - card_w / 2.0
+        card_y = plot_b + 48.0
+        card_h = 162.0
+        lines.append(
+            f'<rect x="{card_x:.1f}" y="{card_y:.1f}" width="{card_w:.1f}" height="{card_h:.1f}" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>'
+        )
+
+        col_x = {
+            "lbl": card_x + 10.0,
+            "go": card_x + card_w * 0.32,
+            "java": card_x + card_w * 0.45,
+            "nodejs": card_x + card_w * 0.58,
+            "python": card_x + card_w * 0.70,
+            "total": card_x + card_w * 0.83,
+            "loss": card_x + card_w * 0.945,
+        }
+        headers = [
+            ("go", "Go", "#0284c7"),
+            ("java", "Java", "#ea580c"),
+            ("nodejs", "Node", "#16a34a"),
+            ("python", "Py", "#9333ea"),
+            ("total", "Total", "#0f172a"),
+            ("loss", "Loss", "#475569"),
+        ]
+        lines.append(f'<text x="{col_x["lbl"]:.1f}" y="{card_y + 18:.1f}" font-size="9.5" font-weight="700" fill="#475569">Topology</text>')
+        for hk, htxt, hcol in headers:
+            lines.append(
+                f'<text x="{col_x[hk]:.1f}" y="{card_y + 18:.1f}" text-anchor="middle" font-size="9.5" font-weight="700" fill="{hcol}">{escape(htxt)}</text>'
+            )
+        lines.append(f'<line x1="{card_x + 6:.1f}" y1="{card_y + 25:.1f}" x2="{card_x + card_w - 6:.1f}" y2="{card_y + 25:.1f}" stroke="#e2e8f0"/>')
+
+        best_tot = max(
+            (sum(get_lang_rps(trials_by_key[(sc, tp)]).values())
+             for tp in TOPOS if (sc, tp) in trials_by_key),
+            default=0.0,
+        )
+
+        for ri, tp in enumerate(TOPOS):
+            rec = trials_by_key.get((sc, tp))
+            if not rec:
+                continue
+            ry = card_y + 46.0 + ri * 30.0
+            segs = get_lang_rps(rec)
+            tot = sum(segs.values())
+            agg = rec["otelcol_counts"]["aggregate"]
+            worst = max(
+                float(agg.get("span_drop_pct", 0.0)),
+                float(agg.get("log_drop_pct", 0.0)),
+                float(agg.get("metric_drop_pct", 0.0)),
+            )
+            has_drop = bool(rec.get("has_drops")) or worst > 0.1
+
+            if ri > 0:
+                lines.append(f'<line x1="{card_x + 8:.1f}" y1="{ry - 18:.1f}" x2="{card_x + card_w - 8:.1f}" y2="{ry - 18:.1f}" stroke="#f1f5f9"/>')
+            lines.append(f'<rect x="{card_x + 8:.1f}" y="{ry - 8.5:.1f}" width="7" height="7" rx="1.5" fill="{COLORS[tp]}"/>')
+            lines.append(f'<text x="{card_x + 19:.1f}" y="{ry:.1f}" font-size="9.8" font-weight="600" fill="#0f172a">{escape(SHORT_LABELS[tp])}</text>')
+
+            for sk in ("go", "java", "nodejs", "python"):
+                lines.append(f'<text x="{col_x[sk]:.1f}" y="{ry:.1f}" text-anchor="middle" class="tbl">{escape(fmt_rps_cell(segs[sk]))}</text>')
+
+            tcls = "tbl-hi" if (sc != "sustained" and abs(tot - best_tot) < 1e-3) else "tbl-bold"
+            lines.append(f'<text x="{col_x["total"]:.1f}" y="{ry:.1f}" text-anchor="middle" class="{tcls}">{escape(fmt_rps_cell(tot))}</text>')
+            lcls = "tbl-bad" if has_drop else "tbl-hi"
+            lines.append(f'<text x="{col_x["loss"]:.1f}" y="{ry:.1f}" text-anchor="middle" class="{lcls}">{escape(fmt_drop_short(worst))}</text>')
+
+    lines.append("</svg>")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def render_grouped_bar_svg(
@@ -591,13 +825,11 @@ def main():
     by_key = {(t["scenario"], t["topology"]): t for t in trials}
 
     charts_dir = base / "charts"
-    render_grouped_bar_svg(
-        "Per-Node Collector: Aggregate 4-Pod Throughput (Java + Python + Node.js + Go)",
-        "Higher req/s is better · Lossless 0.00% delivery verified across all 3 signals below each scenario",
+    render_stacked_throughput_svg(
+        "Per-Node Collector: Stacked Per-Language Throughput (req/s)",
+        "Higher req/s is better · Each bar stacks Go + Java + Node.js + Python HTTP RPS (all 4 pods concurrent, 0.00% loss across all 3 signals)",
         scenarios,
         by_key,
-        lambda r: r["aggregate_rps"],
-        "req/s",
         charts_dir / "throughput-comparison.svg",
     )
     render_3signal_delivery_svg(

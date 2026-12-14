@@ -65,10 +65,33 @@ Captured with `WARMUP_SECS=2 DURATION_SECS=8 ./demos/node-daemon/run_flood_compa
 
 > **3-Signal Drop Detection Methodology**: The harness runs warmup separately, snapshots baseline Prometheus counters on the downstream OTel Collector, then measures **exact Trace (Span), Log, and Metric observation (`http.server.requests` counter + `http.server.duration_ms` histogram count) deltas over the 8-second measured window** against exact HTTP requests (1 span + 1 log + 2 metric observations/req), plus per-lane ring-buffer `mmap_drops` (`M/T/L`) and collector `queue_drop_events`. Any trial with drop rate `> 0.1%`, `mmap_drops > 0`, or `queue_drop_events > 0` is explicitly flagged as **`DROP ALERT`** in CLI output, `results.json` (`has_drops: true`), and red-bordered chart bars.
 
-![Throughput Comparison](charts/throughput-comparison.svg)
+![Stacked Per-Language Throughput Comparison](charts/throughput-comparison.svg)
 ![3-Signal Delivery and Drop Rate Comparison](charts/delivery-comparison.svg)
 ![Stacked Per-Pod CPU Comparison](charts/cpu-comparison.svg)
 ![Stacked Per-Pod Memory Comparison](charts/memory-comparison.svg)
+
+### How CPU, Memory, Throughput & Loss Are Measured
+
+Every metric is collected directly from Linux kernel cgroup v2 counters, dedicated external Go HTTP load generators, and downstream OpenTelemetry Collector Prometheus counters inside [`run_flood_comparison.sh`](run_flood_comparison.sh):
+
+1. **Trial Lifecycle (Warmup Isolated from Measurement)**:
+   - Each topology starts fresh containers (`--cpus=1.5 --memory=768m` per app pod; `--cpus=3 --memory=512m` for the shared node collector or `4 × 0.5 vCPU / 192 MiB` for sidecars; `--cpus=2 --memory=1g` for the downstream OTel Collector; `--cpus=1 --memory=256m` per load generator).
+   - **Phase 1 (Warmup)**: All 4 loadgens hit their pods for `WARMUP_SECS` (`2s`), then each pod's `/flush` endpoint is called and the harness sleeps `2.0s` so JIT compilation, connection pools, and ring allocations settle and warmup telemetry drains before baselines are taken.
+   - **Phase 2 (Measured Window)**: Baseline Prometheus counts, `.otlp` header drop counters, per-container cgroup `cpu.stat`, and `t_start_ns` are snapshotted. All 4 loadgens run concurrently for `DURATION_SECS` (`8s`) while a background sampler polls per-container cgroup memory every `1s`. At window end, `t_end_ns`, end cgroup `cpu.stat`, and `memory.peak` are snapshotted, then `/flush` + `2.5s` drain completes before final Prometheus & `.otlp` drop counts are read.
+2. **CPU% & Normalized `CPU ms / 1k req`**:
+   - Read directly from Linux cgroup v2 `/sys/fs/cgroup/cpu.stat` (`usage_usec` = user + kernel CPU microseconds across all threads in that container) right before and right after the measured window for each app container (`pod-{java,python,nodejs,go}`) and each collector container (`nodecol` or `sidecar-{java,python,nodejs,go}`). Load generators and the downstream OTel Collector are **excluded**.
+   - Per-container CPU%: $\text{CPU\%} = \frac{\Delta \text{usage\_usec}}{\text{wall\_secs} \times 10^6} \times 100$ (where `100%` = 1 full vCPU core; `wall_secs` is `t_end_ns - t_start_ns`, which spans the `8s` HTTP window plus ~1s of loadgen container start/exit overhead, applied identically to all topologies).
+   - Normalized efficiency: $\text{CPU ms / 1k req} = \frac{\text{Total CPU\%} \times 10{,}000}{\text{Aggregate RPS}}$.
+3. **Memory (Working-Set `memory.current` vs. Private `anon` RSS)**:
+   - Sampled every `1s` during the measured window for every app pod and collector container from Linux cgroup v2:
+     - **Working-Set RAM (`per_pod_ram_avg_mib`, stacked bar heights)**: `/sys/fs/cgroup/memory.current` averaged across samples — includes private heap/stacks (`anon`), kernel slabs, and file/tmpfs page cache billed to that container (including shared `.otlp` tmpfs pages charged to the creating pod's cgroup).
+     - **Private Anonymous RSS (`total_anon_avg_mib`, `Anon` column)**: `anon` field from `/sys/fs/cgroup/memory.stat` averaged across samples — isolates pure process heap/stack memory, excluding shared `tmpfs`/mmap page cache.
+4. **Throughput & Latency**:
+   - Measured by 4 concurrent [`demos/vs-pure-sdk/loadgen`](../vs-pure-sdk/loadgen/main.go) containers (1 per pod, persistent HTTP/1.1 keep-alive connections alternating 50/50 `/hello` and `/fib?n=15`).
+   - `sustained` uses open-loop token-bucket pacing (`Go 6k + Java 3k + Node 1.5k + Python 300 = 10.8k RPS`); `flood` uses closed-loop saturation (`24` concurrent workers for Go/Java/Node, `12` for Python); `fairness` holds Python at paced `200 RPS` while Go/Java/Node saturate.
+   - Each loadgen reports `throughput_rps = success_requests / actual_duration_secs` (HTTP `200` only) and exact sorted per-request `p50 / p95 / p99` latencies; `aggregate_rps` is the sum across all 4 pods.
+5. **Exact 3-Signal Loss Verification**:
+   - Every HTTP `200` request emits exactly **1 span**, **1 log record**, and **2 metric observations** (1 counter increment + 1 histogram observation). Downstream Prometheus deltas on `otelcol` (`:8888/metrics` and `:8889/metrics`) are compared against `success_requests` (and `2 × success_requests` for metrics), cross-checked with binary `.otlp` header `dropped_frames` (`offset 88`) and per-lane drop counters (`offsets 312/376/440`) plus collector queue drop logs.
 
 ### Aggregate 4-Pod Summary (`0.00% / 0.00% / 0.00%` Loss Across All 12 Trials)
 
@@ -103,6 +126,23 @@ Captured with `WARMUP_SECS=2 DURATION_SECS=8 ./demos/node-daemon/run_flood_compa
 | **fairness** | `sidecar-4x` | 95.1% | 92.4% | 66.9% | 11.8% | 148.4% | 414.6% | 36.45 |
 | **fairness** | `node-daemon` | 109.5% | 81.2% | 60.0% | 11.6% | 249.0% | 511.5% | 54.72 |
 | **fairness** | **`node-daemon-otap`** | **83.7%** | **99.7%** | **66.1%** | **12.3%** | **88.2%** | **350.0%** | **25.71** |
+
+### Per-Pod Memory Breakdown (Stacked Components of Total Working-Set RAM, MiB)
+
+| Scenario | Topology | Go MiB | Java MiB | Node.js MiB | Python MiB | Collector MiB | Total Working Set | Total Anon RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **sustained** | `pure` | 32.4 | 81.1 | 66.8 | 56.2 | 0.0 | 236.5 | 222.2 |
+| **sustained** | `sidecar-4x` | 16.9 | 62.3 | 31.4 | 33.6 | 40.6 | 184.9 | 157.3 |
+| **sustained** | `node-daemon` | 16.9 | 61.3 | 33.9 | 33.8 | 23.9 | 169.8 | 146.2 |
+| **sustained** | **`node-daemon-otap`** | **17.1** | **67.1** | **32.4** | **33.6** | **22.4** | **172.6** | **144.9** |
+| **flood** | `pure` | 34.8 | 187.8 | 76.7 | 59.2 | 0.0 | 358.5 | 341.2 |
+| **flood** | `sidecar-4x` | 31.7 | 77.6 | 48.4 | 38.0 | 154.8 | 350.6 | 280.1 |
+| **flood** | `node-daemon` | 28.0 | 76.5 | 49.0 | 39.5 | 192.8 | 385.9 | 343.2 |
+| **flood** | **`node-daemon-otap`** | **33.6** | **77.9** | **48.5** | **38.2** | **45.3** | **243.5** | **170.8** |
+| **fairness** | `pure` | 35.5 | 188.6 | 74.1 | 51.3 | 0.0 | 349.5 | 335.4 |
+| **fairness** | `sidecar-4x` | 29.1 | 81.5 | 48.4 | 31.4 | 160.1 | 350.6 | 312.6 |
+| **fairness** | `node-daemon` | 25.6 | 80.9 | 49.1 | 33.4 | 223.6 | 412.6 | 360.0 |
+| **fairness** | **`node-daemon-otap`** | **34.7** | **78.4** | **48.4** | **33.3** | **46.2** | **241.0** | **176.9** |
 
 ### Per-Language Flood & Fairness Latency/RPS (`0.00%` Loss Across All Topologies)
 
