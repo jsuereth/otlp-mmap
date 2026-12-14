@@ -98,11 +98,11 @@ run_docker_compare() {
   echo "=== OTLP-MMAP v2 Cross-Language Container Benchmark ==="
   echo "Workload per container: ${BENCH_SPANS} spans + ${BENCH_METRICS}x2 metrics + ${BENCH_LOGS} logs = ${TOTAL_OPS} ops"
   echo ""
-  printf "| %-10s | %12s | %15s | %14s |\n" "Language" "Wall Time" "Throughput" "Dropped Frames"
-  printf "| %-10s | %12s | %15s | %14s |\n" "----------" "------------" "---------------" "--------------"
+  printf "| %-10s | %12s | %15s | %14s | %22s | %9s |\n" "Language" "Wall Time" "Throughput" "Dropped Frames" "Per-Lane (M / T / L)" "Loss %"
+  printf "| %-10s | %12s | %15s | %14s | %22s | %9s |\n" "----------" "------------" "---------------" "--------------" "----------------------" "---------"
 
   for lang in ${LANGUAGES}; do
-    local t0 t1 elapsed_ns elapsed_ms ops_sec dropped
+    local t0 t1 elapsed_ns elapsed_ms ops_sec drop_stats dropped d_m d_t d_l loss_pct
     t0="$(date +%s%N)"
     docker run --rm --network "${net_name}" \
       --user 10001:10001 \
@@ -120,11 +120,21 @@ run_docker_compare() {
     elapsed_ms="$(python3 -c "print(f'{${elapsed_ns}/1e6:.1f} ms')")"
     ops_sec="$(python3 -c "print(f'{${TOTAL_OPS}/(${elapsed_ns}/1e9):,.0f} ops/s')")"
 
-    # Read File Header CL1 dropped_frames at byte offset 88 (LE u64, spec Section 4)
-    dropped="$(docker run --rm --user 10001:10001 -v "${vol_name}:/otlp/export:ro" \
-      "${HELPER_IMAGE}" sh -c "od -An -tu8 -j88 -N8 /otlp/export/${lang}.otlp 2>/dev/null | tr -d ' '" || echo "n/a")"
+    # Read File Header CL1 dropped_frames (offset 88) and per-lane lane_dropped_frames
+    # (Metrics=312, Traces=376, Logs=440, LE u64, spec Section 4)
+    drop_stats="$(docker run --rm --user 10001:10001 -v "${vol_name}:/otlp/export:ro" \
+      "${HELPER_IMAGE}" sh -c "
+        tot=\$(od -An -tu8 -j88 -N8 /otlp/export/${lang}.otlp 2>/dev/null | tr -d ' ')
+        lm=\$(od -An -tu8 -j312 -N8 /otlp/export/${lang}.otlp 2>/dev/null | tr -d ' ')
+        lt=\$(od -An -tu8 -j376 -N8 /otlp/export/${lang}.otlp 2>/dev/null | tr -d ' ')
+        ll=\$(od -An -tu8 -j440 -N8 /otlp/export/${lang}.otlp 2>/dev/null | tr -d ' ')
+        printf '%s %s %s %s' \"\${tot:-0}\" \"\${lm:-0}\" \"\${lt:-0}\" \"\${ll:-0}\"
+      " || echo "0 0 0 0")"
+    read -r dropped d_m d_t d_l <<< "${drop_stats}"
+    loss_pct="$(python3 -c "print(f'{(${dropped:-0}/${TOTAL_OPS})*100:.2f}%' if ${TOTAL_OPS}>0 else '0.00%')")"
 
-    printf "| %-10s | %12s | %15s | %14s |\n" "${lang}" "${elapsed_ms}" "${ops_sec}" "${dropped:-0}"
+    printf "| %-10s | %12s | %15s | %14s | %22s | %9s |\n" \
+      "${lang}" "${elapsed_ms}" "${ops_sec}" "${dropped:-0}" "${d_m:-0} / ${d_t:-0} / ${d_l:-0}" "${loss_pct}"
   done
   echo ""
   echo "Note: --docker timings include container startup + JVM/VM initialization."

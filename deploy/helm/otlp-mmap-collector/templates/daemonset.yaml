@@ -1,0 +1,196 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "otlp-mmap-collector.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otlp-mmap-collector.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "otlp-mmap-collector.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "otlp-mmap-collector.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "otlp-mmap-collector.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.collector.runAsUser }}
+        runAsGroup: {{ .Values.collector.runAsGroup }}
+        fsGroup: {{ .Values.collector.runAsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # 1. Unprivileged per-node OTLP-MMAP collector watching isolated per-pod tmpfs mounts
+        - name: otlp-mmap-collector
+          image: "{{ .Values.collector.image.repository }}:{{ .Values.collector.image.tag }}"
+          imagePullPolicy: {{ .Values.collector.image.pullPolicy }}
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.collector.logLevel | quote }}
+            - name: OTLP_MMAP_DIR
+              value: /otlp/pods
+            - name: OTLP_MMAP_WATCH_SUBDIRS
+              value: "true"
+            - name: OTLP_MMAP_MAX_FILES_PER_SUBDIR
+              value: {{ printf "%.0f" (float64 .Values.collector.maxFilesPerSubdir) | quote }}
+            - name: OTLP_MMAP_EXPORT_CONCURRENCY
+              value: {{ printf "%.0f" (float64 .Values.collector.exportConcurrency) | quote }}
+            - name: OTLP_MMAP_EXPORT_CONNECTIONS
+              value: {{ printf "%.0f" (float64 .Values.collector.exportConnections) | quote }}
+            - name: OTLP_MMAP_EXPORT_BACKPRESSURE
+              value: {{ .Values.collector.exportBackpressure | quote }}
+            - name: OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP
+              value: {{ printf "%.0f" (float64 .Values.collector.perFileExportQueueCap) | quote }}
+            - name: OTLP_MMAP_PRIORITY_SIGNALS
+              value: {{ .Values.collector.prioritySignals | quote }}
+            - name: OTLP_MMAP_FILE_PRIORITY_SCOPE
+              value: {{ .Values.collector.filePriorityScope | quote }}
+            - name: OTLP_MMAP_SIGBUS_GUARD
+              value: {{ .Values.collector.sigbusGuard | quote }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.collector.endpoint | quote }}
+            - name: OTLP_MMAP_EXPORT_PROTOCOL
+              value: {{ .Values.collector.exportProtocol | quote }}
+            - name: OTEL_EXPORTER_OTLP_COMPRESSION
+              value: {{ .Values.collector.otlpCompression | quote }}
+            - name: OTLP_MMAP_OTAP_IPC_COMPRESSION
+              value: {{ .Values.collector.otapIpcCompression | quote }}
+            - name: OTLP_MMAP_OTAP_GRPC_COMPRESSION
+              value: {{ .Values.collector.otapGrpcCompression | quote }}
+            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
+              value: {{ printf "%.0f" (float64 .Values.collector.flushIntervalMs) | quote }}
+            - name: OTLP_MMAP_METRIC_INTERVAL_MS
+              value: {{ printf "%.0f" (float64 .Values.collector.metricIntervalMs) | quote }}
+            - name: OTLP_MMAP_MAX_RETRIES
+              value: {{ printf "%.0f" (float64 .Values.collector.maxRetries) | quote }}
+          resources:
+            {{- toYaml .Values.collector.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ .Values.collector.runAsUser }}
+            runAsGroup: {{ .Values.collector.runAsGroup }}
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            # HostToContainer propagation ensures newly mounted per-pod tmpfs dirs become visible immediately
+            - name: pods-shm-root
+              mountPath: /otlp/pods
+              mountPropagation: HostToContainer
+
+        # 2. Standard Kubernetes CSI Ephemeral node plugin creating per-pod bounded tmpfs mounts
+        - name: otlp-mmap-csi-driver
+          image: "{{ .Values.csiDriver.image.repository }}:{{ .Values.csiDriver.image.tag }}"
+          imagePullPolicy: {{ .Values.csiDriver.image.pullPolicy }}
+          env:
+            - name: CSI_ENDPOINT
+              value: unix:///csi/csi.sock
+            - name: CSI_DRIVER_NAME
+              value: {{ .Values.csiDriver.name | quote }}
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: OTLP_MMAP_PODS_ROOT
+              value: /otlp/pods
+            - name: OTLP_MMAP_DEFAULT_SIZE_BYTES
+              value: {{ printf "%.0f" (float64 .Values.csiDriver.defaultSizeBytes) | quote }}
+            - name: OTLP_MMAP_MAX_SIZE_BYTES
+              value: {{ printf "%.0f" (float64 .Values.csiDriver.maxSizeBytes) | quote }}
+            - name: OTLP_MMAP_DEFAULT_UID
+              value: {{ printf "%.0f" (float64 .Values.csiDriver.defaultUid) | quote }}
+            - name: OTLP_MMAP_COLLECTOR_GID
+              value: {{ printf "%.0f" (float64 .Values.csiDriver.collectorGid) | quote }}
+            - name: OTLP_MMAP_MAX_VOLUMES_PER_NODE
+              value: {{ printf "%.0f" (float64 .Values.csiDriver.maxVolumesPerNode) | quote }}
+            - name: OTLP_MMAP_UNPUBLISH_DRAIN_MS
+              value: {{ printf "%.0f" (float64 .Values.csiDriver.unpublishDrainMs) | quote }}
+          resources:
+            {{- toYaml .Values.csiDriver.resources | nindent 12 }}
+          securityContext:
+            # CSI node plugins require root + privileged + Bidirectional mountPropagation to mount
+            # per-pod tmpfs into /var/lib/kubelet/pods; otlp-mmap-collector and all application pods
+            # remain 100% unprivileged and Restricted-PSS compliant!
+            runAsNonRoot: false
+            runAsUser: 0
+            privileged: true
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: pods-shm-root
+              mountPath: /otlp/pods
+              mountPropagation: Bidirectional
+            - name: kubelet-pods-dir
+              mountPath: {{ printf "%s/pods" .Values.csiDriver.kubeletDir }}
+              mountPropagation: Bidirectional
+
+        # 3. Official Kubernetes CSI Node Driver Registrar registering our socket with Kubelet
+        - name: csi-node-driver-registrar
+          image: "{{ .Values.csiDriver.registrarImage.repository }}:{{ .Values.csiDriver.registrarImage.tag }}"
+          imagePullPolicy: {{ .Values.csiDriver.registrarImage.pullPolicy }}
+          args:
+            - "--csi-address=/csi/csi.sock"
+            - "--kubelet-registration-path={{ .Values.csiDriver.kubeletDir }}/plugins/{{ .Values.csiDriver.name }}/csi.sock"
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            # Must write the driver registration socket into root-owned /var/lib/kubelet/plugins_registry.
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+
+      volumes:
+        - name: pods-shm-root
+          hostPath:
+            path: {{ .Values.csiDriver.podsHostRoot }}
+            type: DirectoryOrCreate
+        - name: plugin-dir
+          hostPath:
+            path: "{{ .Values.csiDriver.kubeletDir }}/plugins/{{ .Values.csiDriver.name }}"
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: "{{ .Values.csiDriver.kubeletDir }}/plugins_registry"
+            type: Directory
+        - name: kubelet-pods-dir
+          hostPath:
+            path: "{{ .Values.csiDriver.kubeletDir }}/pods"
+            type: Directory
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

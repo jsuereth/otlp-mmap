@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/otlp-mmap-core",
     "crates/otlp-mmap-collector",
+    "crates/otlp-mmap-csi-driver",
     "crates/otlp-mmap-sdk",
     "crates/otlp-mmap-pybindings",
 ]
@@ -22,6 +23,7 @@ libc = "0.2"
 memmap2 = "0.9"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "metrics", "trace", "logs"] }
 otel-arrow-dfe-pdata = "0.68.0"
+otel-arrow-dfe-pdata-views = "0.54.1"
 parking_lot = "0.12"
 prost = "0.14"
 smallvec = "1"
@@ -30,6 +32,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", features = ["gzip", "zstd"] }
+tonic-prost = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

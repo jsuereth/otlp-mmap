@@ -48,8 +48,12 @@ public final class ProtocolConstants {
     public static final int HDR_COLLECTOR_HEARTBEAT_NS_OFF = 80;
     public static final int HDR_DROPPED_FRAMES_OFF = 88;
     public static final int HDR_DROPPED_BYTES_OFF = 96;
+    public static final int HDR_BACKPRESSURE_WAITS_OFF = 104;
+    public static final int HDR_SHED_FRAMES_OFF = 112;
     public static final int HDR_WAIT_STATE_OFF = 128;
     public static final int HDR_WAKE_EPOCH_OFF = 132;
+    public static final int HDR_PRODUCER_WAITERS_OFF = 136;
+    public static final int HDR_SPACE_EPOCH_OFF = 140;
 
     // Feature flags
     public static final int FEATURE_HAS_FUTEX_WAKEUP = 0x0000_0001;
@@ -57,7 +61,9 @@ public final class ProtocolConstants {
     public static final int FEATURE_HAS_MMAP_STAGED_SOA = 0x0000_0004;
     public static final int FEATURE_HAS_ATTR_SET_DICT = 0x0000_0008;
     public static final int FEATURE_HAS_UDS_DOORBELL = 0x0000_0010;
-    public static final int FEATURE_KNOWN_MASK = 0x0000_001F;
+    public static final int FEATURE_HAS_BACKPRESSURE_WAKEUP = 0x0000_0020;
+    public static final int FEATURE_HAS_FILE_PRIORITY = 0x0000_0040;
+    public static final int FEATURE_KNOWN_MASK = 0x0000_007F;
 
     // Producer states
     public static final int STATE_INIT = 0;

@@ -151,26 +151,33 @@ def trial_drop_warning(
     mmap: dict[str, Any],
     otap: dict[str, Any] | None = None,
 ) -> str | None:
-    """Return a concise drop warning string if any mode dropped >1% of spans or logs."""
+    """Return a concise drop warning string if any mode dropped >1% of spans, logs, or metrics."""
     notes: list[str] = []
     items: list[tuple[str, dict[str, Any]]] = [("Pure", pure), ("MMAP-OTLP", mmap)]
     if otap is not None:
         items.append(("OTAP", otap))
     for label, rec in items:
-        l_drop = float(rec.get("log_drop_pct", 0.0))
         s_drop = float(rec.get("span_drop_pct", 0.0))
-        if l_drop > DROP_THRESHOLD_PCT and s_drop > DROP_THRESHOLD_PCT:
-            if abs(l_drop - s_drop) < 1.5:
-                notes.append(f"{label} drops {s_drop:.0f}% spans/logs")
-            else:
-                notes.append(f"{label} drops {s_drop:.0f}%s/{l_drop:.0f}%l")
-        elif l_drop > DROP_THRESHOLD_PCT:
-            notes.append(f"{label} drops {l_drop:.0f}% logs")
-        elif s_drop > DROP_THRESHOLD_PCT:
-            notes.append(f"{label} drops {s_drop:.0f}% spans")
+        l_drop = float(rec.get("log_drop_pct", 0.0))
+        m_drop = float(rec.get("metric_drop_pct", 0.0))
+        sig_parts = []
+        if s_drop > DROP_THRESHOLD_PCT:
+            sig_parts.append(f"{s_drop:.0f}% spans")
+        if l_drop > DROP_THRESHOLD_PCT:
+            sig_parts.append(f"{l_drop:.0f}% logs")
+        if m_drop > DROP_THRESHOLD_PCT:
+            sig_parts.append(f"{m_drop:.0f}% metrics")
+        if sig_parts:
+            notes.append(f"{label} drops " + "/".join(sig_parts))
     if not notes:
         return None
-    suffix = " (OTAP: 0%)" if (otap is not None and float(otap.get("span_drop_pct", 0.0)) <= DROP_THRESHOLD_PCT and float(otap.get("log_drop_pct", 0.0)) <= DROP_THRESHOLD_PCT) else ""
+    otap_clean = (
+        otap is not None
+        and float(otap.get("span_drop_pct", 0.0)) <= DROP_THRESHOLD_PCT
+        and float(otap.get("log_drop_pct", 0.0)) <= DROP_THRESHOLD_PCT
+        and float(otap.get("metric_drop_pct", 0.0)) <= DROP_THRESHOLD_PCT
+    )
+    suffix = " (OTAP: 0%)" if otap_clean else ""
     return "⚠ " + "; ".join(notes) + suffix
 
 
@@ -182,26 +189,17 @@ def sweep_drop_warning(
     """Return a concise range drop warning if any concurrency point for `lang` dropped >1%."""
     notes: list[str] = []
     for label, mode in (("Pure", "pure"), ("MMAP", "mmap"), ("OTAP", "mmap-otap")):
-        log_drops = [
-            float(by_lcm[(lang, c, mode)].get("log_drop_pct", 0.0))
-            for c in concs
-            if (lang, c, mode) in by_lcm
-        ]
-        span_drops = [
-            float(by_lcm[(lang, c, mode)].get("span_drop_pct", 0.0))
-            for c in concs
-            if (lang, c, mode) in by_lcm
-        ]
-        high_logs = [v for v in log_drops if v > DROP_THRESHOLD_PCT]
-        high_spans = [v for v in span_drops if v > DROP_THRESHOLD_PCT]
-        if high_logs:
-            lo, hi = min(high_logs), max(high_logs)
-            rng = f"{lo:.0f}%" if abs(hi - lo) < 1.0 else f"{lo:.0f}–{hi:.0f}%"
-            notes.append(f"{label} drops {rng} logs")
-        if high_spans:
-            lo, hi = min(high_spans), max(high_spans)
-            rng = f"{lo:.0f}%" if abs(hi - lo) < 1.0 else f"{lo:.0f}–{hi:.0f}%"
-            notes.append(f"{label} drops {rng} spans")
+        for sig_name, key in (("logs", "log_drop_pct"), ("spans", "span_drop_pct"), ("metrics", "metric_drop_pct")):
+            drops = [
+                float(by_lcm[(lang, c, mode)].get(key, 0.0))
+                for c in concs
+                if (lang, c, mode) in by_lcm
+            ]
+            high = [v for v in drops if v > DROP_THRESHOLD_PCT]
+            if high:
+                lo, hi = min(high), max(high)
+                rng = f"{lo:.0f}%" if abs(hi - lo) < 1.0 else f"{lo:.0f}–{hi:.0f}%"
+                notes.append(f"{label} drops {rng} {sig_name}")
     if not notes:
         return None
     return "⚠ " + "; ".join(notes)
@@ -1430,12 +1428,116 @@ def generate_network_chart(data: dict[str, Any]) -> str:
     return svg.render()
 
 
+def generate_delivery_chart(data: dict[str, Any]) -> str:
+    """Generate a spacious horizontal 3-signal (Traces, Logs, Metrics) delivery & lossiness chart."""
+    otlp_lbl, otap_lbl = compression_labels(data)
+    svg = SvgBuilder(1280, 620)
+    draw_card_header(
+        svg,
+        title="Telemetry Lossiness & Delivery Rate: Traces, Logs & Metrics (Fixed-Rate vs. Saturation)",
+        subtitle=f"Solid bar = delivered % (100% = lossless) · Red dashed remainder = dropped telemetry % ({otlp_lbl} / {otap_lbl})",
+        legend_items=[
+            ("box", C_PURE, f"OTel SDK ({otlp_lbl})"),
+            ("box", C_APP, f"OTLP-MMAP ({otlp_lbl})"),
+            ("box", C_OTAP, f"OTLP-MMAP ({otap_lbl})"),
+            ("drop-pill", C_DROP_TEXT, "Red = Dropped %"),
+        ],
+    )
+
+    trials = index_trials(data)
+    langs_meta = data["languages"]
+    has_metric_obs = any("metric_drop_pct" in t for t in data.get("trials", []))
+
+    cases_panels = [
+        ("Fixed-Rate Sustained Load (20s)", "fixed-rate"),
+        ("Max-RPS Saturation Load (20s)", "saturation"),
+    ]
+    signals = [
+        ("Traces (Spans)", "span_drop_pct"),
+        ("Logs", "log_drop_pct"),
+        ("Metrics" + ("" if has_metric_obs else " (0 mmap drops*)"), "metric_drop_pct"),
+    ]
+    modes = [
+        ("pure", "Pure", C_PURE),
+        ("mmap", "OTLP", C_APP),
+        ("mmap-otap", "OTAP", C_OTAP),
+    ]
+
+    pw_outer = 608.0
+    ph_outer = 492.0
+    for ci, (ctitle, case_name) in enumerate(cases_panels):
+        px = 24.0 + ci * (pw_outer + 16.0)
+        py = 84.0
+        draw_panel_frame(
+            svg,
+            px,
+            py,
+            pw_outer,
+            ph_outer,
+            ctitle,
+            "Exact per-language delivery & loss % across Traces, Logs, and Metrics",
+        )
+
+        # 3 signal columns inside each case panel, with 4 language blocks stacked vertically
+        col_gap = 10.0
+        col_w = (pw_outer - 24.0 - 2 * col_gap) / 3.0
+        for si, (stitle, drop_key) in enumerate(signals):
+            cx_l = px + 12.0 + si * (col_w + col_gap)
+            cy_t = py + 48.0
+            ch = ph_outer - 58.0
+            svg.rect(cx_l, cy_t, col_w, ch, fill=C_BG, stroke=C_PANEL_BORDER, stroke_width=0.9, rx=5.0)
+            svg.text(cx_l + col_w / 2.0, cy_t + 17, stitle, size=10.5, fill=C_TEXT_DARK, weight="700", anchor="middle")
+
+            lang_h = (ch - 26.0) / len(LANG_ORDER)
+            bar_x = cx_l + 36.0
+            bar_w = col_w - 36.0 - 68.0  # leaves 68px on right for "100%" or "-88.2%"
+
+            for li, lang in enumerate(LANG_ORDER):
+                ly = cy_t + 24.0 + li * lang_h
+                if li > 0:
+                    svg.line(cx_l + 8.0, ly - 2.0, cx_l + col_w - 8.0, ly - 2.0, stroke=C_GRID, stroke_width=0.8)
+                svg.text(cx_l + 8.0, ly + 12.0, langs_meta[lang]["display_name"], size=9.6, fill=C_TEXT_DARK, weight="700")
+
+                for mi, (mode, m_short, fill) in enumerate(modes):
+                    rec = trials.get((case_name, lang, mode))
+                    if not rec:
+                        continue
+                    ry = ly + 20.0 + mi * 22.0
+                    drop_pct = float(rec.get(drop_key, 0.0))
+                    deliv = max(0.0, 100.0 - drop_pct)
+                    is_drop = drop_pct > 0.1
+
+                    svg.text(bar_x - 5.0, ry + 10.5, m_short, size=8.4, fill=C_TEXT_MUTED, weight="600", anchor="end")
+                    if is_drop:
+                        svg.rect(bar_x, ry, bar_w, 13.5, fill=C_DROP_BG, stroke=C_DROP_BORDER, stroke_width=0.9, rx=2.5)
+                    else:
+                        svg.rect(bar_x, ry, bar_w, 13.5, fill="#e2e8f0", rx=2.5)
+                    dw = max(0.0, (deliv / 100.0) * bar_w)
+                    if dw > 0.5:
+                        svg.rect(bar_x, ry, dw, 13.5, fill=fill, rx=2.5)
+
+                    tx = bar_x + bar_w + 5.0
+                    if is_drop:
+                        svg.text(tx, ry + 10.5, f"-{drop_pct:.1f}% loss", size=8.5, fill=C_DROP_TEXT, weight="700")
+                    else:
+                        svg.text(tx, ry + 10.5, "0% loss", size=8.5, fill=C_WIN_TEXT, weight="700")
+
+    footer = (
+        "Every row shows end-to-end delivery bar + exact loss % measured at the downstream OTel Collector against HTTP requests emitted."
+        if has_metric_obs
+        else "*Baseline results.json recorded span/log loss and 0 mmap metric-lane drops; re-run ./run_comparison.sh to populate downstream metric observation counts."
+    )
+    svg.text(26, 600, footer, size=9.6, fill=C_TEXT_MED, weight="500")
+    return svg.render()
+
+
 def main() -> None:
     data = json.loads(RESULTS_PATH.read_text(encoding="utf-8"))
     CHARTS_DIR.mkdir(parents=True, exist_ok=True)
 
     outputs = {
         CHARTS_DIR / "throughput-comparison.svg": generate_throughput_chart(data),
+        CHARTS_DIR / "delivery-comparison.svg": generate_delivery_chart(data),
         CHARTS_DIR / "cpu-comparison.svg": generate_cpu_chart(data),
         CHARTS_DIR / "memory-comparison.svg": generate_memory_chart(data),
         CHARTS_DIR / "network-comparison.svg": generate_network_chart(data),

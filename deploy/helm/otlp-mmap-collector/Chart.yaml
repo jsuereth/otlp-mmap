@@ -1,0 +1,16 @@
+apiVersion: v2
+name: otlp-mmap-collector
+description: Per-node OTLP-MMAP v2 DaemonSet collector paired with the standard Kubernetes CSI Ephemeral shared-memory driver (mmap-collector.otlp.io)
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+keywords:
+  - opentelemetry
+  - otlp
+  - mmap
+  - otap
+  - csi
+  - observability
+home: https://github.com/jsuereth/otlp-mmap
+sources:
+  - https://github.com/jsuereth/otlp-mmap

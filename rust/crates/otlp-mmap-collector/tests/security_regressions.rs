@@ -823,3 +823,219 @@ fn r11_mid_burst_log_flush_delivers_all_records_without_dropping() {
         "2,000 logs at 512/batch must flush in >= 4 bounded batches"
     );
 }
+
+#[test]
+fn watch_subdirs_enforces_depth_1_per_subdir_cap_and_rejects_symlinks() {
+    let dir = tempdir().unwrap();
+    let pod_a = dir.path().join("pod-a");
+    let pod_b = dir.path().join("pod-b");
+    let nested = pod_a.join("too-deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&pod_b).unwrap();
+
+    // Pod A creates 5 files (exceeding max_files_per_subdir = 2) + 1 depth-2 nested file.
+    for i in 0..5 {
+        let _w = MmapWriter::create(
+            pod_a.join(format!("a{i}.otlp")),
+            FileConfig::minimal_conformance(),
+        )
+        .unwrap();
+    }
+    let _deep =
+        MmapWriter::create(nested.join("deep.otlp"), FileConfig::minimal_conformance()).unwrap();
+    let _b = MmapWriter::create(pod_b.join("b.otlp"), FileConfig::minimal_conformance()).unwrap();
+
+    // Symlinked directory pointing outside must NEVER be traversed (`R-03`).
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        let _ext = MmapWriter::create(
+            outside.path().join("escape.otlp"),
+            FileConfig::minimal_conformance(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("symlink-pod")).unwrap();
+    }
+
+    // Default (`watch_subdirs = false`) ignores all subdirectories.
+    let flat_cfg = CollectorConfig {
+        mmap_dir: Some(dir.path().to_path_buf()),
+        watch_subdirs: false,
+        ..CollectorConfig::default()
+    };
+    assert!(otlp_mmap_collector::discover_candidate_paths(&flat_cfg).is_empty());
+
+    // Enabled (`watch_subdirs = true`, `max_files_per_subdir = 2`) caps Pod A to 2 files,
+    // includes Pod B's file, ignores depth-2 `too-deep/deep.otlp`, and rejects symlink dirs.
+    let sub_cfg = CollectorConfig {
+        mmap_dir: Some(dir.path().to_path_buf()),
+        watch_subdirs: true,
+        max_files_per_subdir: 2,
+        ..CollectorConfig::default()
+    };
+    let found = otlp_mmap_collector::discover_candidate_paths(&sub_cfg);
+    assert_eq!(
+        found.len(),
+        3,
+        "expected 2 from pod-a + 1 from pod-b: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .all(|p| !p.to_string_lossy().contains("too-deep"))
+    );
+    assert!(
+        found
+            .iter()
+            .all(|p| !p.to_string_lossy().contains("symlink-pod"))
+    );
+    assert!(found.iter().any(|p| p.ends_with("b.otlp")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r04_collector_survives_malicious_ftruncate_and_keeps_draining_sibling() {
+    use opentelemetry_proto::tonic::collector::logs::v1::{
+        ExportLogsServiceRequest, ExportLogsServiceResponse,
+        logs_service_server::{LogsService, LogsServiceServer},
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status};
+
+    struct CountingLogsServer {
+        count: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl LogsService for CountingLogsServer {
+        async fn export(
+            &self,
+            request: Request<ExportLogsServiceRequest>,
+        ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+            let n: usize = request
+                .into_inner()
+                .resource_logs
+                .iter()
+                .flat_map(|rl| rl.scope_logs.iter())
+                .map(|sl| sl.log_records.len())
+                .sum();
+            self.count.fetch_add(n, Ordering::Relaxed);
+            Ok(Response::new(ExportLogsServiceResponse {
+                partial_success: None,
+            }))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received_logs = Arc::new(AtomicUsize::new(0));
+    let srv_count = Arc::clone(&received_logs);
+    let srv_handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(LogsServiceServer::new(CountingLogsServer {
+                count: srv_count,
+            }))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let root = tempdir().unwrap();
+    let evil_dir = root.path().join("pod-evil");
+    let good_dir = root.path().join("pod-good");
+    std::fs::create_dir_all(&evil_dir).unwrap();
+    std::fs::create_dir_all(&good_dir).unwrap();
+
+    let evil_path = evil_dir.join("evil.otlp");
+    let good_path = good_dir.join("good.otlp");
+
+    let evil_writer = MmapWriter::create(&evil_path, FileConfig::minimal_conformance()).unwrap();
+    let good_writer = MmapWriter::create(&good_path, FileConfig::minimal_conformance()).unwrap();
+
+    let d = good_writer.dict();
+    let scope_name = d.intern_string("good-scope").unwrap();
+    let res_ref = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope_ref = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res_ref,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let col_shutdown = Arc::clone(&shutdown);
+    let cfg = CollectorConfig {
+        mmap_dir: Some(root.path().to_path_buf()),
+        watch_subdirs: true,
+        max_files_per_subdir: 4,
+        export_concurrency: 2,
+        enable_sigbus_guard: true,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(50),
+        metric_interval: Duration::from_millis(200),
+        max_retries: 0,
+        ..CollectorConfig::default()
+    };
+    let col_handle = tokio::spawn(async move { run_collector(cfg, col_shutdown).await });
+
+    // Allow collector to attach to both pod subdirectories.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Attack: compromised pod-evil truncates its .otlp file to 0 bytes while mapped!
+    let evil_fd = OpenOptions::new().write(true).open(&evil_path).unwrap();
+    evil_fd.set_len(0).unwrap();
+    drop(evil_fd);
+    drop(evil_writer);
+
+    // Wait briefly for the SIGBUS fault + quarantine of pod-evil, then emit 20 logs from pod-good.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut buf = [0u8; 256];
+    for i in 0..20u64 {
+        let body = format!("good-log-{i}");
+        let ev = LogEventWrite {
+            scope_ref,
+            time_unix_nano: 1_700_000_000_000_000_000 + i,
+            observed_time_unix_nano: None,
+            severity_number: 9,
+            severity_text: Some("INFO"),
+            event_name_ref: None,
+            dropped_attributes_count: None,
+            span_context: None,
+            body: Some(AnyValueRef::String(&body)),
+            attrs: &[],
+        };
+        let len = encode_log_event(&mut buf, &ev).unwrap();
+        good_writer
+            .write_mpsc(SignalKind::Logs, CodecId::CompactBinary, &buf[..len])
+            .unwrap();
+    }
+    good_writer.notify_collector();
+
+    // Poll up to 3s for all 20 logs from sibling pod-good to arrive.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while received_logs.load(Ordering::Relaxed) < 20 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    shutdown.store(true, Ordering::Release);
+    let _ = col_handle.await;
+    srv_handle.abort();
+
+    assert_eq!(
+        received_logs.load(Ordering::Relaxed),
+        20,
+        "healthy sibling pod MUST deliver 100% of telemetry after compromised pod calls ftruncate(0)"
+    );
+}

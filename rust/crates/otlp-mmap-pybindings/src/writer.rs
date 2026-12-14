@@ -14,7 +14,7 @@ use otlp_mmap_core::dict_codec::{
     AggregationConfig, AttributeSetEntry, MetricRefEntry, ResourceEntry, ScopeEntry, Temporality,
 };
 use otlp_mmap_core::error::RingWriteError;
-use otlp_mmap_core::file::{MmapWriter as CoreMmapWriter, SpscShardLease};
+use otlp_mmap_core::file::{MmapWriter as CoreMmapWriter, OverflowConfig, SpscShardLease};
 use otlp_mmap_core::layout::{
     CodecId, FRAME_ENVELOPE_SIZE, FileConfig, SignalKind, SizingPreset, align_up,
 };
@@ -700,7 +700,11 @@ impl MmapWriter {
         let inner = py
             .detach(
                 move || -> Result<Arc<WriterInner>, otlp_mmap_core::error::CoreError> {
-                    let writer = Arc::new(CoreMmapWriter::create(&path_owned, cfg)?);
+                    let writer = Arc::new(CoreMmapWriter::create_with_overflow(
+                        &path_owned,
+                        cfg,
+                        OverflowConfig::from_env(),
+                    )?);
                     let d = writer.dict();
 
                     let mut res_attrs = Vec::with_capacity(1 + extra_attrs.len());
@@ -911,6 +915,8 @@ impl MmapWriter {
         d.set_item("collector_pid", s.collector_pid)?;
         d.set_item("dropped_frames", s.dropped_frames)?;
         d.set_item("dropped_bytes", s.dropped_bytes)?;
+        d.set_item("backpressure_waits", s.backpressure_waits)?;
+        d.set_item("shed_frames", s.shed_frames)?;
         d.set_item("lane_dropped_frames", s.lane_dropped_frames.to_vec())?;
         Ok(d)
     }
@@ -2105,6 +2111,19 @@ impl MmapWriter {
         }
         if !self.inner.is_usable() {
             return Ok(false);
+        }
+        let ov = self.inner.writer.overflow_config();
+        if ov.shed_watermark_pct > 0 && severity_number < ov.shed_min_log_severity {
+            let above = with_tl(&self.inner, |tl| {
+                let lease = tl.and_then(|l| l.logs.as_mut());
+                self.inner
+                    .writer
+                    .is_above_shed_watermark(lease, SignalKind::Logs)
+            });
+            if above {
+                self.inner.writer.record_shed(SignalKind::Logs, 64);
+                return Ok(false);
+            }
         }
         let max_frame = self.inner.writer.max_frame_size(SignalKind::Logs) as usize;
         let sev_text_ref = severity_text.filter(|s| !s.is_empty());

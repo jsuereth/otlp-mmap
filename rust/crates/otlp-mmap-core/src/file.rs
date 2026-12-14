@@ -52,10 +52,155 @@ const HDR_COLLECTOR_PID_OFF: usize = 76;
 const HDR_COLLECTOR_HEARTBEAT_OFF: usize = 80;
 const HDR_DROPPED_FRAMES_OFF: usize = 88;
 const HDR_DROPPED_BYTES_OFF: usize = 96;
+const HDR_BACKPRESSURE_WAITS_OFF: usize = 104;
+const HDR_SHED_FRAMES_OFF: usize = 112;
 
 // LaneDescriptor atomic offsets relative to lane descriptor start
 const LANE_CLAIMED_MASK_OFF: usize = 48;
 const LANE_DROPPED_FRAMES_OFF: usize = 56;
+
+/// Producer behavior when both SPSC and MPSC overflow shards are full (ADR-010, Spec Section 10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowMode {
+    /// Option 1 (Level 0, Default): Immediate non-blocking tail-drop (`0 ns` stall).
+    #[default]
+    Drop,
+    /// Option 2 (Level 1): Wake collector and wait up to `timeout_ms` before failing open to drop.
+    BlockTimeout,
+    /// Option 3 (Level 2): Wait until collector frees ring space (subject to dead-collector watchdog).
+    Block,
+}
+
+impl OverflowMode {
+    /// Parses `drop`, `block_timeout` (or `block-timeout`), `block`, or `shed` (returns `(mode, implied_shed_pct)`).
+    pub fn parse_policy(raw: &str) -> Option<(Self, Option<u8>)> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "drop" => Some((Self::Drop, None)),
+            "block_timeout" | "block-timeout" | "timeout" => Some((Self::BlockTimeout, None)),
+            "block" => Some((Self::Block, None)),
+            "shed" => Some((Self::Drop, Some(75))),
+            _ => None,
+        }
+    }
+}
+
+/// Configurable producer overflow, backpressure, and adaptive watermark shedding settings (ADR-010).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverflowConfig {
+    /// Overflow mode per lane: `[Metrics, Traces, Logs]`.
+    pub lane_modes: [OverflowMode; NUM_LANES],
+    /// Maximum per-write wait duration in `BlockTimeout` mode (`1..=60000`, default `2 ms`).
+    pub timeout_ms: u64,
+    /// Stale `collector_heartbeat_ns` threshold after which blocking fails open (`0` = block forever, default `5000 ms`).
+    pub dead_collector_ms: u64,
+    /// Orthogonal fill watermark percentage (`0` = disabled, `50..=95` = active shedding).
+    pub shed_watermark_pct: u8,
+    /// Minimum OTel `SeverityNumber` preserved when shedding logs (default `13 = WARN`).
+    pub shed_min_log_severity: u8,
+    /// Fraction of non-error traces kept at `SpanStart` above watermark (`0.0..=1.0`, default `0.0`).
+    pub shed_trace_sample_rate: f64,
+}
+
+impl Default for OverflowConfig {
+    fn default() -> Self {
+        Self {
+            lane_modes: [OverflowMode::Drop; NUM_LANES],
+            timeout_ms: 2,
+            dead_collector_ms: 5000,
+            shed_watermark_pct: 0,
+            shed_min_log_severity: 13,
+            shed_trace_sample_rate: 0.0,
+        }
+    }
+}
+
+impl OverflowConfig {
+    /// Builds an `OverflowConfig` applying the same `mode` to all 3 lanes.
+    pub fn uniform(mode: OverflowMode) -> Self {
+        Self {
+            lane_modes: [mode; NUM_LANES],
+            ..Self::default()
+        }
+    }
+
+    /// Loads configuration from ADR-010 environment variables:
+    /// - `OTLP_MMAP_OVERFLOW_POLICY` (`drop` | `block_timeout` | `block` | `shed`)
+    /// - `OTLP_MMAP_{METRICS,TRACES,LOGS}_OVERFLOW_POLICY`
+    /// - `OTLP_MMAP_OVERFLOW_TIMEOUT_MS`
+    /// - `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS`
+    /// - `OTLP_MMAP_SHED_WATERMARK_PCT`
+    /// - `OTLP_MMAP_SHED_MIN_LOG_SEVERITY`
+    /// - `OTLP_MMAP_SHED_TRACE_SAMPLE_RATE`
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var("OTLP_MMAP_OVERFLOW_POLICY")
+            && let Some((mode, shed_pct)) = OverflowMode::parse_policy(&raw)
+        {
+            cfg.lane_modes = [mode; NUM_LANES];
+            if let Some(pct) = shed_pct {
+                cfg.shed_watermark_pct = pct;
+            }
+        }
+        for (idx, var) in [
+            (0, "OTLP_MMAP_METRICS_OVERFLOW_POLICY"),
+            (1, "OTLP_MMAP_TRACES_OVERFLOW_POLICY"),
+            (2, "OTLP_MMAP_LOGS_OVERFLOW_POLICY"),
+        ] {
+            if let Ok(raw) = std::env::var(var)
+                && let Some((mode, shed_pct)) = OverflowMode::parse_policy(&raw)
+            {
+                cfg.lane_modes[idx] = mode;
+                if let Some(pct) = shed_pct
+                    && cfg.shed_watermark_pct == 0
+                {
+                    cfg.shed_watermark_pct = pct;
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var("OTLP_MMAP_OVERFLOW_TIMEOUT_MS")
+            && let Ok(v) = raw.trim().parse::<u64>()
+        {
+            cfg.timeout_ms = v.clamp(1, 60_000);
+        }
+        if let Ok(raw) = std::env::var("OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS")
+            && let Ok(v) = raw.trim().parse::<u64>()
+        {
+            cfg.dead_collector_ms = if v == 0 { 0 } else { v.clamp(100, 300_000) };
+        }
+        if let Ok(raw) = std::env::var("OTLP_MMAP_SHED_WATERMARK_PCT")
+            && let Ok(v) = raw.trim().parse::<u8>()
+        {
+            cfg.shed_watermark_pct = if v == 0 { 0 } else { v.clamp(50, 95) };
+        }
+        if let Ok(raw) = std::env::var("OTLP_MMAP_SHED_MIN_LOG_SEVERITY")
+            && let Ok(v) = raw.trim().parse::<u8>()
+        {
+            cfg.shed_min_log_severity = v.clamp(1, 24);
+        }
+        if let Ok(raw) = std::env::var("OTLP_MMAP_SHED_TRACE_SAMPLE_RATE")
+            && let Ok(v) = raw.trim().parse::<f64>()
+            && v.is_finite()
+        {
+            cfg.shed_trace_sample_rate = v.clamp(0.0, 1.0);
+        }
+        cfg
+    }
+
+    #[inline]
+    pub fn mode_for(&self, signal: SignalKind) -> OverflowMode {
+        signal
+            .lane_index()
+            .map(|idx| self.lane_modes[idx])
+            .unwrap_or(OverflowMode::Drop)
+    }
+
+    #[inline]
+    pub fn uses_blocking(&self) -> bool {
+        self.lane_modes
+            .iter()
+            .any(|m| matches!(m, OverflowMode::BlockTimeout | OverflowMode::Block))
+    }
+}
 
 /// Snapshot of file-level drop & liveness statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +210,8 @@ pub struct FileStats {
     pub collector_pid: u32,
     pub dropped_frames: u64,
     pub dropped_bytes: u64,
+    pub backpressure_waits: u64,
+    pub shed_frames: u64,
     pub lane_dropped_frames: [u64; NUM_LANES],
 }
 
@@ -83,18 +230,36 @@ pub struct MmapWriter {
     wakeup: Arc<ProducerWakeup>,
     /// Shared per-lane MPSC overflow writers (for direct writes & SPSC spill).
     mpsc_writers: [Mutex<MpscProducer>; NUM_LANES],
+    /// Configurable per-lane overflow, backpressure, and watermark shedding policy (ADR-010).
+    overflow: OverflowConfig,
 }
 
 impl MmapWriter {
     /// Creates and initializes a new OTLP-MMAP v2 file using the Spec Section 3.1 handshake.
     pub fn create(path: impl AsRef<Path>, config: FileConfig) -> Result<Self, CoreError> {
-        Self::create_with_params(
+        Self::create_with_overflow(path, config, OverflowConfig::default())
+    }
+
+    /// Creates a new OTLP-MMAP v2 file with explicit [`OverflowConfig`] (ADR-010).
+    /// Automatically enables `HAS_BACKPRESSURE_WAKEUP` when any lane uses `BlockTimeout` or `Block`.
+    pub fn create_with_overflow(
+        path: impl AsRef<Path>,
+        mut config: FileConfig,
+        overflow: OverflowConfig,
+    ) -> Result<Self, CoreError> {
+        if overflow.uses_blocking() && (config.feature_flags & feature_flags::HAS_FUTEX_WAKEUP) != 0
+        {
+            config.feature_flags |= feature_flags::HAS_BACKPRESSURE_WAKEUP;
+        }
+        let mut writer = Self::create_with_params(
             path,
             config,
             now_unix_nanos(),
             random_file_generation(),
             std::process::id(),
-        )
+        )?;
+        writer.overflow = overflow;
+        Ok(writer)
     }
 
     /// Creates a new OTLP-MMAP v2 file with explicit `start_time_unix_nano`, `file_generation`,
@@ -152,25 +317,43 @@ impl MmapWriter {
         // Map `[0 .. initial_file_len)` temporarily to initialize header, lanes, and dict header
         let init_shm = ShmMapping::map_mut_range(&file, 0, layout.initial_file_len as usize)?;
 
+        let mut header_flags = config.feature_flags;
+        let priority_meta = if config.file_priority != crate::layout::FilePriority::Normal
+            || config.request_collector_backpressure_block
+            || (header_flags & feature_flags::HAS_FILE_PRIORITY) != 0
+        {
+            header_flags |= feature_flags::HAS_FILE_PRIORITY;
+            FileHeader::encode_priority_meta(
+                config.file_priority,
+                config.request_collector_backpressure_block,
+            )
+        } else {
+            0
+        };
+
         let mut header = FileHeader {
             magic: MAGIC,
             version: PROTOCOL_VERSION,
-            feature_flags: config.feature_flags,
+            feature_flags: header_flags,
             start_time_unix_nano,
             lane_dir_offset: LANE_DIR_OFFSET,
             dict_offset: layout.dict_offset,
             max_dict_bytes: config.max_dict_bytes,
             file_generation,
             producer_pid,
-            reserved_0: 0,
+            reserved_0: priority_meta,
             producer_heartbeat_ns: start_time_unix_nano,
             producer_state: ProducerState::Init as u32,
             collector_pid: 0,
             collector_heartbeat_ns: 0,
             dropped_frames: 0,
             dropped_bytes: 0,
+            backpressure_waits: 0,
+            shed_frames: 0,
             wait_state: 0,
             wake_epoch: 0,
+            producer_waiters: 0,
+            space_epoch: 0,
         };
 
         // Step 2: Write immutable File Header (with producer_state = 0 INIT)
@@ -245,7 +428,19 @@ impl MmapWriter {
             dict,
             wakeup,
             mpsc_writers,
+            overflow: OverflowConfig::default(),
         })
+    }
+
+    #[inline]
+    pub fn overflow_config(&self) -> &OverflowConfig {
+        &self.overflow
+    }
+
+    /// Updates the runtime overflow policy (note: `HAS_BACKPRESSURE_WAKEUP` is negotiated at file creation;
+    /// blocking modes still work cleanly via bounded polling even if bit 5 was not set at creation).
+    pub fn set_overflow_config(&mut self, overflow: OverflowConfig) {
+        self.overflow = overflow;
     }
 
     #[inline]
@@ -309,6 +504,14 @@ impl MmapWriter {
                 .shm
                 .atomic_u64(HDR_DROPPED_BYTES_OFF)
                 .load(Ordering::Relaxed),
+            backpressure_waits: self
+                .shm
+                .atomic_u64(HDR_BACKPRESSURE_WAITS_OFF)
+                .load(Ordering::Relaxed),
+            shed_frames: self
+                .shm
+                .atomic_u64(HDR_SHED_FRAMES_OFF)
+                .load(Ordering::Relaxed),
             lane_dropped_frames: lane_dropped,
         }
     }
@@ -326,6 +529,63 @@ impl MmapWriter {
                 (LANE_DIR_OFFSET as usize) + idx * LANE_DESCRIPTOR_SIZE + LANE_DROPPED_FRAMES_OFF;
             self.shm.atomic_u64(off).fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Records a proactively watermark-shed frame (`dropped_frames`, `lane_dropped_frames`, and `shed_frames`).
+    pub fn record_shed(&self, signal: SignalKind, estimated_bytes: usize) {
+        self.record_drop(signal, estimated_bytes);
+        self.shm
+            .atomic_u64(HDR_SHED_FRAMES_OFF)
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when adaptive watermark shedding is active (`shed_watermark_pct > 0`) and
+    /// the target shard/lane occupancy meets or exceeds `shed_watermark_pct` (`0 ns` fast path).
+    pub fn is_above_shed_watermark(
+        &self,
+        lease: Option<&mut SpscShardLease>,
+        signal: SignalKind,
+    ) -> bool {
+        let wm = self.overflow.shed_watermark_pct;
+        if wm == 0 {
+            return false;
+        }
+        if let Some(lease) = lease {
+            return lease.fill_pct(wm) >= wm;
+        }
+        let Some(lane_idx) = signal.lane_index() else {
+            return false;
+        };
+        let mut mpsc = self.mpsc_writers[lane_idx].lock();
+        mpsc.fill_pct(&self.shm, wm) >= wm
+    }
+
+    /// Checks whether a live collector is attached (via `collector_heartbeat_ns`), preventing
+    /// blocking modes from hanging when the collector is detached or crashed (ADR-010).
+    fn is_collector_alive_for_backpressure(&self) -> bool {
+        let dead_ms = self.overflow.dead_collector_ms;
+        if dead_ms == 0 {
+            return true;
+        }
+        let hb = self
+            .shm
+            .atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)
+            .load(Ordering::Acquire);
+        let now = now_unix_nanos();
+        let threshold_ns = dead_ms.saturating_mul(1_000_000);
+        if hb == 0 {
+            // Never attached yet: allow brief startup grace up to `dead_collector_ms` from file creation.
+            return now.saturating_sub(self.header.start_time_unix_nano) <= threshold_ns;
+        }
+        now.saturating_sub(hb) <= threshold_ns
+    }
+
+    #[inline]
+    fn is_producer_draining_or_closed(&self) -> bool {
+        self.shm
+            .atomic_u32(HDR_PRODUCER_STATE_OFF)
+            .load(Ordering::Acquire)
+            >= ProducerState::Draining as u32
     }
 
     /// Attempts to lease an exclusive SPSC shard for `signal`.
@@ -381,7 +641,152 @@ impl MmapWriter {
         }
     }
 
-    /// Writes a frame directly into the lane's Aeron MPSC overflow shard.
+    /// Attempts one non-blocking write into the lane's MPSC overflow shard without recording drops.
+    fn try_write_mpsc_once(
+        &self,
+        lane_idx: usize,
+        signal: SignalKind,
+        codec_id: CodecId,
+        payload: &[u8],
+    ) -> Result<(), RingWriteError> {
+        let res = {
+            let mut mpsc = self.mpsc_writers[lane_idx].lock();
+            mpsc.try_write(&self.shm, codec_id, signal, payload)
+        };
+        match res {
+            Ok(outcome) => {
+                if outcome.should_notify {
+                    self.wakeup.notify(&self.shm);
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Executes the configured `OverflowMode` (`Drop`, `BlockTimeout`, or `Block`) after an initial
+    /// `RingWriteError::Full`, strictly before any MPSC reservation is held (ADR-010, Spec Section 10.3).
+    fn write_with_overflow_policy(
+        &self,
+        mut lease: Option<&mut SpscShardLease>,
+        lane_idx: usize,
+        signal: SignalKind,
+        codec_id: CodecId,
+        payload: &[u8],
+    ) -> Result<(), RingWriteError> {
+        let mode = self.overflow.mode_for(signal);
+        if mode == OverflowMode::Drop {
+            self.record_drop(signal, payload.len());
+            return Err(RingWriteError::Full);
+        }
+
+        // Fast-fail if producer is shutting down or collector heartbeat is stale/dead.
+        if self.is_producer_draining_or_closed() || !self.is_collector_alive_for_backpressure() {
+            self.record_drop(signal, payload.len());
+            return Err(RingWriteError::Full);
+        }
+
+        self.shm
+            .atomic_u64(HDR_BACKPRESSURE_WAITS_OFF)
+            .fetch_add(1, Ordering::Relaxed);
+        // Bypass empty-transition guard: ring is FULL, wake sleeping collector immediately.
+        self.wakeup.notify(&self.shm);
+
+        let deadline = match mode {
+            OverflowMode::BlockTimeout => {
+                Some(std::time::Instant::now() + Duration::from_millis(self.overflow.timeout_ms))
+            }
+            OverflowMode::Block => None,
+            OverflowMode::Drop => unreachable!(),
+        };
+
+        let aligned_len =
+            crate::layout::align_up(crate::layout::FRAME_ENVELOPE_SIZE + payload.len(), 8);
+
+        // Phase A: short adaptive spin/yield (catches sub-millisecond collector drain jitter)
+        for iter in 0..64u32 {
+            if let Some(ref mut l) = lease {
+                match l.try_write_no_spill(codec_id, payload) {
+                    Ok(()) => return Ok(()),
+                    Err(RingWriteError::Full) => {}
+                    Err(err) => {
+                        self.record_drop(signal, payload.len());
+                        return Err(err);
+                    }
+                }
+            }
+            match self.try_write_mpsc_once(lane_idx, signal, codec_id, payload) {
+                Ok(()) => return Ok(()),
+                Err(RingWriteError::Full) => {}
+                Err(err) => {
+                    self.record_drop(signal, payload.len());
+                    return Err(err);
+                }
+            }
+            if iter & 7 == 7 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+
+        // Phase B: kernel-assisted futex wait (HAS_BACKPRESSURE_WAKEUP) or bounded sleep backoff
+        let mut backoff_us = 100u64;
+        loop {
+            if self.is_producer_draining_or_closed() || !self.is_collector_alive_for_backpressure()
+            {
+                self.record_drop(signal, payload.len());
+                return Err(RingWriteError::Full);
+            }
+
+            let wait_ms = if let Some(dl) = deadline {
+                let now = std::time::Instant::now();
+                if now >= dl {
+                    self.record_drop(signal, payload.len());
+                    return Err(RingWriteError::Full);
+                }
+                let rem_ms = dl.duration_since(now).as_millis() as u64;
+                rem_ms.clamp(1, 10) as u32
+            } else {
+                10
+            };
+
+            self.wakeup.notify(&self.shm);
+            self.wakeup
+                .wait_for_space(&self.shm, wait_ms, backoff_us, || {
+                    if let Some(ref mut l) = lease
+                        && l.has_space_for(aligned_len)
+                    {
+                        return true;
+                    }
+                    let mut mpsc = self.mpsc_writers[lane_idx].lock();
+                    mpsc.has_space_for(&self.shm, aligned_len)
+                });
+            backoff_us = (backoff_us * 2).min(1000);
+
+            if let Some(ref mut l) = lease {
+                match l.try_write_no_spill(codec_id, payload) {
+                    Ok(()) => return Ok(()),
+                    Err(RingWriteError::Full) => {}
+                    Err(err) => {
+                        self.record_drop(signal, payload.len());
+                        return Err(err);
+                    }
+                }
+            }
+            match self.try_write_mpsc_once(lane_idx, signal, codec_id, payload) {
+                Ok(()) => return Ok(()),
+                Err(RingWriteError::Full) => {}
+                Err(err) => {
+                    self.record_drop(signal, payload.len());
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// Writes a frame directly into the lane's Aeron MPSC overflow shard, applying the
+    /// configured [`OverflowConfig`] when the shard is full.
     pub fn write_mpsc(
         &self,
         signal: SignalKind,
@@ -394,16 +799,10 @@ impl MmapWriter {
                 max_frame_size: 0,
             });
         };
-        let res = {
-            let mut mpsc = self.mpsc_writers[lane_idx].lock();
-            mpsc.try_write(&self.shm, codec_id, signal, payload)
-        };
-        match res {
-            Ok(outcome) => {
-                if outcome.should_notify {
-                    self.wakeup.notify(&self.shm);
-                }
-                Ok(())
+        match self.try_write_mpsc_once(lane_idx, signal, codec_id, payload) {
+            Ok(()) => Ok(()),
+            Err(RingWriteError::Full) => {
+                self.write_with_overflow_policy(None, lane_idx, signal, codec_id, payload)
             }
             Err(err) => {
                 self.record_drop(signal, payload.len());
@@ -413,29 +812,42 @@ impl MmapWriter {
     }
 
     /// Writes using a leased SPSC shard if provided, automatically spilling to the lane's
-    /// MPSC overflow shard if the SPSC shard is full (Spec Section 5.2).
+    /// MPSC overflow shard if the SPSC shard is full (Spec Section 5.2), then applying the
+    /// lane's configured [`OverflowConfig`] (ADR-010, Spec Section 10.3).
     pub fn write_hybrid(
         &self,
-        lease: Option<&mut SpscShardLease>,
+        mut lease: Option<&mut SpscShardLease>,
         signal: SignalKind,
         codec_id: CodecId,
         payload: &[u8],
     ) -> Result<(), RingWriteError> {
-        if let Some(lease) = lease {
-            debug_assert_eq!(lease.signal, signal);
-            match lease.try_write_no_spill(codec_id, payload) {
+        let Some(lane_idx) = signal.lane_index() else {
+            return Err(RingWriteError::MessageTooLarge {
+                frame_len: payload.len(),
+                max_frame_size: 0,
+            });
+        };
+        if let Some(ref mut l) = lease {
+            debug_assert_eq!(l.signal, signal);
+            match l.try_write_no_spill(codec_id, payload) {
                 Ok(()) => return Ok(()),
-                Err(RingWriteError::Full) => {
-                    // Spill to shared MPSC overflow shard before dropping
-                    return self.write_mpsc(signal, codec_id, payload);
-                }
+                Err(RingWriteError::Full) => {}
                 Err(err @ RingWriteError::MessageTooLarge { .. }) => {
                     self.record_drop(signal, payload.len());
                     return Err(err);
                 }
             }
         }
-        self.write_mpsc(signal, codec_id, payload)
+        match self.try_write_mpsc_once(lane_idx, signal, codec_id, payload) {
+            Ok(()) => Ok(()),
+            Err(RingWriteError::Full) => {
+                self.write_with_overflow_policy(lease, lane_idx, signal, codec_id, payload)
+            }
+            Err(err) => {
+                self.record_drop(signal, payload.len());
+                Err(err)
+            }
+        }
     }
 
     /// Explicitly notifies a sleeping collector (useful after flushing a micro-batch).
@@ -529,6 +941,18 @@ impl SpscShardLease {
         self.producer
             .write_staging_snapshot(&self.shm, framed_bytes)
     }
+
+    /// Estimates occupancy percentage (`0..=100`) of this SPSC shard (ADR-010).
+    #[inline]
+    pub fn fill_pct(&mut self, refresh_threshold_pct: u8) -> u8 {
+        self.producer.fill_pct(&self.shm, refresh_threshold_pct)
+    }
+
+    /// Returns `true` iff this SPSC shard currently has space for `aligned_len` bytes.
+    #[inline]
+    pub fn has_space_for(&mut self, aligned_len: usize) -> bool {
+        self.producer.has_space_for(&self.shm, aligned_len)
+    }
 }
 
 impl Drop for SpscShardLease {
@@ -590,6 +1014,9 @@ pub fn peek_file_generation(path: &Path) -> Option<u64> {
 struct LaneConsumer {
     spsc: Vec<SpscConsumer>,
     mpsc: MpscConsumer,
+    /// Round-robin cursor across `spsc[0..S]` + `mpsc` so a busy Shard 0 cannot starve
+    /// sibling SPSC shards or the shared MPSC overflow shard under heavy concurrency.
+    shard_cursor: usize,
 }
 
 impl LaneConsumer {
@@ -694,6 +1121,9 @@ impl MmapReader {
 
             let mut hdr_bytes = [0u8; FILE_HEADER_SIZE];
             probe.copy_from_shm_relaxed(0, &mut hdr_bytes)?;
+            if probe.is_poisoned() {
+                return Err(ProtocolError::MappingTruncated.into());
+            }
             let header = FileHeader::decode(&hdr_bytes)?;
 
             let mut lane_vec = Vec::with_capacity(NUM_LANES);
@@ -703,6 +1133,9 @@ impl MmapReader {
                     (LANE_DIR_OFFSET as usize) + i * LANE_DESCRIPTOR_SIZE,
                     &mut lbuf,
                 )?;
+                if probe.is_poisoned() {
+                    return Err(ProtocolError::MappingTruncated.into());
+                }
                 lane_vec.push(LaneDescriptor::decode(&lbuf, i)?);
             }
             let lanes: [LaneDescriptor; NUM_LANES] = lane_vec
@@ -737,7 +1170,11 @@ impl MmapReader {
                     lane.mpsc_capacity,
                     lane.max_frame_size,
                 )?;
-                consumer_vec.push(LaneConsumer { spsc, mpsc });
+                consumer_vec.push(LaneConsumer {
+                    spsc,
+                    mpsc,
+                    shard_cursor: 0,
+                });
             }
             let consumers: [LaneConsumer; NUM_LANES] = consumer_vec
                 .try_into()
@@ -763,6 +1200,9 @@ impl MmapReader {
                 .store(std::process::id(), Ordering::Relaxed);
             shm.try_atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)?
                 .store(now_unix_nanos(), Ordering::Relaxed);
+            if shm.is_poisoned() {
+                return Err(ProtocolError::MappingTruncated.into());
+            }
 
             let dict_file = file.try_clone()?;
             let dict = Arc::new(DictionaryReader::open_with_limit(
@@ -810,6 +1250,13 @@ impl MmapReader {
     #[inline]
     pub fn dict(&self) -> &Arc<DictionaryReader> {
         &self.dict
+    }
+
+    /// Returns `true` if either the ring mapping or dictionary mapping caught a `SIGBUS`
+    /// concurrent-truncation fault (`R-04`).
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.shm.is_poisoned() || self.dict.is_poisoned()
     }
 
     #[inline]
@@ -882,6 +1329,9 @@ impl MmapReader {
     where
         F: FnMut(CodecId, SignalKind, &[u8]),
     {
+        if self.is_poisoned() {
+            return Err(ProtocolError::MappingTruncated);
+        }
         let Some(lane_idx) = signal.lane_index() else {
             return Ok(0);
         };
@@ -890,25 +1340,42 @@ impl MmapReader {
             .producer_pid_trackable
             .then_some(self.header.producer_pid);
         let consumer = &mut self.consumers[lane_idx];
+        let num_spsc = consumer.spsc.len();
+        let total_shards = num_spsc + 1; // SPSC[0..num_spsc] + MPSC at index `num_spsc`
+        let per_shard_frames = (max_frames / total_shards).max(32);
+        let per_shard_bytes = (batch_bytes / total_shards).max(16 * 1024);
+        let start_shard = consumer.shard_cursor % total_shards;
         let mut total = 0usize;
 
-        for spsc in &mut consumer.spsc {
+        for step in 0..total_shards {
             if total >= max_frames {
                 break;
             }
-            let n = spsc.drain(&self.shm, max_frames - total, batch_bytes, &mut on_frame)?;
+            let idx = (start_shard + step) % total_shards;
+            let limit = per_shard_frames.min(max_frames - total);
+            let n = if idx < num_spsc {
+                consumer.spsc[idx].drain(&self.shm, limit, per_shard_bytes, &mut on_frame)?
+            } else {
+                consumer.mpsc.drain(
+                    &self.shm,
+                    dead_check_pid,
+                    producer_closed,
+                    limit,
+                    per_shard_bytes,
+                    &mut on_frame,
+                )?
+            };
+            if self.shm.is_poisoned() {
+                return Err(ProtocolError::MappingTruncated);
+            }
             total += n;
         }
-        if total < max_frames {
-            let n = consumer.mpsc.drain(
-                &self.shm,
-                dead_check_pid,
-                producer_closed,
-                max_frames - total,
-                batch_bytes,
-                &mut on_frame,
-            )?;
-            total += n;
+        consumer.shard_cursor = (start_shard + 1) % total_shards;
+        if self.is_poisoned() {
+            return Err(ProtocolError::MappingTruncated);
+        }
+        if total > 0 {
+            self.wakeup.notify_space_available(&self.shm);
         }
         Ok(total)
     }
@@ -937,6 +1404,9 @@ impl MmapReader {
     where
         F: FnMut(CodecId, SignalKind, &[u8]),
     {
+        if self.is_poisoned() {
+            return Err(ProtocolError::MappingTruncated);
+        }
         if !self.is_producer_dead_or_closed() {
             return Ok(0);
         }
@@ -945,6 +1415,9 @@ impl MmapReader {
             for spsc in &mut lane.spsc {
                 if spsc.salvage_staging(&self.shm, &mut on_frame)? {
                     count += 1;
+                }
+                if self.shm.is_poisoned() {
+                    return Err(ProtocolError::MappingTruncated);
                 }
             }
         }
@@ -984,6 +1457,14 @@ impl MmapReader {
             dropped_bytes: self
                 .shm
                 .atomic_u64(HDR_DROPPED_BYTES_OFF)
+                .load(Ordering::Relaxed),
+            backpressure_waits: self
+                .shm
+                .atomic_u64(HDR_BACKPRESSURE_WAITS_OFF)
+                .load(Ordering::Relaxed),
+            shed_frames: self
+                .shm
+                .atomic_u64(HDR_SHED_FRAMES_OFF)
                 .load(Ordering::Relaxed),
             lane_dropped_frames: lane_dropped,
         }

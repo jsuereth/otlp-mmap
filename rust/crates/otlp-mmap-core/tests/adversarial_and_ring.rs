@@ -227,7 +227,7 @@ fn adversarial_header_lane_and_columnar_rejections() {
     let mut raw_hdr = FileHeader {
         magic: *b"OTLPMMP2",
         version: 2,
-        feature_flags: 0x0000_0020, // reserved bit 5
+        feature_flags: 0x0000_0080, // reserved bit 7 (bit 5=HAS_BACKPRESSURE_WAKEUP, bit 6=HAS_FILE_PRIORITY)
         start_time_unix_nano: 1,
         lane_dir_offset: 256,
         dict_offset: 13_312,
@@ -241,8 +241,12 @@ fn adversarial_header_lane_and_columnar_rejections() {
         collector_heartbeat_ns: 0,
         dropped_frames: 0,
         dropped_bytes: 0,
+        backpressure_waits: 0,
+        shed_frames: 0,
         wait_state: 0,
         wake_epoch: 0,
+        producer_waiters: 0,
+        space_epoch: 0,
     }
     .encode();
     assert!(matches!(
@@ -591,6 +595,8 @@ fn multi_threaded_hybrid_spsc_and_mpsc_spill_stress() {
         max_dict_bytes: 1024 * 1024,
         feature_flags: feature_flags::HAS_FUTEX_WAKEUP | feature_flags::HAS_COLUMNAR_SOA,
         tombstone_timeout_ms: 50,
+        file_priority: otlp_mmap_core::FilePriority::Normal,
+        request_collector_backpressure_block: false,
     };
 
     let writer = Arc::new(MmapWriter::create(&path, cfg).unwrap());

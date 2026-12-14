@@ -1,0 +1,236 @@
+# Example Restricted-PSS Polyglot Workloads wired to the Per-Node DaemonSet
+# via the standard Kubernetes CSI Ephemeral volume driver (`mmap-collector.otlp.io`).
+#
+# Notice:
+#   - The `apps` namespace enforces Kubernetes `restricted` Pod Security Standards!
+#   - Workload Pods use ZERO `hostPath` volumes, ZERO `initContainers`, and ZERO root capabilities.
+#   - Each Pod receives its own isolated, bounded 64 MiB `tmpfs` mount and distinct non-root UID.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: apps
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-java
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-java
+  template:
+    metadata:
+      labels:
+        app: demo-java
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10011
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: otlp-mmap-vs-pure-java:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTEL_MODE
+              value: mmap
+            - name: OTEL_SERVICE_NAME
+              value: demo-java
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/java.otlp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: otlp-shm
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: otlp-shm
+          csi:
+            driver: mmap-collector.otlp.io
+            volumeAttributes:
+              sizeLimit: "64Mi"
+              uid: "10011"
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-python
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-python
+  template:
+    metadata:
+      labels:
+        app: demo-python
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10012
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: otlp-mmap-vs-pure-python:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTEL_MODE
+              value: mmap
+            - name: OTEL_SERVICE_NAME
+              value: demo-python
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/python.otlp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: otlp-shm
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: otlp-shm
+          csi:
+            driver: mmap-collector.otlp.io
+            volumeAttributes:
+              sizeLimit: "64Mi"
+              uid: "10012"
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-nodejs
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-nodejs
+  template:
+    metadata:
+      labels:
+        app: demo-nodejs
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10013
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: otlp-mmap-vs-pure-nodejs:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTEL_MODE
+              value: mmap
+            - name: OTEL_SERVICE_NAME
+              value: demo-nodejs
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/nodejs.otlp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: otlp-shm
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: otlp-shm
+          csi:
+            driver: mmap-collector.otlp.io
+            volumeAttributes:
+              sizeLimit: "64Mi"
+              uid: "10013"
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-go
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-go
+  template:
+    metadata:
+      labels:
+        app: demo-go
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10014
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: otlp-mmap-vs-pure-go:v2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTEL_MODE
+              value: mmap
+            - name: OTEL_SERVICE_NAME
+              value: demo-go
+            - name: OTLP_MMAP_FILE
+              value: /otlp/export/go.otlp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: otlp-shm
+              mountPath: /otlp/export
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: otlp-shm
+          csi:
+            driver: mmap-collector.otlp.io
+            volumeAttributes:
+              sizeLimit: "64Mi"
+              uid: "10014"
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

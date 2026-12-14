@@ -1,0 +1,68 @@
+# Downstream OpenTelemetry Collector config (OTAP / Apache Arrow) for Per-Node Flood Demo.
+# Receives OTAP streams via `otelarrow` on :4317 and counts accepted spans, logs, and
+# metric datapoints per service via `count` -> `prometheus` (:8889/metrics).
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otelarrow:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  batch:
+    timeout: 500ms
+    send_batch_size: 2048
+  deltatocumulative: {}
+
+connectors:
+  count:
+    spans:
+      otlp_demo.spans:
+        description: "Accepted spans per service"
+    logs:
+      otlp_demo.logs:
+        description: "Accepted log records per service"
+    datapoints:
+      otlp_demo.metric_points:
+        description: "Accepted metric data points per service"
+
+exporters:
+  nop: {}
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    resource_to_telemetry_conversion:
+      enabled: true
+
+service:
+  extensions: [health_check]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otelarrow]
+      processors: [batch]
+      exporters: [nop, count]
+    metrics:
+      receivers: [otelarrow]
+      processors: [batch, deltatocumulative]
+      exporters: [nop, count, prometheus]
+    logs:
+      receivers: [otelarrow]
+      processors: [batch]
+      exporters: [nop, count]
+    metrics/counts:
+      receivers: [count]
+      processors: [deltatocumulative]
+      exporters: [prometheus]

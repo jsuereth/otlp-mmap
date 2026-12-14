@@ -131,7 +131,8 @@ async function initPureOtel({
   });
 
   const logExporter = new OTLPLogExporter({ url: endpoint });
-  const logProcessor = new BatchLogRecordProcessor(logExporter, {
+  const logProcessor = new BatchLogRecordProcessor({
+    exporter: logExporter,
     maxQueueSize: 8192,
     scheduledDelayMillis: blrpDelayMs,
     maxExportBatchSize: 512,

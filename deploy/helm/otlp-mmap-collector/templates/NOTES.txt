@@ -1,0 +1,28 @@
+`otlp-mmap-collector` (Per-Node DaemonSet + CSI Ephemeral tmpfs) has been installed in namespace `{{ .Release.Namespace }}`.
+
+CSI Driver Name: {{ .Values.csiDriver.name }}
+Downstream Endpoint: {{ .Values.collector.endpoint }} (protocol: {{ .Values.collector.exportProtocol }})
+
+To wire any Restricted-PSS application Pod to this node collector, add:
+
+  spec:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      runAsGroup: {{ .Values.csiDriver.collectorGid }}
+      seccompProfile:
+        type: RuntimeDefault
+    containers:
+      - name: app
+        env:
+          - name: OTLP_MMAP_FILE
+            value: /otlp/export/app.otlp
+        volumeMounts:
+          - name: otlp-shm
+            mountPath: /otlp/export
+    volumes:
+      - name: otlp-shm
+        csi:
+          driver: {{ .Values.csiDriver.name }}
+          volumeAttributes:
+            sizeLimit: "64Mi"

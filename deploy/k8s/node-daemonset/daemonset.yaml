@@ -1,0 +1,191 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otlp-mmap-collector
+  namespace: observability
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: otlp-mmap-collector
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: otlp-mmap-collector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otlp-mmap-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: otlp-mmap-collector
+    spec:
+      serviceAccountName: otlp-mmap-collector
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otlp-mmap-collector
+          image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OTLP_MMAP_DIR
+              value: /otlp/pods
+            - name: OTLP_MMAP_WATCH_SUBDIRS
+              value: "true"
+            - name: OTLP_MMAP_MAX_FILES_PER_SUBDIR
+              value: "4"
+            - name: OTLP_MMAP_EXPORT_CONCURRENCY
+              value: "4"
+            - name: OTLP_MMAP_EXPORT_CONNECTIONS
+              value: "0"
+            - name: OTLP_MMAP_EXPORT_BACKPRESSURE
+              value: "drop"
+            - name: OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP
+              value: "64"
+            - name: OTLP_MMAP_PRIORITY_SIGNALS
+              value: ""
+            - name: OTLP_MMAP_FILE_PRIORITY_SCOPE
+              value: "pod"
+            - name: OTLP_MMAP_SIGBUS_GUARD
+              value: "true"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability.svc.cluster.local:4317
+            - name: OTLP_MMAP_EXPORT_PROTOCOL
+              value: otap
+            - name: OTLP_MMAP_OTAP_IPC_COMPRESSION
+              value: none
+            - name: OTLP_MMAP_OTAP_GRPC_COMPRESSION
+              value: zstd
+            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
+              value: "1000"
+            - name: OTLP_MMAP_METRIC_INTERVAL_MS
+              value: "1000"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: "2"
+              memory: 512Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: pods-shm-root
+              mountPath: /otlp/pods
+              mountPropagation: HostToContainer
+
+        - name: otlp-mmap-csi-driver
+          image: ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CSI_ENDPOINT
+              value: unix:///csi/csi.sock
+            - name: CSI_DRIVER_NAME
+              value: mmap-collector.otlp.io
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: OTLP_MMAP_PODS_ROOT
+              value: /otlp/pods
+            - name: OTLP_MMAP_DEFAULT_SIZE_BYTES
+              value: "67108864"
+            - name: OTLP_MMAP_MAX_SIZE_BYTES
+              value: "268435456"
+            - name: OTLP_MMAP_DEFAULT_UID
+              value: "10001"
+            - name: OTLP_MMAP_COLLECTOR_GID
+              value: "10001"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            # CSI node plugins require root + privileged + Bidirectional mountPropagation to mount
+            # per-pod tmpfs into /var/lib/kubelet/pods; otlp-mmap-collector and all application pods
+            # remain 100% unprivileged and Restricted-PSS compliant.
+            runAsNonRoot: false
+            runAsUser: 0
+            privileged: true
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: pods-shm-root
+              mountPath: /otlp/pods
+              mountPropagation: Bidirectional
+            - name: kubelet-pods-dir
+              mountPath: /var/lib/kubelet/pods
+              mountPropagation: Bidirectional
+
+        - name: csi-node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--csi-address=/csi/csi.sock"
+            - "--kubelet-registration-path=/var/lib/kubelet/plugins/mmap-collector.otlp.io/csi.sock"
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+              ephemeral-storage: 64Mi
+          securityContext:
+            # Must write the driver registration socket into root-owned /var/lib/kubelet/plugins_registry.
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+
+      volumes:
+        - name: pods-shm-root
+          hostPath:
+            path: /run/otlp-mmap/pods
+            type: DirectoryOrCreate
+        - name: plugin-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/mmap-collector.otlp.io
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: Directory
+        - name: kubelet-pods-dir
+          hostPath:
+            path: /var/lib/kubelet/pods
+            type: Directory

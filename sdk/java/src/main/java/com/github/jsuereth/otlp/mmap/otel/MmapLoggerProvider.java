@@ -363,6 +363,13 @@ public final class MmapLoggerProvider implements LoggerProvider {
                     p.mmapFile.logsLane().recordDrop(0);
                     return;
                 }
+                var overflow = p.mmapFile.logsLane().overflowConfig();
+                if (overflow.shedWatermarkPct() > 0
+                        && severityNumber < overflow.shedMinLogSeverity()
+                        && p.mmapFile.logsLane().isAboveShedWatermark()) {
+                    p.mmapFile.logsLane().recordShed(0);
+                    return;
+                }
                 if (rawBodyValue == null && extraAttrs == null && inlineCount == 0 && eventName == null && context == null) {
                     Context ctx = Context.current();
                     if (ctx == Context.root()) {

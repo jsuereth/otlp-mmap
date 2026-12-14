@@ -480,7 +480,10 @@ type hybridLane struct {
 	laneDrops   *atomic.Uint64
 	globalDrops *atomic.Uint64
 	globalDropB *atomic.Uint64
+	hdr         headerAtomics
 	notify      *notifier
+	overflow    OverflowConfig
+	startTimeNs uint64
 
 	spsc      []spscShard
 	mpsc      *mpscShard
@@ -495,6 +498,8 @@ func newHybridLane(
 	hdr headerAtomics,
 	notify *notifier,
 	hasStaging bool,
+	overflow OverflowConfig,
+	startTimeNs uint64,
 ) *hybridLane {
 	l := &hybridLane{
 		signalKind:   uint8(desc.SignalKind),
@@ -504,7 +509,10 @@ func newHybridLane(
 		laneDrops:    atomicU64At(buf, int(descOff)+56),
 		globalDrops:  hdr.droppedFrames,
 		globalDropB:  hdr.droppedBytes,
+		hdr:          hdr,
 		notify:       notify,
+		overflow:     overflow,
+		startTimeNs:  startTimeNs,
 		mpsc:         bindMPSCShard(buf, desc.MPSCOffset, desc.MPSCCapacity, desc.MaxFrameSize, uint8(desc.SignalKind)),
 	}
 	if desc.NumSPSCShards > 0 {
@@ -565,8 +573,90 @@ func (l *hybridLane) recordDrop(payloadLen int) {
 	l.globalDropB.Add(uint64(payloadLen))
 }
 
+func (l *hybridLane) recordShed(estBytes int) {
+	l.recordDrop(estBytes)
+	if l.hdr.shedFrames != nil {
+		l.hdr.shedFrames.Add(1)
+	}
+}
+
+func (l *hybridLane) isAboveShedWatermark() bool {
+	wm := l.overflow.ShedWatermarkPct
+	if wm == 0 || l.mpsc == nil || l.mpsc.cap == 0 {
+		return false
+	}
+	t := l.mpsc.tail.Load()
+	h := l.mpsc.head.Load()
+	if t <= h {
+		return false
+	}
+	pct := ((t - h) * 100) / l.mpsc.cap
+	return pct >= uint64(wm)
+}
+
+func (l *hybridLane) isCollectorAlive() bool {
+	deadMs := l.overflow.DeadCollectorMs
+	if deadMs == 0 || l.hdr.collectorHB == nil {
+		return true
+	}
+	hb := l.hdr.collectorHB.Load()
+	now := safeUnixNano(time.Now())
+	thresh := uint64(deadMs) * 1_000_000
+	if hb == 0 {
+		return now >= l.startTimeNs && (now-l.startTimeNs) <= thresh
+	}
+	if now <= hb {
+		return true
+	}
+	return (now - hb) <= thresh
+}
+
+func (l *hybridLane) isProducerDraining() bool {
+	return l.hdr.producerState != nil && l.hdr.producerState.Load() >= ProducerStateDraining
+}
+
+func (l *hybridLane) tryWriteOnce(codecID uint8, payload []byte) (bool, error) {
+	if lease := l.acquireSPSC(); lease != nil {
+		shouldNotify, err := lease.write(codecID, payload)
+		l.shardPool.Put(lease)
+		if err == nil {
+			return shouldNotify, nil
+		}
+		if err != ErrRingFull {
+			return false, err
+		}
+	}
+	return l.mpsc.write(codecID, payload)
+}
+
+func (l *hybridLane) hasAnySpace(alignedLen uint64) bool {
+	if l.mpsc != nil {
+		t := l.mpsc.tail.Load()
+		h := l.mpsc.head.Load()
+		off := t & l.mpsc.mask
+		rem := l.mpsc.cap - off
+		needed := alignedLen
+		if alignedLen > rem {
+			needed = rem + alignedLen
+		}
+		if t+needed <= h+l.mpsc.cap {
+			return true
+		}
+	}
+	for i := range l.spsc {
+		s := &l.spsc[i]
+		t := s.tail.Load()
+		h := s.head.Load()
+		if t+alignedLen <= h+s.cap {
+			return true
+		}
+	}
+	return false
+}
+
 // WriteFrame writes a framed payload to the lane using a leased SPSC shard (when available)
-// with automatic overflow spillover to the Aeron MPSC shard.
+// with automatic overflow spillover to the Aeron MPSC shard, then applies the lane's configured
+// ADR-010 overflow policy (OverflowDrop, OverflowBlockTimeout, or OverflowBlock).
 func (l *hybridLane) WriteFrame(codecID uint8, payload []byte) error {
 	frameLen := uint64(FrameEnvelopeSize + len(payload))
 	alignedLen := AlignUp(frameLen, 8)
@@ -575,31 +665,90 @@ func (l *hybridLane) WriteFrame(codecID uint8, payload []byte) error {
 		return ErrMessageTooLarge
 	}
 
-	if lease := l.acquireSPSC(); lease != nil {
-		shouldNotify, err := lease.write(codecID, payload)
-		l.shardPool.Put(lease)
-		if err == nil {
+	shouldNotify, err := l.tryWriteOnce(codecID, payload)
+	if err == nil {
+		if shouldNotify && l.notify != nil {
+			l.notify.Notify()
+		}
+		return nil
+	}
+	if err != ErrRingFull {
+		l.recordDrop(len(payload))
+		return err
+	}
+
+	mode := l.overflow.modeForSignal(l.signalKind)
+	if mode == OverflowDrop || l.isProducerDraining() || !l.isCollectorAlive() {
+		l.recordDrop(len(payload))
+		return ErrRingFull
+	}
+
+	if l.hdr.backpressureWaits != nil {
+		l.hdr.backpressureWaits.Add(1)
+	}
+	if l.notify != nil {
+		l.notify.Notify()
+	}
+
+	var deadline time.Time
+	hasDeadline := mode == OverflowBlockTimeout
+	if hasDeadline {
+		deadline = time.Now().Add(l.overflow.timeoutDuration())
+	}
+
+	// Phase A: brief adaptive yield loop
+	for i := 0; i < 32; i++ {
+		if shouldNotify, err := l.tryWriteOnce(codecID, payload); err == nil {
 			if shouldNotify && l.notify != nil {
 				l.notify.Notify()
 			}
 			return nil
-		}
-		if err != ErrRingFull {
+		} else if err != ErrRingFull {
 			l.recordDrop(len(payload))
 			return err
 		}
-		// Full-shard overflow spill to MPSC (Spec §5.2).
+		runtime.Gosched()
 	}
 
-	shouldNotify, err := l.mpsc.write(codecID, payload)
-	if err != nil {
-		l.recordDrop(len(payload))
-		return err
+	// Phase B: goroutine-friendly bounded backoff (never pins OS threads M)
+	backoff := 50 * time.Microsecond
+	for {
+		if l.isProducerDraining() || !l.isCollectorAlive() {
+			l.recordDrop(len(payload))
+			return ErrRingFull
+		}
+		waitSlice := 2 * time.Millisecond
+		if hasDeadline {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				l.recordDrop(len(payload))
+				return ErrRingFull
+			}
+			if rem < waitSlice {
+				waitSlice = rem
+			}
+		}
+		if l.notify != nil {
+			l.notify.Notify()
+			l.notify.WaitForSpace(waitSlice, backoff, func() bool {
+				return l.hasAnySpace(alignedLen)
+			})
+		} else {
+			time.Sleep(backoff)
+		}
+		if backoff < 500*time.Microsecond {
+			backoff *= 2
+		}
+		if shouldNotify, err := l.tryWriteOnce(codecID, payload); err == nil {
+			if shouldNotify && l.notify != nil {
+				l.notify.Notify()
+			}
+			return nil
+		} else if err != ErrRingFull {
+			l.recordDrop(len(payload))
+			return err
+		}
 	}
-	if shouldNotify && l.notify != nil {
-		l.notify.Notify()
-	}
-	return nil
 }
 
 // DrainAll drains all SPSC shards and the MPSC overflow shard in this lane.

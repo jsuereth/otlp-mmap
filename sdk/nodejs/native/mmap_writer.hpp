@@ -4,8 +4,11 @@
 #include "protocol.hpp"
 #include "tlv.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -139,6 +142,117 @@ enum class WriteStatus : uint8_t {
     Closed = 3,
 };
 
+enum class OverflowMode : uint8_t {
+    Drop = 0,
+    BlockTimeout = 1,
+    Block = 2,
+};
+
+struct OverflowConfig {
+    std::array<OverflowMode, NUM_LANES> lane_modes = {
+        OverflowMode::Drop, OverflowMode::Drop, OverflowMode::Drop};
+    uint64_t timeout_ms = 2;
+    uint64_t dead_collector_ms = 5000;
+    uint8_t shed_watermark_pct = 0;
+    uint8_t shed_min_log_severity = 13; // WARN
+    double shed_trace_sample_rate = 0.0;
+
+    bool uses_blocking() const noexcept {
+        for (auto m : lane_modes) {
+            if (m == OverflowMode::BlockTimeout || m == OverflowMode::Block) return true;
+        }
+        return false;
+    }
+
+    static bool parse_policy(const char* raw, OverflowMode& mode, uint8_t& implied_shed) noexcept {
+        if (!raw || !*raw) return false;
+        std::string s(raw);
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        implied_shed = 0;
+        if (s == "drop") {
+            mode = OverflowMode::Drop;
+            return true;
+        }
+        if (s == "block_timeout" || s == "block-timeout" || s == "timeout") {
+            mode = OverflowMode::BlockTimeout;
+            return true;
+        }
+        if (s == "block") {
+            mode = OverflowMode::Block;
+            return true;
+        }
+        if (s == "shed") {
+            mode = OverflowMode::Drop;
+            implied_shed = 75;
+            return true;
+        }
+        return false;
+    }
+
+    static OverflowConfig from_env() noexcept {
+        OverflowConfig cfg;
+        OverflowMode m = OverflowMode::Drop;
+        uint8_t shed = 0;
+        if (parse_policy(std::getenv("OTLP_MMAP_OVERFLOW_POLICY"), m, shed)) {
+            cfg.lane_modes = {m, m, m};
+            if (shed > 0) cfg.shed_watermark_pct = shed;
+        }
+        const char* lane_vars[NUM_LANES] = {
+            "OTLP_MMAP_METRICS_OVERFLOW_POLICY",
+            "OTLP_MMAP_TRACES_OVERFLOW_POLICY",
+            "OTLP_MMAP_LOGS_OVERFLOW_POLICY",
+        };
+        for (size_t i = 0; i < NUM_LANES; ++i) {
+            if (parse_policy(std::getenv(lane_vars[i]), m, shed)) {
+                cfg.lane_modes[i] = m;
+                if (shed > 0 && cfg.shed_watermark_pct == 0) cfg.shed_watermark_pct = shed;
+            }
+        }
+        if (const char* v = std::getenv("OTLP_MMAP_OVERFLOW_TIMEOUT_MS"); v && *v) {
+            long long n = std::atoll(v);
+            if (n < 1) n = 1;
+            if (n > 60000) n = 60000;
+            cfg.timeout_ms = static_cast<uint64_t>(n);
+        }
+        if (const char* v = std::getenv("OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS"); v && *v) {
+            long long n = std::atoll(v);
+            if (n <= 0) {
+                cfg.dead_collector_ms = 0;
+            } else {
+                if (n < 100) n = 100;
+                if (n > 300000) n = 300000;
+                cfg.dead_collector_ms = static_cast<uint64_t>(n);
+            }
+        }
+        if (const char* v = std::getenv("OTLP_MMAP_SHED_WATERMARK_PCT"); v && *v) {
+            int n = std::atoi(v);
+            if (n <= 0) {
+                cfg.shed_watermark_pct = 0;
+            } else {
+                if (n < 50) n = 50;
+                if (n > 95) n = 95;
+                cfg.shed_watermark_pct = static_cast<uint8_t>(n);
+            }
+        }
+        if (const char* v = std::getenv("OTLP_MMAP_SHED_MIN_LOG_SEVERITY"); v && *v) {
+            int n = std::atoi(v);
+            if (n < 1) n = 1;
+            if (n > 24) n = 24;
+            cfg.shed_min_log_severity = static_cast<uint8_t>(n);
+        }
+        if (const char* v = std::getenv("OTLP_MMAP_SHED_TRACE_SAMPLE_RATE"); v && *v) {
+            double d = std::atof(v);
+            if (d < 0.0) d = 0.0;
+            if (d > 1.0) d = 1.0;
+            cfg.shed_trace_sample_rate = d;
+        }
+        return cfg;
+    }
+};
+
 struct LaneConfig {
     uint32_t num_spsc_shards = 1;
     uint64_t spsc_shard_capacity = 256ULL * 1024ULL;
@@ -162,6 +276,7 @@ struct WriterConfig {
     uint32_t max_attr_set_cache = 16384;
     uint32_t max_string_cache = 16384;
     uint32_t dict_lock_timeout_ms = 2000;
+    OverflowConfig overflow = OverflowConfig::from_env();
 
     // 0 = Metrics, 1 = Traces, 2 = Logs
     std::array<LaneConfig, NUM_LANES> lanes = {{
@@ -177,6 +292,8 @@ struct WriterConfig {
 struct WriterStats {
     uint64_t dropped_frames = 0;
     uint64_t dropped_bytes = 0;
+    uint64_t backpressure_waits = 0;
+    uint64_t shed_frames = 0;
     std::array<uint64_t, NUM_LANES> lane_dropped_frames{0, 0, 0};
     uint64_t dict_end = 0;
     uint64_t dict_entries = 0;
@@ -196,6 +313,10 @@ class MmapWriter {
     explicit MmapWriter(const WriterConfig& cfg) : cfg_(cfg) {
         if (cfg_.path.empty()) {
             throw ProtocolError("MmapWriter path must not be empty");
+        }
+        if (cfg_.overflow.uses_blocking() &&
+            (cfg_.feature_flags & FeatureFlags::HAS_FUTEX_WAKEUP) != 0) {
+            cfg_.feature_flags |= FeatureFlags::HAS_BACKPRESSURE_WAKEUP;
         }
         try {
             if (cfg_.attach) {
@@ -453,6 +574,15 @@ class MmapWriter {
 
     WriteStatus write_log_event(const LogEventData& log) {
         if (closed_.load(std::memory_order_acquire)) return WriteStatus::Closed;
+        // ADR-010: Adaptive watermark shedding for low-severity logs before encoding.
+        if (cfg_.overflow.shed_watermark_pct > 0 &&
+            log.severity_number < cfg_.overflow.shed_min_log_severity) {
+            std::shared_lock<std::shared_mutex> rlk(map_mu_);
+            if (is_above_shed_watermark_locked(2)) {
+                record_shed_locked(2, 0);
+                return WriteStatus::Full;
+            }
+        }
         auto payload = encode_log_event_payload(log);
         return write_frame(2, CodecId::COMPACT_BINARY, SignalKind::LOGS, payload.data(),
                            payload.size());
@@ -567,6 +697,8 @@ class MmapWriter {
         if (!base_) return st;
         st.dropped_frames = atomic_u64_at(base_, 88).load(std::memory_order_relaxed);
         st.dropped_bytes = atomic_u64_at(base_, 96).load(std::memory_order_relaxed);
+        st.backpressure_waits = atomic_u64_at(base_, 104).load(std::memory_order_relaxed);
+        st.shed_frames = atomic_u64_at(base_, 112).load(std::memory_order_relaxed);
         for (size_t i = 0; i < NUM_LANES; ++i) {
             size_t ld_off = LANE_DIR_OFFSET + i * LANE_DESC_SIZE;
             st.lane_dropped_frames[i] =
@@ -722,6 +854,16 @@ class MmapWriter {
         }
         if (fd_ < 0) {
             throw ProtocolError("Failed to allocate unique temp mmap file in '" + parent_dir + "'");
+        }
+        // Explicitly apply 0660 regardless of process umask (e.g. default 0022) so a
+        // separate-UID node collector in the shared group retains RW access to ring cursors.
+        if (::fchmod(fd_, 0660) != 0) {
+            int err = errno;
+            ::close(fd_);
+            fd_ = -1;
+            ::unlink(tmp_path.c_str());
+            throw ProtocolError("Failed to fchmod(0660) temp mmap file '" + tmp_path +
+                                "': " + std::strerror(err));
         }
 
         struct TmpGuard {
@@ -1134,6 +1276,49 @@ class MmapWriter {
     // Hybrid Ring Write (SPSC -> Full-Shard MPSC Spill -> Drop)
     // ------------------------------------------------------------------------
 
+    bool is_above_shed_watermark_locked(size_t lane_idx) noexcept {
+        uint8_t wm = cfg_.overflow.shed_watermark_pct;
+        if (wm == 0 || !base_) return false;
+        auto& lane = lanes_[lane_idx];
+        uint64_t cap = lane.mpsc_capacity;
+        if (cap == 0) return false;
+        uint64_t t = atomic_u64_at(base_, lane.mpsc_offset + 128).load(std::memory_order_relaxed);
+        uint64_t h = atomic_u64_at(base_, lane.mpsc_offset + 64).load(std::memory_order_acquire);
+        if (t <= h) return false;
+        return ((t - h) * 100ULL) / cap >= wm;
+    }
+
+    bool is_collector_alive_locked() noexcept {
+        uint64_t dead_ms = cfg_.overflow.dead_collector_ms;
+        if (dead_ms == 0 || !base_) return true;
+        uint64_t hb = atomic_u64_at(base_, 80).load(std::memory_order_acquire);
+        uint64_t now = now_unix_nano();
+        uint64_t thresh = dead_ms * 1'000'000ULL;
+        if (hb == 0) {
+            return now >= start_time_ns_ && (now - start_time_ns_) <= thresh;
+        }
+        return now <= hb || (now - hb) <= thresh;
+    }
+
+    bool is_draining_locked() noexcept {
+        if (!base_) return true;
+        return atomic_u32_at(base_, 72).load(std::memory_order_acquire) >= ProducerState::DRAINING;
+    }
+
+    bool lane_has_space_locked(LaneRuntime& lane, size_t aligned_len) noexcept {
+        if (lane.leased_shard >= 0) {
+            uint64_t cap = lane.spsc_shard_capacity;
+            size_t sh_off = lane.spsc_base_offset +
+                            static_cast<uint64_t>(lane.leased_shard) * lane.spsc_shard_stride;
+            uint64_t h = atomic_u64_at(base_, sh_off + 0).load(std::memory_order_acquire);
+            if (lane.spsc_local_tail + aligned_len <= h + cap) return true;
+        }
+        uint64_t cap = lane.mpsc_capacity;
+        uint64_t t = atomic_u64_at(base_, lane.mpsc_offset + 128).load(std::memory_order_relaxed);
+        uint64_t h = atomic_u64_at(base_, lane.mpsc_offset + 64).load(std::memory_order_acquire);
+        return t + aligned_len <= h + cap;
+    }
+
     WriteStatus write_frame(size_t lane_idx, uint8_t codec_id, uint8_t signal_kind,
                             const uint8_t* payload, size_t payload_len, bool force_wake = false) {
         auto& lane = lanes_[lane_idx];
@@ -1150,26 +1335,94 @@ class MmapWriter {
             return WriteStatus::MessageTooLarge;
         }
 
-        std::shared_lock<std::shared_mutex> rlk(map_mu_);
-        if (!base_ || closed_.load(std::memory_order_acquire)) return WriteStatus::Closed;
-
-        // Fast path: Leased SPSC Shard (Zero CAS, Zero memset)
-        if (lane.leased_shard >= 0) {
-            if (try_write_spsc_locked(lane, codec_id, signal_kind, payload, payload_len, frame_len,
-                                      aligned_len, force_wake)) {
-                return WriteStatus::Ok;
+        auto try_once_locked = [&]() noexcept -> bool {
+            if (lane.leased_shard >= 0) {
+                if (try_write_spsc_locked(lane, codec_id, signal_kind, payload, payload_len,
+                                          frame_len, aligned_len, force_wake)) {
+                    return true;
+                }
             }
-            // Full-Shard Overflow Spill to MPSC!
+            return try_write_mpsc_locked(lane, codec_id, signal_kind, payload, payload_len,
+                                         frame_len, aligned_len, force_wake);
+        };
+
+        {
+            std::shared_lock<std::shared_mutex> rlk(map_mu_);
+            if (!base_ || closed_.load(std::memory_order_acquire)) return WriteStatus::Closed;
+            if (try_once_locked()) return WriteStatus::Ok;
+
+            OverflowMode mode = cfg_.overflow.lane_modes[lane_idx];
+            if (mode == OverflowMode::Drop || is_draining_locked() ||
+                !is_collector_alive_locked()) {
+                record_drop_locked(lane_idx, payload_len);
+                return WriteStatus::Full;
+            }
+            atomic_u64_at(base_, 104).fetch_add(1, std::memory_order_relaxed);
+            notify_collector_locked();
         }
 
-        // Aeron MPSC Overflow Shard (2-phase negative-length reservation)
-        if (try_write_mpsc_locked(lane, codec_id, signal_kind, payload, payload_len, frame_len,
-                                  aligned_len, force_wake)) {
-            return WriteStatus::Ok;
+        OverflowMode mode = cfg_.overflow.lane_modes[lane_idx];
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(cfg_.overflow.timeout_ms);
+        bool has_deadline = (mode == OverflowMode::BlockTimeout);
+        uint64_t backoff_us = 100;
+
+        for (int spin = 0; spin < 32; ++spin) {
+            {
+                std::shared_lock<std::shared_mutex> rlk(map_mu_);
+                if (!base_ || closed_.load(std::memory_order_acquire)) return WriteStatus::Closed;
+                if (try_once_locked()) return WriteStatus::Ok;
+            }
+            std::this_thread::yield();
         }
 
-        record_drop_locked(lane_idx, payload_len);
-        return WriteStatus::Full;
+        for (;;) {
+            uint64_t wait_ms = 10;
+            if (has_deadline) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    record_drop(lane_idx, payload_len);
+                    return WriteStatus::Full;
+                }
+                auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (rem < 1) rem = 1;
+                if (rem < 10) wait_ms = static_cast<uint64_t>(rem);
+            }
+
+            bool slept_in_futex = false;
+            {
+                std::shared_lock<std::shared_mutex> rlk(map_mu_);
+                if (!base_ || closed_.load(std::memory_order_acquire)) return WriteStatus::Closed;
+                if (is_draining_locked() || !is_collector_alive_locked()) {
+                    record_drop_locked(lane_idx, payload_len);
+                    return WriteStatus::Full;
+                }
+                if (try_once_locked()) return WriteStatus::Ok;
+                notify_collector_locked();
+#ifdef __linux__
+                if ((feature_flags_ & FeatureFlags::HAS_BACKPRESSURE_WAKEUP) != 0) {
+                    auto waiters = atomic_u32_at(base_, 136);
+                    auto epoch_ref = atomic_u32_at(base_, 140);
+                    waiters.fetch_add(1, std::memory_order_seq_cst);
+                    uint32_t epoch = epoch_ref.load(std::memory_order_seq_cst);
+                    if (!lane_has_space_locked(lane, aligned_len)) {
+                        struct timespec ts {};
+                        ts.tv_sec = static_cast<time_t>(wait_ms / 1000);
+                        ts.tv_nsec = static_cast<long>((wait_ms % 1000) * 1'000'000ULL);
+                        syscall(SYS_futex, reinterpret_cast<uint32_t*>(base_ + 140), FUTEX_WAIT,
+                                epoch, &ts, nullptr, 0);
+                        slept_in_futex = true;
+                    }
+                    waiters.fetch_sub(1, std::memory_order_release);
+                }
+#endif
+            }
+            if (!slept_in_futex) {
+                uint64_t sleep_us = std::min<uint64_t>(backoff_us, wait_ms * 1000ULL);
+                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+                if (backoff_us < 1000) backoff_us *= 2;
+            }
+        }
     }
 
     bool try_write_spsc_locked(LaneRuntime& lane, uint8_t codec_id, uint8_t signal_kind,
@@ -1342,6 +1595,13 @@ class MmapWriter {
         atomic_u64_at(base_, 96).fetch_add(payload_bytes, std::memory_order_relaxed);
         size_t ld_off = LANE_DIR_OFFSET + lane_idx * LANE_DESC_SIZE;
         atomic_u64_at(base_, ld_off + 56).fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void record_shed_locked(size_t lane_idx, size_t payload_bytes) noexcept {
+        record_drop_locked(lane_idx, payload_bytes);
+        if (base_) {
+            atomic_u64_at(base_, 112).fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     static size_t estimate_soa_row_bytes(const SoaMetricRow& r) noexcept {

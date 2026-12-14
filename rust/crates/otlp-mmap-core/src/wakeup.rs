@@ -11,6 +11,10 @@ use std::sync::atomic::{Ordering, fence};
 pub const WAIT_STATE_OFFSET: usize = 128;
 /// File header offset of `wake_epoch: AtomicU32` (CL2).
 pub const WAKE_EPOCH_OFFSET: usize = 132;
+/// File header offset of `producer_waiters: AtomicU32` (CL2, Spec Section 10.3.2).
+pub const PRODUCER_WAITERS_OFFSET: usize = 136;
+/// File header offset of `space_epoch: AtomicU32` (CL2, Spec Section 10.3.2).
+pub const SPACE_EPOCH_OFFSET: usize = 140;
 
 pub const WAIT_RUNNING: u32 = 0;
 pub const WAIT_SLEEPING: u32 = 1;
@@ -85,6 +89,40 @@ impl ProducerWakeup {
         }
         if let Some((sock, path)) = &self.uds_socket {
             let _ = sock.send_to(&[1u8], path);
+        }
+    }
+
+    /// Waits for ring space using Dekker-paired `producer_waiters` / `space_epoch` Linux shared
+    /// `futex` when `HAS_BACKPRESSURE_WAKEUP` is set, or bounded sleep backoff otherwise (ADR-010).
+    ///
+    /// `has_space` MUST re-check ring capacity before sleeping to prevent lost wakeups.
+    pub fn wait_for_space<F>(
+        &self,
+        header_shm: &ShmMapping,
+        max_wait_ms: u32,
+        backoff_us: u64,
+        mut has_space: F,
+    ) where
+        F: FnMut() -> bool,
+    {
+        if (self.feature_flags & feature_flags::HAS_BACKPRESSURE_WAKEUP) != 0 {
+            let Ok(waiters) = header_shm.try_atomic_u32(PRODUCER_WAITERS_OFFSET) else {
+                std::thread::sleep(std::time::Duration::from_micros(backoff_us));
+                return;
+            };
+            let Ok(epoch_atom) = header_shm.try_atomic_u32(SPACE_EPOCH_OFFSET) else {
+                std::thread::sleep(std::time::Duration::from_micros(backoff_us));
+                return;
+            };
+            waiters.fetch_add(1, Ordering::SeqCst);
+            let epoch = epoch_atom.load(Ordering::SeqCst);
+            if !has_space() {
+                futex_wait_shared(epoch_atom, epoch, max_wait_ms.clamp(1, 10));
+            }
+            waiters.fetch_sub(1, Ordering::Release);
+        } else {
+            let sleep_us = backoff_us.min((max_wait_ms as u64).saturating_mul(1000).max(50));
+            std::thread::sleep(std::time::Duration::from_micros(sleep_us));
         }
     }
 }
@@ -219,6 +257,26 @@ impl ConsumerWakeup {
 
         // 4. Resume
         wait_state.store(WAIT_RUNNING, Ordering::Relaxed);
+    }
+
+    /// Wakes any producers blocked on `space_epoch` after advancing ring `head` (Spec Section 10.3.2).
+    ///
+    /// Zero steady-state overhead when `HAS_BACKPRESSURE_WAKEUP` is unset or `producer_waiters == 0`.
+    #[inline]
+    pub fn notify_space_available(&self, header_shm: &ShmMapping) {
+        if (self.feature_flags & feature_flags::HAS_BACKPRESSURE_WAKEUP) == 0 {
+            return;
+        }
+        fence(Ordering::SeqCst);
+        let Ok(waiters) = header_shm.try_atomic_u32(PRODUCER_WAITERS_OFFSET) else {
+            return;
+        };
+        if waiters.load(Ordering::Relaxed) > 0
+            && let Ok(epoch_atom) = header_shm.try_atomic_u32(SPACE_EPOCH_OFFSET)
+        {
+            epoch_atom.fetch_add(1, Ordering::Release);
+            futex_wake_shared(epoch_atom, i32::MAX);
+        }
     }
 }
 

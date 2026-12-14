@@ -79,11 +79,63 @@ pub mod feature_flags {
     pub const HAS_MMAP_STAGED_SOA: u32 = 0x0000_0004;
     pub const HAS_ATTR_SET_DICT: u32 = 0x0000_0008;
     pub const HAS_UDS_DOORBELL: u32 = 0x0000_0010;
+    pub const HAS_BACKPRESSURE_WAKEUP: u32 = 0x0000_0020;
+    pub const HAS_FILE_PRIORITY: u32 = 0x0000_0040;
     pub const ALL_KNOWN_MASK: u32 = HAS_FUTEX_WAKEUP
         | HAS_COLUMNAR_SOA
         | HAS_MMAP_STAGED_SOA
         | HAS_ATTR_SET_DICT
-        | HAS_UDS_DOORBELL;
+        | HAS_UDS_DOORBELL
+        | HAS_BACKPRESSURE_WAKEUP
+        | HAS_FILE_PRIORITY;
+}
+
+/// Per-file policy flags packed in byte `61` of `FileHeader` when `HAS_FILE_PRIORITY` is set (ADR-010).
+pub mod file_policy_flags {
+    /// Requests that the collector apply per-file `ExportBackpressure::Block` on this file even
+    /// when the collector's global `--export-backpressure` default is `drop`.
+    pub const REQUEST_COLLECTOR_BACKPRESSURE_BLOCK: u8 = 0x01;
+    pub const KNOWN_MASK: u8 = REQUEST_COLLECTOR_BACKPRESSURE_BLOCK;
+}
+
+/// Priority class stored in byte `60` of `FileHeader` when `HAS_FILE_PRIORITY` is set (ADR-010).
+///
+/// Encoding intentionally assigns `0 = Normal` so legacy v2.0 files (`reserved_0 = 0`) default to `Normal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum FilePriority {
+    /// Default priority (also assumed for v2.0 files without `HAS_FILE_PRIORITY`).
+    #[default]
+    Normal = 0,
+    /// Highest priority (P0 — e.g., audit logs, head-sampled traces, SLO metrics).
+    Critical = 1,
+    /// Elevated priority (P1).
+    High = 2,
+    /// Lowest priority (P3 — e.g., high-volume access/debug telemetry).
+    BestEffort = 3,
+}
+
+impl FilePriority {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Critical),
+            2 => Some(Self::High),
+            3 => Some(Self::BestEffort),
+            _ => None,
+        }
+    }
+
+    /// Strict scheduling rank where smaller values have higher priority (`Critical=0 < High=1 < Normal=2 < BestEffort=3`).
+    #[inline]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Critical => 0,
+            Self::High => 1,
+            Self::Normal => 2,
+            Self::BestEffort => 3,
+        }
+    }
 }
 
 /// Producer lifecycle state stored in `FileHeader.producer_state` (offset `72`).
@@ -224,8 +276,12 @@ pub struct FileHeader {
     pub collector_heartbeat_ns: u64,
     pub dropped_frames: u64,
     pub dropped_bytes: u64,
+    pub backpressure_waits: u64,
+    pub shed_frames: u64,
     pub wait_state: u32,
     pub wake_epoch: u32,
+    pub producer_waiters: u32,
+    pub space_epoch: u32,
 }
 
 impl FileHeader {
@@ -250,9 +306,13 @@ impl FileHeader {
         buf[80..88].copy_from_slice(&self.collector_heartbeat_ns.to_le_bytes());
         buf[88..96].copy_from_slice(&self.dropped_frames.to_le_bytes());
         buf[96..104].copy_from_slice(&self.dropped_bytes.to_le_bytes());
+        buf[104..112].copy_from_slice(&self.backpressure_waits.to_le_bytes());
+        buf[112..120].copy_from_slice(&self.shed_frames.to_le_bytes());
         // CL2 (128..192)
         buf[128..132].copy_from_slice(&self.wait_state.to_le_bytes());
         buf[132..136].copy_from_slice(&self.wake_epoch.to_le_bytes());
+        buf[136..140].copy_from_slice(&self.producer_waiters.to_le_bytes());
+        buf[140..144].copy_from_slice(&self.space_epoch.to_le_bytes());
         buf
     }
 
@@ -295,8 +355,20 @@ impl FileHeader {
         let file_generation = read_u64_le(buf, 48);
         let producer_pid = read_u32_le(buf, 56);
         let reserved_0 = read_u32_le(buf, 60);
-        if reserved_0 != 0 {
-            return Err(ProtocolError::NonZeroReserved);
+        if feature_flags & feature_flags::HAS_FILE_PRIORITY == 0 {
+            if reserved_0 != 0 {
+                return Err(ProtocolError::NonZeroReserved);
+            }
+        } else {
+            let prio_byte = (reserved_0 & 0xFF) as u8;
+            let policy_byte = ((reserved_0 >> 8) & 0xFF) as u8;
+            let upper_reserved = reserved_0 >> 16;
+            if FilePriority::from_u8(prio_byte).is_none()
+                || (policy_byte & !file_policy_flags::KNOWN_MASK) != 0
+                || upper_reserved != 0
+            {
+                return Err(ProtocolError::NonZeroReserved);
+            }
         }
 
         let producer_heartbeat_ns = read_u64_le(buf, 64);
@@ -305,8 +377,12 @@ impl FileHeader {
         let collector_heartbeat_ns = read_u64_le(buf, 80);
         let dropped_frames = read_u64_le(buf, 88);
         let dropped_bytes = read_u64_le(buf, 96);
+        let backpressure_waits = read_u64_le(buf, 104);
+        let shed_frames = read_u64_le(buf, 112);
         let wait_state = read_u32_le(buf, 128);
         let wake_epoch = read_u32_le(buf, 132);
+        let producer_waiters = read_u32_le(buf, 136);
+        let space_epoch = read_u32_le(buf, 140);
 
         Ok(Self {
             magic,
@@ -325,9 +401,50 @@ impl FileHeader {
             collector_heartbeat_ns,
             dropped_frames,
             dropped_bytes,
+            backpressure_waits,
+            shed_frames,
             wait_state,
             wake_epoch,
+            producer_waiters,
+            space_epoch,
         })
+    }
+
+    /// Encodes `FilePriority` and per-file policy flags into header offset `60..64` (`HAS_FILE_PRIORITY`).
+    #[inline]
+    pub const fn encode_priority_meta(
+        priority: FilePriority,
+        request_collector_backpressure_block: bool,
+    ) -> u32 {
+        let policy = if request_collector_backpressure_block {
+            file_policy_flags::REQUEST_COLLECTOR_BACKPRESSURE_BLOCK
+        } else {
+            0
+        };
+        (priority as u32) | ((policy as u32) << 8)
+    }
+
+    /// Returns this file's declared [`FilePriority`] (`Normal` when `HAS_FILE_PRIORITY` is unset).
+    #[inline]
+    pub const fn file_priority(&self) -> FilePriority {
+        if self.feature_flags & feature_flags::HAS_FILE_PRIORITY == 0 {
+            return FilePriority::Normal;
+        }
+        match FilePriority::from_u8((self.reserved_0 & 0xFF) as u8) {
+            Some(p) => p,
+            None => FilePriority::Normal,
+        }
+    }
+
+    /// Returns `true` when this file requests per-file collector `ExportBackpressure::Block`
+    /// (`HAS_FILE_PRIORITY` + `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`).
+    #[inline]
+    pub const fn requests_collector_backpressure_block(&self) -> bool {
+        if self.feature_flags & feature_flags::HAS_FILE_PRIORITY == 0 {
+            return false;
+        }
+        let policy = ((self.reserved_0 >> 8) & 0xFF) as u8;
+        (policy & file_policy_flags::REQUEST_COLLECTOR_BACKPRESSURE_BLOCK) != 0
     }
 
     /// Returns the effective dictionary budget (`64 MiB` when `max_dict_bytes == 0`).
@@ -539,6 +656,11 @@ pub struct FileConfig {
     pub max_dict_bytes: u64,
     pub feature_flags: u32,
     pub tombstone_timeout_ms: u32,
+    /// Multi-file priority class (`ADR-010`, encoded via `HAS_FILE_PRIORITY` when non-default).
+    pub file_priority: FilePriority,
+    /// When `true`, sets `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK` so the collector applies
+    /// per-file `ExportBackpressure::Block` on this file even when global default is `drop`.
+    pub request_collector_backpressure_block: bool,
 }
 
 impl FileConfig {
@@ -574,6 +696,8 @@ impl FileConfig {
                 max_dict_bytes: 8 * 1024 * 1024,
                 feature_flags: default_flags,
                 tombstone_timeout_ms: DEFAULT_TOMBSTONE_TIMEOUT_MS,
+                file_priority: FilePriority::Normal,
+                request_collector_backpressure_block: false,
             },
             SizingPreset::Standard8MiB => Self {
                 metrics: LaneConfig {
@@ -601,6 +725,8 @@ impl FileConfig {
                 max_dict_bytes: 32 * 1024 * 1024,
                 feature_flags: default_flags,
                 tombstone_timeout_ms: DEFAULT_TOMBSTONE_TIMEOUT_MS,
+                file_priority: FilePriority::Normal,
+                request_collector_backpressure_block: false,
             },
             SizingPreset::HighThroughput32MiB => Self {
                 metrics: LaneConfig {
@@ -628,6 +754,8 @@ impl FileConfig {
                 max_dict_bytes: 64 * 1024 * 1024,
                 feature_flags: default_flags,
                 tombstone_timeout_ms: DEFAULT_TOMBSTONE_TIMEOUT_MS,
+                file_priority: FilePriority::Normal,
+                request_collector_backpressure_block: false,
             },
             SizingPreset::Extreme128MiB => Self {
                 metrics: LaneConfig {
@@ -655,6 +783,8 @@ impl FileConfig {
                 max_dict_bytes: 128 * 1024 * 1024,
                 feature_flags: default_flags,
                 tombstone_timeout_ms: DEFAULT_TOMBSTONE_TIMEOUT_MS,
+                file_priority: FilePriority::Normal,
+                request_collector_backpressure_block: false,
             },
         }
     }
@@ -689,6 +819,8 @@ impl FileConfig {
                 | feature_flags::HAS_COLUMNAR_SOA
                 | feature_flags::HAS_ATTR_SET_DICT,
             tombstone_timeout_ms: DEFAULT_TOMBSTONE_TIMEOUT_MS,
+            file_priority: FilePriority::Normal,
+            request_collector_backpressure_block: false,
         }
     }
 

@@ -43,6 +43,7 @@ type Config struct {
 	ProducerPID           uint32 // 0 => os.Getpid()
 	MaxStringCache        int    // 0 => DefaultMaxStringCache (16384)
 	MaxAttrSetCache       int    // 0 => DefaultMaxAttrSetCache (16384)
+	Overflow              OverflowConfig
 }
 
 // SizingPreset represents the 4 recommended Spec §11.3 deployment presets.
@@ -65,6 +66,7 @@ func DefaultConfig(preset SizingPreset) Config {
 		EnableAttrSetDict:     true,
 		MetricFlushInterval:   2 * time.Millisecond,
 		HeartbeatInterval:     1 * time.Second,
+		Overflow:              OverflowConfigFromEnv(),
 	}
 
 	switch preset {
@@ -161,6 +163,9 @@ func CreateWriter(path string, cfg Config) (*Writer, error) {
 	}
 	if cfg.EnableUDSDoorbell {
 		featureFlags |= FeatureUDSDoorbell
+	}
+	if cfg.Overflow.usesBlocking() && cfg.EnableFutexWakeup {
+		featureFlags |= FeatureBackpressureWakeup
 	}
 
 	// Compute contiguous 64-byte-aligned layout starting at offset 448 (0x01C0) using checked arithmetic.
@@ -283,6 +288,13 @@ func CreateWriter(path string, cfg Config) (*Writer, error) {
 	if fd < 0 {
 		return nil, fmt.Errorf("otlp-mmap: failed to allocate unique temp file for %s", path)
 	}
+	// Explicitly apply 0o660 regardless of process umask (e.g. default 0022) so a
+	// separate-UID node collector in the shared group retains RW access to ring cursors.
+	if err := unix.Fchmod(fd, 0o660); err != nil {
+		_ = unix.Close(fd)
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("otlp-mmap: fchmod(0660) %s: %w", tmpPath, err)
+	}
 
 	f := os.NewFile(uintptr(fd), path)
 	cleanup := func(mapped []byte, n *notifier) {
@@ -354,9 +366,9 @@ func CreateWriter(path string, cfg Config) (*Writer, error) {
 	hdrAtomics := bindHeaderAtomics(buf)
 	notify := newNotifier(hdrAtomics, path, featureFlags)
 
-	metricsLane := newHybridLane(buf, LaneDirOffset+0*LaneDescriptorSize, descs[0], hdrAtomics, notify, false)
-	tracesLane := newHybridLane(buf, LaneDirOffset+1*LaneDescriptorSize, descs[1], hdrAtomics, notify, false)
-	logsLane := newHybridLane(buf, LaneDirOffset+2*LaneDescriptorSize, descs[2], hdrAtomics, notify, false)
+	metricsLane := newHybridLane(buf, LaneDirOffset+0*LaneDescriptorSize, descs[0], hdrAtomics, notify, false, cfg.Overflow, startTS)
+	tracesLane := newHybridLane(buf, LaneDirOffset+1*LaneDescriptorSize, descs[1], hdrAtomics, notify, false, cfg.Overflow, startTS)
+	logsLane := newHybridLane(buf, LaneDirOffset+2*LaneDescriptorSize, descs[2], hdrAtomics, notify, false, cfg.Overflow, startTS)
 
 	maxScratch := descs[0].MaxFrameSize
 	if descs[1].MaxFrameSize > maxScratch {
@@ -505,6 +517,26 @@ func (w *Writer) LogsDroppedFrames() uint64 {
 	return w.logsLane.laneDrops.Load()
 }
 
+// BackpressureWaits returns cumulative writes that entered backpressure wait (ADR-010).
+func (w *Writer) BackpressureWaits() uint64 {
+	w.closeMu.RLock()
+	defer w.closeMu.RUnlock()
+	if w.closed.Load() {
+		return 0
+	}
+	return w.hdrAtomics.backpressureWaits.Load()
+}
+
+// ShedFrames returns cumulative frames proactively shed at the fill watermark (ADR-010).
+func (w *Writer) ShedFrames() uint64 {
+	w.closeMu.RLock()
+	defer w.closeMu.RUnlock()
+	if w.closed.Load() {
+		return 0
+	}
+	return w.hdrAtomics.shedFrames.Load()
+}
+
 // WriteMeasurementDirect writes a single Measurement immediately using Codec 0x01
 // (zero-alloc steady-state hot path via pooled scratch buffer).
 func (w *Writer) WriteMeasurementDirect(m *Measurement) error {
@@ -611,6 +643,12 @@ func (w *Writer) WriteLogEvent(l *LogEvent) error {
 	defer w.closeMu.RUnlock()
 	if w.closed.Load() {
 		return ErrClosed
+	}
+	if w.logsLane.overflow.ShedWatermarkPct > 0 &&
+		l.SeverityNumber < w.logsLane.overflow.ShedMinLogSeverity &&
+		w.logsLane.isAboveShedWatermark() {
+		w.logsLane.recordShed(64)
+		return ErrRingFull
 	}
 	bp := w.scratchPool.Get().(*[]byte)
 	buf := (*bp)[:0]

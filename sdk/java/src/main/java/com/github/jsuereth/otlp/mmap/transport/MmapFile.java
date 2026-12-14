@@ -98,11 +98,14 @@ public final class MmapFile implements AutoCloseable {
         this.wakeup = new WakeupNotifier(
                 segment, path, config.futexWakeup(), config.udsDoorbell(), lifecycleLock, unmapped);
         this.metricsLane = new LaneWriter(
-                segment, layout.metricsLane(), config.tombstoneTimeoutMs(), wakeup, lifecycleLock, unmapped);
+                segment, layout.metricsLane(), config.tombstoneTimeoutMs(), wakeup, lifecycleLock, unmapped,
+                config.overflowConfig(), config.startTimeUnixNano());
         this.tracesLane = new LaneWriter(
-                segment, layout.tracesLane(), config.tombstoneTimeoutMs(), wakeup, lifecycleLock, unmapped);
+                segment, layout.tracesLane(), config.tombstoneTimeoutMs(), wakeup, lifecycleLock, unmapped,
+                config.overflowConfig(), config.startTimeUnixNano());
         this.logsLane = new LaneWriter(
-                segment, layout.logsLane(), config.tombstoneTimeoutMs(), wakeup, lifecycleLock, unmapped);
+                segment, layout.logsLane(), config.tombstoneTimeoutMs(), wakeup, lifecycleLock, unmapped,
+                config.overflowConfig(), config.startTimeUnixNano());
 
         // 5. Publish initial heartbeat and producer_state = ACTIVE (1) with Release ordering
         Atomics.setLongOpaque(segment, HDR_PRODUCER_HEARTBEAT_NS_OFF, config.startTimeUnixNano());
@@ -304,6 +307,30 @@ public final class MmapFile implements AutoCloseable {
                 return 0L;
             }
             return Atomics.getLongOpaque(segment, HDR_DROPPED_BYTES_OFF);
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
+    }
+
+    public long backpressureWaits() {
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return 0L;
+            }
+            return Atomics.getLongOpaque(segment, HDR_BACKPRESSURE_WAITS_OFF);
+        } finally {
+            lifecycleLock.unlockRead(stamp);
+        }
+    }
+
+    public long shedFrames() {
+        long stamp = lifecycleLock.readLock();
+        try {
+            if (unmapped.get()) {
+                return 0L;
+            }
+            return Atomics.getLongOpaque(segment, HDR_SHED_FRAMES_OFF);
         } finally {
             lifecycleLock.unlockRead(stamp);
         }

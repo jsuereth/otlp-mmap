@@ -4,16 +4,38 @@ OTLP-MMAP publishes all release artifacts through GitHub alone (GitHub Releases,
 
 See [`design/PUBLISHING_PLAN.md`](design/PUBLISHING_PLAN.md) for the packaging layout and design rationale.
 
-## Pre-Release Version Checklist
+## Single-Source-of-Truth Version Bump
 
-Before running the release workflow for `vX.Y.Z`, make sure the target version is updated, tested, and merged to `main` (with CI and Security Audit green):
+The canonical release version lives in the root [`VERSION`](VERSION) file and is enforced in CI (`python3 scripts/bump_version.py --check`) and before every release (`.github/scripts/verify_release_version.py`) across all 20 tracked manifests, Helm charts, Kustomize manifests, and documentation files.
 
-- [ ] [`rust/Cargo.toml`](rust/Cargo.toml) — set `[workspace.package] version = "X.Y.Z"` and refresh `rust/Cargo.lock` (validated automatically by `resolve-version`; inherited by all workspace crates including `otlp-mmap-pybindings`)
-- [ ] [`rust/crates/otlp-mmap-pybindings/pyproject.toml`](rust/crates/otlp-mmap-pybindings/pyproject.toml) — set `version = "X.Y.Z"` to match `rust/Cargo.toml`
-- [ ] [`sdk/python/pyproject.toml`](sdk/python/pyproject.toml) — set `version = "X.Y.Z"` and update the `otlp-mmap-pybindings>=X.Y.Z` dependency bound
-- [ ] [`sdk/nodejs/package.json`](sdk/nodejs/package.json) and [`sdk/nodejs/package-lock.json`](sdk/nodejs/package-lock.json) — set `"version": "X.Y.Z"`
-- [ ] [`sdk/java/pom.xml`](sdk/java/pom.xml) — set `<version>X.Y.Z-SNAPSHOT</version>` (and keep [`demos/vs-pure-sdk/java-server/pom.xml`](demos/vs-pure-sdk/java-server/pom.xml) aligned; the release workflow strips `-SNAPSHOT` to `X.Y.Z` when packaging)
-- [ ] Documentation version examples in [`docs/deploying-the-collector.md`](docs/deploying-the-collector.md) and [`docs/sdks/`](docs/sdks/) (`go.md`, `rust.md`, `java.md`, `python.md`, `nodejs.md`)
+### Option 1: One-Click Release Prep PR (Recommended)
+
+1. Open **Actions → Bump Version & Open Release Prep PR → Run workflow**.
+2. Choose `patch`, `minor`, or `major` (or enter an exact `version`, e.g., `0.3.0`).
+3. Review and merge the auto-opened `release/vX.Y.Z` pull request once CI passes.
+
+### Option 2: Local One-Command Bump
+
+```bash
+# Preview every file that will be updated
+python3 scripts/bump_version.py --bump patch --dry-run
+
+# Atomically update VERSION + all 5 SDKs, Helm chart/values, Kustomize, and docs
+python3 scripts/bump_version.py --set 0.3.0
+
+# Refresh Rust workspace lockfile & verify zero drift
+(cd rust && cargo update --workspace)
+python3 scripts/bump_version.py --check
+```
+
+Files kept in sync automatically by [`scripts/bump_version.py`](scripts/bump_version.py):
+- Root [`VERSION`](VERSION)
+- Rust: [`rust/Cargo.toml`](rust/Cargo.toml), [`rust/crates/otlp-mmap-pybindings/pyproject.toml`](rust/crates/otlp-mmap-pybindings/pyproject.toml)
+- Python: [`sdk/python/pyproject.toml`](sdk/python/pyproject.toml) (version + `otlp-mmap-pybindings>=X.Y.Z`)
+- Node.js: [`sdk/nodejs/package.json`](sdk/nodejs/package.json), [`sdk/nodejs/package-lock.json`](sdk/nodejs/package-lock.json), [`demos/vs-pure-sdk/nodejs-server/package.json`](demos/vs-pure-sdk/nodejs-server/package.json)
+- Java: [`sdk/java/pom.xml`](sdk/java/pom.xml) & [`demos/vs-pure-sdk/java-server/pom.xml`](demos/vs-pure-sdk/java-server/pom.xml) (`X.Y.Z-SNAPSHOT`; release workflow strips `-SNAPSHOT`)
+- Kubernetes: [`deploy/helm/otlp-mmap-collector/Chart.yaml`](deploy/helm/otlp-mmap-collector/Chart.yaml), [`deploy/helm/otlp-mmap-collector/values.yaml`](deploy/helm/otlp-mmap-collector/values.yaml), [`deploy/k8s/node-daemonset/daemonset.yaml`](deploy/k8s/node-daemonset/daemonset.yaml)
+- Docs: [`docs/deploying-the-collector.md`](docs/deploying-the-collector.md), [`docs/kubernetes-deployment.md`](docs/kubernetes-deployment.md), [`docs/sdks/`](docs/sdks/) (`go.md`, `rust.md`, `java.md`, `python.md`, `nodejs.md`), and `RELEASING.md`
 
 ## Cutting a Release (GitHub Actions)
 

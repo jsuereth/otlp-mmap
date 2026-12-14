@@ -10,6 +10,301 @@ use std::io;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// ============================================================================
+// Process-Wide SIGBUS Quarantine Guard (`R-04`)
+//
+// On POSIX/Linux, a compromised producer with write access to a regular tmpfs
+// file can invoke `ftruncate(fd, 0)` while `otlp-mmap-collector` holds an
+// active `MAP_SHARED` mapping, triggering `SIGBUS` on the next page fault.
+//
+// Rather than crashing the shared node collector (or using UB-prone
+// `siglongjmp` across Rust frames), this guard tracks active `ShmMapping` and
+// `ShmReadOnlyMapping` virtual ranges in a fixed, lock-free atomic table
+// (0 ns hot-path cost). When `SIGBUS` fires inside a tracked mapping:
+//   1. The async-signal-safe `SA_SIGINFO` handler atomically replaces the
+//      faulting VMA with demand-paged zero pages at the exact same address via
+//      `mmap(base, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)`.
+//   2. Marks the slot `poisoned = true` and returns normally.
+//   3. The faulting instruction retries cleanly against valid zero pages;
+//      `FileProcessor` observes `is_poisoned()` on the very next check and
+//      immediately quarantines only that `(path, generation)` while sibling
+//      pods continue draining uninterrupted.
+// ============================================================================
+
+#[cfg(unix)]
+mod sigbus_guard {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+
+    const MAX_SLOTS: usize = 512;
+
+    const SLOT_EMPTY: u8 = 0;
+    const SLOT_INIT: u8 = 1;
+    const SLOT_ACTIVE: u8 = 2;
+    const SLOT_FAULTING: u8 = 3;
+    const SLOT_POISONED: u8 = 4;
+
+    struct GuardSlot {
+        state: AtomicU8,
+        base: AtomicUsize,
+        len: AtomicUsize,
+        prot: AtomicU32,
+        poisoned: AtomicBool,
+    }
+
+    impl GuardSlot {
+        const fn new() -> Self {
+            Self {
+                state: AtomicU8::new(SLOT_EMPTY),
+                base: AtomicUsize::new(0),
+                len: AtomicUsize::new(0),
+                prot: AtomicU32::new(0),
+                poisoned: AtomicBool::new(false),
+            }
+        }
+    }
+
+    static SLOTS: [GuardSlot; MAX_SLOTS] = [const { GuardSlot::new() }; MAX_SLOTS];
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    /// Installs the process-wide `SA_SIGINFO` `SIGBUS` quarantine handler (idempotent).
+    ///
+    /// Unrelated `SIGBUS` faults outside registered shared-memory ranges restore
+    /// `SIG_DFL` and re-raise `SIGBUS` so genuine bugs still crash with a core dump.
+    pub fn install() -> io::Result<()> {
+        if INSTALLED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = sigbus_handler as *const () as usize;
+            act.sa_flags = libc::SA_SIGINFO;
+            libc::sigemptyset(&mut act.sa_mask);
+            if libc::sigaction(libc::SIGBUS, &act, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        INSTALLED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Returns `true` if `install()` has succeeded in this process.
+    #[inline]
+    pub fn is_installed() -> bool {
+        INSTALLED.load(Ordering::Acquire)
+    }
+
+    /// Registers a live mapping range in the lock-free `SIGBUS` guard table.
+    pub fn register(base: usize, len: usize, writable: bool) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let prot = if writable {
+            (libc::PROT_READ | libc::PROT_WRITE) as u32
+        } else {
+            libc::PROT_READ as u32
+        };
+        for (idx, slot) in SLOTS.iter().enumerate() {
+            if slot
+                .state
+                .compare_exchange(SLOT_EMPTY, SLOT_INIT, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.base.store(base, Ordering::Relaxed);
+                slot.len.store(len, Ordering::Relaxed);
+                slot.prot.store(prot, Ordering::Relaxed);
+                slot.poisoned.store(false, Ordering::Relaxed);
+                slot.state.store(SLOT_ACTIVE, Ordering::Release);
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff a `SIGBUS` truncation fault was caught for this mapping slot.
+    #[inline]
+    pub fn is_poisoned(slot_idx: Option<usize>) -> bool {
+        let Some(idx) = slot_idx else {
+            return false;
+        };
+        SLOTS[idx].poisoned.load(Ordering::Acquire)
+    }
+
+    /// Unregisters a mapping slot BEFORE `munmap` runs, spinning past any concurrent
+    /// `SIGBUS` handler transition so `MAP_FIXED` can never race with `munmap`.
+    pub fn unregister(slot_idx: Option<usize>) {
+        let Some(idx) = slot_idx else {
+            return;
+        };
+        let slot = &SLOTS[idx];
+        loop {
+            match slot.state.load(Ordering::Acquire) {
+                SLOT_FAULTING => std::hint::spin_loop(),
+                cur @ (SLOT_ACTIVE | SLOT_POISONED) => {
+                    if slot
+                        .state
+                        .compare_exchange(cur, SLOT_EMPTY, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    extern "C" fn sigbus_handler(
+        sig: libc::c_int,
+        info: *mut libc::siginfo_t,
+        _ucontext: *mut libc::c_void,
+    ) {
+        if !info.is_null() {
+            // SAFETY: Kernel delivers a valid `siginfo_t` for `SA_SIGINFO` handlers.
+            let fault_addr = unsafe { (*info).si_addr() } as usize;
+            for slot in &SLOTS {
+                let st = slot.state.load(Ordering::Acquire);
+                if st != SLOT_ACTIVE && st != SLOT_FAULTING && st != SLOT_POISONED {
+                    continue;
+                }
+                let base = slot.base.load(Ordering::Relaxed);
+                let len = slot.len.load(Ordering::Relaxed);
+                if fault_addr < base || fault_addr.wrapping_sub(base) >= len {
+                    continue;
+                }
+
+                // Matched a tracked OTLP-MMAP shared mapping.
+                if st == SLOT_POISONED {
+                    return;
+                }
+                if st == SLOT_FAULTING {
+                    while slot.state.load(Ordering::Acquire) == SLOT_FAULTING {
+                        std::hint::spin_loop();
+                    }
+                    return;
+                }
+
+                if slot
+                    .state
+                    .compare_exchange(
+                        SLOT_ACTIVE,
+                        SLOT_FAULTING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let prot = slot.prot.load(Ordering::Relaxed) as libc::c_int;
+                    // SAFETY: `base` and `len` identify an active page-aligned `ShmMapping`
+                    // VMA owned by a live Rust reference on this thread. Replacing it with
+                    // `MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED` is a single kernel syscall
+                    // that swaps out the truncated file pages for demand-paged zero pages.
+                    let mapped = unsafe {
+                        libc::mmap(
+                            base as *mut libc::c_void,
+                            len,
+                            prot,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                            -1,
+                            0,
+                        )
+                    };
+                    slot.poisoned.store(true, Ordering::Release);
+                    slot.state.store(SLOT_POISONED, Ordering::Release);
+                    if mapped != libc::MAP_FAILED {
+                        return;
+                    }
+                    // On catastrophic `mmap` failure (OOM), fall through to default `SIGBUS`.
+                    break;
+                } else {
+                    while slot.state.load(Ordering::Acquire) == SLOT_FAULTING {
+                        std::hint::spin_loop();
+                    }
+                    if slot.state.load(Ordering::Acquire) == SLOT_POISONED {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Unrelated SIGBUS: restore default handler and re-raise immediately.
+        unsafe {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut dfl.sa_mask);
+            libc::sigaction(sig, &dfl, std::ptr::null_mut());
+            libc::raise(sig);
+        }
+    }
+}
+
+/// Installs the process-wide POSIX `SIGBUS` quarantine guard (`R-04`).
+///
+/// Safe to call multiple times (idempotent). On non-Unix platforms this is a no-op.
+pub fn install_sigbus_guard() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        sigbus_guard::install()
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
+/// Returns `true` if the POSIX `SIGBUS` quarantine guard is installed in this process.
+#[inline]
+pub fn is_sigbus_guard_installed() -> bool {
+    #[cfg(unix)]
+    {
+        sigbus_guard::is_installed()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// RAII handle that unregisters a guarded mapping BEFORE `_mmap` is unmapped on drop.
+struct GuardHandle {
+    #[cfg(unix)]
+    slot: Option<usize>,
+}
+
+impl GuardHandle {
+    fn register(_base: usize, _len: usize, _writable: bool) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                slot: sigbus_guard::register(_base, _len, _writable),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    #[inline]
+    fn is_poisoned(&self) -> bool {
+        #[cfg(unix)]
+        {
+            sigbus_guard::is_poisoned(self.slot)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for GuardHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        sigbus_guard::unregister(self.slot);
+    }
+}
+
 /// Atomically copies `dst.len()` bytes from `[off .. off + dst.len())` of a page-aligned
 /// `MAP_SHARED` mapping into consumer-private memory using relaxed `AtomicU64` + `AtomicU8` loads.
 ///
@@ -76,6 +371,9 @@ unsafe fn copy_from_raw_shm_relaxed(
 /// cross-process atomic and disjoint byte-range operations without creating
 /// aliasing `&mut [u8]` references.
 pub struct ShmMapping {
+    // Field drop order is declaration order: `_guard` MUST be dropped BEFORE `_mmap`
+    // so the SIGBUS guard table entry is cleared before `munmap` frees the virtual range.
+    _guard: GuardHandle,
     // Kept alive for the lifetime of `base`; never accessed via `&mut [u8]` after construction.
     _mmap: MmapMut,
     base: *mut u8,
@@ -97,11 +395,20 @@ impl ShmMapping {
         let mut mmap = unsafe { MmapOptions::new().offset(offset).len(len).map_mut(file)? };
         let base = mmap.as_mut_ptr();
         let actual_len = mmap.len();
+        let _guard = GuardHandle::register(base as usize, actual_len, true);
         Ok(Self {
+            _guard,
             _mmap: mmap,
             base,
             len: actual_len,
         })
+    }
+
+    /// Returns `true` if a concurrent `ftruncate()` triggered `SIGBUS` on this mapping
+    /// and the quarantine guard replaced it with zero pages (`R-04`).
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self._guard.is_poisoned()
     }
 
     #[inline]
@@ -372,6 +679,8 @@ impl ShmMapping {
 
 /// Read-only memory-mapped region used for growable Dictionary v2 reader remaps.
 pub struct ShmReadOnlyMapping {
+    // `_guard` MUST be declared before `_mmap` so unregister runs before `munmap`.
+    _guard: GuardHandle,
     _mmap: Mmap,
     base: *const u8,
     len: usize,
@@ -390,11 +699,19 @@ impl ShmReadOnlyMapping {
         let mmap = unsafe { MmapOptions::new().offset(offset).len(len).map(file)? };
         let base = mmap.as_ptr();
         let actual_len = mmap.len();
+        let _guard = GuardHandle::register(base as usize, actual_len, false);
         Ok(Self {
+            _guard,
             _mmap: mmap,
             base,
             len: actual_len,
         })
+    }
+
+    /// Returns `true` if a concurrent `ftruncate()` triggered `SIGBUS` on this mapping (`R-04`).
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self._guard.is_poisoned()
     }
 
     #[inline]
@@ -477,7 +794,7 @@ impl ShmReadOnlyMapping {
 #[cfg(target_os = "linux")]
 pub fn futex_wait_shared(futex_word: &AtomicU32, expected: u32, timeout_ms: u32) {
     let ts = libc::timespec {
-        tv_sec: (timeout_ms / 1000) as libc::time_t,
+        tv_sec: (timeout_ms / 1000) as _,
         tv_nsec: ((timeout_ms % 1000) as libc::c_long) * 1_000_000,
     };
     let ptr: *const u32 = futex_word as *const AtomicU32 as *const u32;

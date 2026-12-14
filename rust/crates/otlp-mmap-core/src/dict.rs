@@ -15,7 +15,7 @@ use crate::shm::{ShmMapping, ShmReadOnlyMapping};
 use ahash::AHashMap;
 use parking_lot::{Mutex, RwLock};
 use std::fs::File;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 // Dictionary header offsets relative to `dict_offset` (64 B total)
@@ -366,6 +366,7 @@ pub struct DictionaryReader {
     max_dict_bytes: u64,
     max_mapped_file_len: u64,
     mapping: RwLock<ShmReadOnlyMapping>,
+    poisoned: AtomicBool,
     cache_bytes: AtomicUsize,
     max_cache_bytes: usize,
     strings: TwoTierCache<String, 1024>,
@@ -429,6 +430,7 @@ impl DictionaryReader {
             max_dict_bytes: clamped_max_dict,
             max_mapped_file_len,
             mapping: RwLock::new(mapping),
+            poisoned: AtomicBool::new(false),
             cache_bytes: AtomicUsize::new(0),
             max_cache_bytes,
             strings: TwoTierCache::new(),
@@ -443,6 +445,19 @@ impl DictionaryReader {
     #[inline]
     pub fn cached_bytes(&self) -> usize {
         self.cache_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if a `SIGBUS` truncation fault was observed on this dictionary mapping.
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        if self.poisoned.load(Ordering::Acquire) {
+            return true;
+        }
+        let p = self.mapping.read().is_poisoned();
+        if p {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        p
     }
 
     /// Reads and caches a `String` entry (`ref == 0` returns empty string without touching mmap).
@@ -624,10 +639,17 @@ impl DictionaryReader {
     where
         F: FnOnce(&[u8]) -> Result<T, DictError>,
     {
+        if self.is_poisoned() {
+            return Err(DictError::Decode(ProtocolError::MappingTruncated));
+        }
         self.validate_ref_format(dict_ref)?;
         self.ensure_mapped_for(dict_ref as u64)?;
 
         let map = self.mapping.read();
+        if map.is_poisoned() {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(DictError::Decode(ProtocolError::MappingTruncated));
+        }
         let dict_off = self.dict_offset as usize;
         let cur_end = map
             .try_atomic_u64(dict_off + DICT_END_OFF)?
@@ -656,13 +678,23 @@ impl DictionaryReader {
         if entry_len <= STACK_DICT_SCRATCH_SIZE {
             let mut stack_buf = [0u8; STACK_DICT_SCRATCH_SIZE];
             map.copy_from_shm_relaxed(abs, &mut stack_buf[..entry_len])?;
+            let faulted = map.is_poisoned();
             drop(map);
+            if faulted {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(DictError::Decode(ProtocolError::MappingTruncated));
+            }
             let val = parse(&stack_buf[..entry_len])?;
             Ok((val, entry_len))
         } else {
             let mut heap_buf = vec![0u8; entry_len];
             map.copy_from_shm_relaxed(abs, &mut heap_buf)?;
+            let faulted = map.is_poisoned();
             drop(map);
+            if faulted {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(DictError::Decode(ProtocolError::MappingTruncated));
+            }
             let val = parse(&heap_buf)?;
             Ok((val, entry_len))
         }

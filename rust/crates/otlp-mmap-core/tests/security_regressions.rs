@@ -654,3 +654,55 @@ fn r17_salvage_staging_checks_frame_flags_and_checked_align_up() {
     // Verify LANE_DIR_OFFSET constant sanity
     assert_eq!(LANE_DIR_OFFSET, 256);
 }
+
+#[cfg(unix)]
+#[test]
+fn r04_sigbus_quarantine_guard_survives_ftruncate_and_isolates_sibling() {
+    otlp_mmap_core::shm::install_sigbus_guard().expect("install_sigbus_guard must succeed");
+    assert!(otlp_mmap_core::shm::is_sigbus_guard_installed());
+
+    let dir = tempdir().unwrap();
+    let victim_path = dir.path().join("victim.otlp");
+    let healthy_path = dir.path().join("healthy.otlp");
+
+    let victim_writer =
+        MmapWriter::create(&victim_path, FileConfig::minimal_conformance()).unwrap();
+    let healthy_writer =
+        MmapWriter::create(&healthy_path, FileConfig::minimal_conformance()).unwrap();
+
+    victim_writer
+        .write_mpsc(SignalKind::Metrics, CodecId::CompactBinary, b"before-trunc")
+        .unwrap();
+    healthy_writer
+        .write_mpsc(SignalKind::Metrics, CodecId::CompactBinary, b"healthy-1")
+        .unwrap();
+
+    let mut victim_reader = MmapReader::open(&victim_path).unwrap();
+    let mut healthy_reader = MmapReader::open(&healthy_path).unwrap();
+
+    // Malicious producer shrinks its own file to 0 bytes while collector holds active mmap!
+    let evil_fd = OpenOptions::new().write(true).open(&victim_path).unwrap();
+    evil_fd.set_len(0).unwrap();
+    drop(evil_fd);
+
+    // Touching the truncated mapping triggers SIGBUS -> MAP_FIXED|MAP_ANONYMOUS replacement
+    // and cleanly returns Err(ProtocolError::MappingTruncated) instead of crashing the process!
+    let err = victim_reader
+        .drain_all_lanes(16, 4096, |_, _, _| {})
+        .unwrap_err();
+    assert_eq!(err, ProtocolError::MappingTruncated);
+    assert!(victim_reader.is_poisoned());
+    drop(victim_reader);
+    drop(victim_writer);
+
+    // Sibling healthy file continues draining 100% uninterrupted!
+    healthy_writer
+        .write_mpsc(SignalKind::Metrics, CodecId::CompactBinary, b"healthy-2")
+        .unwrap();
+    let mut payloads = Vec::new();
+    healthy_reader
+        .drain_all_lanes(16, 4096, |_, _, p| payloads.push(p.to_vec()))
+        .unwrap();
+    assert!(!healthy_reader.is_poisoned());
+    assert_eq!(payloads, vec![b"healthy-1".to_vec(), b"healthy-2".to_vec()]);
+}

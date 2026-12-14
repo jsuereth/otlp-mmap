@@ -5,6 +5,7 @@ package mmap
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -55,6 +56,19 @@ func (n *notifier) Notify() {
 		}
 		n.udsMu.Unlock()
 	}
+}
+
+func (n *notifier) WaitForSpace(maxWait time.Duration, backoff time.Duration, _ func() bool) {
+	if maxWait > 10*time.Millisecond {
+		maxWait = 10 * time.Millisecond
+	}
+	if backoff > maxWait {
+		backoff = maxWait
+	}
+	if backoff < 50*time.Microsecond {
+		backoff = 50 * time.Microsecond
+	}
+	time.Sleep(backoff)
 }
 
 func (n *notifier) Close() {

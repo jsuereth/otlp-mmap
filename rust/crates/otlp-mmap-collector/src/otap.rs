@@ -10,17 +10,21 @@
 //! standard OTLP service requests (`ExportMetricsServiceRequest`, `ExportTraceServiceRequest`,
 //! `ExportLogsServiceRequest`).
 //!
-//! When OTAP export is enabled, [`OtapEncoder`] encodes each OTLP request into a reusable
-//! protobuf scratch buffer, wraps those bytes in `otel-arrow-dfe-pdata`'s zero-copy OTLP wire
-//! views (`RawMetricsData`, `RawTraceData`, `RawLogsData`), converts them to columnar
-//! [`OtapArrowRecords`], and serializes them through a stateful `Producer` into
-//! [`BatchArrowRecords`]. Keeping one [`OtapEncoder`] per bidirectional gRPC stream preserves
-//! Arrow IPC schemas and delta-encoded dictionaries across batches.
+//! When OTAP export is enabled, [`OtapEncoder`] converts telemetry directly into columnar
+//! [`OtapArrowRecords`] through zero-copy `otel-arrow-dfe-pdata-views` trait adapters
+//! ([`crate::otap_views`]) — supporting both native compact mmap batches
+//! ([`crate::CompactTracesBatch`], [`crate::CompactLogsBatch`]) and standard OTLP requests
+//! without intermediate protobuf serialization or wire re-parsing — and serializes them through
+//! a stateful `Producer` into [`BatchArrowRecords`]. Keeping one [`OtapEncoder`] per
+//! bidirectional gRPC stream preserves Arrow IPC schemas and delta-encoded dictionaries across
+//! batches.
 
+use crate::compact::{CompactLogsBatch, CompactTracesBatch};
 use crate::exporter::{
     OtlpCompression, is_oversized_resource_exhausted_msg, is_plaintext_non_loopback,
     is_status_retryable, normalize_endpoint,
 };
+use crate::otap_views::{ProtoLogsView, ProtoMetricsView, ProtoTracesView};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -42,7 +46,9 @@ use otel_arrow_dfe_pdata::{
         arrow_metrics_service_client::ArrowMetricsServiceClient,
         arrow_traces_service_client::ArrowTracesServiceClient,
     },
-    views::otlp::bytes::{logs::RawLogsData, metrics::RawMetricsData, traces::RawTraceData},
+};
+use otel_arrow_dfe_pdata_views::views::{
+    logs::LogsDataView, metrics::MetricsView, trace::TracesView,
 };
 use prost::Message;
 use std::fmt;
@@ -204,11 +210,12 @@ pub fn is_otap_error_retryable(err: &OtapError) -> bool {
 
 /// Stateful OTAP encoder wrapping [`otel_arrow_dfe_pdata::Producer`].
 ///
-/// Reuses an internal protobuf scratch buffer across batches and keeps Arrow IPC
-/// schemas and delta-encoded dictionaries alive across sequential batches on a stream.
+/// Converts native mmap batches or OTLP requests directly into columnar Arrow batches via
+/// zero-copy `otel-arrow-dfe-pdata-views` traits (no protobuf serialize/re-parse round-trip)
+/// and keeps Arrow IPC schemas and delta-encoded dictionaries alive across sequential batches
+/// on a stream.
 pub struct OtapEncoder {
     producer: Producer,
-    proto_buf: Vec<u8>,
     batches_encoded: u64,
 }
 
@@ -233,45 +240,65 @@ impl OtapEncoder {
         });
         Self {
             producer,
-            proto_buf: Vec::new(),
             batches_encoded: 0,
         }
     }
 
-    /// Encodes an OTLP [`ExportMetricsServiceRequest`] into a wire-ready [`BatchArrowRecords`].
+    /// Directly encodes any [`MetricsView`] into a wire-ready [`BatchArrowRecords`] without
+    /// intermediate protobuf serialization.
+    pub fn encode_metrics_view<T: MetricsView>(
+        &mut self,
+        view: &T,
+    ) -> std::result::Result<BatchArrowRecords, OtapError> {
+        let mut otap = encode_metrics_otap_batch(view)?;
+        self.produce_bar(&mut otap)
+    }
+
+    /// Directly encodes any [`TracesView`] (including [`CompactTracesBatch`]) into a wire-ready
+    /// [`BatchArrowRecords`] without intermediate protobuf serialization.
+    pub fn encode_traces_view<T: TracesView>(
+        &mut self,
+        view: &T,
+    ) -> std::result::Result<BatchArrowRecords, OtapError> {
+        let mut otap = encode_spans_otap_batch(view)?;
+        self.produce_bar(&mut otap)
+    }
+
+    /// Directly encodes any [`LogsDataView`] (including [`CompactLogsBatch`]) into a wire-ready
+    /// [`BatchArrowRecords`] without intermediate protobuf serialization.
+    pub fn encode_logs_view<T: LogsDataView>(
+        &mut self,
+        view: &T,
+    ) -> std::result::Result<BatchArrowRecords, OtapError> {
+        let mut otap = encode_logs_otap_batch(view)?;
+        self.produce_bar(&mut otap)
+    }
+
+    /// Encodes an OTLP [`ExportMetricsServiceRequest`] directly into a wire-ready
+    /// [`BatchArrowRecords`] via zero-copy [`ProtoMetricsView`].
     pub fn encode_metrics(
         &mut self,
         req: &ExportMetricsServiceRequest,
     ) -> std::result::Result<BatchArrowRecords, OtapError> {
-        self.proto_buf.clear();
-        req.encode(&mut self.proto_buf)?;
-        let raw = RawMetricsData::new(&self.proto_buf);
-        let mut otap = encode_metrics_otap_batch(&raw)?;
-        self.produce_bar(&mut otap)
+        self.encode_metrics_view(&ProtoMetricsView(req))
     }
 
-    /// Encodes an OTLP [`ExportTraceServiceRequest`] into a wire-ready [`BatchArrowRecords`].
+    /// Encodes an OTLP [`ExportTraceServiceRequest`] directly into a wire-ready
+    /// [`BatchArrowRecords`] via zero-copy [`ProtoTracesView`].
     pub fn encode_traces(
         &mut self,
         req: &ExportTraceServiceRequest,
     ) -> std::result::Result<BatchArrowRecords, OtapError> {
-        self.proto_buf.clear();
-        req.encode(&mut self.proto_buf)?;
-        let raw = RawTraceData::new(&self.proto_buf);
-        let mut otap = encode_spans_otap_batch(&raw)?;
-        self.produce_bar(&mut otap)
+        self.encode_traces_view(&ProtoTracesView(req))
     }
 
-    /// Encodes an OTLP [`ExportLogsServiceRequest`] into a wire-ready [`BatchArrowRecords`].
+    /// Encodes an OTLP [`ExportLogsServiceRequest`] directly into a wire-ready
+    /// [`BatchArrowRecords`] via zero-copy [`ProtoLogsView`].
     pub fn encode_logs(
         &mut self,
         req: &ExportLogsServiceRequest,
     ) -> std::result::Result<BatchArrowRecords, OtapError> {
-        self.proto_buf.clear();
-        req.encode(&mut self.proto_buf)?;
-        let raw = RawLogsData::new(&self.proto_buf);
-        let mut otap = encode_logs_otap_batch(&raw)?;
-        self.produce_bar(&mut otap)
+        self.encode_logs_view(&ProtoLogsView(req))
     }
 
     fn produce_bar(
@@ -714,10 +741,28 @@ impl OtapGrpcExporter {
         .await
     }
 
+    /// Directly exports a native [`CompactTracesBatch`] over `ArrowTracesService` without
+    /// intermediate `prost` struct allocation or protobuf serialization.
+    pub async fn export_traces_compact(&self, batch: CompactTracesBatch) -> Result<()> {
+        self.export_signal(OtapSignal::Traces, &self.traces, |enc| {
+            enc.encode_traces_view(&batch)
+        })
+        .await
+    }
+
     /// Exports an OTLP logs batch over `ArrowLogsService`.
     pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
         self.export_signal(OtapSignal::Logs, &self.logs, |enc| enc.encode_logs(&req))
             .await
+    }
+
+    /// Directly exports a native [`CompactLogsBatch`] over `ArrowLogsService` without
+    /// intermediate `prost` struct allocation or protobuf serialization.
+    pub async fn export_logs_compact(&self, batch: CompactLogsBatch) -> Result<()> {
+        self.export_signal(OtapSignal::Logs, &self.logs, |enc| {
+            enc.encode_logs_view(&batch)
+        })
+        .await
     }
 
     /// Gracefully closes all open bidirectional OTAP streams.
@@ -1207,5 +1252,160 @@ mod tests {
         assert!(!is_otap_error_retryable(&OtapError::GrpcStatus(
             tonic::Status::unimplemented("OTAP not enabled on server")
         )));
+    }
+
+    #[test]
+    fn direct_compact_traces_and_logs_views_exact_fidelity() {
+        use crate::compact::{
+            CompactAnyValue, CompactAttr, CompactAttrVec, CompactEvent, CompactLink,
+            CompactLogRecord, CompactLogsBatch, CompactResource, CompactResourceLogs,
+            CompactResourceSpans, CompactScope, CompactScopeLogs, CompactScopeSpans, CompactSpan,
+            CompactStr, CompactTracesBatch,
+        };
+        use smallvec::smallvec;
+
+        let k = |s: &str| Arc::new(s.to_owned());
+        let attr_str = |key: &str, val: &str| CompactAttr {
+            key: k(key),
+            value: CompactAnyValue::DictStr(Arc::new(val.to_owned())),
+        };
+        let attr_int = |key: &str, val: i64| CompactAttr {
+            key: k(key),
+            value: CompactAnyValue::Int(val),
+        };
+
+        let trace_batch = CompactTracesBatch {
+            resource_spans: vec![CompactResourceSpans {
+                resource: Some(CompactResource {
+                    attributes: vec![attr_str("service.name", "direct-arrow-svc")],
+                    dropped_attributes_count: 1,
+                }),
+                schema_url: CompactStr::from_str_opt("https://opentelemetry.io/schemas/1.26.0"),
+                scope_spans: vec![CompactScopeSpans {
+                    scope: Some(CompactScope {
+                        name: CompactStr::from_str_opt("direct.tracer"),
+                        version: CompactStr::from_str_opt("0.2.0"),
+                        attributes: vec![attr_str("scope.k", "scope.v")],
+                        dropped_attributes_count: 0,
+                    }),
+                    schema_url: CompactStr::from_str_opt("https://opentelemetry.io/schemas/1.26.0"),
+                    spans: vec![CompactSpan {
+                        trace_id: [0x11; 16],
+                        span_id: [0x22; 8],
+                        parent_span_id: Some([0x33; 8]),
+                        trace_state: CompactStr::from_str_opt("vendor=1"),
+                        flags: 1,
+                        name: "GET /direct".to_owned(),
+                        kind: 2,
+                        start_time_unix_nano: 1_700_000_000_000_000_000,
+                        end_time_unix_nano: 1_700_000_000_005_000_000,
+                        attributes: smallvec![
+                            attr_str("http.method", "GET"),
+                            attr_int("http.status_code", 200),
+                            CompactAttr {
+                                key: k("nested.arr"),
+                                value: CompactAnyValue::Array(vec![
+                                    CompactAnyValue::String("a".to_owned()),
+                                    CompactAnyValue::Bool(true),
+                                ]),
+                            },
+                            CompactAttr {
+                                key: k("raw.bytes"),
+                                value: CompactAnyValue::Bytes(vec![1, 2, 3]),
+                            },
+                        ],
+                        dropped_attributes_count: 2,
+                        events: vec![CompactEvent {
+                            time_unix_nano: 1_700_000_000_001_000_000,
+                            name: "cache.hit".to_owned(),
+                            attributes: smallvec![attr_str("cache.key", "k1")],
+                            dropped_attributes_count: 0,
+                        }],
+                        dropped_events_count: 0,
+                        links: vec![CompactLink {
+                            trace_id: [0x44; 16],
+                            span_id: [0x55; 8],
+                            trace_state: CompactStr::from_str_opt("l=2"),
+                            attributes: CompactAttrVec::new(),
+                            dropped_attributes_count: 1,
+                            flags: 1,
+                        }],
+                        dropped_links_count: 0,
+                        status_code: 1,
+                        status_message: CompactStr::from_str_opt("ok"),
+                        has_status: true,
+                    }],
+                }],
+            }],
+        };
+
+        let mut enc = OtapEncoder::with_compression(IpcCompression::None);
+        let mut dec = OtapDecoder::new();
+        let mut bar = enc.encode_traces_view(&trace_batch).unwrap();
+        let decoded_traces = dec.decode_traces(&mut bar).unwrap();
+        assert_eq!(decoded_traces.resource_spans.len(), 1);
+        let sp = &decoded_traces.resource_spans[0].scope_spans[0].spans[0];
+        assert_eq!(sp.name, "GET /direct");
+        assert_eq!(sp.trace_id, vec![0x11; 16]);
+        assert_eq!(sp.span_id, vec![0x22; 8]);
+        assert_eq!(sp.parent_span_id, vec![0x33; 8]);
+        assert_eq!(sp.trace_state, "vendor=1");
+        assert_eq!(sp.attributes.len(), 4);
+        assert_eq!(sp.events.len(), 1);
+        assert_eq!(sp.events[0].name, "cache.hit");
+        assert_eq!(sp.links.len(), 1);
+        assert_eq!(sp.links[0].trace_id, vec![0x44; 16]);
+        assert_eq!(sp.status.as_ref().unwrap().code, 1);
+        assert_eq!(sp.status.as_ref().unwrap().message, "ok");
+
+        let log_batch = CompactLogsBatch {
+            resource_logs: vec![CompactResourceLogs {
+                resource: Some(CompactResource {
+                    attributes: vec![attr_str("service.name", "direct-arrow-logs")],
+                    dropped_attributes_count: 0,
+                }),
+                schema_url: CompactStr::Empty,
+                scope_logs: vec![CompactScopeLogs {
+                    scope: Some(CompactScope {
+                        name: CompactStr::from_str_opt("direct.logger"),
+                        version: CompactStr::from_str_opt("0.2.0"),
+                        attributes: vec![],
+                        dropped_attributes_count: 0,
+                    }),
+                    schema_url: CompactStr::Empty,
+                    log_records: vec![CompactLogRecord {
+                        time_unix_nano: 1_700_000_000_100_000_000,
+                        observed_time_unix_nano: 1_700_000_000_100_000_500,
+                        severity_number: 9,
+                        severity_text: CompactStr::from_severity_text("INFO"),
+                        body: Some(CompactAnyValue::String("handled request".to_owned())),
+                        attributes: smallvec![
+                            attr_str("http.route", "/hello"),
+                            attr_int("http.status_code", 200),
+                        ],
+                        dropped_attributes_count: 0,
+                        flags: 1,
+                        trace_id: Some([0xAA; 16]),
+                        span_id: Some([0xBB; 8]),
+                        event_name: CompactStr::from_str_opt("http.access"),
+                    }],
+                }],
+            }],
+        };
+
+        let mut bar_l = enc.encode_logs_view(&log_batch).unwrap();
+        let decoded_logs = dec.decode_logs(&mut bar_l).unwrap();
+        assert_eq!(decoded_logs.resource_logs.len(), 1);
+        let lr = &decoded_logs.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(lr.severity_number, 9);
+        assert_eq!(lr.severity_text, "INFO");
+        assert_eq!(
+            lr.body.as_ref().and_then(|b| b.value.as_ref()),
+            Some(&AnyVal::StringValue("handled request".to_owned()))
+        );
+        assert_eq!(lr.trace_id, vec![0xAA; 16]);
+        assert_eq!(lr.span_id, vec![0xBB; 8]);
+        assert_eq!(lr.event_name, "http.access");
+        assert_eq!(lr.attributes.len(), 2);
     }
 }

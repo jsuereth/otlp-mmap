@@ -5,6 +5,7 @@ package mmap
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -21,25 +22,31 @@ const (
 // notifier implements Spec §10 cross-process wakeup via Linux shared SYS_FUTEX
 // and optional AF_UNIX SOCK_DGRAM doorbell fallback.
 type notifier struct {
-	waitState  *atomic.Uint32
-	wakeEpoch  *atomic.Uint32
-	useFutex   bool
-	useUDS     bool
-	closed     atomic.Bool
-	udsMu      sync.Mutex
-	udsFD      int
-	udsAddr    *unix.SockaddrUnix
-	oneByteBuf [1]byte
+	waitState       *atomic.Uint32
+	wakeEpoch       *atomic.Uint32
+	producerWaiters *atomic.Uint32
+	spaceEpoch      *atomic.Uint32
+	useFutex        bool
+	useBackpressure bool
+	useUDS          bool
+	closed          atomic.Bool
+	udsMu           sync.Mutex
+	udsFD           int
+	udsAddr         *unix.SockaddrUnix
+	oneByteBuf      [1]byte
 }
 
 func newNotifier(hdr headerAtomics, mmapPath string, featureFlags uint32) *notifier {
 	n := &notifier{
-		waitState:  hdr.waitState,
-		wakeEpoch:  hdr.wakeEpoch,
-		useFutex:   (featureFlags & FeatureFutexWakeup) != 0,
-		useUDS:     (featureFlags & FeatureUDSDoorbell) != 0,
-		udsFD:      -1,
-		oneByteBuf: [1]byte{1},
+		waitState:       hdr.waitState,
+		wakeEpoch:       hdr.wakeEpoch,
+		producerWaiters: hdr.producerWaiters,
+		spaceEpoch:      hdr.spaceEpoch,
+		useFutex:        (featureFlags & FeatureFutexWakeup) != 0,
+		useBackpressure: (featureFlags & FeatureBackpressureWakeup) != 0,
+		useUDS:          (featureFlags & FeatureUDSDoorbell) != 0,
+		udsFD:           -1,
+		oneByteBuf:      [1]byte{1},
 	}
 	if n.useUDS && mmapPath != "" {
 		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
@@ -80,6 +87,28 @@ func (n *notifier) Notify() {
 		}
 		n.udsMu.Unlock()
 	}
+}
+
+// WaitForSpace yields the goroutine via Go's netpoller timer heap rather than pinning an OS
+// thread (`M`) inside a blocking `SYS_FUTEX(FUTEX_WAIT)` syscall (which would trigger
+// entersyscallblock / OS-thread proliferation when dozens of HTTP goroutines hit backpressure).
+func (n *notifier) WaitForSpace(maxWait time.Duration, backoff time.Duration, hasSpace func() bool) {
+	if n == nil || n.closed.Load() {
+		return
+	}
+	if hasSpace != nil && hasSpace() {
+		return
+	}
+	if maxWait > 2*time.Millisecond {
+		maxWait = 2 * time.Millisecond
+	}
+	if backoff > maxWait {
+		backoff = maxWait
+	}
+	if backoff < 25*time.Microsecond {
+		backoff = 25 * time.Microsecond
+	}
+	time.Sleep(backoff)
 }
 
 // Close releases the optional UDS socket descriptor.

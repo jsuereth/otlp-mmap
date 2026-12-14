@@ -25,8 +25,12 @@ type FileHeader struct {
 	CollectorHeartbeat  uint64
 	DroppedFrames       uint64
 	DroppedBytes        uint64
+	BackpressureWaits   uint64
+	ShedFrames          uint64
 	WaitState           uint32
 	WakeEpoch           uint32
+	ProducerWaiters     uint32
+	SpaceEpoch          uint32
 }
 
 // EncodeFileHeader serializes h into dst (must be at least 256 bytes).
@@ -51,8 +55,12 @@ func EncodeFileHeader(dst []byte, h *FileHeader) error {
 	binary.LittleEndian.PutUint64(dst[80:88], h.CollectorHeartbeat)
 	binary.LittleEndian.PutUint64(dst[88:96], h.DroppedFrames)
 	binary.LittleEndian.PutUint64(dst[96:104], h.DroppedBytes)
+	binary.LittleEndian.PutUint64(dst[104:112], h.BackpressureWaits)
+	binary.LittleEndian.PutUint64(dst[112:120], h.ShedFrames)
 	binary.LittleEndian.PutUint32(dst[128:132], h.WaitState)
 	binary.LittleEndian.PutUint32(dst[132:136], h.WakeEpoch)
+	binary.LittleEndian.PutUint32(dst[136:140], h.ProducerWaiters)
+	binary.LittleEndian.PutUint32(dst[140:144], h.SpaceEpoch)
 	return nil
 }
 
@@ -99,8 +107,12 @@ func DecodeFileHeader(src []byte) (FileHeader, error) {
 	h.CollectorHeartbeat = binary.LittleEndian.Uint64(src[80:88])
 	h.DroppedFrames = binary.LittleEndian.Uint64(src[88:96])
 	h.DroppedBytes = binary.LittleEndian.Uint64(src[96:104])
+	h.BackpressureWaits = binary.LittleEndian.Uint64(src[104:112])
+	h.ShedFrames = binary.LittleEndian.Uint64(src[112:120])
 	h.WaitState = binary.LittleEndian.Uint32(src[128:132])
 	h.WakeEpoch = binary.LittleEndian.Uint32(src[132:136])
+	h.ProducerWaiters = binary.LittleEndian.Uint32(src[136:140])
+	h.SpaceEpoch = binary.LittleEndian.Uint32(src[140:144])
 	return h, nil
 }
 
@@ -222,8 +234,12 @@ type headerAtomics struct {
 	collectorHB       *atomic.Uint64
 	droppedFrames     *atomic.Uint64
 	droppedBytes      *atomic.Uint64
+	backpressureWaits *atomic.Uint64
+	shedFrames        *atomic.Uint64
 	waitState         *atomic.Uint32
 	wakeEpoch         *atomic.Uint32
+	producerWaiters   *atomic.Uint32
+	spaceEpoch        *atomic.Uint32
 }
 
 func bindHeaderAtomics(mmapBuf []byte) headerAtomics {
@@ -234,7 +250,11 @@ func bindHeaderAtomics(mmapBuf []byte) headerAtomics {
 		collectorHB:       atomicU64At(mmapBuf, 80),
 		droppedFrames:     atomicU64At(mmapBuf, 88),
 		droppedBytes:      atomicU64At(mmapBuf, 96),
+		backpressureWaits: atomicU64At(mmapBuf, 104),
+		shedFrames:        atomicU64At(mmapBuf, 112),
 		waitState:         atomicU32At(mmapBuf, 128),
 		wakeEpoch:         atomicU32At(mmapBuf, 132),
+		producerWaiters:   atomicU32At(mmapBuf, 136),
+		spaceEpoch:        atomicU32At(mmapBuf, 140),
 	}
 }
