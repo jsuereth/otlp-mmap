@@ -24,6 +24,13 @@ spec:
       serviceAccountName: otlp-mmap-collector
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: otlp-mmap-collector
           image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
@@ -117,6 +124,11 @@ spec:
               memory: 64Mi
               ephemeral-storage: 64Mi
           securityContext:
+            # CSI node plugins require root + privileged + Bidirectional mountPropagation to mount
+            # per-pod tmpfs into /var/lib/kubelet/pods; otlp-mmap-collector and all application pods
+            # remain 100% unprivileged and Restricted-PSS compliant.
+            runAsNonRoot: false
+            runAsUser: 0
             privileged: true
             readOnlyRootFilesystem: true
           volumeMounts:
@@ -145,10 +157,15 @@ spec:
               memory: 32Mi
               ephemeral-storage: 64Mi
           securityContext:
+            # Must write the driver registration socket into root-owned /var/lib/kubelet/plugins_registry.
+            runAsNonRoot: false
+            runAsUser: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi

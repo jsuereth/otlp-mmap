@@ -1,0 +1,15 @@
+# Tightly scoped Trivy misconfiguration exceptions.
+# Only CSI node plugin mountPropagation=Bidirectional privilege is excepted here;
+# all other findings (CVEs, secrets, Dockerfiles, and workload/collector security contexts)
+# remain strictly enforced.
+misconfigurations:
+  - id: KSV-0017
+    paths:
+      - deploy/helm/otlp-mmap-collector/templates/daemonset.yaml
+      - deploy/k8s/node-daemonset/daemonset.yaml
+    statement: >-
+      Kubernetes API server admission validation requires securityContext.privileged=true on the
+      otlp-mmap-csi-driver container because it uses mountPropagation=Bidirectional to mount
+      isolated per-pod tmpfs volumes into /var/lib/kubelet/pods. The otlp-mmap-collector container
+      itself and all instrumented application pods remain unprivileged (runAsNonRoot, drop ALL,
+      readOnlyRootFilesystem, Restricted PSS).

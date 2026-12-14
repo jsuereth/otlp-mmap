@@ -17,6 +17,13 @@ spec:
       serviceAccountName: {{ include "otlp-mmap-collector.serviceAccountName" . }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.collector.runAsUser }}
+        runAsGroup: {{ .Values.collector.runAsGroup }}
+        fsGroup: {{ .Values.collector.runAsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         # 1. Unprivileged per-node OTLP-MMAP collector watching isolated per-pod tmpfs mounts
         - name: otlp-mmap-collector
@@ -109,8 +116,11 @@ spec:
           resources:
             {{- toYaml .Values.csiDriver.resources | nindent 12 }}
           securityContext:
-            # CSI node plugins require privileged + Bidirectional mountPropagation to mount per-pod tmpfs;
-            # application workload Pods remain 100% unprivileged and Restricted-PSS compliant!
+            # CSI node plugins require root + privileged + Bidirectional mountPropagation to mount
+            # per-pod tmpfs into /var/lib/kubelet/pods; otlp-mmap-collector and all application pods
+            # remain 100% unprivileged and Restricted-PSS compliant!
+            runAsNonRoot: false
+            runAsUser: 0
             privileged: true
             readOnlyRootFilesystem: true
           volumeMounts:
@@ -140,10 +150,15 @@ spec:
               memory: 32Mi
               ephemeral-storage: 64Mi
           securityContext:
+            # Must write the driver registration socket into root-owned /var/lib/kubelet/plugins_registry.
+            runAsNonRoot: false
+            runAsUser: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi

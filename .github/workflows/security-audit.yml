@@ -129,12 +129,14 @@ jobs:
           persist-credentials: false
 
       - name: Run Trivy filesystem vulnerability, secret & misconfig scanner
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master (trivy v0.77.0, setup-trivy v0.3.1)
         with:
+          version: 'v0.77.0'
           scan-type: 'fs'
           scan-ref: '.'
           scanners: 'vuln,secret,misconfig'
           severity: 'CRITICAL,HIGH'
+          trivyignores: '.trivyignore.yaml'
           limit-severities-for-sarif: true
           exit-code: '1'
           format: 'sarif'
@@ -194,6 +196,9 @@ jobs:
           - path: ./rust/collector.Dockerfile
             context: ./rust
             name: otlp-mmap-collector
+          - path: ./rust/csi-driver.Dockerfile
+            context: ./rust
+            name: otlp-mmap-csi-driver
           - path: ./rust/sdk-demo.Dockerfile
             context: ./rust
             name: otlp-mmap-demo-rust
@@ -256,8 +261,9 @@ jobs:
           cache-to: type=gha,mode=max,scope=sec-${{ matrix.dockerfile.name }}
 
       - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master (trivy v0.77.0, setup-trivy v0.3.1)
         with:
+          version: 'v0.77.0'
           image-ref: ${{ matrix.dockerfile.name }}:scan
           severity: 'CRITICAL,HIGH'
           limit-severities-for-sarif: true
