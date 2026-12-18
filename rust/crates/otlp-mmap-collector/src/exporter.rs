@@ -1,8 +1,9 @@
 #![deny(unsafe_code)]
 
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
-use crate::config::{RedactedHeaders, SignalExporterSpec};
+use crate::config::{GrpcTlsConfig, RedactedHeaders, SignalExporterSpec};
 use crate::otap::{IpcCompression, OtapGrpcExporter};
+use crate::transport::{apply_redacted_headers, build_tonic_endpoint};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
@@ -22,8 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tonic::Request;
 use tonic::codec::CompressionEncoding;
-use tonic::metadata::{MetadataKey, MetadataValue};
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 /// Canonical protobuf `Any.type_url` for `google.rpc.RetryInfo`.
 const RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
@@ -151,11 +151,12 @@ pub enum TelemetryExporter {
 impl TelemetryExporter {
     /// Creates a lazy-connecting exporter from a declarative [`SignalExporterSpec`].
     pub fn from_spec(spec: &SignalExporterSpec, max_retries: usize) -> Result<Self> {
-        let exp = Self::new(
+        let exp = Self::new_with_tls(
             spec.protocol,
             &spec.endpoint,
             max_retries,
             spec.otap_ipc_compression,
+            &spec.tls,
         )?
         .with_otlp_compression(spec.otlp_compression)
         .with_otap_grpc_compression(spec.otap_grpc_compression)
@@ -171,12 +172,34 @@ impl TelemetryExporter {
         max_retries: usize,
         otap_ipc_compression: IpcCompression,
     ) -> Result<Self> {
+        Self::new_with_tls(
+            protocol,
+            endpoint,
+            max_retries,
+            otap_ipc_compression,
+            &GrpcTlsConfig::default(),
+        )
+    }
+
+    /// Creates a lazy-connecting exporter for the selected `protocol` with explicit TLS/mTLS config (`R-16`).
+    pub fn new_with_tls(
+        protocol: ExportProtocol,
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        otap_ipc_compression: IpcCompression,
+        tls: &GrpcTlsConfig,
+    ) -> Result<Self> {
         match protocol {
-            ExportProtocol::Otlp => Ok(Self::Otlp(OtlpGrpcExporter::new(endpoint, max_retries)?)),
-            ExportProtocol::Otap => Ok(Self::Otap(Box::new(OtapGrpcExporter::new(
+            ExportProtocol::Otlp => Ok(Self::Otlp(OtlpGrpcExporter::new_with_tls(
+                endpoint,
+                max_retries,
+                tls,
+            )?)),
+            ExportProtocol::Otap => Ok(Self::Otap(Box::new(OtapGrpcExporter::new_with_tls(
                 endpoint,
                 max_retries,
                 otap_ipc_compression,
+                tls,
             )?))),
         }
     }
@@ -305,16 +328,22 @@ pub struct OtlpGrpcExporter {
 impl OtlpGrpcExporter {
     /// Creates a lazy-connecting OTLP/gRPC exporter targeting `endpoint` (e.g., `http://127.0.0.1:4317`).
     pub fn new(endpoint: impl Into<String>, max_retries: usize) -> Result<Self> {
-        let endpoint = normalize_endpoint(endpoint.into());
-        if is_plaintext_non_loopback(&endpoint) {
-            tracing::warn!(
-                endpoint = %endpoint,
-                "exporting OTLP telemetry over plaintext http:// to a non-loopback endpoint; configure TLS/https:// or a loopback sidecar"
-            );
-        }
-        let ep = Endpoint::from_shared(endpoint.clone())?
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10));
+        Self::new_with_tls(endpoint, max_retries, &GrpcTlsConfig::default())
+    }
+
+    /// Creates a lazy-connecting OTLP/gRPC exporter with explicit TLS/mTLS configuration (`R-16`).
+    pub fn new_with_tls(
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        tls: &GrpcTlsConfig,
+    ) -> Result<Self> {
+        let (endpoint, ep) = build_tonic_endpoint(
+            endpoint,
+            tls,
+            "OTLP",
+            Duration::from_secs(5),
+            Some(Duration::from_secs(10)),
+        )?;
         let channel = ep.connect_lazy();
         Ok(Self {
             endpoint,
@@ -503,30 +532,6 @@ impl OtlpGrpcExporter {
             }
         }
         Ok(())
-    }
-}
-
-/// Attaches configured ASCII gRPC headers from [`RedactedHeaders`] to a tonic request.
-pub(crate) fn apply_redacted_headers<T>(req: &mut Request<T>, headers: &RedactedHeaders) {
-    if headers.is_empty() {
-        return;
-    }
-    let meta = req.metadata_mut();
-    for (k, v) in headers.entries() {
-        if let (Ok(key), Ok(val)) = (
-            MetadataKey::from_bytes(k.as_bytes()),
-            MetadataValue::try_from(v.as_str()),
-        ) {
-            meta.insert(key, val);
-        }
-    }
-}
-
-pub(crate) fn normalize_endpoint(ep: String) -> String {
-    if ep.starts_with("http://") || ep.starts_with("https://") {
-        ep
-    } else {
-        format!("http://{ep}")
     }
 }
 

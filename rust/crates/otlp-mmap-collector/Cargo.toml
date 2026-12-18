@@ -24,7 +24,7 @@ smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

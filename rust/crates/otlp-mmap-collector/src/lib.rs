@@ -13,10 +13,12 @@ pub mod otap;
 pub mod otap_views;
 pub mod pipeline;
 pub mod traces;
+pub mod transport;
 
 pub use compact::{CompactLogsBatch, CompactTracesBatch};
 pub use config::{
-    DEFAULT_CONFIG_YAML, load_config_from_path, load_default_config, parse_config_str,
+    DEFAULT_CONFIG_YAML, GrpcTlsConfig, RedactedHeaders, SignalExporterSpec, load_config_from_path,
+    load_default_config, parse_config_str,
 };
 pub use exporter::{ExportProtocol, OtlpCompression, OtlpGrpcExporter, TelemetryExporter};
 pub use logs::EventCollector;
@@ -29,3 +31,4 @@ pub use pipeline::{
     run_collector,
 };
 pub use traces::ActiveSpans;
+pub use transport::PemKind;

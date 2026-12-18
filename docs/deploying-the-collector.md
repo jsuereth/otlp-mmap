@@ -75,6 +75,13 @@ distribution:
       default_protocol: ${OTLP_MMAP_EXPORT_PROTOCOL:-otlp}
       default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
       default_compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
+      default_headers_list: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      default_tls:
+        insecure: ${OTEL_EXPORTER_OTLP_INSECURE}
+        ca_file: ${OTEL_EXPORTER_OTLP_CERTIFICATE:-}
+        cert_file: ${OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE:-}
+        key_file: ${OTEL_EXPORTER_OTLP_CLIENT_KEY:-}
+        server_name: ${OTLP_MMAP_TLS_SERVER_NAME:-}
       otap_ipc_compression: ${OTLP_MMAP_OTAP_IPC_COMPRESSION:-zstd}
       otap_grpc_compression: ${OTLP_MMAP_OTAP_GRPC_COMPRESSION:-zstd}
       concurrency: ${OTLP_MMAP_EXPORT_CONCURRENCY:-1}
@@ -97,7 +104,13 @@ When you pass a custom YAML file via `--config` or `OTEL_CONFIG_FILE`, environme
 | :--- | :--- | :--- |
 | `OTLP_MMAP_DIR` | `/otlp/export` | Directory to watch for `*.otlp` files. Recommended for most deployments. |
 | `OTLP_MMAP_FILE` | *(unset)* | Watch a single `.otlp` file instead of a directory. Takes precedence over `OTLP_MMAP_DIR` if set. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | Downstream OTLP/gRPC or OTAP endpoint (your OpenTelemetry Collector or backend). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | Downstream OTLP/gRPC or OTAP endpoint (`http://` or `https://`). |
+| `OTEL_EXPORTER_OTLP_INSECURE` | *(unset)* | Set to `true` to explicitly acknowledge plaintext `http://` export to non-loopback endpoints. Cannot be combined with `https://` or TLS certificate settings. |
+| `OTEL_EXPORTER_OTLP_CERTIFICATE` | *(unset)* | Path to a PEM-encoded custom CA certificate bundle for verifying downstream TLS servers (defaults to the host/container root trust store for `https://`). |
+| `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` | *(unset)* | Path to a PEM-encoded client certificate chain for downstream mTLS (must be paired with `OTEL_EXPORTER_OTLP_CLIENT_KEY`). |
+| `OTEL_EXPORTER_OTLP_CLIENT_KEY` | *(unset)* | Path to an unencrypted PEM-encoded client private key (PKCS#8, RSA, or EC) for downstream mTLS. |
+| `OTLP_MMAP_TLS_SERVER_NAME` | *(unset)* | Optional TLS SNI / server certificate hostname override when the endpoint host differs from the certificate SAN. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Comma-separated gRPC metadata headers (`k=v,k2=v2`, percent-decoded per the OpenTelemetry/W3C Baggage specification) sent on both OTLP and OTAP exports. Values are redacted from logs and errors. |
 | `OTLP_MMAP_EXPORT_PROTOCOL` | `otlp` | Downstream wire protocol: `otlp` (OTLP/gRPC) or `otap` (Apache Arrow streaming). |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | `none` | Wire compression for OTLP/gRPC (`none`, `gzip`, or `zstd`). |
 | `OTLP_MMAP_OTAP_IPC_COMPRESSION` | `zstd` | Arrow IPC buffer compression in OTAP mode (`zstd`, `lz4`, or `none`). |
@@ -492,5 +505,76 @@ service:
       receivers: [otelarrow]
       exporters: [debug]
 ```
+
+## Downstream TLS, mTLS, and Auth Headers
+
+Both `otlp_grpc` and `otap_grpc` exporters support standard OpenTelemetry Declarative Configuration (`file_format: "1.0"`) TLS, mutual TLS (mTLS), custom CA bundles, SNI hostname overrides, and gRPC authentication headers.
+
+### Declarative YAML Configuration (`otlp_grpc` and `otap_grpc`)
+
+Configure `tls`, `headers`, and `headers_list` directly inside any signal exporter block (or under `distribution.otlp_mmap.export.default_tls` / `default_headers_list` to apply across all signals). Entries in `headers` take precedence over `headers_list`:
+
+```yaml
+file_format: "1.0"
+
+meter_provider:
+  readers:
+    - periodic:
+        interval: 1000
+        exporter:
+          otlp_grpc:
+            endpoint: https://otel-collector.observability.svc.cluster.local:4317
+            compression: gzip
+            headers_list: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+            headers:
+              - name: x-tenant-id
+                value: prod
+            tls:
+              ca_file: /etc/otlp-mmap/tls/ca.crt
+              cert_file: /etc/otlp-mmap/tls/tls.crt
+              key_file: /etc/otlp-mmap/tls/tls.key
+              server_name: otel-collector.observability.svc.cluster.local
+
+tracer_provider:
+  processors:
+    - batch:
+        exporter:
+          otap_grpc:
+            endpoint: https://otel-collector.observability.svc.cluster.local:4317
+            ipc_compression: none
+            grpc_compression: zstd
+            headers_list: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+            tls:
+              ca_file: /etc/otlp-mmap/tls/ca.crt
+              cert_file: /etc/otlp-mmap/tls/tls.crt
+              key_file: /etc/otlp-mmap/tls/tls.key
+```
+
+When connecting to a public-CA `https://` endpoint without `ca_file`, the collector verifies the server certificate against the host or container root CA trust store (the official container image bundles `/etc/ssl/certs/ca-certificates.crt` via `SSL_CERT_FILE`).
+
+### Environment Variables (Default Configuration) & Helm Secrets
+
+When using the embedded default configuration, set the standard `OTEL_EXPORTER_OTLP_*` environment variables directly or wire Kubernetes Secrets through Helm:
+
+```bash
+kubectl -n observability create secret generic otlp-downstream-tls \
+  --from-file=ca.crt=./ca.crt \
+  --from-file=tls.crt=./client.crt \
+  --from-file=tls.key=./client.key
+
+kubectl -n observability create secret generic otlp-downstream-headers \
+  --from-literal=OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20my-token,X-Tenant-Id=prod"
+
+helm upgrade --install otlp-mmap deploy/helm/otlp-mmap-collector \
+  --namespace observability \
+  --set collector.endpoint=https://otel-collector.observability.svc.cluster.local:4317 \
+  --set collector.tls.secretName=otlp-downstream-tls \
+  --set collector.tls.caCertFile=ca.crt \
+  --set collector.tls.clientCertFile=tls.crt \
+  --set collector.tls.clientKeyFile=tls.key \
+  --set collector.headersSecretName=otlp-downstream-headers
+```
+
+> **Startup validation and secret redaction**: `otlp-mmap-collector` (including `--validate-config`) eagerly validates PEM formatting, file readability, size bounds, mTLS certificate/key pairing, and `https://` vs. `tls.insecure` consistency before starting export workers. Header values are percent-decoded per the OpenTelemetry/W3C Baggage specification (`+` is preserved literally for Base64 tokens) and redacted from startup logs, validation summaries, debug output, and error messages.
 
 For buffer sizing, overflow tuning, named policies, Entity-aware resource merging, and production security settings, see [Configuration & Tuning](configuration-and-tuning.md) and [Tuning & Load-Shedding](tuning-and-load-shedding.md).

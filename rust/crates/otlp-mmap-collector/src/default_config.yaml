@@ -55,6 +55,13 @@ distribution:
       default_protocol: ${OTLP_MMAP_EXPORT_PROTOCOL:-otlp}
       default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
       default_compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
+      default_headers_list: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      default_tls:
+        insecure: ${OTEL_EXPORTER_OTLP_INSECURE}
+        ca_file: ${OTEL_EXPORTER_OTLP_CERTIFICATE:-}
+        cert_file: ${OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE:-}
+        key_file: ${OTEL_EXPORTER_OTLP_CLIENT_KEY:-}
+        server_name: ${OTLP_MMAP_TLS_SERVER_NAME:-}
       otap_ipc_compression: ${OTLP_MMAP_OTAP_IPC_COMPRESSION:-zstd}
       otap_grpc_compression: ${OTLP_MMAP_OTAP_GRPC_COMPRESSION:-zstd}
       concurrency: ${OTLP_MMAP_EXPORT_CONCURRENCY:-1}

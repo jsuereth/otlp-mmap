@@ -1303,6 +1303,10 @@ pub struct GrpcTls {
     /// If omitted or null, mTLS is not used.
     #[serde(default)]
     pub key_file: Option<String>,
+    /// Optional TLS SNI / server certificate hostname override when the endpoint host differs from the certificate SAN.
+    /// If omitted or null, the endpoint host is used.
+    #[serde(default)]
+    pub server_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1874,11 +1878,19 @@ pub struct OtlpMmapExport {
     /// If omitted or null, http://127.0.0.1:4317 is used.
     #[serde(default)]
     pub default_endpoint: Option<String>,
+    /// Default comma-separated key=value gRPC metadata headers (percent-decoded per the OpenTelemetry/W3C Baggage specification) when a reader/processor omits an explicit exporter.
+    /// If omitted or null, no default headers are attached.
+    #[serde(default)]
+    pub default_headers_list: Option<String>,
     /// Default downstream export protocol when a reader/processor omits an explicit exporter.
     /// Supported values: otlp, otap.
     /// If omitted or null, otlp is used.
     #[serde(default)]
     pub default_protocol: Option<String>,
+    /// Default gRPC TLS/mTLS settings when a reader/processor omits an explicit exporter.
+    /// If omitted or null, system trust roots are used for https:// endpoints.
+    #[serde(default)]
+    pub default_tls: Option<GrpcTls>,
     /// Scheduling scope for file priority tiers (pod or global).
     /// If omitted or null, pod is used.
     #[serde(default)]

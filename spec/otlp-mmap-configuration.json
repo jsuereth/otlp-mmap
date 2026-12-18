@@ -48,6 +48,18 @@
         "type"
       ]
     },
+    "GrpcTls": {
+      "type": "object",
+      "properties": {
+        "server_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional TLS SNI / server certificate hostname override when the endpoint host differs from the certificate SAN.\nIf omitted or null, the endpoint host is used.\n"
+        }
+      }
+    },
     "LogRecordExporter": {
       "type": "object",
       "properties": {
@@ -294,6 +306,17 @@
             "null"
           ],
           "description": "Default OTLP/gRPC compression (none, gzip, zstd).\nIf omitted or null, none is used.\n"
+        },
+        "default_headers_list": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default comma-separated key=value gRPC metadata headers (percent-decoded per the OpenTelemetry/W3C Baggage specification) when a reader/processor omits an explicit exporter.\nIf omitted or null, no default headers are attached.\n"
+        },
+        "default_tls": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
+          "description": "Default gRPC TLS/mTLS settings when a reader/processor omits an explicit exporter.\nIf omitted or null, system trust roots are used for https:// endpoints.\n"
         },
         "otap_ipc_compression": {
           "type": [

@@ -41,6 +41,11 @@ spec:
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- if .Values.collector.headersSecretName }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.collector.headersSecretName | quote }}
+          {{- end }}
           resources:
             {{- toYaml .Values.collector.resources | nindent 12 }}
           securityContext:
@@ -63,6 +68,11 @@ spec:
             - name: pods-shm-root
               mountPath: /otlp/pods
               mountPropagation: HostToContainer
+            {{- if .Values.collector.tls.secretName }}
+            - name: tls-certs
+              mountPath: {{ .Values.collector.tls.mountPath | quote }}
+              readOnly: true
+            {{- end }}
 
         # 2. Standard Kubernetes CSI Ephemeral node plugin creating per-pod bounded tmpfs mounts
         - name: otlp-mmap-csi-driver
@@ -163,6 +173,12 @@ spec:
           hostPath:
             path: "{{ .Values.csiDriver.kubeletDir }}/pods"
             type: Directory
+        {{- if .Values.collector.tls.secretName }}
+        - name: tls-certs
+          secret:
+            secretName: {{ .Values.collector.tls.secretName | quote }}
+            defaultMode: 288 # 0440 (owner/group read-only)
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -64,6 +64,13 @@ distribution:
       default_protocol: otap
       default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector.observability.svc.cluster.local:4317}
       default_compression: gzip
+      default_headers_list: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      default_tls:
+        insecure: ${OTEL_EXPORTER_OTLP_INSECURE}
+        ca_file: ${OTEL_EXPORTER_OTLP_CERTIFICATE:-}
+        cert_file: ${OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE:-}
+        key_file: ${OTEL_EXPORTER_OTLP_CLIENT_KEY:-}
+        server_name: ${OTLP_MMAP_TLS_SERVER_NAME:-}
       otap_ipc_compression: none
       otap_grpc_compression: zstd
       concurrency: 4

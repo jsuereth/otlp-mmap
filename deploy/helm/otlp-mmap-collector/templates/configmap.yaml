@@ -83,6 +83,29 @@ data:
           default_protocol: {{ .Values.collector.exportProtocol | quote }}
           default_endpoint: {{ .Values.collector.endpoint | quote }}
           default_compression: {{ .Values.collector.otlpCompression | quote }}
+{{- if .Values.collector.headersSecretName }}
+          default_headers_list: "${OTEL_EXPORTER_OTLP_HEADERS:-}"
+{{- end }}
+{{- if or .Values.collector.insecure .Values.collector.tls.secretName .Values.collector.tls.serverName }}
+          default_tls:
+{{- if .Values.collector.insecure }}
+            insecure: true
+{{- end }}
+{{- if .Values.collector.tls.secretName }}
+{{- if .Values.collector.tls.caCertFile }}
+            ca_file: "{{ .Values.collector.tls.mountPath }}/{{ .Values.collector.tls.caCertFile }}"
+{{- end }}
+{{- if .Values.collector.tls.clientCertFile }}
+            cert_file: "{{ .Values.collector.tls.mountPath }}/{{ .Values.collector.tls.clientCertFile }}"
+{{- end }}
+{{- if .Values.collector.tls.clientKeyFile }}
+            key_file: "{{ .Values.collector.tls.mountPath }}/{{ .Values.collector.tls.clientKeyFile }}"
+{{- end }}
+{{- end }}
+{{- if .Values.collector.tls.serverName }}
+            server_name: {{ .Values.collector.tls.serverName | quote }}
+{{- end }}
+{{- end }}
           otap_ipc_compression: {{ .Values.collector.otapIpcCompression | quote }}
           otap_grpc_compression: {{ .Values.collector.otapGrpcCompression | quote }}
           concurrency: {{ printf "%.0f" (float64 .Values.collector.exportConcurrency) }}

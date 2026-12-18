@@ -20,13 +20,13 @@
 //! batches.
 
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
-use crate::config::RedactedHeaders;
+use crate::config::{GrpcTlsConfig, RedactedHeaders};
 use crate::exporter::{
-    MAX_BACKOFF, OtlpCompression, RetryDecision, apply_redacted_headers, classify_grpc_status,
-    is_oversized_resource_exhausted_msg, is_plaintext_non_loopback, is_status_retryable,
-    jittered_backoff, normalize_endpoint,
+    MAX_BACKOFF, OtlpCompression, RetryDecision, classify_grpc_status,
+    is_oversized_resource_exhausted_msg, is_status_retryable, jittered_backoff,
 };
 use crate::otap_views::{ProtoLogsView, ProtoMetricsView, ProtoTracesView};
+use crate::transport::{apply_redacted_headers, build_tonic_endpoint};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -60,7 +60,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 pub use otel_arrow_dfe_pdata::OtapArrowRecords;
 pub use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::{
@@ -592,16 +592,25 @@ impl OtapGrpcExporter {
         max_retries: usize,
         ipc_compression: IpcCompression,
     ) -> Result<Self> {
-        let endpoint = normalize_endpoint(endpoint.into());
-        if is_plaintext_non_loopback(&endpoint) {
-            tracing::warn!(
-                endpoint = %endpoint,
-                "exporting OTAP telemetry over plaintext http:// to a non-loopback endpoint; configure TLS/https:// or a loopback sidecar"
-            );
-        }
+        Self::new_with_tls(
+            endpoint,
+            max_retries,
+            ipc_compression,
+            &GrpcTlsConfig::default(),
+        )
+    }
+
+    /// Creates a lazy-connecting OTAP/gRPC streaming exporter with explicit TLS/mTLS configuration (`R-16`).
+    pub fn new_with_tls(
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        ipc_compression: IpcCompression,
+        tls: &GrpcTlsConfig,
+    ) -> Result<Self> {
         // Do NOT set a unary `.timeout(...)` on the transport Endpoint because OTAP keeps
         // bidirectional streams open across batches; per-batch acks are bounded by `ack_timeout`.
-        let ep = Endpoint::from_shared(endpoint.clone())?.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+        let (endpoint, ep) =
+            build_tonic_endpoint(endpoint, tls, "OTAP", DEFAULT_CONNECT_TIMEOUT, None)?;
         let channel = ep.connect_lazy();
         Ok(Self {
             endpoint,

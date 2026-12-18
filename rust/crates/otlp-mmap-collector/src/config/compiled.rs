@@ -99,6 +99,31 @@ pub struct GrpcTlsConfig {
     pub ca_file: Option<PathBuf>,
     pub cert_file: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
+    pub server_name: Option<String>,
+}
+
+impl GrpcTlsConfig {
+    /// Returns `true` if any TLS-specific setting (custom CA, mTLS identity, or SNI override) is set.
+    #[must_use]
+    pub fn has_tls_options(&self) -> bool {
+        self.ca_file.is_some()
+            || self.cert_file.is_some()
+            || self.key_file.is_some()
+            || self.server_name.is_some()
+    }
+
+    /// Returns `true` if both client certificate and client private key paths are configured.
+    #[must_use]
+    pub fn is_mtls(&self) -> bool {
+        self.cert_file.is_some() && self.key_file.is_some()
+    }
+
+    /// Returns `true` if this TLS configuration combined with `endpoint` uses `https://`.
+    #[must_use]
+    pub fn uses_tls(&self, endpoint: &str) -> bool {
+        crate::transport::normalize_endpoint_with_tls(endpoint.to_owned(), self)
+            .is_ok_and(|ep| ep.starts_with("https://"))
+    }
 }
 
 /// Per-signal resolved exporter specification (`otlp_grpc` or `otap_grpc`).
@@ -1324,11 +1349,12 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         .map(str::to_owned)
         .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
     let default_tls = compile_grpc_tls(
-        "distribution.otlp_mmap.export.default_endpoint",
+        "distribution.otlp_mmap.export.default_tls",
         &default_endpoint,
         None,
-        None,
+        exp_dist.default_tls,
     )?;
+    let default_headers = compile_headers(Vec::new(), exp_dist.default_headers_list)?;
     let default_otlp_compression = parse_otlp_compression(
         exp_dist.default_compression.as_deref(),
         OtlpCompression::None,
@@ -1340,7 +1366,7 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         otlp_compression: default_otlp_compression,
         otap_ipc_compression: default_otap_ipc,
         otap_grpc_compression: default_otap_grpc,
-        headers: RedactedHeaders::default(),
+        headers: default_headers,
         tls: default_tls,
     };
     let export_concurrency = exp_dist
@@ -1861,33 +1887,19 @@ fn compile_default_histogram_agg(
 fn compile_headers(
     entries: Vec<schema::NameStringValuePair>,
     headers_list: Option<String>,
-) -> RedactedHeaders {
-    let mut map: Vec<(String, String)> = Vec::new();
-    if let Some(list) = headers_list {
-        for pair in list.split(',') {
-            let pair = pair.trim();
-            if let Some((k, v)) = pair.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                if !key.is_empty() {
-                    map.push((key, v.trim().to_owned()));
-                }
-            }
-        }
+) -> Result<RedactedHeaders> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(list) = headers_list
+        && !list.trim().is_empty()
+    {
+        pairs.extend(crate::transport::parse_otel_header_pairs(&list)?);
     }
-    // `headers` list has higher precedence than `headers_list`.
+    // `headers` list has higher precedence than `headers_list` (validated last-one-wins).
     for h in entries {
-        let key = h.name.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            continue;
-        }
         let val = h.value.unwrap_or_default();
-        if let Some(existing) = map.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = val;
-        } else {
-            map.push((key, val));
-        }
+        pairs.push((h.name, val));
     }
-    RedactedHeaders::new(map)
+    crate::transport::validate_redacted_headers(pairs)
 }
 
 fn compile_grpc_tls(
@@ -1909,6 +1921,7 @@ fn compile_grpc_tls(
     let ca_file = trim_opt(tls.ca_file);
     let cert_file = trim_opt(tls.cert_file);
     let key_file = trim_opt(tls.key_file);
+    let server_name = trim_opt(tls.server_name);
 
     if cert_file.is_some() != key_file.is_some() {
         bail!(
@@ -1916,18 +1929,36 @@ fn compile_grpc_tls(
         );
     }
 
-    let ep_lc = endpoint.trim().to_ascii_lowercase();
+    let cfg = GrpcTlsConfig {
+        insecure,
+        ca_file: ca_file.map(PathBuf::from),
+        cert_file: cert_file.map(PathBuf::from),
+        key_file: key_file.map(PathBuf::from),
+        server_name,
+    };
+
+    let ep_trimmed = endpoint.trim();
+    if let Some((scheme, _)) = ep_trimmed.split_once("://") {
+        let scheme_lc = scheme.to_ascii_lowercase();
+        if scheme_lc != "http" && scheme_lc != "https" {
+            bail!(
+                "{path}: unsupported endpoint scheme '{scheme}' in '{endpoint}' (expected 'http://' or 'https://')"
+            );
+        }
+    }
+
+    let ep_lc = ep_trimmed.to_ascii_lowercase();
     let is_https = ep_lc.starts_with("https://");
     let is_http = ep_lc.starts_with("http://");
-    let has_tls_files = ca_file.is_some() || cert_file.is_some() || key_file.is_some();
+    let has_tls_options = cfg.has_tls_options();
 
     if insecure == Some(true) {
         if is_https {
             bail!("{path}: `tls.insecure: true` conflicts with `https://` endpoint '{endpoint}'");
         }
-        if has_tls_files {
+        if has_tls_options {
             bail!(
-                "{path}.tls: `insecure: true` cannot be combined with `ca_file`, `cert_file`, or `key_file`"
+                "{path}.tls: `insecure: true` cannot be combined with `ca_file`, `cert_file`, `key_file`, or `server_name`"
             );
         }
     }
@@ -1936,19 +1967,13 @@ fn compile_grpc_tls(
             "{path}: `tls.insecure: false` conflicts with plaintext `http://` endpoint '{endpoint}'; use an `https://` endpoint or set `tls.insecure: true`"
         );
     }
-
-    if is_https || has_tls_files || insecure == Some(false) {
+    if is_http && has_tls_options {
         bail!(
-            "{path}: TLS/mTLS downstream transport (`https://`, `tls.ca_file`/`cert_file`/`key_file`, or `tls.insecure: false`) is not enabled in this build yet; use a plaintext `http://` endpoint (with optional `tls.insecure: true`) or build with downstream TLS support"
+            "{path}: TLS options (`ca_file`, `cert_file`, `key_file`, `server_name`) require an `https://` endpoint, got '{endpoint}'"
         );
     }
 
-    Ok(GrpcTlsConfig {
-        insecure,
-        ca_file: ca_file.map(PathBuf::from),
-        cert_file: cert_file.map(PathBuf::from),
-        key_file: key_file.map(PathBuf::from),
-    })
+    Ok(cfg)
 }
 
 struct OtlpGrpcCommon {
@@ -1984,7 +2009,7 @@ fn compile_otlp_grpc_parts(
         .or(fallback_timeout)
         .unwrap_or_else(|| Duration::from_secs(10));
     let compression = parse_otlp_compression(otlp.compression.as_deref(), OtlpCompression::None)?;
-    let headers = compile_headers(otlp.headers, otlp.headers_list);
+    let headers = compile_headers(otlp.headers, otlp.headers_list)?;
     Ok(SignalExporterSpec {
         protocol: ExportProtocol::Otlp,
         endpoint,
@@ -2027,7 +2052,7 @@ fn compile_otap_grpc_parts(
     let ipc_compression = parse_ipc_compression(otap.ipc_compression.as_deref(), default_otap_ipc)?;
     let grpc_compression =
         parse_otlp_compression(otap.grpc_compression.as_deref(), default_otap_grpc)?;
-    let headers = compile_headers(otap.headers, otap.headers_list);
+    let headers = compile_headers(otap.headers, otap.headers_list)?;
     Ok(SignalExporterSpec {
         protocol: ExportProtocol::Otap,
         endpoint,

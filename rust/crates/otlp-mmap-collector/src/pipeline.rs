@@ -1393,6 +1393,7 @@ fn specs_equal(a: &SignalExporterSpec, b: &SignalExporterSpec) -> bool {
         && a.otap_ipc_compression == b.otap_ipc_compression
         && a.otap_grpc_compression == b.otap_grpc_compression
         && a.headers == b.headers
+        && a.tls == b.tls
 }
 
 /// Runs the full collector daemon until `shutdown` is set to `true`.
