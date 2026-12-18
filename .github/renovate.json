@@ -133,7 +133,8 @@
   },
   "kubernetes": {
     "managerFilePatterns": [
-      "/^deploy/k8s/.*\\.ya?ml$/"
+      "/^deploy/k8s/.*\\.ya?ml$/",
+      "/^deploy/e2e/k8s/.*\\.ya?ml$/"
     ]
   },
   "customManagers": [

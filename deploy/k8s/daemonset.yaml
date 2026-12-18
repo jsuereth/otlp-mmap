@@ -36,6 +36,8 @@ spec:
           image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
           imagePullPolicy: IfNotPresent
           env:
+            - name: RUST_LOG
+              value: info
             - name: OTLP_MMAP_DIR
               value: /otlp/pods
             - name: OTLP_MMAP_WATCH_SUBDIRS
@@ -60,6 +62,8 @@ spec:
               value: http://otel-collector.observability.svc.cluster.local:4317
             - name: OTLP_MMAP_EXPORT_PROTOCOL
               value: otap
+            - name: OTEL_EXPORTER_OTLP_COMPRESSION
+              value: gzip
             - name: OTLP_MMAP_OTAP_IPC_COMPRESSION
               value: none
             - name: OTLP_MMAP_OTAP_GRPC_COMPRESSION
@@ -68,6 +72,8 @@ spec:
               value: "1000"
             - name: OTLP_MMAP_METRIC_INTERVAL_MS
               value: "1000"
+            - name: OTLP_MMAP_MAX_RETRIES
+              value: "3"
           resources:
             requests:
               cpu: 100m
@@ -114,6 +120,10 @@ spec:
               value: "10001"
             - name: OTLP_MMAP_COLLECTOR_GID
               value: "10001"
+            - name: OTLP_MMAP_MAX_VOLUMES_PER_NODE
+              value: "128"
+            - name: OTLP_MMAP_UNPUBLISH_DRAIN_MS
+              value: "250"
           resources:
             requests:
               cpu: 10m

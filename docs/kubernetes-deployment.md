@@ -98,7 +98,7 @@ spec:
             sizeLimit: 64Mi
 ```
 
-Full 5-language native sidecar manifests are available in [`deploy/k8s/polyglot-sidecar-pods.yaml`](../deploy/k8s/polyglot-sidecar-pods.yaml).
+Full 5-language native sidecar E2E manifests are available in [`deploy/e2e/k8s/polyglot-sidecar-pods.yaml`](../deploy/e2e/k8s/polyglot-sidecar-pods.yaml).
 
 ---
 
@@ -137,8 +137,10 @@ Useful Helm overrides in [`deploy/helm/otlp-mmap-collector/values.yaml`](../depl
 
 ### Option 2B: Install with Kustomize
 
+The production Kustomize bundle at [`deploy/k8s/`](../deploy/k8s/) installs only the `mmap-collector.otlp.io` `CSIDriver`, the `otlp-mmap-collector` DaemonSet (collector + CSI node plugin + registrar), `Namespace`, `ServiceAccount`, and `NetworkPolicy` (no demo workloads):
+
 ```bash
-kubectl apply -k deploy/k8s/node-daemonset/
+kubectl apply -k deploy/k8s/
 ```
 
 To deploy into a custom namespace, create a 4-line Kustomize overlay overriding `namespace: my-observability`.
@@ -186,7 +188,7 @@ spec:
               uid: "10011"
 ```
 
-See [`deploy/k8s/node-daemonset/examples/polyglot-workloads.yaml`](../deploy/k8s/node-daemonset/examples/polyglot-workloads.yaml) for a full Java, Python, Node.js, and Go Restricted-PSS workload manifest.
+See [`demos/node-daemon/k8s-workloads-example.yaml`](../demos/node-daemon/k8s-workloads-example.yaml) for a full Java, Python, Node.js, and Go Restricted-PSS workload example.
 
 ---
 

@@ -6,7 +6,7 @@ See [`design/PUBLISHING_PLAN.md`](design/PUBLISHING_PLAN.md) for the packaging l
 
 ## Single-Source-of-Truth Version Bump
 
-The canonical release version lives in the root [`VERSION`](VERSION) file and is enforced in CI (`python3 scripts/bump_version.py --check`) and before every release (`.github/scripts/verify_release_version.py`) across all 20 tracked manifests, Helm charts, Kustomize manifests, and documentation files.
+The canonical release version lives in the root [`VERSION`](VERSION) file and is enforced in CI (`python3 scripts/bump_version.py --check`) and before every release (`.github/scripts/verify_release_version.py`) across all 21 tracked manifests, Helm charts, Kustomize manifests, and documentation files.
 
 ### Option 1: One-Click Release Prep PR (Recommended)
 
@@ -34,8 +34,8 @@ Files kept in sync automatically by [`scripts/bump_version.py`](scripts/bump_ver
 - Python: [`sdk/python/pyproject.toml`](sdk/python/pyproject.toml) (version + `otlp-mmap-pybindings>=X.Y.Z`)
 - Node.js: [`sdk/nodejs/package.json`](sdk/nodejs/package.json), [`sdk/nodejs/package-lock.json`](sdk/nodejs/package-lock.json), [`demos/vs-pure-sdk/nodejs-server/package.json`](demos/vs-pure-sdk/nodejs-server/package.json)
 - Java: [`sdk/java/pom.xml`](sdk/java/pom.xml) & [`demos/vs-pure-sdk/java-server/pom.xml`](demos/vs-pure-sdk/java-server/pom.xml) (`X.Y.Z-SNAPSHOT`; release workflow strips `-SNAPSHOT`)
-- Kubernetes: [`deploy/helm/otlp-mmap-collector/Chart.yaml`](deploy/helm/otlp-mmap-collector/Chart.yaml), [`deploy/helm/otlp-mmap-collector/values.yaml`](deploy/helm/otlp-mmap-collector/values.yaml), [`deploy/k8s/node-daemonset/daemonset.yaml`](deploy/k8s/node-daemonset/daemonset.yaml)
-- Docs: [`docs/deploying-the-collector.md`](docs/deploying-the-collector.md), [`docs/kubernetes-deployment.md`](docs/kubernetes-deployment.md), [`docs/sdks/`](docs/sdks/) (`go.md`, `rust.md`, `java.md`, `python.md`, `nodejs.md`), and `RELEASING.md`
+- Kubernetes: [`deploy/helm/otlp-mmap-collector/Chart.yaml`](deploy/helm/otlp-mmap-collector/Chart.yaml), [`deploy/helm/otlp-mmap-collector/values.yaml`](deploy/helm/otlp-mmap-collector/values.yaml), [`deploy/k8s/daemonset.yaml`](deploy/k8s/daemonset.yaml)
+- Docs: [`README.md`](README.md), [`docs/deploying-the-collector.md`](docs/deploying-the-collector.md), [`docs/kubernetes-deployment.md`](docs/kubernetes-deployment.md), [`docs/sdks/`](docs/sdks/) (`go.md`, `rust.md`, `java.md`, `python.md`, `nodejs.md`), and `RELEASING.md`
 
 ## Cutting a Release (GitHub Actions)
 

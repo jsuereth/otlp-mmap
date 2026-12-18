@@ -48,7 +48,7 @@ LANGUAGES="rust go" SCENARIOS="interop sigkill" ./deploy/e2e/test_docker_e2e.sh
 
 ### 2. Kubernetes Native-Sidecar E2E Suite
 
-Spins up a real Kubernetes cluster (`kind` if installed, or an ephemeral single-node `rancher/k3s` container in Docker), imports the locally built images, applies `deploy/k8s/` (Kustomize), waits for all 5 native-sidecar Jobs to complete, and verifies `/otel-output/otlp-output.json` via `deploy/e2e/verify_otlp_output.py`:
+Spins up a real Kubernetes cluster (`kind` if installed, or an ephemeral single-node `rancher/k3s` container in Docker), imports the locally built images, applies `deploy/e2e/k8s/` (Kustomize), waits for all 5 native-sidecar Jobs to complete, and verifies `/otel-output/otlp-output.json` via `deploy/e2e/verify_otlp_output.py`:
 
 ```bash
 ./deploy/e2e/test_k8s_e2e.sh

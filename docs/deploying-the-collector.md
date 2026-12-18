@@ -101,7 +101,7 @@ spec:
             sizeLimit: 64Mi
 ```
 
-See [`deploy/k8s/polyglot-sidecar-pods.yaml`](../deploy/k8s/polyglot-sidecar-pods.yaml) for a full working manifest.
+See [`deploy/e2e/k8s/polyglot-sidecar-pods.yaml`](../deploy/e2e/k8s/polyglot-sidecar-pods.yaml) for a full working manifest.
 
 ## Option 2: Docker Compose
 
