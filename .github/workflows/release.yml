@@ -393,6 +393,7 @@ jobs:
             --version "${RELEASE_TAG}" \
             --maven-stage dist-maven \
             --preserve-live-conformance \
+            --preserve-live-telemetry \
             --out-dir _site
 
       - name: Upload Pages artifact

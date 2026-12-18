@@ -263,7 +263,7 @@ For production services, you can tune buffer sizing presets (`Edge` `2 MiB` thro
 
 - **[Tuning & Load-Shedding Guide](docs/tuning-and-load-shedding.md)** — Recommended deployment profiles (starting with Resilient Production Service), measured overload tradeoffs, plain-English explanations of every overflow policy, and collector backpressure tuning.
 - **[Configuration & Tuning](docs/configuration-and-tuning.md)** — Sizing presets, shared memory volume sizing, shutdown/crash behavior, environment variables, and production security checklist.
-- **[Deploying the Collector](docs/deploying-the-collector.md)** — OpenTelemetry Declarative Configuration (`file_format: "1.0"`), environment variable reference, and Kubernetes/Docker deployment examples.
+- **[Deploying the Collector](docs/deploying-the-collector.md)** — OpenTelemetry Declarative Configuration (`file_format: "1.0"`), environment variable reference, Kubernetes/Docker deployment examples, health probes, and self-observability ([live interactive telemetry reference](https://jsuereth.github.io/otlp-mmap/telemetry/) / [in-repo Markdown](docs/telemetry/otlp-mmap/metrics.md)).
 
 ### Microbenchmarks & Resilience Verification
 
@@ -298,7 +298,7 @@ Engineering specifications, protocol conformance vectors, and architectural deci
 
 | Document | Summary |
 | :--- | :--- |
-| **[User Guide (`docs/README.md`)](docs/README.md)** | Adoption guides: [Getting Started](docs/getting-started.md), [Deploying the Collector](docs/deploying-the-collector.md), [Kubernetes Deployment](docs/kubernetes-deployment.md), [Configuration & Tuning](docs/configuration-and-tuning.md), [Tuning & Load-Shedding](docs/tuning-and-load-shedding.md), [SDK Conformance](docs/sdk-conformance.md), and all 5 [SDK guides](docs/sdks/). |
+| **[User Guide (`docs/README.md`)](docs/README.md)** | Adoption guides: [Getting Started](docs/getting-started.md), [Deploying the Collector](docs/deploying-the-collector.md), [Collector Self-Observability Metrics](docs/telemetry/otlp-mmap/metrics.md) ([live HTML](https://jsuereth.github.io/otlp-mmap/telemetry/)), [Kubernetes Deployment](docs/kubernetes-deployment.md), [Configuration & Tuning](docs/configuration-and-tuning.md), [Tuning & Load-Shedding](docs/tuning-and-load-shedding.md), [SDK Conformance](docs/sdk-conformance.md), and all 5 [SDK guides](docs/sdks/). |
 | **[Protocol Specification (`spec/OTLP_MMAP_SPEC.md`)](spec/OTLP_MMAP_SPEC.md)** | Normative RFC-2119 binary wire specification: layout, memory ordering, SPSC/MPSC rings, record encodings, dictionary format, and wakeup/backpressure protocol. |
 | **[Binary Conformance Vectors (`spec/CONFORMANCE_VECTORS.md`)](spec/CONFORMANCE_VECTORS.md)** | Byte-exact hex test vectors verified across all five SDKs. |
 | **[System Requirements (`design/REQUIREMENTS.md`)](design/REQUIREMENTS.md)** | Functional and non-functional requirements and verification gates. |
@@ -316,6 +316,8 @@ Engineering specifications, protocol conformance vectors, and architectural deci
 | **[ADR-010: Configurable Overflow Backpressure & Load-Shedding](design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md)** | Per-lane `drop`/`shed`/`block_timeout`/`block` policies, backpressure wakeups, multi-file priority channels, and collector backpressure propagation. |
 | **[ADR-011: OpenTelemetry Declarative Configuration](design/decisions/ADR-011-otel-declarative-configuration.md)** | OpenTelemetry Declarative Configuration (`file_format: "1.0"`) for `otlp-mmap-collector`: embedded default YAML, pre-compiled zero-alloc Metric Views, Entity-aware resource merging, limits, logger configurator, and named policies. |
 | **[ADR-012: SDK / Collector Config Boundary & Bridging](design/decisions/ADR-012-sdk-collector-config-boundary-and-bridging.md)** | Responsibility split between zero-YAML producer SDKs and `otlp-mmap-collector`, plus shared-ConfigMap and future bridging tradeoffs. |
+| **[ADR-013: Automated OTel Config Schema Codegen](design/decisions/ADR-013-otel-config-schema-codegen.md)** | Vendored upstream OTel Declarative Config JSON Schema + `spec/otlp-mmap-configuration.json` unified Draft 2020-12 codegen. |
+| **[ADR-014: Weaver v2 Collector Self-Observability](design/decisions/ADR-014-weaver-self-observability.md)** | OpenTelemetry Weaver v2 registry, zero-alloc Rust codegen, generated Markdown/HTML telemetry docs, CI drift checks, and GitHub Pages `/telemetry/` publishing. |
 
 ### Repository Map
 
@@ -335,7 +337,7 @@ Engineering specifications, protocol conformance vectors, and architectural deci
 | [`deploy/e2e/`](deploy/e2e/) | Automated Docker chaos E2E ([`test_docker_e2e.sh`](deploy/e2e/test_docker_e2e.sh)), Kubernetes native-sidecar E2E ([`test_k8s_e2e.sh`](deploy/e2e/test_k8s_e2e.sh), [`deploy/e2e/k8s/`](deploy/e2e/k8s/)), and OTLP JSON verifier. |
 | [`demos/`](demos/) | 5-language Docker Compose demo ([`demos/README.md`](demos/README.md)), single-service benchmark ([`demos/vs-pure-sdk/`](demos/vs-pure-sdk/)), and 4-pod node-daemon flood/isolation benchmark ([`demos/node-daemon/`](demos/node-daemon/)). |
 | [`docs/`](docs/) | User-facing adoption, deployment, tuning, and language SDK guides. |
-| [`.github/workflows/`](.github/workflows/) | CI + `kind` E2E ([`ci.yml`](.github/workflows/ci.yml)), multi-language SDK conformance & Pages publishing ([`conformance.yml`](.github/workflows/conformance.yml)), container publishing ([`docker-build.yml`](.github/workflows/docker-build.yml)), one-click releases ([`release.yml`](.github/workflows/release.yml)), version bumping ([`bump-version.yml`](.github/workflows/bump-version.yml)), and security audits ([`security-audit.yml`](.github/workflows/security-audit.yml)). |
+| [`.github/workflows/`](.github/workflows/) | CI + `kind` E2E ([`ci.yml`](.github/workflows/ci.yml)), multi-language SDK conformance & Pages publishing ([`conformance.yml`](.github/workflows/conformance.yml)), Weaver telemetry docs & Pages publishing ([`telemetry-docs.yml`](.github/workflows/telemetry-docs.yml)), container publishing ([`docker-build.yml`](.github/workflows/docker-build.yml)), one-click releases ([`release.yml`](.github/workflows/release.yml)), version bumping ([`bump-version.yml`](.github/workflows/bump-version.yml)), and security audits ([`security-audit.yml`](.github/workflows/security-audit.yml)). |
 
 ---
 

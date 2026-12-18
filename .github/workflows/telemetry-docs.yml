@@ -1,0 +1,100 @@
+name: Telemetry Docs (Weaver)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "spec/telemetry/**"
+      - "docs/telemetry/**"
+      - "rust/crates/otlp-mmap-collector/src/observability_generated.rs"
+      - "scripts/sync_telemetry_schema.sh"
+      - ".github/workflows/telemetry-docs.yml"
+      - ".github/scripts/build_gh_pages_index.py"
+  workflow_dispatch:
+
+concurrency:
+  group: telemetry-docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-telemetry-docs:
+    name: Validate Weaver Registry & Build HTML Telemetry Site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up OpenTelemetry Weaver
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@b53b64a67a6e6f452046471ccfc117d8f6db416b # v0.29.0
+        with:
+          version: "v0.29.0"
+
+      - name: Validate policies, assert zero code/doc drift, and render HTML site
+        run: ./scripts/sync_telemetry_schema.sh --check --html-out _telemetry_site
+
+      - name: Upload telemetry HTML site artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: telemetry-docs-site
+          path: _telemetry_site
+          retention-days: 30
+
+  publish-pages:
+    name: Publish Telemetry Docs to GitHub Pages
+    needs: [build-telemetry-docs]
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Download rendered telemetry HTML site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: telemetry-docs-site
+          path: downloaded/telemetry-site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Build combined GitHub Pages site (Maven, PEP 503, Conformance & Telemetry)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 .github/scripts/build_gh_pages_index.py \
+            --repo "${REPO}" \
+            --telemetry-dir downloaded/telemetry-site \
+            --preserve-live-conformance \
+            --out-dir _site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

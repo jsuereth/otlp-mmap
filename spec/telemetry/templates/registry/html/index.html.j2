@@ -1,0 +1,259 @@
+{#- Weaver Forge static HTML reference page generator for GitHub Pages (`/telemetry/`). -#}
+{%- macro prom_metric_name(metric) -%}
+{%- set base = metric.name | replace(".", "_") -%}
+{%- if metric.unit == "s" and not base.endswith("_seconds") -%}
+{%- set base = base ~ "_seconds" -%}
+{%- endif -%}
+{%- if metric.instrument == "counter" and not base.endswith("_total") -%}
+{%- set base = base ~ "_total" -%}
+{%- endif -%}
+{{ base }}
+{%- endmacro -%}
+{%- macro prom_metric_type(instrument) -%}
+{%- if instrument == "counter" -%}counter
+{%- elif instrument == "histogram" -%}histogram
+{%- else -%}gauge
+{%- endif -%}
+{%- endmacro -%}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OTLP-MMAP Collector Self-Observability Telemetry Reference</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f6f8fa;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #656d76;
+      --accent: #0969da;
+      --badge-dev-bg: #ddf4ff;
+      --badge-dev-fg: #0969da;
+      --badge-type-bg: #eaeef2;
+      --badge-type-fg: #24292f;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --badge-dev-bg: #132c47;
+        --badge-dev-fg: #79c0ff;
+        --badge-type-bg: #21262d;
+        --badge-type-fg: #c9d1d9;
+      }
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    h1, h2, h3 { line-height: 1.25; }
+    h2 { margin-top: 2.25rem; padding-bottom: 0.35rem; border-bottom: 1px solid var(--border); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+      background: var(--surface);
+      padding: 0.12rem 0.35rem;
+      border-radius: 4px;
+    }
+    .meta { color: var(--muted); font-size: 0.95rem; margin-bottom: 1.5rem; }
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.12rem 0.5rem;
+      border-radius: 999px;
+      background: var(--badge-type-bg);
+      color: var(--badge-type-fg);
+      vertical-align: middle;
+    }
+    .badge-dev { background: var(--badge-dev-bg); color: var(--badge-dev-fg); }
+    .search {
+      width: 100%;
+      max-width: 460px;
+      padding: 0.55rem 0.8rem;
+      font-size: 0.95rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--text);
+      margin-bottom: 1rem;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 1rem 0 1.5rem; font-size: 0.92rem; }
+    th, td { border: 1px solid var(--border); padding: 0.5rem 0.65rem; text-align: left; vertical-align: top; }
+    th { background: var(--surface); font-weight: 600; }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.2rem;
+      margin: 1rem 0;
+      background: var(--surface);
+    }
+    .card h3 { margin: 0 0 0.4rem; }
+    .card-meta { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; font-size: 0.88rem; color: var(--muted); margin-bottom: 0.5rem; }
+    .note { color: var(--muted); font-size: 0.92rem; margin: 0.4rem 0 0.75rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>OTLP-MMAP Collector Self-Observability Telemetry</h1>
+    <p class="meta">
+      Generated from the OpenTelemetry Weaver v2 semantic convention registry
+      (<code>spec/telemetry/registry/</code>) &middot;
+      Schema URL: <code>{{ ctx.schema_url }}</code> &middot;
+      <a href="../">Back to OTLP-MMAP Portal</a>
+    </p>
+    <p>
+      <code>otlp-mmap-collector</code> exposes all self-observability metrics on its opt-in
+      Prometheus <code>/metrics</code> endpoint (text exposition format <code>0.0.4</code>).
+      Metric and label names follow the OpenTelemetry-to-Prometheus mapping (<code>.</code> &rarr; <code>_</code>,
+      <code>_seconds</code> for unit <code>s</code>, and <code>_total</code> for monotonic counters).
+    </p>
+  </header>
+
+  <h2>Metrics Overview ({{ ctx.registry.metrics | length }})</h2>
+  <input id="filter" class="search" type="search" placeholder="Filter metrics by OTel name, Prometheus name, or description..." aria-label="Filter metrics" />
+  <table id="metrics-table">
+    <thead>
+      <tr>
+        <th>OpenTelemetry Name</th>
+        <th>Prometheus Name</th>
+        <th>Instrument</th>
+        <th>Unit</th>
+        <th>Stability</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+{%- for metric in ctx.registry.metrics %}
+      <tr data-search="{{ metric.name }} {{ prom_metric_name(metric) }} {{ metric.brief | trim }}">
+        <td><a href="#metric-{{ metric.name | replace('.', '-') }}"><code>{{ metric.name }}</code></a></td>
+        <td><code>{{ prom_metric_name(metric) }}</code></td>
+        <td><span class="badge">{{ metric.instrument }}</span></td>
+        <td><code>{{ metric.unit }}</code></td>
+        <td><span class="badge badge-dev">{{ metric.stability }}</span></td>
+        <td>{{ metric.brief | trim }}</td>
+      </tr>
+{%- endfor %}
+    </tbody>
+  </table>
+
+  <h2>Metric Specifications</h2>
+{%- for metric in ctx.registry.metrics %}
+  <section class="card" id="metric-{{ metric.name | replace('.', '-') }}">
+    <h3><code>{{ metric.name }}</code></h3>
+    <div class="card-meta">
+      <span><strong>Prometheus:</strong> <code>{{ prom_metric_name(metric) }}</code> (<code>{{ prom_metric_type(metric.instrument) }}</code>)</span>
+      <span><strong>Instrument:</strong> <span class="badge">{{ metric.instrument }}</span></span>
+      <span><strong>Unit:</strong> <code>{{ metric.unit }}</code></span>
+      <span><strong>Stability:</strong> <span class="badge badge-dev">{{ metric.stability }}</span></span>
+    </div>
+    <p>{{ metric.brief | trim }}</p>
+{%- if metric.note %}
+    <p class="note">{{ metric.note | trim }}</p>
+{%- endif %}
+{%- if metric.instrument == "histogram" and metric.annotations is defined and metric.annotations.prometheus is defined %}
+    <p><strong>Histogram buckets ({{ metric.unit }}):</strong>
+{%- for b in metric.annotations.prometheus.buckets %}
+      <code>{{ b }}</code>{% if not loop.last %}, {% endif %}
+{%- endfor %}
+    </p>
+{%- endif %}
+{%- set attrs = metric.attributes | default([]) %}
+{%- if attrs | length > 0 %}
+    <table>
+      <thead>
+        <tr>
+          <th>OTel Attribute</th>
+          <th>Prometheus Label</th>
+          <th>Requirement</th>
+          <th>Allowed Values</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+{%- for attr in attrs %}
+        <tr>
+          <td><a href="#attr-{{ attr.key | replace('.', '-') }}"><code>{{ attr.key }}</code></a></td>
+          <td><code>{{ attr.key | replace('.', '_') }}</code></td>
+          <td><code>{{ attr.requirement_level }}</code></td>
+          <td>
+{%- if attr.type is mapping and attr.type.members is defined %}
+{%- for m in attr.type.members %}<code>{{ m.value }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+{%- else %}
+            <code>{{ attr.type }}</code>
+{%- endif %}
+          </td>
+          <td>{{ attr.brief | trim }}</td>
+        </tr>
+{%- endfor %}
+      </tbody>
+    </table>
+{%- else %}
+    <p class="note">No attributes (unlabeled series).</p>
+{%- endif %}
+  </section>
+{%- endfor %}
+
+  <h2>Attribute Registry ({{ ctx.registry.attributes | length }})</h2>
+{%- for attr in ctx.registry.attributes %}
+  <section class="card" id="attr-{{ attr.key | replace('.', '-') }}">
+    <h3><code>{{ attr.key }}</code></h3>
+    <div class="card-meta">
+      <span><strong>Prometheus Label:</strong> <code>{{ attr.key | replace('.', '_') }}</code></span>
+      <span><strong>Stability:</strong> <span class="badge badge-dev">{{ attr.stability }}</span></span>
+    </div>
+    <p>{{ attr.brief | trim }}</p>
+{%- if attr.note %}
+    <p class="note">{{ attr.note | trim }}</p>
+{%- endif %}
+{%- if attr.type is mapping and attr.type.members is defined %}
+    <table>
+      <thead>
+        <tr>
+          <th>Value</th>
+          <th>Stability</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+{%- for member in attr.type.members %}
+        <tr>
+          <td><code>{{ member.value }}</code></td>
+          <td><span class="badge badge-dev">{{ member.stability }}</span></td>
+          <td>{{ member.brief | trim }}</td>
+        </tr>
+{%- endfor %}
+      </tbody>
+    </table>
+{%- endif %}
+  </section>
+{%- endfor %}
+
+  <script>
+    (function () {
+      var input = document.getElementById('filter');
+      var rows = document.querySelectorAll('#metrics-table tbody tr');
+      input.addEventListener('input', function () {
+        var q = input.value.trim().toLowerCase();
+        rows.forEach(function (row) {
+          var hay = (row.getAttribute('data-search') || '').toLowerCase();
+          row.style.display = (!q || hay.indexOf(q) !== -1) ? '' : 'none';
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

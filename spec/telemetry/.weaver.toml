@@ -1,0 +1,6 @@
+# OpenTelemetry Weaver project configuration for otlp-mmap-collector self-observability.
+# Discovered automatically by `weaver` when walking up from `spec/telemetry/registry/`.
+
+[template]
+acronyms = ["OTLP", "OTAP", "MMAP", "SIGBUS", "HTTP", "gRPC"]
+text_maps = { namespace_mapping = { otlp_mmap = "OTLP-MMAP" } }

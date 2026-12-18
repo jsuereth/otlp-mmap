@@ -66,6 +66,16 @@ data:
       otlp_mmap:
         resource_merge_mode: {{ .Values.collector.resourceMergeMode | quote }}
         shutdown_drain_grace_ms: {{ printf "%.0f" (float64 .Values.collector.shutdownDrainGraceMs) }}
+{{- if or .Values.collector.health.enabled .Values.collector.metrics.enabled }}
+        admin:
+{{- if .Values.collector.health.enabled }}
+          health_addr: {{ .Values.collector.health.bindAddress | quote }}
+          liveness_timeout_ms: {{ printf "%.0f" (float64 .Values.collector.health.livenessTimeoutMs) }}
+{{- end }}
+{{- if .Values.collector.metrics.enabled }}
+          metrics_addr: {{ .Values.collector.metrics.bindAddress | quote }}
+{{- end }}
+{{- end }}
         input:
           dir: /otlp/pods
           watch_subdirs: true

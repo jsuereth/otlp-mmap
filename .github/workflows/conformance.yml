@@ -309,7 +309,7 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
-      - name: Build combined GitHub Pages site (Maven, PEP 503 & Conformance)
+      - name: Build combined GitHub Pages site (Maven, PEP 503, Conformance & Telemetry)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -317,6 +317,7 @@ jobs:
           python3 .github/scripts/build_gh_pages_index.py \
             --repo "${REPO}" \
             --conformance-dir downloaded/conformance-site \
+            --preserve-live-telemetry \
             --out-dir _site
 
       - name: Upload Pages artifact

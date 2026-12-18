@@ -1,0 +1,4 @@
+file_format: definition_manifest/2.0
+name: otlp_mmap
+schema_url: https://jsuereth.github.io/otlp-mmap/schemas/0.2.0
+stability: development

@@ -9,6 +9,11 @@ use crate::config::{
 use crate::exporter::{ExportProtocol, OtlpCompression, TelemetryExporter};
 use crate::logs::{DEFAULT_MAX_SCOPE_BUCKETS, EventCollector};
 use crate::metrics::MetricStorage;
+use crate::observability::{
+    AdminRoutes, CollectorMetrics, CollectorObservability, DEFAULT_LIVENESS_TIMEOUT,
+    OtlpMmapExportProtocol, OtlpMmapExportStatus, OtlpMmapQuarantineReason, OtlpMmapSignal,
+    spawn_admin_server,
+};
 use crate::otap::IpcCompression;
 use crate::traces::{ActiveSpans, DEFAULT_MAX_COMPLETED_SPANS};
 use ahash::{AHashMap, AHashSet};
@@ -26,6 +31,7 @@ use otlp_mmap_core::shm::{install_sigbus_guard, now_unix_nanos};
 use otlp_mmap_core::tlv::OwnedAnyValue;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -149,6 +155,22 @@ struct WorkerDoneGuard(Arc<AtomicBool>);
 impl Drop for WorkerDoneGuard {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
+    }
+}
+
+/// RAII guard tracking an attached `.otlp` file worker in `otlp_mmap_collector_active_files`.
+struct ActiveFileGuard(Arc<CollectorMetrics>);
+
+impl ActiveFileGuard {
+    fn new(metrics: Arc<CollectorMetrics>) -> Self {
+        metrics.active_files.inc();
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveFileGuard {
+    fn drop(&mut self) {
+        self.0.active_files.dec();
     }
 }
 
@@ -731,6 +753,14 @@ pub struct CollectorConfig {
     pub logger_configurator: Arc<CompiledLoggerConfigurator>,
     /// Named file & lane policy engine (`distribution.otlp_mmap.{policies, input.policy_rules}`).
     pub policy_engine: Arc<CompiledPolicyEngine>,
+    /// Optional bind address for the lightweight HTTP health server (`/healthz`, `/readyz`).
+    /// When set to the same non-zero address as `metrics_addr`, a single unified listener serves
+    /// `/healthz`, `/readyz`, and `/metrics`.
+    pub health_addr: Option<SocketAddr>,
+    /// Optional bind address for the Prometheus `/metrics` exposition server (`text/plain; version=0.0.4`).
+    pub metrics_addr: Option<SocketAddr>,
+    /// Maximum time the collector discovery loop may go without ticking before `/healthz` reports `503`.
+    pub liveness_timeout: Duration,
 }
 
 impl CollectorConfig {
@@ -847,6 +877,9 @@ impl Default for CollectorConfig {
             log_limits: LogLimits::default(),
             logger_configurator: Arc::new(CompiledLoggerConfigurator::default()),
             policy_engine: Arc::new(CompiledPolicyEngine::default()),
+            health_addr: None,
+            metrics_addr: None,
+            liveness_timeout: DEFAULT_LIVENESS_TIMEOUT,
         }
     }
 }
@@ -860,6 +893,17 @@ pub enum ExportMessage {
     OtapTraces(CompactTracesBatch),
     /// Native compact logs batch for direct `mmap -> Arrow` OTAP encoding (zero protobuf).
     OtapLogs(CompactLogsBatch),
+}
+
+impl ExportMessage {
+    #[inline]
+    const fn signal_metric(&self) -> OtlpMmapSignal {
+        match self {
+            Self::Metrics(_) => OtlpMmapSignal::Metrics,
+            Self::Traces(_) | Self::OtapTraces(_) => OtlpMmapSignal::Traces,
+            Self::Logs(_) | Self::OtapLogs(_) => OtlpMmapSignal::Logs,
+        }
+    }
 }
 
 /// Extracts the SDK `Resource` `service.name` string attribute from a file's Dictionary v2,
@@ -902,14 +946,27 @@ pub struct FileProcessor {
     last_metric_flush: Instant,
     last_gc: Instant,
     last_heartbeat: Instant,
+    last_stats_sync: Instant,
     trace_flush_interval: Duration,
     log_flush_interval: Duration,
     metric_interval: Duration,
     dropped_exports: u64,
+    obs_metrics: Option<Arc<CollectorMetrics>>,
+    last_producer_lane_dropped: [u64; 3],
+    last_producer_shed: u64,
+    last_producer_backpressure_waits: u64,
 }
 
 impl FileProcessor {
     pub fn open(path: &Path, cfg: &CollectorConfig) -> Result<Self> {
+        Self::open_with_metrics(path, cfg, None)
+    }
+
+    pub fn open_with_metrics(
+        path: &Path,
+        cfg: &CollectorConfig,
+        obs_metrics: Option<Arc<CollectorMetrics>>,
+    ) -> Result<Self> {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let subdir = if cfg.watch_subdirs {
             path.parent()
@@ -932,7 +989,7 @@ impl FileProcessor {
             reader.header().file_priority(),
             reader.header().requests_collector_backpressure_block(),
         );
-        Ok(Self::from_reader(path, reader, cfg, &policy))
+        Ok(Self::from_reader(path, reader, cfg, &policy, obs_metrics))
     }
 
     pub fn open_with_policy(
@@ -941,7 +998,7 @@ impl FileProcessor {
         policy: &EffectiveFilePolicy,
     ) -> Result<Self> {
         let reader = Self::open_reader(path, cfg)?;
-        Ok(Self::from_reader(path, reader, cfg, policy))
+        Ok(Self::from_reader(path, reader, cfg, policy, None))
     }
 
     fn open_reader(path: &Path, cfg: &CollectorConfig) -> Result<MmapReader> {
@@ -964,6 +1021,7 @@ impl FileProcessor {
         reader: MmapReader,
         cfg: &CollectorConfig,
         policy: &EffectiveFilePolicy,
+        obs_metrics: Option<Arc<CollectorMetrics>>,
     ) -> Self {
         let trace_flush_interval = cfg.effective_trace_flush_interval();
         let log_flush_interval = cfg.effective_log_flush_interval();
@@ -1009,7 +1067,7 @@ impl FileProcessor {
             Arc::clone(&cfg.resource_merger),
         );
         let now = Instant::now();
-        Self {
+        let mut proc = Self {
             reader,
             metrics,
             traces,
@@ -1022,11 +1080,18 @@ impl FileProcessor {
             last_metric_flush: now,
             last_gc: now,
             last_heartbeat: now,
+            last_stats_sync: now,
             trace_flush_interval,
             log_flush_interval,
             metric_interval: cfg.metric_interval,
             dropped_exports: 0,
-        }
+            obs_metrics,
+            last_producer_lane_dropped: [0u64; 3],
+            last_producer_shed: 0,
+            last_producer_backpressure_waits: 0,
+        };
+        proc.sync_producer_stats();
+        proc
     }
 
     /// Returns the name of the resolved file policy currently applied to this processor.
@@ -1052,6 +1117,44 @@ impl FileProcessor {
     pub fn update_queue_fill_pct(&mut self, fill_pct: u8) {
         self.traces.set_queue_fill_pct(fill_pct);
         self.logs.set_queue_fill_pct(fill_pct);
+    }
+
+    /// Reads producer drop/shed/backpressure counters from the `.otlp` file & lane headers
+    /// and folds monotonic positive deltas into the collector's Prometheus counters.
+    pub fn sync_producer_stats(&mut self) {
+        if self.obs_metrics.is_none() || self.is_poisoned() {
+            return;
+        }
+        let stats = self.reader.stats();
+        if self.is_poisoned() {
+            return;
+        }
+        let Some(obs) = self.obs_metrics.as_deref() else {
+            return;
+        };
+        const LANE_SIGNALS: [(usize, OtlpMmapSignal); 3] = [
+            (0, OtlpMmapSignal::Metrics),
+            (1, OtlpMmapSignal::Traces),
+            (2, OtlpMmapSignal::Logs),
+        ];
+        for (idx, signal) in LANE_SIGNALS {
+            let cur = stats.lane_dropped_frames[idx];
+            if cur > self.last_producer_lane_dropped[idx] {
+                let delta = cur - self.last_producer_lane_dropped[idx];
+                self.last_producer_lane_dropped[idx] = cur;
+                obs.producer_dropped_frames.add(signal, delta);
+            }
+        }
+        if stats.shed_frames > self.last_producer_shed {
+            let delta = stats.shed_frames - self.last_producer_shed;
+            self.last_producer_shed = stats.shed_frames;
+            obs.producer_shed_frames.add(delta);
+        }
+        if stats.backpressure_waits > self.last_producer_backpressure_waits {
+            let delta = stats.backpressure_waits - self.last_producer_backpressure_waits;
+            self.last_producer_backpressure_waits = stats.backpressure_waits;
+            obs.producer_backpressure_waits.add(delta);
+        }
     }
 
     pub fn file_generation(&self) -> u64 {
@@ -1097,11 +1200,16 @@ impl FileProcessor {
         let dropped_exports = &mut self.dropped_exports;
         let last_trace_flush = &mut self.last_trace_flush;
         let last_log_flush = &mut self.last_log_flush;
+        let obs_metrics = self.obs_metrics.as_deref();
+        let mut drained_by_signal = [0u64; 3];
 
-        self.reader.drain_all_lanes(
+        let res = self.reader.drain_all_lanes(
             SYNC_DRAIN_BURST,
             DRAIN_BATCH_BYTES,
             |codec, signal, payload| {
+                if let Some(sig) = OtlpMmapSignal::from_signal_kind(signal) {
+                    drained_by_signal[sig.index()] += 1;
+                }
                 // Before ingesting a columnar batch (up to 256 rows), flush any partial log batch
                 // that wouldn't fit a full 256-row block so legitimate bursts drop zero records.
                 if signal == SignalKind::Logs
@@ -1110,7 +1218,7 @@ impl FileProcessor {
                     && logs.remaining_capacity() < 256
                     && let Some(msg) = take_logs_export_msg(logs, &dict, logs_protocol)
                 {
-                    send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
+                    send_export_bounded_raw(tx, &path, dropped_exports, obs_metrics, msg, force);
                     *last_log_flush = now;
                 }
 
@@ -1119,17 +1227,26 @@ impl FileProcessor {
                 if logs.is_full()
                     && let Some(msg) = take_logs_export_msg(logs, &dict, logs_protocol)
                 {
-                    send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
+                    send_export_bounded_raw(tx, &path, dropped_exports, obs_metrics, msg, force);
                     *last_log_flush = now;
                 }
                 if traces.is_completed_full()
                     && let Some(msg) = take_traces_export_msg(traces, &dict, traces_protocol)
                 {
-                    send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
+                    send_export_bounded_raw(tx, &path, dropped_exports, obs_metrics, msg, force);
                     *last_trace_flush = now;
                 }
             },
-        )
+        );
+        if let Some(obs) = obs_metrics {
+            obs.frames_drained
+                .add(OtlpMmapSignal::Metrics, drained_by_signal[0]);
+            obs.frames_drained
+                .add(OtlpMmapSignal::Traces, drained_by_signal[1]);
+            obs.frames_drained
+                .add(OtlpMmapSignal::Logs, drained_by_signal[2]);
+        }
+        res
     }
 
     /// Performs one synchronous burst drain across all 3 lanes (`SYNC_DRAIN_BURST = 256`),
@@ -1140,14 +1257,28 @@ impl FileProcessor {
         let metrics = &mut self.metrics;
         let traces = &mut self.traces;
         let logs = &mut self.logs;
+        let obs_metrics = self.obs_metrics.as_deref();
+        let mut drained_by_signal = [0u64; 3];
 
-        self.reader.drain_all_lanes(
+        let res = self.reader.drain_all_lanes(
             SYNC_DRAIN_BURST,
             DRAIN_BATCH_BYTES,
             |codec, signal, payload| {
+                if let Some(sig) = OtlpMmapSignal::from_signal_kind(signal) {
+                    drained_by_signal[sig.index()] += 1;
+                }
                 dispatch_frame(codec, signal, payload, &dict, metrics, traces, logs, now);
             },
-        )
+        );
+        if let Some(obs) = obs_metrics {
+            obs.frames_drained
+                .add(OtlpMmapSignal::Metrics, drained_by_signal[0]);
+            obs.frames_drained
+                .add(OtlpMmapSignal::Traces, drained_by_signal[1]);
+            obs.frames_drained
+                .add(OtlpMmapSignal::Logs, drained_by_signal[2]);
+        }
+        res
     }
 
     /// Performs one synchronous burst drain across all 3 lanes (`SYNC_DRAIN_BURST = 256`).
@@ -1168,11 +1299,26 @@ impl FileProcessor {
         let metrics = &mut self.metrics;
         let traces = &mut self.traces;
         let logs = &mut self.logs;
-        self.reader
+        let obs_metrics = self.obs_metrics.as_deref();
+        let mut drained_by_signal = [0u64; 3];
+        let count = self
+            .reader
             .salvage_staged_blocks(|codec, signal, payload| {
+                if let Some(sig) = OtlpMmapSignal::from_signal_kind(signal) {
+                    drained_by_signal[sig.index()] += 1;
+                }
                 dispatch_frame(codec, signal, payload, &dict, metrics, traces, logs, now);
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if let Some(obs) = obs_metrics {
+            obs.frames_drained
+                .add(OtlpMmapSignal::Metrics, drained_by_signal[0]);
+            obs.frames_drained
+                .add(OtlpMmapSignal::Traces, drained_by_signal[1]);
+            obs.frames_drained
+                .add(OtlpMmapSignal::Logs, drained_by_signal[2]);
+        }
+        count
     }
 
     fn send_export_bounded<S: ExportSink>(&mut self, tx: &S, msg: ExportMessage, force: bool) {
@@ -1180,6 +1326,7 @@ impl FileProcessor {
             tx,
             self.reader.path(),
             &mut self.dropped_exports,
+            self.obs_metrics.as_deref(),
             msg,
             force,
         );
@@ -1229,6 +1376,11 @@ impl FileProcessor {
         if now.duration_since(self.last_heartbeat) >= Duration::from_secs(1) {
             self.reader.update_collector_heartbeat();
             self.last_heartbeat = now;
+        }
+
+        if force || now.duration_since(self.last_stats_sync) >= Duration::from_millis(100) {
+            self.sync_producer_stats();
+            self.last_stats_sync = now;
         }
     }
 
@@ -1299,9 +1451,11 @@ fn send_export_bounded_raw<S: ExportSink>(
     tx: &S,
     path: &Path,
     dropped_exports: &mut u64,
+    obs_metrics: Option<&CollectorMetrics>,
     mut msg: ExportMessage,
     force: bool,
 ) {
+    let signal = msg.signal_metric();
     match tx.try_send_export(msg) {
         Ok(()) => return,
         Err(mpsc::error::TrySendError::Closed(_)) => return,
@@ -1323,6 +1477,9 @@ fn send_export_bounded_raw<S: ExportSink>(
         }
     }
     *dropped_exports = dropped_exports.saturating_add(1);
+    if let Some(obs) = obs_metrics {
+        obs.export_queue_drops.inc(signal);
+    }
     if *dropped_exports == 1 || dropped_exports.is_multiple_of(100) {
         tracing::warn!(
             path = %path.display(),
@@ -1403,6 +1560,20 @@ fn specs_equal(a: &SignalExporterSpec, b: &SignalExporterSpec) -> bool {
 /// Supports both single-file (`OTLP_MMAP_FILE`) and multi-file directory watching (`OTLP_MMAP_DIR`)
 /// with automatic `file_generation` rotation and concurrent per-file futex-driven worker threads.
 pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> Result<()> {
+    let obs = Arc::new(CollectorObservability::new(
+        Arc::clone(&shutdown),
+        cfg.liveness_timeout,
+    ));
+    run_collector_with_observability(cfg, shutdown, obs).await
+}
+
+/// Runs the full collector daemon with a caller-supplied [`CollectorObservability`] handle
+/// (exposing live atomic metrics, readiness/liveness state, and bound ephemeral admin ports).
+pub async fn run_collector_with_observability(
+    cfg: CollectorConfig,
+    shutdown: Arc<AtomicBool>,
+    observability: Arc<CollectorObservability>,
+) -> Result<()> {
     if cfg.disabled {
         tracing::info!("collector disabled by configuration (`disabled: true`); awaiting shutdown");
         while !shutdown.load(Ordering::Acquire) {
@@ -1410,17 +1581,19 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
         }
         return Ok(());
     }
-
     if cfg.enable_sigbus_guard
         && let Err(e) = install_sigbus_guard()
     {
         tracing::warn!(error = %e, "failed to install POSIX SIGBUS quarantine guard");
     }
 
-    // Two-phase shutdown flag: `shutdown` triggers the optional drain grace window, while
-    // `worker_shutdown` flips only once the grace window completes (or exits early when all
-    // watched files close cleanly), keeping file workers and downstream retries active during grace.
+    // Two-phase shutdown flag: `shutdown` triggers the optional drain grace window (and flips
+    // `/readyz` to `503` immediately), while `worker_shutdown` flips only once the grace window
+    // completes (or exits early when all watched files close cleanly), keeping file workers and
+    // downstream retries active during grace.
     let worker_shutdown = Arc::new(AtomicBool::new(false));
+    let obs_metrics = Arc::clone(observability.metrics());
+    let obs_health = Arc::clone(observability.health());
     let export_shutdown_notify = Arc::new(Notify::new());
     let export_concurrency = cfg.export_concurrency.clamp(1, 16);
     let export_connections = cfg.effective_export_connections();
@@ -1473,7 +1646,8 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
             .with_shutdown(
                 Arc::clone(&worker_shutdown),
                 Arc::clone(&export_shutdown_notify),
-            ),
+            )
+            .with_metrics(Arc::clone(&obs_metrics)),
         );
         if same_specs {
             traces_exporters.push(Arc::clone(&m_exp));
@@ -1489,7 +1663,8 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                 .with_shutdown(
                     Arc::clone(&worker_shutdown),
                     Arc::clone(&export_shutdown_notify),
-                ),
+                )
+                .with_metrics(Arc::clone(&obs_metrics)),
             );
             let l_exp = Arc::new(
                 TelemetryExporter::from_spec_with_auth(
@@ -1500,11 +1675,81 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                 .with_shutdown(
                     Arc::clone(&worker_shutdown),
                     Arc::clone(&export_shutdown_notify),
-                ),
+                )
+                .with_metrics(Arc::clone(&obs_metrics)),
             );
             metrics_exporters.push(m_exp);
             traces_exporters.push(t_exp);
             logs_exporters.push(l_exp);
+        }
+    }
+
+    // Bind optional admin HTTP server(s) for `/healthz`, `/readyz`, and `/metrics`.
+    // When both addresses match (and use a non-zero port), share a single unified listener.
+    let mut admin_servers = Vec::new();
+    match (cfg.health_addr, cfg.metrics_addr) {
+        (Some(h_addr), Some(m_addr)) if h_addr == m_addr && h_addr.port() != 0 => {
+            let handle = spawn_admin_server(
+                h_addr,
+                AdminRoutes {
+                    serve_health: true,
+                    serve_metrics: true,
+                },
+                Arc::clone(&obs_health),
+                Arc::clone(&obs_metrics),
+            )
+            .await?;
+            let bound = handle.local_addr();
+            observability.set_bound_health_addr(bound);
+            observability.set_bound_metrics_addr(bound);
+            tracing::info!(
+                addr = %bound,
+                routes = "/healthz,/readyz,/metrics",
+                "started unified collector admin HTTP server"
+            );
+            admin_servers.push(handle);
+        }
+        (health_opt, metrics_opt) => {
+            if let Some(h_addr) = health_opt {
+                let handle = spawn_admin_server(
+                    h_addr,
+                    AdminRoutes {
+                        serve_health: true,
+                        serve_metrics: false,
+                    },
+                    Arc::clone(&obs_health),
+                    Arc::clone(&obs_metrics),
+                )
+                .await?;
+                let bound = handle.local_addr();
+                observability.set_bound_health_addr(bound);
+                tracing::info!(
+                    addr = %bound,
+                    routes = "/healthz,/readyz",
+                    "started collector health probe HTTP server"
+                );
+                admin_servers.push(handle);
+            }
+            if let Some(m_addr) = metrics_opt {
+                let handle = spawn_admin_server(
+                    m_addr,
+                    AdminRoutes {
+                        serve_health: false,
+                        serve_metrics: true,
+                    },
+                    Arc::clone(&obs_health),
+                    Arc::clone(&obs_metrics),
+                )
+                .await?;
+                let bound = handle.local_addr();
+                observability.set_bound_metrics_addr(bound);
+                tracing::info!(
+                    addr = %bound,
+                    routes = "/metrics",
+                    "started collector Prometheus metrics HTTP server"
+                );
+                admin_servers.push(handle);
+            }
         }
     }
 
@@ -1518,35 +1763,53 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
         let t_exp = Arc::clone(&traces_exporters[worker_idx % export_connections]);
         let l_exp = Arc::clone(&logs_exporters[worker_idx % export_connections]);
         let hub = Arc::clone(&export_hub);
+        let export_metrics = Arc::clone(&obs_metrics);
         export_handles.push(tokio::spawn(async move {
             while let Some(msg) = hub.recv().await {
-                match msg {
+                let start = Instant::now();
+                let (protocol, signal, res) = match msg {
                     ExportMessage::Metrics(req) => {
-                        if let Err(e) = m_exp.export_metrics(req).await {
+                        let r = m_exp.export_metrics(req).await;
+                        if let Err(ref e) = r {
                             tracing::warn!(error = %e, "metrics export error");
                         }
+                        (m_exp.protocol(), OtlpMmapSignal::Metrics, r)
                     }
                     ExportMessage::Traces(req) => {
-                        if let Err(e) = t_exp.export_traces(req).await {
+                        let r = t_exp.export_traces(req).await;
+                        if let Err(ref e) = r {
                             tracing::warn!(error = %e, "traces export error");
                         }
+                        (t_exp.protocol(), OtlpMmapSignal::Traces, r)
                     }
                     ExportMessage::Logs(req) => {
-                        if let Err(e) = l_exp.export_logs(req).await {
+                        let r = l_exp.export_logs(req).await;
+                        if let Err(ref e) = r {
                             tracing::warn!(error = %e, "logs export error");
                         }
+                        (l_exp.protocol(), OtlpMmapSignal::Logs, r)
                     }
                     ExportMessage::OtapTraces(batch) => {
-                        if let Err(e) = t_exp.export_traces_compact(batch).await {
+                        let r = t_exp.export_traces_compact(batch).await;
+                        if let Err(ref e) = r {
                             tracing::warn!(error = %e, "compact OTAP traces export error");
                         }
+                        (t_exp.protocol(), OtlpMmapSignal::Traces, r)
                     }
                     ExportMessage::OtapLogs(batch) => {
-                        if let Err(e) = l_exp.export_logs_compact(batch).await {
+                        let r = l_exp.export_logs_compact(batch).await;
+                        if let Err(ref e) = r {
                             tracing::warn!(error = %e, "compact OTAP logs export error");
                         }
+                        (l_exp.protocol(), OtlpMmapSignal::Logs, r)
                     }
-                }
+                };
+                let proto = OtlpMmapExportProtocol::from(protocol);
+                let status = OtlpMmapExportStatus::from_ok(res.is_ok());
+                export_metrics.export_batches.inc(proto, status, signal);
+                export_metrics
+                    .export_duration
+                    .record(proto, signal, start.elapsed());
             }
         }));
     }
@@ -1570,10 +1833,15 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
     let grace_poll_interval = Duration::from_millis(25);
     let mut grace_deadline: Option<tokio::time::Instant> = None;
 
+    // Exporters, admin servers, and watcher loop are initialized; mark collector ready.
+    obs_health.mark_loop_tick();
+    obs_health.mark_ready();
+
     // Pinned single deadline timer (ADR-004: zero per-event timer churn)
     let mut next_scan = tokio::time::Instant::now();
 
     loop {
+        obs_health.mark_loop_tick();
         if shutdown.load(Ordering::Acquire) && grace_deadline.is_none() {
             if cfg.shutdown_drain_grace.is_zero() {
                 break;
@@ -1589,7 +1857,6 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                 "shutdown signal received; draining active files during grace window"
             );
         }
-
         let candidate_paths = discover_candidate_paths(&cfg);
 
         // Prune `completed_generations` for files that no longer exist on disk (`R-08`).
@@ -1658,6 +1925,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                 let w_shutdown = Arc::clone(&worker_shutdown);
                 let w_cfg = cfg.clone();
                 let w_hub = Arc::clone(&export_hub);
+                let w_metrics = Arc::clone(&obs_metrics);
                 let w_path = path.clone();
                 let w_pod_group = if cfg.watch_subdirs {
                     w_path
@@ -1684,6 +1952,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
 
                         match FileProcessor::open_reader(&w_path, &w_cfg) {
                             Ok(reader) => {
+                                let _active_guard = ActiveFileGuard::new(Arc::clone(&w_metrics));
                                 let mut resolved_service_name = if has_svc_rules {
                                     extract_service_name_from_dict(reader.dict())
                                 } else {
@@ -1706,8 +1975,13 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                     reader.header().file_priority(),
                                     reader.header().requests_collector_backpressure_block(),
                                 );
-                                let mut proc =
-                                    FileProcessor::from_reader(&w_path, reader, &w_cfg, &eff_policy);
+                                let mut proc = FileProcessor::from_reader(
+                                    &w_path,
+                                    reader,
+                                    &w_cfg,
+                                    &eff_policy,
+                                    Some(Arc::clone(&w_metrics)),
+                                );
                                 let file_prio = eff_policy.priority;
                                 let effective_bp = eff_policy.export_backpressure;
                                 let mut w_tx = w_hub.register_file_with_priority_signals(
@@ -1730,7 +2004,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                     "attached to OTLP-MMAP v2 file"
                                 );
                                 let mut idle_after_dead = 0u32;
-                                let mut quarantined = false;
+                                let mut quarantine_reason: Option<OtlpMmapQuarantineReason> = None;
                                 while !w_stop.load(Ordering::Acquire)
                                     && !w_shutdown.load(Ordering::Acquire)
                                 {
@@ -1771,6 +2045,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                     // so producers' dead-collector watchdog stays healthy (ADR-010).
                                     if !w_tx.wait_for_queue_headroom(Duration::from_millis(50)) {
                                         proc.update_collector_heartbeat();
+                                        proc.sync_producer_stats();
                                         continue;
                                     }
                                     proc.update_queue_fill_pct(w_tx.queue_fill_pct());
@@ -1782,7 +2057,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                                 generation = proc.file_generation(),
                                                 "SIGBUS shared-memory truncation detected; quarantining offending file generation"
                                             );
-                                            quarantined = true;
+                                            quarantine_reason = Some(OtlpMmapQuarantineReason::Sigbus);
                                             break;
                                         }
                                         Err(e) => {
@@ -1792,7 +2067,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                                 error = %e,
                                                 "fatal protocol error; quarantining poisoned file generation"
                                             );
-                                            quarantined = true;
+                                            quarantine_reason = Some(OtlpMmapQuarantineReason::Corrupt);
                                             break;
                                         }
                                     };
@@ -1802,7 +2077,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                             generation = proc.file_generation(),
                                             "SIGBUS shared-memory truncation detected; quarantining offending file generation"
                                         );
-                                        quarantined = true;
+                                        quarantine_reason = Some(OtlpMmapQuarantineReason::Sigbus);
                                         break;
                                     }
                                     proc.flush_exports(&w_tx, false);
@@ -1826,7 +2101,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                                 generation = proc.file_generation(),
                                                 "SIGBUS shared-memory truncation detected; quarantining offending file generation"
                                             );
-                                            quarantined = true;
+                                            quarantine_reason = Some(OtlpMmapQuarantineReason::Sigbus);
                                             break;
                                         }
                                         if proc.is_producer_closed() {
@@ -1845,14 +2120,16 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                                 generation = proc.file_generation(),
                                                 "SIGBUS shared-memory truncation detected during wait; quarantining offending file generation"
                                             );
-                                            quarantined = true;
+                                            quarantine_reason = Some(OtlpMmapQuarantineReason::Sigbus);
                                             break;
                                         }
                                     } else {
                                         idle_after_dead = 0;
                                     }
                                 }
-                                if quarantined {
+                                let quarantined = quarantine_reason.is_some();
+                                if let Some(reason) = quarantine_reason {
+                                    w_metrics.quarantined_files.inc(reason);
                                     // Flush any valid telemetry decoded before corruption without
                                     // re-entering the poisoned ring.
                                     proc.flush_exports(&w_tx, true);
@@ -1869,16 +2146,15 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                 );
                             }
                             Err(e) => {
-                                let is_init = e.downcast_ref::<otlp_mmap_core::error::CoreError>().is_some_and(
-                                    |ce| {
-                                        matches!(
-                                            ce,
-                                            otlp_mmap_core::error::CoreError::Protocol(
-                                                ProtocolError::ProducerInitializing
-                                            )
+                                let core_err = e.downcast_ref::<otlp_mmap_core::error::CoreError>();
+                                let is_init = core_err.is_some_and(|ce| {
+                                    matches!(
+                                        ce,
+                                        otlp_mmap_core::error::CoreError::Protocol(
+                                            ProtocolError::ProducerInitializing
                                         )
-                                    },
-                                );
+                                    )
+                                });
                                 if is_init {
                                     tracing::debug!(
                                         path = %w_path.display(),
@@ -1886,9 +2162,23 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                         "waiting for file init"
                                     );
                                 } else {
+                                    let reason = if core_err.is_some_and(|ce| {
+                                        matches!(
+                                            ce,
+                                            otlp_mmap_core::error::CoreError::Protocol(
+                                                ProtocolError::MappingTruncated
+                                            )
+                                        )
+                                    }) {
+                                        OtlpMmapQuarantineReason::Sigbus
+                                    } else {
+                                        OtlpMmapQuarantineReason::Corrupt
+                                    };
+                                    w_metrics.quarantined_files.inc(reason);
                                     tracing::warn!(
                                         path = %w_path.display(),
                                         generation,
+                                        reason = reason.as_str(),
                                         error = %e,
                                         "quarantining unopenable or invalid OTLP-MMAP file generation"
                                     );
@@ -1956,11 +2246,13 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
 
     // Graceful shutdown: stop and join all active file workers off the Tokio runtime (`R-12`).
     for (_, w) in workers {
+        obs_health.mark_loop_tick();
         w.stop.store(true, Ordering::Release);
         join_worker_async(w.handle).await;
     }
     export_hub.close();
     for handle in export_handles {
+        obs_health.mark_loop_tick();
         let _ = handle.await;
     }
     for exporter in &metrics_exporters {
@@ -1979,6 +2271,9 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                 tracing::warn!(error = %e, "logs exporter shutdown error");
             }
         }
+    }
+    for server in admin_servers {
+        server.shutdown().await;
     }
     Ok(())
 }

@@ -3,7 +3,10 @@
 //! aggregation (ADR-003 / ADR-004 / NFR-4).
 
 use otlp_mmap_collector::config::parse_config_str;
-use otlp_mmap_collector::{EventCollector, MetricStorage};
+use otlp_mmap_collector::{
+    CollectorMetrics, EventCollector, MetricStorage, OtlpMmapExportProtocol, OtlpMmapExportStatus,
+    OtlpMmapSignal,
+};
 use otlp_mmap_core::codec01::{
     LogEventWrite, MeasurementWrite, MetricValue, decode_log_event, decode_measurement,
     encode_log_event, encode_measurement,
@@ -712,5 +715,32 @@ logger_provider:
         read_allocs(),
         (0, 0),
         "Warm filtered non-exemplar and cached attr_set_ref exemplar reservoir paths must perform 0 heap allocations"
+    );
+
+    // 9. Verify 0.00 allocs on Weaver-generated CollectorMetrics wrapper hot-path updates
+    let obs_metrics = CollectorMetrics::new();
+    reset_allocs();
+    for _ in 0..10_000 {
+        obs_metrics.frames_drained.add(OtlpMmapSignal::Metrics, 32);
+        obs_metrics.export_batches.inc(
+            OtlpMmapExportProtocol::Otlp,
+            OtlpMmapExportStatus::Ok,
+            OtlpMmapSignal::Metrics,
+        );
+        obs_metrics.export_duration.record(
+            OtlpMmapExportProtocol::Otlp,
+            OtlpMmapSignal::Metrics,
+            std::time::Duration::from_micros(250),
+        );
+        obs_metrics.export_queue_drops.inc(OtlpMmapSignal::Logs);
+        obs_metrics
+            .export_retries
+            .inc(OtlpMmapExportProtocol::Otap, OtlpMmapSignal::Traces);
+    }
+    let (obs_allocs, obs_bytes) = read_allocs();
+    assert_eq!(
+        (obs_allocs, obs_bytes),
+        (0, 0),
+        "CollectorMetrics lock-free updates must perform 0 heap allocations"
     );
 }

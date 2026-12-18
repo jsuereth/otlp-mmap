@@ -61,6 +61,11 @@ distribution:
   otlp_mmap:
     resource_merge_mode: fill_missing
     shutdown_drain_grace_ms: ${OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS:-0}
+    admin:
+      listen_addr: ${OTLP_MMAP_ADMIN_LISTEN_ADDR:-}
+      health_addr: ${OTLP_MMAP_HEALTH_ADDR:-}
+      metrics_addr: ${OTLP_MMAP_METRICS_ADDR:-}
+      liveness_timeout_ms: 10000
     input:
       file: ${OTLP_MMAP_FILE:-}
       dir: ${OTLP_MMAP_DIR:-/otlp/export}
@@ -128,6 +133,9 @@ When you pass a custom YAML file via `--config` or `OTEL_CONFIG_FILE`, environme
 | `OTLP_MMAP_FILE_PRIORITY_SCOPE` | `pod` | Scope for multi-file priority scheduling (`pod` = inter-pod fair round-robin + intra-pod strict priority; `global` = cross-pod strict priority). |
 | `OTLP_MMAP_SIGBUS_GUARD` | `true` | Enable automatic fault isolation that quarantines a truncated or corrupted `.otlp` file without affecting sibling services. |
 | `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS` | `0` | Grace window (ms) after `SIGTERM`/`SIGINT` to keep draining active `.otlp` files before final flush (`0` = immediate final drain). Exits early once all watched files close cleanly; recommended `3000` in Kubernetes sidecar and DaemonSet deployments. |
+| `OTLP_MMAP_ADMIN_LISTEN_ADDR` | *(disabled)* | Optional unified HTTP bind address serving `/healthz`, `/readyz`, and `/metrics` on one listener (for example `127.0.0.1:13133`). Overridden per role when `OTLP_MMAP_HEALTH_ADDR` or `OTLP_MMAP_METRICS_ADDR` is set. |
+| `OTLP_MMAP_HEALTH_ADDR` | *(disabled)* | Optional HTTP bind address serving `/healthz` (liveness) and `/readyz` (readiness), such as `127.0.0.1:13133` locally or `0.0.0.0:13133` inside a NetworkPolicy-protected Kubernetes Pod. Empty, `none`, or `disabled` keeps it off. |
+| `OTLP_MMAP_METRICS_ADDR` | *(disabled)* | Optional HTTP bind address serving Prometheus `/metrics` (`text/plain; version=0.0.4`), such as `127.0.0.1:8888` or `0.0.0.0:8888`. Setting the same non-zero address as `OTLP_MMAP_HEALTH_ADDR` shares one unified listener. |
 
 > **Multi-File Priority Channels**: To strictly isolate critical telemetry (such as compliance/audit logs or head-sampled traces) from high-volume regular telemetry without sharing a ring buffer or dictionary budget, open a separate `.otlp` file in the same pod mount (for example, `audit.otlp` matched to a high-priority blocking policy alongside `app.otlp` configured with `drop` or `shed`). `otlp-mmap-collector` discovers up to `max_files_per_subdir` files per pod and drains high-priority files ahead of sibling normal-priority files within each pod's fair turn. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for deployment profiles.
 
@@ -578,5 +586,81 @@ helm upgrade --install otlp-mmap deploy/helm/otlp-mmap-collector \
 > **Startup validation and secret redaction**: `otlp-mmap-collector` (including `--validate-config`) eagerly validates PEM formatting, file readability, size bounds, mTLS certificate/key pairing, and `https://` vs. `tls.insecure` consistency before starting export workers. Header values are percent-decoded per the OpenTelemetry/W3C Baggage specification (`+` is preserved literally for Base64 tokens) and redacted from startup logs, validation summaries, debug output, and error messages.
 
 For short-lived or externally rotated credentials (reloadable bearer token files from Kubernetes projected ServiceAccount tokens, Secrets Store CSI, Vault Agent, SPIRE, or cron jobs, and OAuth 2.0 / RFC 8693 STS token exchange), see [Collector Downstream Authentication](collector-authentication.md).
+
+## Self-Observability & Kubernetes Health Probes
+
+`otlp-mmap-collector` includes a lightweight HTTP/1.1 admin server for Kubernetes health probes and Prometheus self-monitoring, configured under `distribution.otlp_mmap.admin` in your OpenTelemetry Declarative Configuration YAML (or via the `OTLP_MMAP_ADMIN_LISTEN_ADDR`, `OTLP_MMAP_HEALTH_ADDR`, and `OTLP_MMAP_METRICS_ADDR` environment variables in the default configuration). All admin listeners are **disabled by default** so standalone and sidecar deployments open no unexpected listening ports:
+
+```yaml
+distribution:
+  otlp_mmap:
+    admin:
+      # Unified listener serving /healthz, /readyz, and /metrics on one address:
+      listen_addr: 127.0.0.1:13133
+      # Or bind health probes and Prometheus metrics on separate addresses:
+      # health_addr: 0.0.0.0:13133
+      # metrics_addr: 0.0.0.0:8888
+      liveness_timeout_ms: 10000
+```
+
+- **Health probe routes** (`admin.listen_addr` or `admin.health_addr`):
+  - `GET /healthz` (**liveness**): returns `200 OK` while the collector event loop is ticking within `liveness_timeout_ms` (including throughout any configured `shutdown_drain_grace_ms` window); returns `503 Service Unavailable` if the event loop stalls.
+  - `GET /readyz` (**readiness**): returns `503 Service Unavailable` during startup, returns `200 OK` once exporter initialization, admin listeners, and file watching are active, and flips immediately back to `503 Service Unavailable` when graceful shutdown (`SIGTERM`/`SIGINT`) begins so draining pods stop reporting ready.
+- **Prometheus metrics route** (`admin.listen_addr` or `admin.metrics_addr`):
+  - `GET /metrics` (**Prometheus `0.0.4`**): exposes lock-free atomic collector and producer health metrics with zero steady-state heap allocations.
+  - All metrics, units, descriptions, and typed attribute enums are defined in the OpenTelemetry semantic convention registry and published in both the [live interactive Collector Self-Observability Telemetry Reference](https://jsuereth.github.io/otlp-mmap/telemetry/) and the generated in-repo Markdown reference ([Metrics](telemetry/otlp-mmap/metrics.md) and [Attributes](telemetry/otlp-mmap/README.md)).
+  - **OpenTelemetry-to-Prometheus mapping**: dotted OpenTelemetry names map deterministically to Prometheus names and labels by replacing `.` with `_`, appending `_seconds` for unit `s`, and appending `_total` for monotonic counters (for example, `otlp_mmap.collector.export.duration` with attributes `otlp_mmap.export.protocol` and `otlp_mmap.signal` is exposed as `otlp_mmap_collector_export_duration_seconds{otlp_mmap_export_protocol="...",otlp_mmap_signal="..."}`).
+
+### Kubernetes NetworkPolicy & Probe Security
+
+- **DaemonSet health probes**: Both `deploy/helm/otlp-mmap-collector/` and `deploy/k8s/` configure `distribution.otlp_mmap.admin.health_addr: "0.0.0.0:13133"` in the collector `ConfigMap` (`deploy/k8s/otlp-mmap-collector-config.yaml` and Helm `templates/configmap.yaml`) and wire `livenessProbe` (`/healthz`) and `readinessProbe` (`/readyz`) on the `DaemonSet`. `NetworkPolicy` keeps `ingress: []` by default — node-local kubelet probes reach the Pod IP without opening cluster-wide ingress or exposing port `13133` on any `Service`.
+- **Opt-in Prometheus scraping**: In Helm, `/metrics` is disabled by default (`collector.metrics.enabled: false`). Because the collector runs as a per-node `DaemonSet`, each Pod must be scraped independently rather than behind a load-balanced `Service`. Enabling `collector.metrics.enabled=true` opens port `8888` and adds standard `prometheus.io/{scrape,port,path}` Pod annotations (alongside a scoped Prometheus ingress rule in `NetworkPolicy`):
+
+```bash
+helm upgrade --install otlp-mmap deploy/helm/otlp-mmap-collector \
+  --namespace observability \
+  --set collector.metrics.enabled=true \
+  --set networkPolicy.metricsIngress.enabled=true \
+  --set networkPolicy.metricsIngress.namespace=monitoring
+```
+
+If your cluster scrapes pods with a CRD such as Prometheus Operator `PodMonitor` or Google Cloud Managed Service for Prometheus `PodMonitoring`, pass `--set collector.metrics.podAnnotations=false` to prevent double-scraping and apply a pod-level scrape resource selecting the `DaemonSet` pods directly:
+
+```yaml
+# Prometheus Operator (monitoring.coreos.com/v1)
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: otlp-mmap-collector
+  namespace: observability
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otlp-mmap-collector
+      app.kubernetes.io/instance: otlp-mmap
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+```
+
+```yaml
+# Google Cloud Managed Service for Prometheus (monitoring.googleapis.com/v1)
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: otlp-mmap-collector
+  namespace: observability
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otlp-mmap-collector
+      app.kubernetes.io/instance: otlp-mmap
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+```
 
 For buffer sizing, overflow tuning, named policies, Entity-aware resource merging, and production security settings, see [Configuration & Tuning](configuration-and-tuning.md) and [Tuning & Load-Shedding](tuning-and-load-shedding.md).

@@ -1,0 +1,172 @@
+file_format: definition/2
+
+metrics:
+  - name: otlp_mmap.collector.active_files
+    instrument: gauge
+    unit: "{file}"
+    stability: development
+    requirement_level: recommended
+    brief: Number of active .otlp shared-memory files currently monitored by the collector.
+    note: >
+      Tracks how many instrumented producer processes are actively streaming telemetry
+      into this collector instance. Compare this gauge against the configured
+      `max_active_files` limit and expected pod or process count on the node; if it
+      plateaus at the limit, new workloads cannot be attached until limits are raised
+      or stale files are removed.
+
+  - name: otlp_mmap.collector.quarantined_files
+    instrument: counter
+    unit: "{file}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of .otlp files quarantined due to truncation or corruption.
+    note: >
+      Any non-zero increase indicates a misbehaving or crashing producer whose
+      shared-memory file was isolated to protect sibling workloads. A rise in
+      `otlp_mmap.quarantine.reason="sigbus"` typically points to a producer or
+      cleanup process truncating an active file while the collector is reading it;
+      `"corrupt"` points to an incompatible protocol version, malformed header, or
+      invalid memory layout.
+    attributes:
+      - ref: otlp_mmap.quarantine.reason
+        requirement_level: required
+
+  - name: otlp_mmap.collector.frames.drained
+    instrument: counter
+    unit: "{frame}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of telemetry frames ingested from shared memory.
+    note: >
+      Measures collector ingest throughput across metrics, traces, and logs. Use
+      `rate()` to monitor telemetry volume per signal and compare against producer
+      drop counters to compute end-to-end delivery ratios.
+    attributes:
+      - ref: otlp_mmap.signal
+        requirement_level: required
+
+  - name: otlp_mmap.collector.producer.dropped_frames
+    instrument: counter
+    unit: "{frame}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of telemetry frames dropped by producers when shared-memory rings were full.
+    note: >
+      A non-zero rate indicates producers are emitting telemetry faster than the
+      collector can drain their shared-memory rings. Check collector CPU headroom and
+      downstream export latency first; if collector capacity is healthy, increase the
+      SDK ring buffer preset, reduce `flush_interval_ms`, or enable watermark load
+      shedding to preserve higher-priority telemetry.
+    attributes:
+      - ref: otlp_mmap.signal
+        requirement_level: required
+
+  - name: otlp_mmap.collector.producer.shed_frames
+    instrument: counter
+    unit: "{frame}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of lower-priority frames proactively shed by producers under load.
+    note: >
+      Indicates that configured watermark load-shedding policies (such as filtering
+      low-severity logs or sampling traces above a fill threshold) are actively
+      protecting ring capacity for critical signals. Sustained shedding means
+      steady-state traffic exceeds the buffer or export budget and warrants larger
+      buffers, higher export concurrency, or tighter upstream sampling.
+
+  - name: otlp_mmap.collector.producer.backpressure_waits
+    instrument: counter
+    unit: "{wait}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of times producers paused waiting for shared-memory ring capacity.
+    note: >
+      Applies to workloads configured with blocking or block-with-timeout backpressure
+      for lossless channels. Frequent waits indicate collector drain lag is adding
+      latency to application telemetry writes; raise per-file `queue_cap` and
+      `export.concurrency`, or separate high-volume non-critical telemetry onto a
+      non-blocking `.otlp` file.
+
+  - name: otlp_mmap.collector.export.queue_drops
+    instrument: counter
+    unit: "{batch}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of telemetry batches dropped because a per-file export queue was full.
+    note: >
+      Shows that downstream export throughput cannot keep up with incoming telemetry
+      under non-blocking (`drop`) export backpressure. Correlate with export duration
+      and retry counters to diagnose downstream slowdowns, or raise
+      `export.concurrency` and per-file `queue_cap` if downstream capacity is
+      available.
+    attributes:
+      - ref: otlp_mmap.signal
+        requirement_level: required
+
+  - name: otlp_mmap.collector.export.batches
+    instrument: counter
+    unit: "{batch}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of downstream telemetry export batches completed.
+    note: >
+      Alert on the ratio of `otlp_mmap.export.status="error"` to total batches to
+      detect sustained telemetry loss after retries are exhausted. Investigate
+      downstream endpoint reachability, TLS/authentication settings, and backend
+      ingestion limits when error rates rise.
+    attributes:
+      - ref: otlp_mmap.export.protocol
+        requirement_level: required
+      - ref: otlp_mmap.signal
+        requirement_level: required
+      - ref: otlp_mmap.export.status
+        requirement_level: required
+
+  - name: otlp_mmap.collector.export.retries
+    instrument: counter
+    unit: "{retry}"
+    stability: development
+    requirement_level: recommended
+    brief: Total number of downstream export retry attempts executed.
+    note: >
+      A rising retry rate is an early warning of transient downstream network
+      instability, backend throttling, or OTAP stream resets before batches begin
+      failing permanently. Correlate spikes with export duration and downstream
+      collector health.
+    attributes:
+      - ref: otlp_mmap.export.protocol
+        requirement_level: required
+      - ref: otlp_mmap.signal
+        requirement_level: required
+
+  - name: otlp_mmap.collector.export.duration
+    instrument: histogram
+    unit: s
+    stability: development
+    requirement_level: recommended
+    brief: Duration of downstream telemetry export batch requests.
+    note: >
+      Measures end-to-end export batch latency including retry backoff. Track p95 and
+      p99 latencies with `histogram_quantile()` to detect downstream congestion early;
+      elevated export duration directly lowers effective drain throughput and is the
+      most common precursor to export queue drops and producer ring overflows.
+    annotations:
+      prometheus:
+        buckets:
+          - 0.001
+          - 0.005
+          - 0.01
+          - 0.025
+          - 0.05
+          - 0.1
+          - 0.25
+          - 0.5
+          - 1
+          - 2.5
+          - 5
+          - 10
+    attributes:
+      - ref: otlp_mmap.export.protocol
+        requirement_level: required
+      - ref: otlp_mmap.signal
+        requirement_level: required

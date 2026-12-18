@@ -237,6 +237,45 @@
         }
       }
     },
+    "OtlpMmapAdmin": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Configure the optional HTTP/1.1 admin server for Kubernetes health probes (/healthz, /readyz) and Prometheus self-observability (/metrics).\n",
+      "properties": {
+        "listen_addr": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Unified bind address serving /healthz, /readyz, and /metrics on one listener (e.g. 127.0.0.1:13133).\nOverridden per role when health_addr or metrics_addr is set.\nIf omitted, null, empty, none, or disabled, no unified admin listener is bound.\n"
+        },
+        "health_addr": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Dedicated bind address serving /healthz and /readyz (e.g. 0.0.0.0:13133 for Kubernetes probes).\nIf omitted, null, empty, none, or disabled, falls back to listen_addr.\n"
+        },
+        "metrics_addr": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Dedicated bind address serving Prometheus /metrics (e.g. 0.0.0.0:8888).\nIf omitted, null, empty, none, or disabled, falls back to listen_addr.\n"
+        },
+        "liveness_timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Maximum time (in milliseconds) the collector supervisor loop may go without ticking before /healthz reports 503 (minimum effective value 50).\nIf omitted or null, 10000 is used.\n"
+        }
+      }
+    },
     "OtlpMmapBearerTokenFileAuth": {
       "type": [
         "object",
@@ -312,6 +351,10 @@
           ],
           "minimum": 0,
           "description": "Grace period (in milliseconds) to drain rings and flush downstream exports on shutdown.\nIf omitted or null, 0 is used.\n"
+        },
+        "admin": {
+          "$ref": "#/$defs/OtlpMmapAdmin",
+          "description": "Configure optional HTTP/1.1 health probes (/healthz, /readyz) and Prometheus /metrics admin endpoints.\n"
         },
         "input": {
           "$ref": "#/$defs/OtlpMmapInput",

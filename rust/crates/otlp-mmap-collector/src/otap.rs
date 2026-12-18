@@ -26,6 +26,7 @@ use crate::exporter::{
     MAX_BACKOFF, OtlpCompression, RetryDecision, classify_grpc_status,
     is_oversized_resource_exhausted_msg, is_status_retryable, jittered_backoff,
 };
+use crate::observability::{CollectorMetrics, OtlpMmapExportProtocol, OtlpMmapSignal};
 use crate::otap_views::{ProtoLogsView, ProtoMetricsView, ProtoTracesView};
 use crate::transport::{apply_redacted_headers, build_tonic_endpoint};
 use anyhow::Result;
@@ -427,6 +428,14 @@ impl OtapSignal {
             Self::Logs => "logs",
         }
     }
+
+    const fn as_metric(self) -> OtlpMmapSignal {
+        match self {
+            Self::Metrics => OtlpMmapSignal::Metrics,
+            Self::Traces => OtlpMmapSignal::Traces,
+            Self::Logs => OtlpMmapSignal::Logs,
+        }
+    }
 }
 
 struct OtapStreamSession {
@@ -592,7 +601,8 @@ pub struct OtapGrpcExporter {
     connect_timeout: Duration,
     ack_timeout: Duration,
     shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
-    metrics: Mutex<Option<OtapStreamSession>>,
+    metrics: Option<Arc<CollectorMetrics>>,
+    metrics_stream: Mutex<Option<OtapStreamSession>>,
     traces: Mutex<Option<OtapStreamSession>>,
     logs: Mutex<Option<OtapStreamSession>>,
 }
@@ -636,7 +646,8 @@ impl OtapGrpcExporter {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             ack_timeout: DEFAULT_ACK_TIMEOUT,
             shutdown: None,
-            metrics: Mutex::new(None),
+            metrics: None,
+            metrics_stream: Mutex::new(None),
             traces: Mutex::new(None),
             logs: Mutex::new(None),
         })
@@ -667,6 +678,13 @@ impl OtapGrpcExporter {
     /// on graceful shutdown (`R-12`).
     pub fn with_shutdown(mut self, flag: Arc<AtomicBool>, notify: Arc<Notify>) -> Self {
         self.shutdown = Some((flag, notify));
+        self
+    }
+
+    /// Attaches a lock-free self-observability registry for recording OTAP retry attempts.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<CollectorMetrics>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -806,6 +824,10 @@ impl OtapGrpcExporter {
                             }
                             .into());
                         }
+                        if let Some(ref m) = self.metrics {
+                            m.export_retries
+                                .inc(OtlpMmapExportProtocol::Otap, signal.as_metric());
+                        }
                         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                         attempt += 1;
                         continue;
@@ -818,7 +840,7 @@ impl OtapGrpcExporter {
 
     /// Exports an OTLP metrics batch over `ArrowMetricsService`.
     pub async fn export_metrics(&self, req: ExportMetricsServiceRequest) -> Result<()> {
-        self.export_signal(OtapSignal::Metrics, &self.metrics, |enc| {
+        self.export_signal(OtapSignal::Metrics, &self.metrics_stream, |enc| {
             enc.encode_metrics(&req)
         })
         .await
@@ -859,7 +881,7 @@ impl OtapGrpcExporter {
     /// Gracefully closes all open bidirectional OTAP streams.
     pub async fn shutdown(&self) -> Result<()> {
         let mut first_err: Option<OtapError> = None;
-        for slot in [&self.metrics, &self.traces, &self.logs] {
+        for slot in [&self.metrics_stream, &self.traces, &self.logs] {
             if let Some(session) = slot.lock().await.take()
                 && let Err(e) = session.close().await
                 && first_err.is_none()

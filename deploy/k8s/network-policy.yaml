@@ -10,7 +10,9 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  # No ingress ports needed: telemetry enters solely via node-local isolated shared memory.
+  # No cluster ingress ports needed: telemetry enters solely via node-local isolated shared memory,
+  # and node-local kubelet HTTP probes (/healthz, /readyz on port 13133) work via Pod IP without
+  # opening cluster-wide ingress. Optional `/metrics` remains disabled by default.
   ingress: []
   egress:
     # Allow OTLP/OTAP export strictly to the downstream OpenTelemetry Collector pods

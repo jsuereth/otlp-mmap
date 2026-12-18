@@ -1,0 +1,9 @@
+# Weaver Forge template configuration for zero-allocation Rust self-observability codegen.
+# Generates `rust/crates/otlp-mmap-collector/src/observability_generated.rs` from
+# `spec/telemetry/registry/` (Weaver v2 schema).
+
+templates:
+  - template: observability_generated.rs.j2
+    filter: "."
+    application_mode: single
+    file_name: observability_generated.rs
