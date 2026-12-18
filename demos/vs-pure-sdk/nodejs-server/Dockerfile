@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # Multi-stage Node.js 24 HTTP Benchmark Server supporting
 # OTEL_MODE=pure (official OTel JS SDK + OTLP/gRPC) vs OTEL_MODE=mmap (OTLP-MMAP v2 C++20 N-API SDK).
 # Build context: repo root `.`
 
-FROM node:24-alpine AS builder
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 
 RUN apk add --no-cache g++ linux-headers
 
@@ -22,9 +22,11 @@ COPY demos/vs-pure-sdk/nodejs-server/package.json demos/vs-pure-sdk/nodejs-serve
 RUN npm ci --ignore-scripts --no-audit --no-fund --omit=dev
 COPY demos/vs-pure-sdk/nodejs-server/server.mjs ./
 
-FROM node:24-alpine AS runtime
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
 
-RUN apk upgrade --no-cache \
+ARG OS_PATCH_EPOCH=0
+RUN : "${OS_PATCH_EPOCH}" \
+    && apk upgrade --no-cache \
     && apk add --no-cache libstdc++ libgcc \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
               /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \

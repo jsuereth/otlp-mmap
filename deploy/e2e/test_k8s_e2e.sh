@@ -42,6 +42,7 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 USE_EXISTING_CONTEXT="${USE_EXISTING_CONTEXT:-0}"
 K8S_BACKEND="${K8S_BACKEND:-auto}"
 KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-otlp-mmap-e2e}"
+# renovate: datasource=docker depName=rancher/k3s
 K3S_IMAGE="${K3S_IMAGE:-rancher/k3s:v1.31.4-k3s1}"
 JOB_TIMEOUT="${JOB_TIMEOUT:-180s}"
 FLUSH_WAIT="${FLUSH_WAIT:-25}"

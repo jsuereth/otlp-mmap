@@ -16,7 +16,7 @@ Aligned with Dockerfiles and GitHub Actions CI (`.github/workflows/ci.yml`, `ubu
 
 | Component | Path | Toolchain / Container Image | Primary Build & Verify Commands |
 | :--- | :--- | :--- | :--- |
-| **Rust Core, Collector, SDK** | `rust/` | Rust `1.100.1` (`rust:1.100.1-alpine3.23`) | `cd rust && cargo fmt --all -- --check && CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --exclude otlp-mmap-pybindings --all-targets -- -D warnings && CARGO_BUILD_WARNINGS=deny cargo test --workspace --exclude otlp-mmap-pybindings --all-targets --locked` |
+| **Rust Core, Collector, SDK** | `rust/` | Rust `1.100.1` (`rust:1.100.1-alpine3.24`) | `cd rust && cargo fmt --all -- --check && CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --exclude otlp-mmap-pybindings --all-targets -- -D warnings && CARGO_BUILD_WARNINGS=deny cargo test --workspace --exclude otlp-mmap-pybindings --all-targets --locked` |
 | **Java SDK** | `sdk/java/` | Eclipse Temurin JDK `25` + Maven `3.9` (`maven:3.9-eclipse-temurin-25`, targets **Java 22+** FFM `MemorySegment`, zero Scala) | `cd sdk/java && mvn -B test` |
 | **Go SDK** | `sdk/go/` | Go `1.26` (`sdk/go/go.mod`, `golang:alpine`, pure Go, zero cgo) | `cd sdk/go && test -z "$(gofmt -l .)" && go vet ./... && go test -race -count=1 ./...` |
 | **Python SDK** | `rust/crates/otlp-mmap-pybindings` + `sdk/python/` | Python `3.14` + Rust `1.100.1` + `maturin` (`python:3.14-alpine`, PyO3) | `docker build -f sdk/python/Dockerfile -t otlp-mmap-demo-python:v2 . && docker run --rm --entrypoint python otlp-mmap-demo-python:v2 -m pytest -v /app/sdk/python/tests` |

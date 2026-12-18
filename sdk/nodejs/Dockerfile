@@ -1,7 +1,7 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
 # Stage 1: Build C++20 N-API native addon and compile TypeScript SDK
-FROM node:24-alpine AS builder
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 
 RUN apk add --no-cache g++ linux-headers
 
@@ -20,9 +20,11 @@ RUN npm run build
 RUN npm prune --omit=dev --ignore-scripts
 
 # Stage 2: Minimal non-root runtime (UID 10001, readOnlyRootFilesystem compatible)
-FROM node:24-alpine AS runtime
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
 
-RUN apk upgrade --no-cache \
+ARG OS_PATCH_EPOCH=0
+RUN : "${OS_PATCH_EPOCH}" \
+    && apk upgrade --no-cache \
     && apk add --no-cache libstdc++ libgcc \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
               /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \

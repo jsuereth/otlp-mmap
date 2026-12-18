@@ -5,7 +5,10 @@
     "helpers:pinGitHubActionDigests",
     "docker:pinDigests"
   ],
-  "description": "Renovate configuration for otlp-mmap: updates Rust, Java, Go, Python, Node.js, Dockerfiles, Compose, Kubernetes, GitHub Actions, and CI/E2E script pins with a 3-day cooldown and immediate vulnerability alerts.",
+  "description": "Renovate configuration for otlp-mmap: updates Rust, Java, Go, Python, Node.js, Dockerfiles, Compose, Kubernetes, Helm, GitHub Actions, and CI/E2E script pins with a 3-day cooldown and immediate vulnerability alerts.",
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "minimumReleaseAge": "3 days",
   "separateMajorMinor": false,
   "postUpdateOptions": [
@@ -45,7 +48,8 @@
       "description": "Group Python dependency updates",
       "matchManagers": [
         "pep621",
-        "pip_requirements"
+        "pip_requirements",
+        "poetry"
       ],
       "groupName": "python dependencies",
       "groupSlug": "python"
@@ -59,10 +63,11 @@
       "groupSlug": "nodejs-npm"
     },
     {
-      "description": "Group container and Kubernetes image updates",
+      "description": "Group container, Helm, and Kubernetes image updates",
       "matchManagers": [
         "dockerfile",
         "docker-compose",
+        "helm-values",
         "kubernetes",
         "custom.regex"
       ],
@@ -73,9 +78,10 @@
       "groupSlug": "container-images"
     },
     {
-      "description": "Keep tag-only references in Compose, Kubernetes, and E2E scripts so kind load docker-image matches manifest tags cleanly (Dockerfiles still pin digests)",
+      "description": "Keep tag-only references in Compose, Helm values, Kubernetes, and E2E scripts so kind load docker-image and Helm tag fields match cleanly (Dockerfiles still pin digests)",
       "matchManagers": [
         "docker-compose",
+        "helm-values",
         "kubernetes",
         "custom.regex"
       ],
@@ -99,22 +105,25 @@
       ],
       "matchDatasources": [
         "crate",
-        "go"
+        "go",
+        "pypi"
       ],
       "groupName": "ci security tools",
       "groupSlug": "ci-security-tools"
     },
     {
-      "description": "Ignore local monorepo packages and locally built container images",
+      "description": "Ignore local monorepo packages and locally built or self-released container images",
       "matchPackageNames": [
         "otlp-mmap-core",
         "otlp-mmap-collector",
+        "otlp-mmap-csi-driver",
         "otlp-mmap-sdk",
         "otlp-mmap-pybindings",
         "com.github.jsuereth:otlp-mmap-sdk",
         "github.com/jsuereth/otlp-mmap/sdk/go",
         "@jsuereth/otlp-mmap",
-        "/^otlp-mmap-/"
+        "/^otlp-mmap-/",
+        "/^ghcr\\.io\\/jsuereth\\/otlp-mmap-/"
       ],
       "enabled": false
     }
@@ -147,7 +156,7 @@
         "/^demos/.*\\.sh$/"
       ],
       "matchStrings": [
-        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)(?:\\s+versioning=(?<versioning>\\S+))?\\s*\\n.*?(?:=|@|--version\\s+)(?:\"[^\":]+:)?(?<currentValue>v?[0-9][^\"\\s]*)"
+        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)(?:\\s+versioning=(?<versioning>\\S+))?\\s*\\n.*?(?:==|=|@|--version\\s+)(?:\"(?:\\$\\{[^:}]+:-)?[^\":]+:)?(?<currentValue>v?[0-9][^\"\\s}]*)"
       ]
     }
   ]

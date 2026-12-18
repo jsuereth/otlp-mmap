@@ -50,6 +50,7 @@ jobs:
 
       - name: Validate YAML, JSON & pinned GitHub Action commit SHAs
         run: |
+          # renovate: datasource=pypi depName=pyyaml
           python3 -m pip install --quiet --only-binary=:all: pyyaml==6.0.4
           python3 - <<'PYEOF'
           import glob, json, re, yaml
