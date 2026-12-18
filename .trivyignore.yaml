@@ -6,7 +6,7 @@ misconfigurations:
   - id: KSV-0017
     paths:
       - deploy/helm/otlp-mmap-collector/templates/daemonset.yaml
-      - deploy/k8s/node-daemonset/daemonset.yaml
+      - deploy/k8s/daemonset.yaml
     statement: >-
       Kubernetes API server admission validation requires securityContext.privileged=true on the
       otlp-mmap-csi-driver container because it uses mountPropagation=Bidirectional to mount

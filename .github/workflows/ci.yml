@@ -94,7 +94,7 @@ jobs:
       - name: Validate Kubernetes Kustomize rendering
         run: |
           kubectl kustomize deploy/k8s/ >/dev/null
-          kubectl kustomize deploy/k8s/node-daemonset/ >/dev/null
+          kubectl kustomize deploy/e2e/k8s/ >/dev/null
 
   rust-tests:
     name: Rust Core, Collector & SDK

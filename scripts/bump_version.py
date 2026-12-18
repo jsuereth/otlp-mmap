@@ -347,7 +347,7 @@ def sync_all(
     )
     results.append(
         _regex_sync(
-            "deploy/k8s/node-daemonset/daemonset.yaml",
+            "deploy/k8s/daemonset.yaml",
             [
                 (
                     rf"(ghcr\.io/jsuereth/otlp-mmap-(?:collector|csi-driver):)v{ANY_VER}",
@@ -411,6 +411,27 @@ def sync_all(
                     1,
                 ),
                 (rf"(the prebuilt `){ANY_VER}(` release tarball)", rf"\g<1>{version}\g<2>", 1),
+            ],
+        ),
+        (
+            "README.md",
+            [
+                (rf"(releases/tag/)v{ANY_VER}", rf"\g<1>{tag}", 1),
+                (rf"(ghcr\.io/jsuereth/otlp-mmap-collector:)v{ANY_VER}", rf"\g<1>{tag}", 3),
+                (rf"(Install Released Artifact \(`)v{ANY_VER}(`\))", rf"\g<1>{tag}\g<2>", 1),
+                (
+                    rf'(github\.com/jsuereth/otlp-mmap\.git",\s*tag\s*=\s*")v{ANY_VER}(")',
+                    rf"\g<1>{tag}\g<2>",
+                    2,
+                ),
+                (rf"(github\.com/jsuereth/otlp-mmap/sdk/go@)v{ANY_VER}", rf"\g<1>{tag}", 1),
+                (rf"(com\.github\.jsuereth:otlp-mmap-sdk:){ANY_VER}", rf"\g<1>{version}", 1),
+                (rf"(otlp-mmap-sdk==){ANY_VER}", rf"\g<1>{version}", 1),
+                (
+                    rf"(releases/download/)v{ANY_VER}(/jsuereth-otlp-mmap-){ANY_VER}(\.tgz)",
+                    rf"\g<1>{tag}\g<2>{version}\g<3>",
+                    1,
+                ),
             ],
         ),
         (

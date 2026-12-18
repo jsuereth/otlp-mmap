@@ -18,18 +18,18 @@ spec:
   egress:
     # Allow OTLP/OTAP export strictly to the downstream collector target
     - to:
-        - {{- if .Values.networkPolicy.downstreamNamespace }}
-          namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.downstreamNamespace | quote }}
-          {{- end }}
-          podSelector:
+        - podSelector:
             {{- if .Values.networkPolicy.downstreamPodSelector }}
             matchLabels:
               {{- toYaml .Values.networkPolicy.downstreamPodSelector | nindent 14 }}
             {{- else }}
             {}
             {{- end }}
+          {{- if .Values.networkPolicy.downstreamNamespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.downstreamNamespace | quote }}
+          {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.networkPolicy.egressGrpcPort }}

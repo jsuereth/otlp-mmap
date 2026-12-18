@@ -25,14 +25,37 @@ A practical rule of thumb is at least 2× to 4× your ring buffer preset per ser
 
 - **Normal shutdown**: Call your SDK's `shutdown()` or `close()` method when your service stops. This flushes any buffered metrics, marks the file as closed, and signals `otlp-mmap-collector` to drain and export all remaining data.
 - **Unexpected crashes**: Traces and logs are written directly into shared memory on every call. If your process crashes or is killed unexpectedly, `otlp-mmap-collector` detects the exited process and exports what was already written.
-- **Collector restarts**: If `otlp-mmap-collector` restarts, your service keeps running without blocking. Telemetry queues in the fixed-size memory buffers until the collector returns and drains them. If a buffer fills during a long outage, new records are dropped rather than blocking or crashing your app, and drop counters are incremented.
+- **Collector restarts**: If `otlp-mmap-collector` restarts, your service keeps running without blocking (under the default `drop` policy). Telemetry queues in the fixed-size memory buffers until the collector returns and drains them. If a buffer fills during a long outage, new records follow your configured overflow policy (tail-drop by default) and drop counters are incremented.
+
+## Overflow Policies, Backpressure & Load-Shedding
+
+Every SDK shim supports per-lane overflow policies via environment variables (or programmatic config), paired with collector-side backpressure controls ([ADR-010](../design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md)):
+
+| Environment Variable | Default | Values | Purpose |
+| :--- | :--- | :--- | :--- |
+| `OTLP_MMAP_OVERFLOW_POLICY` | `drop` | `drop` \| `shed` \| `block_timeout` \| `block` | Global overflow policy for all 3 lanes (`shed` = `drop` + `75%` watermark). |
+| `OTLP_MMAP_METRICS_OVERFLOW_POLICY` | *(global)* | `drop` \| `shed` \| `block_timeout` \| `block` | Override for the Metrics lane. |
+| `OTLP_MMAP_TRACES_OVERFLOW_POLICY` | *(global)* | `drop` \| `shed` \| `block_timeout` \| `block` | Override for the Traces lane. |
+| `OTLP_MMAP_LOGS_OVERFLOW_POLICY` | *(global)* | `drop` \| `shed` \| `block_timeout` \| `block` | Override for the Logs lane. |
+| `OTLP_MMAP_OVERFLOW_TIMEOUT_MS` | `2` | `1..=60000` | Max per-write wait in `block_timeout` mode before failing open to tail-drop. |
+| `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` | `5000` | `0` or `100..=300000` | Heartbeat staleness threshold after which blocking fails open immediately (`0` = block indefinitely for strict audit/batch jobs). |
+| `OTLP_MMAP_SHED_WATERMARK_PCT` | `0` *(75 for `shed`)* | `0` or `50..=95` | Ring fill percentage at which adaptive priority shedding begins (composes with `drop`, `block_timeout`, or `block`). |
+| `OTLP_MMAP_SHED_MIN_LOG_SEVERITY` | `13` (`WARN`) | `1..=24` | Logs below this severity are shed once fill reaches `OTLP_MMAP_SHED_WATERMARK_PCT`. |
+| `OTLP_MMAP_SHED_TRACE_SAMPLE_RATE` | `0.0` | `0.0..=1.0` | Fraction of non-error traces retained (hashed consistently by `trace_id`) once fill reaches `OTLP_MMAP_SHED_WATERMARK_PCT`. `ERROR` spans are kept. |
+
+### Pairing SDK Policies with `otlp-mmap-collector`
+
+- **Non-blocking / Low-latency (`drop` or `shed`)**: Keep collector defaults (`--export-backpressure drop`). Application writes never stall.
+- **Lossless (`block` or `block_timeout`)**: Pair with `--export-backpressure block` on `otlp-mmap-collector` so downstream backpressure pauses only the saturated file's drain thread and reflects cleanly back into that pod's ring without affecting sibling pods.
+- **Multi-file priority isolation**: Open a second `.otlp` file in the same shared directory (for example `audit.otlp` with `FilePriority::Critical` + `block`, alongside `app.otlp` with `Normal` + `drop`/`shed`). The collector drains `Critical` files ahead of `Normal` files within each pod's fair round-robin turn (`--file-priority-scope pod`).
+- **Intra-file signal priority**: Use `--priority-signals=metrics` (empty by default) if you run a single `.otlp` file per service and want periodic metric flushes prioritized ahead of trace/log bursts inside the export queue.
 
 ## Production Security Checklist
 
 Because OTLP-MMAP shares memory between processes on the same machine, apply these practices in production:
 
-1. **Use one sidecar per Pod in Kubernetes**: Running `otlp-mmap-collector` as a Pod sidecar isolates each service's telemetry and failure domain from other workloads on the node.
-2. **Cap the shared memory volume**: Set `sizeLimit` on Kubernetes `emptyDir: { medium: Memory }` (or `size=` on Docker `tmpfs`) so a misbehaving process cannot exhaust node RAM.
+1. **Choose the right Kubernetes isolation model**: Use either **one native sidecar per Pod** (`emptyDir: { medium: Memory }`) or the **Per-Node DaemonSet + CSI Ephemeral `tmpfs` driver** ([`deploy/helm/otlp-mmap-collector/`](../deploy/helm/otlp-mmap-collector/), [`deploy/k8s/`](../deploy/k8s/), see [Kubernetes Deployment Guide](kubernetes-deployment.md)), which gives every Restricted-PSS Pod its own bounded `tmpfs` mount (`0770`/`0660`), per-pod file caps, fair export queuing, and in-process `SIGBUS` quarantine (`--sigbus-guard=true`).
+2. **Cap the shared memory volume**: Set `sizeLimit` on Kubernetes `emptyDir: { medium: Memory }` or CSI `volumeAttributes.sizeLimit` (or `size=` on Docker `tmpfs`) so a misbehaving process cannot exhaust node RAM.
 3. **Restrict shared directory permissions**: Run your app and collector under a dedicated non-root UID/GID (such as `10001:10001`) and mount the shared directory with `0770` or `0750` permissions—never world-writable (`1777`) or world-readable (`0755`).
 4. **Lock down container privileges**: Enable `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `automountServiceAccountToken: false`, and a Kubernetes `NetworkPolicy` restricting egress to your downstream OpenTelemetry Collector. Use `https://` when exporting to a non-loopback collector across a network.
 5. **Use unique filenames per service**: Give each process writing to a shared directory its own `.otlp` file (for example `/otlp/export/orders-api.otlp`). Never point two independent services at the same file.

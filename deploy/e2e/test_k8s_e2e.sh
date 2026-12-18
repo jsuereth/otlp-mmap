@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Real Kubernetes End-to-End Verification Harness for OTLP-MMAP v2 (ADR-008)
 #
-# Runs the Kustomize manifests in deploy/k8s/ on a real Kubernetes cluster:
+# Runs the E2E native-sidecar Kustomize manifests in deploy/e2e/k8s/ on a real Kubernetes cluster:
 #   - Uses the current kubeconfig context if USE_EXISTING_CONTEXT=1 (e.g. CI with helm/kind-action)
 #   - Else creates an ephemeral `kind` cluster if `kind` is installed
 #   - Else spins up an ephemeral single-node `rancher/k3s` Kubernetes cluster inside Docker
@@ -27,7 +27,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-K8S_DIR="${REPO_ROOT}/deploy/k8s"
+K8S_DIR="${REPO_ROOT}/deploy/e2e/k8s"
 VERIFIER="${SCRIPT_DIR}/verify_otlp_output.py"
 
 NAMESPACE="otlp-mmap-e2e"

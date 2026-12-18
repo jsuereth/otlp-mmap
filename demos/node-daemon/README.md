@@ -171,5 +171,6 @@ Every metric is collected directly from Linux kernel cgroup v2 counters, dedicat
 
 This Docker Compose setup maps **1:1** to the Kubernetes **Per-Node DaemonSet + CSI Ephemeral Volume (`mmap-collector.otlp.io`)** architecture:
 - Helm chart: [`deploy/helm/otlp-mmap-collector/`](../../deploy/helm/otlp-mmap-collector/)
-- Kustomize manifests: [`deploy/k8s/node-daemonset/`](../../deploy/k8s/node-daemonset/)
+- Kustomize manifests: [`deploy/k8s/`](../../deploy/k8s/)
+- Example Restricted-PSS workloads: [`k8s-workloads-example.yaml`](k8s-workloads-example.yaml)
 - Full Kubernetes Deployment Guide (Native Sidecar vs. Per-Node DaemonSet): [`docs/kubernetes-deployment.md`](../../docs/kubernetes-deployment.md)

@@ -62,7 +62,7 @@ Adopt **Option C** as the supported per-node Kubernetes architecture alongside *
 - A flooding Pod can only overflow and drop from its own per-file queue; quieter sibling Pods retain dedicated queue slots and guaranteed round-robin dispatch turns.
 
 ### 5. Packaging, Least-Privilege Networking & Documentation
-- Provide both a configurable **Helm chart** (`deploy/helm/otlp-mmap-collector/`) and **Kustomize manifests** (`deploy/k8s/node-daemonset/`) deploying into `observability` (overridable), with default-deny `NetworkPolicy` scoping DNS (`UDP/TCP 53`) strictly to `kube-system` (`k8s-app: kube-dns`) and gRPC (`TCP 4317`) strictly to the downstream `otel-collector` pods.
+- Provide both a configurable **Helm chart** (`deploy/helm/otlp-mmap-collector/`) and **Kustomize manifests** (`deploy/k8s/`) deploying into `observability` (overridable), with default-deny `NetworkPolicy` scoping DNS (`UDP/TCP 53`) strictly to `kube-system` (`k8s-app: kube-dns`) and gRPC (`TCP 4317`) strictly to the downstream `otel-collector` pods.
 - Publish the side-by-side Kubernetes deployment guide in [`docs/kubernetes-deployment.md`](../../docs/kubernetes-deployment.md) and the 4-language Docker flood comparison harness in [`demos/node-daemon/`](../../demos/node-daemon/README.md).
 
 ---
