@@ -102,15 +102,70 @@ def _active_exemplar_ctx(context: Context | None) -> Any:
 class _BoundMetricBase:
     """Base mixin providing AttributeSet-accelerated and bound recording paths."""
 
-    __slots__ = ("_client", "_metric_ref")
+    __slots__ = (
+        "_client",
+        "_metric_ref",
+        "_meter",
+        "_register_kwargs",
+        "_writer_epoch",
+        "_ref_lock",
+    )
 
-    def __init__(self, client: OtlpMmapClient, metric_ref: int) -> None:
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        metric_ref: int,
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
+    ) -> None:
         self._client = client
         self._metric_ref = metric_ref
+        self._meter = meter
+        self._register_kwargs = (
+            dict(register_kwargs) if register_kwargs is not None else None
+        )
+        self._writer_epoch = client.writer_epoch
+        self._ref_lock = threading.Lock()
+        client._register_fork_listener(self)
+
+    def _on_after_fork_in_child(self) -> None:
+        self._ref_lock = threading.Lock()
+
+    def _resolve_metric_ref(self) -> int:
+        client = self._client
+        if not client.ensure_active():
+            return 0
+        epoch = client.writer_epoch
+        if self._writer_epoch == epoch and self._metric_ref > 0:
+            return self._metric_ref
+        if self._meter is None or self._register_kwargs is None:
+            return self._metric_ref if self._writer_epoch == epoch else 0
+        with self._ref_lock:
+            epoch = client.writer_epoch
+            if self._writer_epoch == epoch and self._metric_ref > 0:
+                return self._metric_ref
+            new_ref = self._meter._safe_register_metric(**self._register_kwargs)
+            self._metric_ref = new_ref
+            self._writer_epoch = epoch
+            return new_ref
 
     @property
     def metric_ref(self) -> int:
-        return self._metric_ref
+        if self._client.is_unreopened_fork_child:
+            if (
+                self._client.fork_strategy == "reopen_per_pid"
+                and not self._client.is_shutdown
+            ):
+                return self._resolve_metric_ref()
+            return 0
+        if self._client.is_shutdown:
+            return (
+                self._metric_ref
+                if self._writer_epoch == self._client.writer_epoch
+                else 0
+            )
+        return self._resolve_metric_ref()
 
     def _record_value(
         self,
@@ -120,7 +175,8 @@ class _BoundMetricBase:
         *,
         force_float: bool = False,
     ) -> None:
-        if self._metric_ref <= 0 or self._client.is_shutdown:
+        metric_ref = self._resolve_metric_ref()
+        if metric_ref <= 0:
             return
         if isinstance(amount, bool) or not isinstance(amount, (int, float)):
             self._client.record_sdk_drop(1)
@@ -133,17 +189,17 @@ class _BoundMetricBase:
             if span_ctx is None and inline_attrs is None:
                 if force_float or isinstance(amount, float):
                     self._client.writer.record_float(
-                        self._metric_ref, float(amount), attr_set_ref
+                        metric_ref, float(amount), attr_set_ref
                     )
                 else:
                     self._client.writer.record_int(
-                        self._metric_ref, int(amount), attr_set_ref
+                        metric_ref, int(amount), attr_set_ref
                     )
                 return
 
             val: int | float = float(amount) if force_float else amount
             self._client.writer.record_measurement(
-                self._metric_ref,
+                metric_ref,
                 val,
                 attr_set_ref=attr_set_ref,
                 attrs=inline_attrs,
@@ -171,8 +227,13 @@ class MmapCounter(_BoundMetricBase, Counter):
         name: str,
         unit: str = "",
         description: str = "",
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        _BoundMetricBase.__init__(self, client, metric_ref)
+        _BoundMetricBase.__init__(
+            self, client, metric_ref, meter=meter, register_kwargs=register_kwargs
+        )
         Counter.__init__(self, name=name, unit=unit, description=description)
 
     def add(
@@ -187,18 +248,17 @@ class MmapCounter(_BoundMetricBase, Counter):
 
     def add_bound(self, amount: int | float, attr_set_ref: int) -> None:
         """Fast path using a pre-interned ``attr_set_ref``."""
-        if (
-            self._metric_ref <= 0
-            or self._client.is_shutdown
-            or not _is_valid_non_negative_number(amount)
-        ):
+        if not _is_valid_non_negative_number(amount):
+            return
+        metric_ref = self._resolve_metric_ref()
+        if metric_ref <= 0:
             return
         try:
-            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
+            ref = self._client.resolve_bound_attr_set_ref(attr_set_ref)
             if isinstance(amount, float):
-                self._client.writer.record_float(self._metric_ref, amount, ref)
+                self._client.writer.record_float(metric_ref, amount, ref)
             else:
-                self._client.writer.record_int(self._metric_ref, int(amount), ref)
+                self._client.writer.record_int(metric_ref, int(amount), ref)
         except Exception:
             self._client.record_sdk_drop(1)
 
@@ -213,8 +273,13 @@ class MmapUpDownCounter(_BoundMetricBase, UpDownCounter):
         name: str,
         unit: str = "",
         description: str = "",
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        _BoundMetricBase.__init__(self, client, metric_ref)
+        _BoundMetricBase.__init__(
+            self, client, metric_ref, meter=meter, register_kwargs=register_kwargs
+        )
         UpDownCounter.__init__(self, name=name, unit=unit, description=description)
 
     def add(
@@ -228,18 +293,17 @@ class MmapUpDownCounter(_BoundMetricBase, UpDownCounter):
         self._record_value(amount, attributes, context)
 
     def add_bound(self, amount: int | float, attr_set_ref: int) -> None:
-        if (
-            self._metric_ref <= 0
-            or self._client.is_shutdown
-            or not _is_valid_finite_number(amount)
-        ):
+        if not _is_valid_finite_number(amount):
+            return
+        metric_ref = self._resolve_metric_ref()
+        if metric_ref <= 0:
             return
         try:
-            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
+            ref = self._client.resolve_bound_attr_set_ref(attr_set_ref)
             if isinstance(amount, float):
-                self._client.writer.record_float(self._metric_ref, amount, ref)
+                self._client.writer.record_float(metric_ref, amount, ref)
             else:
-                self._client.writer.record_int(self._metric_ref, int(amount), ref)
+                self._client.writer.record_int(metric_ref, int(amount), ref)
         except Exception:
             self._client.record_sdk_drop(1)
 
@@ -254,8 +318,13 @@ class MmapHistogram(_BoundMetricBase, Histogram):
         name: str,
         unit: str = "",
         description: str = "",
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        _BoundMetricBase.__init__(self, client, metric_ref)
+        _BoundMetricBase.__init__(
+            self, client, metric_ref, meter=meter, register_kwargs=register_kwargs
+        )
         Histogram.__init__(self, name=name, unit=unit, description=description)
 
     def record(
@@ -269,15 +338,14 @@ class MmapHistogram(_BoundMetricBase, Histogram):
         self._record_value(amount, attributes, context, force_float=True)
 
     def record_bound(self, amount: int | float, attr_set_ref: int) -> None:
-        if (
-            self._metric_ref <= 0
-            or self._client.is_shutdown
-            or not _is_valid_non_negative_number(amount)
-        ):
+        if not _is_valid_non_negative_number(amount):
+            return
+        metric_ref = self._resolve_metric_ref()
+        if metric_ref <= 0:
             return
         try:
-            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
-            self._client.writer.record_float(self._metric_ref, float(amount), ref)
+            ref = self._client.resolve_bound_attr_set_ref(attr_set_ref)
+            self._client.writer.record_float(metric_ref, float(amount), ref)
         except Exception:
             self._client.record_sdk_drop(1)
 
@@ -292,8 +360,13 @@ class MmapGauge(_BoundMetricBase, _Gauge):
         name: str,
         unit: str = "",
         description: str = "",
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        _BoundMetricBase.__init__(self, client, metric_ref)
+        _BoundMetricBase.__init__(
+            self, client, metric_ref, meter=meter, register_kwargs=register_kwargs
+        )
         _Gauge.__init__(self, name=name, unit=unit, description=description)
 
     def set(
@@ -307,18 +380,17 @@ class MmapGauge(_BoundMetricBase, _Gauge):
         self._record_value(amount, attributes, context)
 
     def set_bound(self, amount: int | float, attr_set_ref: int) -> None:
-        if (
-            self._metric_ref <= 0
-            or self._client.is_shutdown
-            or not _is_valid_finite_number(amount)
-        ):
+        if not _is_valid_finite_number(amount):
+            return
+        metric_ref = self._resolve_metric_ref()
+        if metric_ref <= 0:
             return
         try:
-            ref = attr_set_ref if attr_set_ref and attr_set_ref > 0 else None
+            ref = self._client.resolve_bound_attr_set_ref(attr_set_ref)
             if isinstance(amount, float):
-                self._client.writer.record_float(self._metric_ref, amount, ref)
+                self._client.writer.record_float(metric_ref, amount, ref)
             else:
-                self._client.writer.record_int(self._metric_ref, int(amount), ref)
+                self._client.writer.record_int(metric_ref, int(amount), ref)
         except Exception:
             self._client.record_sdk_drop(1)
 
@@ -334,13 +406,22 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
         *,
         is_sum: bool = False,
         monotonic: bool = False,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        _BoundMetricBase.__init__(self, client, metric_ref)
+        _BoundMetricBase.__init__(
+            self, client, metric_ref, meter=meter, register_kwargs=register_kwargs
+        )
         self._callbacks = _normalize_callbacks(callbacks)[:_MAX_CALLBACKS_PER_INSTRUMENT]
         self._cb_lock = threading.Lock()
         self._is_sum = is_sum
         self._monotonic = monotonic
         self._last_values: dict[Any, int | float] = {}
+
+    def _on_after_fork_in_child(self) -> None:
+        super()._on_after_fork_in_child()
+        self._cb_lock = threading.Lock()
+        self._last_values.clear()
 
     def add_callbacks(self, callbacks: Sequence[CallbackT] | CallbackT | None) -> None:
         extra = _normalize_callbacks(callbacks)
@@ -397,7 +478,7 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
             return delta
 
     def collect(self, options: CallbackOptions) -> None:
-        if self._metric_ref <= 0 or self._client.is_shutdown:
+        if self._resolve_metric_ref() <= 0:
             return
         with self._cb_lock:
             callbacks = list(self._callbacks)
@@ -439,9 +520,19 @@ class MmapObservableCounter(_AsyncInstrumentMixin, ObservableCounter):
         callbacks: Sequence[CallbackT] | CallbackT | None = None,
         unit: str = "",
         description: str = "",
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
         _AsyncInstrumentMixin.__init__(
-            self, client, metric_ref, callbacks, is_sum=True, monotonic=True
+            self,
+            client,
+            metric_ref,
+            callbacks,
+            is_sum=True,
+            monotonic=True,
+            meter=meter,
+            register_kwargs=register_kwargs,
         )
         ObservableCounter.__init__(
             self, name=name, callbacks=callbacks, unit=unit, description=description
@@ -459,9 +550,19 @@ class MmapObservableUpDownCounter(_AsyncInstrumentMixin, ObservableUpDownCounter
         callbacks: Sequence[CallbackT] | CallbackT | None = None,
         unit: str = "",
         description: str = "",
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
         _AsyncInstrumentMixin.__init__(
-            self, client, metric_ref, callbacks, is_sum=True, monotonic=False
+            self,
+            client,
+            metric_ref,
+            callbacks,
+            is_sum=True,
+            monotonic=False,
+            meter=meter,
+            register_kwargs=register_kwargs,
         )
         ObservableUpDownCounter.__init__(
             self, name=name, callbacks=callbacks, unit=unit, description=description
@@ -479,9 +580,19 @@ class MmapObservableGauge(_AsyncInstrumentMixin, ObservableGauge):
         callbacks: Sequence[CallbackT] | CallbackT | None = None,
         unit: str = "",
         description: str = "",
+        *,
+        meter: MmapMeter | None = None,
+        register_kwargs: dict[str, Any] | None = None,
     ) -> None:
         _AsyncInstrumentMixin.__init__(
-            self, client, metric_ref, callbacks, is_sum=False, monotonic=False
+            self,
+            client,
+            metric_ref,
+            callbacks,
+            is_sum=False,
+            monotonic=False,
+            meter=meter,
+            register_kwargs=register_kwargs,
         )
         ObservableGauge.__init__(
             self, name=name, callbacks=callbacks, unit=unit, description=description
@@ -500,21 +611,61 @@ class MmapMeter(Meter):
         version: str | None = None,
         schema_url: str | None = None,
         *,
+        scope_attributes: otel_types.Attributes = None,
+        can_reregister: bool = True,
         max_cached_instruments: int = _MAX_CACHED_INSTRUMENTS,
     ) -> None:
         super().__init__(name=name, version=version, schema_url=schema_url)
         self._provider = provider
         self._client = client
         self._scope_ref = scope_ref
+        self._scope_name = name
+        self._scope_version = version or ""
+        self._scope_schema_url = schema_url or ""
+        self._scope_attributes = (
+            dict(scope_attributes) if scope_attributes is not None else None
+        )
+        self._can_reregister = can_reregister and scope_ref > 0
+        self._writer_epoch = client.writer_epoch
+        self._scope_lock = threading.Lock()
         self._max_cached_instruments = max(0, max_cached_instruments)
         self._instruments: dict[tuple[str, str, str, str], Any] = {}
         self._instruments_lock = threading.Lock()
+        client._register_fork_listener(self)
+
+    def _on_after_fork_in_child(self) -> None:
+        self._scope_lock = threading.Lock()
+        self._instruments_lock = threading.Lock()
+
+    def _resolve_scope_ref(self) -> int:
+        client = self._client
+        if not client.ensure_active():
+            return 0
+        epoch = client.writer_epoch
+        if self._writer_epoch == epoch and self._scope_ref > 0:
+            return self._scope_ref
+        if not self._can_reregister:
+            return self._scope_ref if self._writer_epoch == epoch else 0
+        with self._scope_lock:
+            epoch = client.writer_epoch
+            if self._writer_epoch == epoch and self._scope_ref > 0:
+                return self._scope_ref
+            new_ref = client.register_scope(
+                self._scope_name,
+                self._scope_version,
+                self._scope_schema_url,
+                self._scope_attributes,
+            )
+            self._scope_ref = new_ref
+            self._writer_epoch = epoch
+            return new_ref
 
     def _safe_register_metric(self, **kwargs: Any) -> int:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        scope_ref = self._resolve_scope_ref()
+        if scope_ref <= 0:
             return 0
         try:
-            return self._client.writer.register_metric(self._scope_ref, **kwargs)
+            return self._client.writer.register_metric(scope_ref, **kwargs)
         except Exception:
             self._client.record_sdk_drop(1)
             return 0
@@ -534,16 +685,23 @@ class MmapMeter(Meter):
             cached = self._instruments.get(key)
             if cached is not None:
                 return cached
-            metric_ref = self._safe_register_metric(
-                name=name,
-                description=description,
-                unit=unit,
-                agg_kind="sum",
-                temporality="cumulative",
-                is_monotonic=True,
-            )
+            reg_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": description,
+                "unit": unit,
+                "agg_kind": "sum",
+                "temporality": "cumulative",
+                "is_monotonic": True,
+            }
+            metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapCounter(
-                self._client, metric_ref, name, unit=unit, description=description
+                self._client,
+                metric_ref,
+                name,
+                unit=unit,
+                description=description,
+                meter=self if metric_ref > 0 else None,
+                register_kwargs=reg_kwargs if metric_ref > 0 else None,
             )
             if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
                 self._instruments[key] = inst
@@ -564,16 +722,23 @@ class MmapMeter(Meter):
             cached = self._instruments.get(key)
             if cached is not None:
                 return cached
-            metric_ref = self._safe_register_metric(
-                name=name,
-                description=description,
-                unit=unit,
-                agg_kind="sum",
-                temporality="cumulative",
-                is_monotonic=False,
-            )
+            reg_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": description,
+                "unit": unit,
+                "agg_kind": "sum",
+                "temporality": "cumulative",
+                "is_monotonic": False,
+            }
+            metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapUpDownCounter(
-                self._client, metric_ref, name, unit=unit, description=description
+                self._client,
+                metric_ref,
+                name,
+                unit=unit,
+                description=description,
+                meter=self if metric_ref > 0 else None,
+                register_kwargs=reg_kwargs if metric_ref > 0 else None,
             )
             if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
                 self._instruments[key] = inst
@@ -613,17 +778,24 @@ class MmapMeter(Meter):
                 return MmapHistogram(
                     self._client, 0, name, unit=unit, description=description
                 )
-            metric_ref = self._safe_register_metric(
-                name=name,
-                description=description,
-                unit=unit,
-                agg_kind="explicit_histogram",
-                temporality="cumulative",
-                boundaries=boundaries,
-                allowed_attr_keys=allowed,
-            )
+            reg_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": description,
+                "unit": unit,
+                "agg_kind": "explicit_histogram",
+                "temporality": "cumulative",
+                "boundaries": boundaries,
+                "allowed_attr_keys": allowed,
+            }
+            metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapHistogram(
-                self._client, metric_ref, name, unit=unit, description=description
+                self._client,
+                metric_ref,
+                name,
+                unit=unit,
+                description=description,
+                meter=self if metric_ref > 0 else None,
+                register_kwargs=reg_kwargs if metric_ref > 0 else None,
             )
             if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
                 self._instruments[key] = inst
@@ -657,16 +829,23 @@ class MmapMeter(Meter):
                 return MmapGauge(
                     self._client, 0, name, unit=unit, description=description
                 )
-            metric_ref = self._safe_register_metric(
-                name=name,
-                description=description,
-                unit=unit,
-                agg_kind="gauge",
-                temporality="cumulative",
-                allowed_attr_keys=allowed,
-            )
+            reg_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": description,
+                "unit": unit,
+                "agg_kind": "gauge",
+                "temporality": "cumulative",
+                "allowed_attr_keys": allowed,
+            }
+            metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapGauge(
-                self._client, metric_ref, name, unit=unit, description=description
+                self._client,
+                metric_ref,
+                name,
+                unit=unit,
+                description=description,
+                meter=self if metric_ref > 0 else None,
+                register_kwargs=reg_kwargs if metric_ref > 0 else None,
             )
             if metric_ref > 0 and len(self._instruments) < self._max_cached_instruments:
                 self._instruments[key] = inst
@@ -686,14 +865,15 @@ class MmapMeter(Meter):
             if cached is not None:
                 cached.add_callbacks(callbacks)
                 return cached
-            metric_ref = self._safe_register_metric(
-                name=name,
-                description=description,
-                unit=unit,
-                agg_kind="sum",
-                temporality="cumulative",
-                is_monotonic=True,
-            )
+            reg_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": description,
+                "unit": unit,
+                "agg_kind": "sum",
+                "temporality": "cumulative",
+                "is_monotonic": True,
+            }
+            metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapObservableCounter(
                 self._client,
                 metric_ref,
@@ -701,6 +881,8 @@ class MmapMeter(Meter):
                 callbacks=callbacks,
                 unit=unit,
                 description=description,
+                meter=self if metric_ref > 0 else None,
+                register_kwargs=reg_kwargs if metric_ref > 0 else None,
             )
             if metric_ref > 0:
                 if len(self._instruments) < self._max_cached_instruments:
@@ -722,14 +904,15 @@ class MmapMeter(Meter):
             if cached is not None:
                 cached.add_callbacks(callbacks)
                 return cached
-            metric_ref = self._safe_register_metric(
-                name=name,
-                description=description,
-                unit=unit,
-                agg_kind="sum",
-                temporality="cumulative",
-                is_monotonic=False,
-            )
+            reg_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": description,
+                "unit": unit,
+                "agg_kind": "sum",
+                "temporality": "cumulative",
+                "is_monotonic": False,
+            }
+            metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapObservableUpDownCounter(
                 self._client,
                 metric_ref,
@@ -737,6 +920,8 @@ class MmapMeter(Meter):
                 callbacks=callbacks,
                 unit=unit,
                 description=description,
+                meter=self if metric_ref > 0 else None,
+                register_kwargs=reg_kwargs if metric_ref > 0 else None,
             )
             if metric_ref > 0:
                 if len(self._instruments) < self._max_cached_instruments:
@@ -758,14 +943,15 @@ class MmapMeter(Meter):
             if cached is not None:
                 cached.add_callbacks(callbacks)
                 return cached
-            metric_ref = self._safe_register_metric(
-                name=name,
-                description=description,
-                unit=unit,
-                agg_kind="gauge",
-                temporality="cumulative",
-                is_async=True,
-            )
+            reg_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": description,
+                "unit": unit,
+                "agg_kind": "gauge",
+                "temporality": "cumulative",
+                "is_async": True,
+            }
+            metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapObservableGauge(
                 self._client,
                 metric_ref,
@@ -773,6 +959,8 @@ class MmapMeter(Meter):
                 callbacks=callbacks,
                 unit=unit,
                 description=description,
+                meter=self if metric_ref > 0 else None,
+                register_kwargs=reg_kwargs if metric_ref > 0 else None,
             )
             if metric_ref > 0:
                 if len(self._instruments) < self._max_cached_instruments:
@@ -795,12 +983,6 @@ class MmapMeterProvider(MeterProvider):
         self._client = client
         self._owns_client = owns_client
         self._creator_pid = os.getpid()
-        self._max_cached_meters = max(0, max_cached_meters)
-        self._meters: dict[tuple[str, str, str, Any], MmapMeter] = {}
-        self._async_instruments: list[_AsyncInstrumentMixin] = []
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._collect_thread: threading.Thread | None = None
         if (
             async_collect_interval_secs is not None
             and math.isfinite(async_collect_interval_secs)
@@ -811,9 +993,48 @@ class MmapMeterProvider(MeterProvider):
             )
         else:
             self._async_collect_interval_secs = None
+        self._max_cached_meters = max(0, max_cached_meters)
+        self._meters: dict[tuple[str, str, str, Any], MmapMeter] = {}
+        self._async_instruments: list[_AsyncInstrumentMixin] = []
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._collect_thread: threading.Thread | None = None
+        client._register_fork_listener(self)
 
-    def _periodic_collect(self, interval_secs: float) -> None:
-        while not self._stop_event.wait(interval_secs):
+    def _ensure_collect_thread_locked(self) -> None:
+        interval = self._async_collect_interval_secs
+        if (
+            self._collect_thread is None
+            and interval is not None
+            and self._async_instruments
+            and not self._stop_event.is_set()
+            and os.getpid() == self._creator_pid
+        ):
+            stop_ev = self._stop_event
+            self._collect_thread = threading.Thread(
+                target=self._periodic_collect,
+                args=(interval, stop_ev),
+                daemon=True,
+                name="otlp-mmap-async-metrics",
+            )
+            self._collect_thread.start()
+
+    def _on_after_fork_in_child(self) -> None:
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._collect_thread = None
+
+    def _on_client_reopened(self, _new_epoch: int) -> None:
+        with self._lock:
+            self._creator_pid = os.getpid()
+            self._stop_event = threading.Event()
+            self._collect_thread = None
+            self._ensure_collect_thread_locked()
+
+    def _periodic_collect(
+        self, interval_secs: float, stop_event: threading.Event
+    ) -> None:
+        while not stop_event.wait(interval_secs):
             if os.getpid() != self._creator_pid or self._client.is_shutdown:
                 break
             try:
@@ -828,19 +1049,7 @@ class MmapMeterProvider(MeterProvider):
         with self._lock:
             if len(self._async_instruments) < _MAX_ASYNC_INSTRUMENTS:
                 self._async_instruments.append(instrument)
-            if (
-                self._collect_thread is None
-                and self._async_collect_interval_secs is not None
-                and not self._stop_event.is_set()
-                and os.getpid() == self._creator_pid
-            ):
-                self._collect_thread = threading.Thread(
-                    target=self._periodic_collect,
-                    args=(self._async_collect_interval_secs,),
-                    daemon=True,
-                    name="otlp-mmap-async-metrics",
-                )
-                self._collect_thread.start()
+            self._ensure_collect_thread_locked()
 
     def get_meter(
         self,
@@ -849,9 +1058,15 @@ class MmapMeterProvider(MeterProvider):
         schema_url: str | None = None,
         attributes: otel_types.Attributes = None,
     ) -> MmapMeter:
-        if self._client.is_shutdown:
+        if not self._client.ensure_active():
             return MmapMeter(
-                self, self._client, 0, name or "", version=version, schema_url=schema_url
+                self,
+                self._client,
+                0,
+                name or "",
+                version=version,
+                schema_url=schema_url,
+                can_reregister=False,
             )
         try:
             n = name or ""
@@ -867,8 +1082,9 @@ class MmapMeterProvider(MeterProvider):
                     cached = self._meters.get(key)
                     if cached is not None:
                         return cached
+                    effective_attrs = attributes if attr_key else None
                     scope_ref = self._client.register_scope(
-                        n, v, s, attributes if attr_key else None
+                        n, v, s, effective_attrs
                     )
                     meter = MmapMeter(
                         self,
@@ -877,6 +1093,7 @@ class MmapMeterProvider(MeterProvider):
                         n,
                         version=version,
                         schema_url=schema_url,
+                        scope_attributes=effective_attrs,
                     )
                     if (
                         scope_ref > 0
@@ -886,17 +1103,29 @@ class MmapMeterProvider(MeterProvider):
                     return meter
             scope_ref = self._client.register_scope(n, v, s, attributes)
             return MmapMeter(
-                self, self._client, scope_ref, n, version=version, schema_url=schema_url
+                self,
+                self._client,
+                scope_ref,
+                n,
+                version=version,
+                schema_url=schema_url,
+                scope_attributes=attributes,
             )
         except Exception:
             self._client.record_sdk_drop(1)
             return MmapMeter(
-                self, self._client, 0, name or "", version=version, schema_url=schema_url
+                self,
+                self._client,
+                0,
+                name or "",
+                version=version,
+                schema_url=schema_url,
+                can_reregister=False,
             )
 
     def collect(self, timeout_millis: float = 10000) -> None:
         """Invokes all registered asynchronous instrument callbacks and records observations."""
-        if self._client.is_shutdown:
+        if not self._client.ensure_active():
             return
         try:
             with self._lock:
@@ -913,6 +1142,8 @@ class MmapMeterProvider(MeterProvider):
             self._client.record_sdk_drop(1)
 
     def force_flush(self, timeout_millis: float = 30000) -> bool:
+        if self._client.is_unreopened_fork_child or self._client.is_shutdown:
+            return False
         try:
             self.collect(timeout_millis=timeout_millis)
             self._client.flush()
@@ -922,6 +1153,10 @@ class MmapMeterProvider(MeterProvider):
 
     def shutdown(self, timeout_millis: float = 30000) -> None:
         self._stop_event.set()
+        if self._client.is_unreopened_fork_child:
+            if self._owns_client:
+                self._client.shutdown()
+            return
         try:
             if (
                 self._collect_thread is not None
@@ -934,7 +1169,8 @@ class MmapMeterProvider(MeterProvider):
         except Exception:
             pass
         try:
-            self.collect(timeout_millis=timeout_millis)
+            if not self._client.is_shutdown:
+                self.collect(timeout_millis=timeout_millis)
         except Exception:
             self._client.record_sdk_drop(1)
         finally:
