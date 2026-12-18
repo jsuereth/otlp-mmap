@@ -314,7 +314,12 @@ public final class MmapTracerProvider implements TracerProvider {
                 case LONG -> addInlineAttr(k, TlvCodec.INLINE_LONG, null, ((Long) value).longValue());
                 case DOUBLE -> addInlineAttr(k, TlvCodec.INLINE_DOUBLE, null, Double.doubleToRawLongBits(((Double) value).doubleValue()));
                 case BOOLEAN -> addInlineAttr(k, TlvCodec.INLINE_BOOL, null, ((Boolean) value).booleanValue() ? 1L : 0L);
-                default -> addExtraAttr(k, OtelConverters.attributeToAnyValue(key, value));
+                default -> {
+                    MmapTracerProvider p = this.provider;
+                    if (p != null && !p.mmapFile.isClosed()) {
+                        addExtraAttr(k, OtelConverters.attributeToAnyValue(p.mmapFile.dictionary(), key, value));
+                    }
+                }
             }
             return this;
         }
@@ -767,7 +772,7 @@ public final class MmapTracerProvider implements TracerProvider {
                         if (provider.mmapFile.isClosed()) {
                             return this;
                         }
-                        AnyValue av = OtelConverters.attributeToAnyValue(key, value);
+                        AnyValue av = OtelConverters.attributeToAnyValue(provider.mmapFile.dictionary(), key, value);
                         provider.emitSplitPendingAttributes(
                                 scopeRef, traceIdBytes(), spanIdBytes(), List.of(new PendingAttr(k, av)));
                     } catch (WireException | IllegalStateException e) {
@@ -790,7 +795,7 @@ public final class MmapTracerProvider implements TracerProvider {
                 List<PendingAttr> pending = new ArrayList<>(attributes.size());
                 attributes.forEach((key, val) -> {
                     if (key != null && !key.getKey().isEmpty() && val != null) {
-                        pending.add(new PendingAttr(key.getKey(), OtelConverters.attributeToAnyValue(key, val)));
+                        pending.add(new PendingAttr(key.getKey(), OtelConverters.attributeToAnyValue(provider.mmapFile.dictionary(), key, val)));
                     }
                 });
                 provider.emitSplitPendingAttributes(scopeRef, traceIdBytes(), spanIdBytes(), pending);
@@ -855,7 +860,7 @@ public final class MmapTracerProvider implements TracerProvider {
                 List<PendingAttr> pending = new ArrayList<>(attributes.size());
                 attributes.forEach((key, val) -> {
                     if (key != null && !key.getKey().isEmpty() && val != null) {
-                        pending.add(new PendingAttr(key.getKey(), OtelConverters.attributeToAnyValue(key, val)));
+                        pending.add(new PendingAttr(key.getKey(), OtelConverters.attributeToAnyValue(provider.mmapFile.dictionary(), key, val)));
                     }
                 });
                 DictionaryStore dict = provider.mmapFile.dictionary();

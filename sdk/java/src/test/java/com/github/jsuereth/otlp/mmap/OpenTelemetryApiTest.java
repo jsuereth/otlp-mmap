@@ -247,6 +247,51 @@ class OpenTelemetryApiTest {
         }
     }
 
+    @Test
+    void valueAttributesAndEmptyValueRoundTrip(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("value_attrs.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("value-attrs").build()) {
+            AttributeKey<Value<?>> kvAttrKey = AttributeKey.valueKey("custom.kv");
+            AttributeKey<Value<?>> emptyAttrKey = AttributeKey.valueKey("custom.empty");
+            Value<?> nestedKv = Value.of(
+                    KeyValue.of("nested", Value.of("ok")),
+                    KeyValue.of("nil", Value.empty()));
+
+            Span span = otel.getTracer("t")
+                    .spanBuilder("value-span")
+                    .setAttribute(kvAttrKey, nestedKv)
+                    .setAttribute(emptyAttrKey, Value.empty())
+                    .startSpan();
+            span.end();
+
+            otel.getLogsBridge().get("l")
+                    .logRecordBuilder()
+                    .setSeverity(Severity.INFO)
+                    .setBody(Value.empty())
+                    .setAttribute(kvAttrKey, nestedKv)
+                    .setAttribute(emptyAttrKey, Value.empty())
+                    .emit();
+
+            List<Codec01.SpanEvent> spans = drainSpanEvents(otel.mmapFile());
+            List<Codec01.LogEvent> logs = drainLogEvents(otel.mmapFile());
+
+            Codec01.StartSpan start = spans.stream()
+                    .filter(Codec01.StartSpan.class::isInstance)
+                    .map(Codec01.StartSpan.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(2, start.attributes().size());
+            assertTrue(start.attributes().stream().anyMatch(a -> a.value() instanceof AnyValue.KvList));
+            assertTrue(start.attributes().stream().anyMatch(a -> a.value() instanceof AnyValue.Empty));
+
+            assertEquals(1, logs.size());
+            assertEquals(AnyValue.Empty.INSTANCE, logs.get(0).body());
+            assertEquals(2, logs.get(0).attributes().size());
+            assertTrue(logs.get(0).attributes().stream().anyMatch(a -> a.value() instanceof AnyValue.KvList));
+            assertTrue(logs.get(0).attributes().stream().anyMatch(a -> a.value() instanceof AnyValue.Empty));
+        }
+    }
+
     private static List<Codec01.SpanEvent> drainSpanEvents(MmapFile mf) {
         List<Codec01.SpanEvent> out = new ArrayList<>();
         drainLane(mf, mf.layout().tracesLane(), (c, s, p) -> {

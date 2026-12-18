@@ -181,14 +181,14 @@ final class OtelConverters {
         attributes.forEach((key, val) -> {
             if (key != null && !key.getKey().isEmpty() && val != null) {
                 int keyRef = dict.internString(key.getKey());
-                out.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(keyRef), attributeToAnyValue(key, val)));
+                out.add(new AnyValue.TlvAttr(Integer.toUnsignedLong(keyRef), attributeToAnyValue(dict, key, val)));
             }
         });
         return out;
     }
 
     @SuppressWarnings("unchecked")
-    static AnyValue attributeToAnyValue(AttributeKey<?> key, Object val) {
+    static AnyValue attributeToAnyValue(DictionaryStore dict, AttributeKey<?> key, Object val) {
         return switch (key.getType()) {
             case STRING -> AnyValue.ofString((String) val);
             case BOOLEAN -> AnyValue.ofBoolean((Boolean) val);
@@ -226,6 +226,7 @@ final class OtelConverters {
                 }
                 yield new AnyValue.Array(elems);
             }
+            case VALUE -> valueToAnyValue(dict, (Value<?>) val);
         };
     }
 
@@ -261,6 +262,9 @@ final class OtelConverters {
                 yield new AnyValue.Array(out);
             }
             case KEY_VALUE_LIST -> {
+                if (dict == null) {
+                    yield AnyValue.ofString(value.asString());
+                }
                 List<KeyValue> src = (List<KeyValue>) value.getValue();
                 List<AnyValue.TlvAttr> out = new ArrayList<>(src.size());
                 for (KeyValue kv : src) {
@@ -271,6 +275,7 @@ final class OtelConverters {
                 }
                 yield new AnyValue.KvList(out);
             }
+            case EMPTY -> AnyValue.Empty.INSTANCE;
         };
     }
 
@@ -280,7 +285,14 @@ final class OtelConverters {
             case BOOLEAN -> 5;
             case LONG -> TlvCodec.encodedInlineAttrSize(TlvCodec.INLINE_LONG, null, ((Long) val).longValue());
             case DOUBLE -> 13;
-            default -> TlvCodec.encodedAttrSizeKeyRef32(attributeToAnyValue(key, val));
+            case VALUE -> {
+                try {
+                    yield Math.addExact(4, estimateValueSize((Value<?>) val));
+                } catch (ArithmeticException overflow) {
+                    throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Attribute size overflow");
+                }
+            }
+            default -> TlvCodec.encodedAttrSizeKeyRef32(attributeToAnyValue(null, key, val));
         };
     }
 
@@ -350,6 +362,7 @@ final class OtelConverters {
                     }
                     yield sum;
                 }
+                case EMPTY -> 1;
             };
         } catch (ArithmeticException overflow) {
             throw new WireException(WireException.Code.MESSAGE_TOO_LARGE, "Value size overflow");

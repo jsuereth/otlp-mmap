@@ -314,7 +314,12 @@ public final class MmapLoggerProvider implements LoggerProvider {
                 case LONG -> addInlineAttr(k, TlvCodec.INLINE_LONG, null, ((Long) value).longValue());
                 case DOUBLE -> addInlineAttr(k, TlvCodec.INLINE_DOUBLE, null, Double.doubleToRawLongBits(((Double) value).doubleValue()));
                 case BOOLEAN -> addInlineAttr(k, TlvCodec.INLINE_BOOL, null, ((Boolean) value).booleanValue() ? 1L : 0L);
-                default -> addExtraAttr(k, OtelConverters.attributeToAnyValue(key, value));
+                default -> {
+                    MmapLoggerProvider p = this.provider;
+                    if (p != null && !p.mmapFile.isClosed()) {
+                        addExtraAttr(k, OtelConverters.attributeToAnyValue(p.mmapFile.dictionary(), key, value));
+                    }
+                }
             }
             return this;
         }
