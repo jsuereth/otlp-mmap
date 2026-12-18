@@ -110,6 +110,7 @@ jobs:
           build-args: |
             OS_PATCH_EPOCH=${{ steps.os_patch.outputs.epoch }}
           build-contexts: ${{ contains(matrix.image, 'java') && format('m2={0}', env.M2_REPO) || '' }}
+          pull: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

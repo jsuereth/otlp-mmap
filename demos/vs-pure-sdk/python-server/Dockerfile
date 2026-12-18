@@ -1,11 +1,11 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # Multi-stage Python 3.14 Flask + Waitress HTTP Benchmark Server supporting
 # OTEL_MODE=pure (official OTel Python SDK + OTLP/gRPC) vs OTEL_MODE=mmap (OTLP-MMAP v2 PyO3 SDK).
 # Build context: repo root `.`
 
-FROM rust:1.100.1-alpine3.23 AS rust-toolchain
+FROM rust:1.100.1-alpine3.24@sha256:32e43b6a08f287871bc66c9ef95d5e0f6cb5e0db05a6aad97f35c3fea831a0e7 AS rust-toolchain
 
-FROM python:3.14-alpine AS builder
+FROM python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193 AS builder
 
 RUN apk add --no-cache musl-dev gcc patchelf
 
@@ -25,13 +25,15 @@ COPY rust/crates ./rust/crates
 COPY sdk/python/pyproject.toml ./sdk/python/pyproject.toml
 COPY sdk/python/src ./sdk/python/src
 
-RUN cd /build/rust/crates/otlp-mmap-pybindings \
-    && maturin build --release --locked --out /wheels \
+WORKDIR /build/rust/crates/otlp-mmap-pybindings
+RUN maturin build --release --locked --out /wheels \
     && python -m pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /wheels /build/sdk/python
 
-FROM python:3.14-alpine
+FROM python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193
 
-RUN apk upgrade --no-cache \
+ARG OS_PATCH_EPOCH=0
+RUN : "${OS_PATCH_EPOCH}" \
+    && apk upgrade --no-cache \
     && addgroup -g 10001 -S appuser \
     && adduser -u 10001 -S -G appuser -H -D appuser \
     && mkdir -p /otlp/export /app \

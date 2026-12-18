@@ -106,6 +106,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install pip-audit
+        # renovate: datasource=pypi depName=pip-audit
         run: python3 -m pip install --quiet pip-audit==2.10.1
 
       - name: Audit pinned Python requirements files
@@ -119,6 +120,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     name: Trivy Repository Scan (Rust, Java, Go, Python, Node.js, K8s)
+    needs: [prepare-maven-cache]
     permissions:
       contents: read
       security-events: write
@@ -128,10 +130,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run Trivy filesystem vulnerability, secret & misconfig scanner
-        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master (trivy v0.77.0, setup-trivy v0.3.1)
+      - name: Restore shared Maven cache for offline POM resolution
+        uses: ./.github/actions/setup-maven-cache
+
+      - name: Setup Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: 'v0.77.0'
+
+      - name: Run Trivy filesystem vulnerability, secret & misconfig scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: 'true'
           scan-type: 'fs'
           scan-ref: '.'
           scanners: 'vuln,secret,misconfig'
@@ -254,16 +264,22 @@ jobs:
           build-args: |
             OS_PATCH_EPOCH=${{ steps.os_patch.outputs.epoch }}
           build-contexts: ${{ contains(matrix.dockerfile.name, 'java') && format('m2={0}', env.M2_REPO) || '' }}
+          pull: true
           push: false
           load: true
           tags: ${{ matrix.dockerfile.name }}:scan
           cache-from: type=gha,scope=sec-${{ matrix.dockerfile.name }}
           cache-to: type=gha,mode=max,scope=sec-${{ matrix.dockerfile.name }}
 
-      - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master (trivy v0.77.0, setup-trivy v0.3.1)
+      - name: Setup Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: 'v0.77.0'
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: 'true'
           image-ref: ${{ matrix.dockerfile.name }}:scan
           severity: 'CRITICAL,HIGH'
           limit-severities-for-sarif: true
