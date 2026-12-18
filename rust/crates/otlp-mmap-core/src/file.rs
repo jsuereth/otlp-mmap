@@ -633,6 +633,7 @@ impl MmapWriter {
                         signal,
                         lane_idx,
                         shard_idx: bit,
+                        creator_pid: std::process::id(),
                         producer,
                     });
                 }
@@ -900,13 +901,15 @@ impl MmapWriter {
     }
 }
 
-/// Exclusive lease on one SPSC byte-stream shard. Automatically releases its claim bit on `Drop`.
+/// Exclusive lease on one SPSC byte-stream shard. Automatically releases its claim bit on `Drop`
+/// (strictly guarded by `creator_pid` so forked children never corrupt the parent's claim mask).
 pub struct SpscShardLease {
     shm: Arc<ShmMapping>,
     wakeup: Arc<ProducerWakeup>,
     signal: SignalKind,
     lane_idx: usize,
     shard_idx: u32,
+    creator_pid: u32,
     producer: SpscProducer,
 }
 
@@ -957,6 +960,11 @@ impl SpscShardLease {
 
 impl Drop for SpscShardLease {
     fn drop(&mut self) {
+        // Fork safety (P-04): a forked child process dropping an inherited lease must
+        // NEVER clear the parent's `owner_tid` or `claimed_spsc_mask` bit in shared memory.
+        if std::process::id() != self.creator_pid {
+            return;
+        }
         self.producer.set_owner_tid(&self.shm, 0);
         let mask_off = (LANE_DIR_OFFSET as usize)
             + self.lane_idx * LANE_DESCRIPTOR_SIZE
@@ -1468,5 +1476,44 @@ impl MmapReader {
                 .load(Ordering::Relaxed),
             lane_dropped_frames: lane_dropped,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::SizingPreset;
+
+    #[test]
+    fn spsc_lease_drop_respects_creator_pid_fork_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("spsc_fork_guard.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::from_preset(SizingPreset::Standard8MiB))
+            .expect("create writer");
+
+        // Normal creator-PID drop releases bit 0 so the next lease reclaims shard 0.
+        let lease0 = writer
+            .lease_spsc_shard(SignalKind::Traces)
+            .expect("lease shard 0");
+        assert_eq!(lease0.shard_index(), 0);
+        drop(lease0);
+
+        // Simulate a forked child dropping an inherited lease (mismatched creator_pid):
+        // bit 0 MUST stay claimed in shared memory so the parent's shard is not stolen!
+        let mut simulated_child_lease = writer
+            .lease_spsc_shard(SignalKind::Traces)
+            .expect("re-lease shard 0");
+        assert_eq!(simulated_child_lease.shard_index(), 0);
+        simulated_child_lease.creator_pid = simulated_child_lease.creator_pid.wrapping_add(1);
+        drop(simulated_child_lease);
+
+        let next_lease = writer
+            .lease_spsc_shard(SignalKind::Traces)
+            .expect("lease shard 1");
+        assert_eq!(
+            next_lease.shard_index(),
+            1,
+            "forked child drop must NOT release parent's claimed SPSC shard bit"
+        );
     }
 }

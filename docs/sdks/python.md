@@ -89,8 +89,39 @@ sdk.force_flush()
 sdk.shutdown()
 ```
 
-## Notes
+## Multi-Process Servers (Gunicorn, uWSGI, `os.fork()`)
 
-- **Multi-process servers (Gunicorn, uWSGI, `os.fork()`)**: Initialize `OtlpMmapSdk` after forking (for example, in a Gunicorn `post_fork` hook) and give each worker its own filename such as `/otlp/export/my-service-<pid>.otlp`. Do not share a parent SDK instance across forked children.
+Each worker process must write to its own `.otlp` file rather than sharing a parent file across `os.fork()`. By default (`fork_strategy="noop"`), forked child processes safely drop writes so they never corrupt the parent process's buffers.
+
+### Gunicorn Hooks (Recommended)
+
+Add the built-in hooks from `otlp_mmap_sdk.gunicorn` to `gunicorn.conf.py`:
+
+```python
+from otlp_mmap_sdk.gunicorn import bind_gunicorn_hooks
+
+bind_gunicorn_hooks(
+    globals(),
+    base_path="/otlp/export/my-python-service.otlp",
+    preset="edge",
+)
+```
+
+These hooks handle both non-preload and `--preload` Gunicorn deployments:
+
+- **`post_fork`**: Gives each worker an isolated `.pid-<pid>.otlp` file (reopening pre-initialized SDKs in `--preload` mode and setting `OTLP_MMAP_FILE` before app import in non-preload mode) and sets `process.pid` on the worker's resource so metrics from sibling workers stay distinct.
+- **`worker_exit`**: Flushes buffered metrics and cleanly closes the worker's `.otlp` file before exit.
+- **`child_exit` / `on_exit`**: Safely removes stale dead-worker `.otlp` files after a grace period so worker recycling (`--max-requests`) and crashes never fill your shared memory volume.
+
+Alternatively, for `--preload` apps without custom Gunicorn hooks, pass `fork_strategy="reopen_per_pid"` (or set `OTLP_MMAP_FORK_STRATEGY=reopen_per_pid`) to reopen an isolated per-PID file lazily in each worker, or embed `{pid}` in the path (for example `/otlp/export/my-service-{pid}.otlp`).
+
+### Sizing for Multi-Worker Deployments
+
+- **Preset**: For single-threaded workers (`sync`, `gevent`, `uvicorn`), use `preset="edge"` (`2 MiB` per worker) instead of `standard` (`8 MiB`). Use `standard` only for multi-threaded `gthread` workers (`--threads >= 4`).
+- **Shared memory volume**: Size your shared memory mount to at least `2 × workers × preset` plus headroom for dictionary growth (for example, `64Mi` for 8 `edge` workers) to accommodate overlap during `--max-requests` rolling restarts.
+- **Collector subdirectory file limit**: When using the per-node DaemonSet collector (`--watch-subdirs`), increase `--max-files-per-subdir` (default `4`) to at least `2 × workers + 2` so all Gunicorn workers are watched.
+
+## Further Reading
+
 - See [Configuration & Tuning](../configuration-and-tuning.md) and [Tuning & Load-Shedding](../tuning-and-load-shedding.md) for buffer preset sizing, overflow policies, and shutdown details.
 - Full examples: [`sdk/python/demo.py`](../../sdk/python/demo.py) and [`demos/vs-pure-sdk/python-server/app.py`](../../demos/vs-pure-sdk/python-server/app.py).
