@@ -29,6 +29,7 @@ Configure `otlp-mmap-collector` with command-line flags or environment variables
 | `--priority-signals` | `OTLP_MMAP_PRIORITY_SIGNALS` | *(empty)* | Optional comma-separated list of signals (`metrics,traces,logs`) given a dedicated priority slot inside each file's export queue. Empty by default so no fixed signal hierarchy is assumed. |
 | `--file-priority-scope` | `OTLP_MMAP_FILE_PRIORITY_SCOPE` | `pod` | Scope for multi-file priority scheduling (`pod` = inter-pod fair round-robin + intra-pod strict priority; `global` = cross-pod strict priority). |
 | `--sigbus-guard` | `OTLP_MMAP_SIGBUS_GUARD` | `true` | Enable automatic fault isolation that quarantines a truncated or corrupted `.otlp` file without affecting sibling services. |
+| `--shutdown-drain-grace-ms` | `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS` | `0` | Grace window (ms) after `SIGTERM`/`SIGINT` to keep draining active `.otlp` files before final flush (`0` = immediate final drain). Exits early once all watched files close cleanly; recommended `3000` in Kubernetes sidecar and DaemonSet deployments. |
 
 > **Multi-File Priority Channels**: To strictly isolate critical telemetry (such as compliance/audit logs or head-sampled traces) from high-volume regular telemetry without sharing a ring buffer or dictionary budget, open a separate `.otlp` file in the same pod mount (for example, `audit.otlp` configured as high-priority blocking alongside `app.otlp` configured with `drop` or `shed`). `otlp-mmap-collector` discovers up to `--max-files-per-subdir` files per pod and drains high-priority files ahead of sibling normal-priority files within each pod's fair turn. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for deployment profiles.
 
@@ -64,6 +65,8 @@ spec:
               value: /otlp/export
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://otel-collector.observability.svc.cluster.local:4317
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 50m

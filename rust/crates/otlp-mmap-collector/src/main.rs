@@ -131,6 +131,11 @@ struct Args {
     /// Enable the POSIX `SIGBUS` quarantine guard against concurrent `ftruncate()` attacks (`R-04`).
     #[arg(long, env = "OTLP_MMAP_SIGBUS_GUARD", default_value_t = true, action = clap::ArgAction::Set)]
     sigbus_guard: bool,
+
+    /// Grace window (ms) after SIGTERM/SIGINT to keep actively draining `.otlp` files before
+    /// final flush (`0` = immediate shutdown; exits early once all watched files close cleanly).
+    #[arg(long, env = "OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS", default_value_t = 0)]
+    shutdown_drain_grace_ms: u64,
 }
 
 #[tokio::main]
@@ -170,6 +175,7 @@ async fn main() -> Result<()> {
         priority_signals: PrioritySignals::parse_csv(&args.priority_signals),
         file_priority_scope: args.file_priority_scope,
         enable_sigbus_guard: args.sigbus_guard,
+        shutdown_drain_grace: Duration::from_millis(args.shutdown_drain_grace_ms),
         ..CollectorConfig::default()
     };
 
@@ -192,11 +198,13 @@ async fn main() -> Result<()> {
         otap_grpc_compression = %cfg.otap_grpc_compression,
         flush_ms = cfg.flush_interval.as_millis(),
         metric_ms = cfg.metric_interval.as_millis(),
+        shutdown_drain_grace_ms = cfg.shutdown_drain_grace.as_millis(),
         "starting otlp-mmap-collector"
     );
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let sig_shutdown = Arc::clone(&shutdown);
+    let grace_ms = cfg.shutdown_drain_grace.as_millis();
     tokio::spawn(async move {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
@@ -216,7 +224,14 @@ async fn main() -> Result<()> {
         {
             let _ = ctrl_c.await;
         }
-        tracing::info!("shutdown signal received, performing final drain and flush");
+        if grace_ms > 0 {
+            tracing::info!(
+                grace_ms,
+                "shutdown signal received, draining during grace window before final flush"
+            );
+        } else {
+            tracing::info!("shutdown signal received, performing final drain and flush");
+        }
         sig_shutdown.store(true, Ordering::Release);
     });
 

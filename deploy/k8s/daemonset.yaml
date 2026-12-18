@@ -74,6 +74,8 @@ spec:
               value: "1000"
             - name: OTLP_MMAP_MAX_RETRIES
               value: "3"
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 100m

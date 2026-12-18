@@ -96,3 +96,4 @@ Every language demo container honors the following environment variables:
 | `OTLP_MMAP_OTAP_GRPC_COMPRESSION` | `zstd` | Wire gRPC stream compression in OTAP mode (`zstd`, `gzip`, or `none`) |
 | `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | Trace/log batch flush interval in milliseconds |
 | `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | Metric aggregation export interval in milliseconds |
+| `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS` | `0` *(e.g. `3000` in K8s)* | Grace window (ms) after `SIGTERM`/`SIGINT` to keep draining active files before final flush (exits early when all files close) |

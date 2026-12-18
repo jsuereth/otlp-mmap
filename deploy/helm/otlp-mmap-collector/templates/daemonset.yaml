@@ -68,6 +68,8 @@ spec:
               value: {{ printf "%.0f" (float64 .Values.collector.metricIntervalMs) | quote }}
             - name: OTLP_MMAP_MAX_RETRIES
               value: {{ printf "%.0f" (float64 .Values.collector.maxRetries) | quote }}
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: {{ printf "%.0f" (float64 .Values.collector.shutdownDrainGraceMs) | quote }}
           resources:
             {{- toYaml .Values.collector.resources | nindent 12 }}
           securityContext:

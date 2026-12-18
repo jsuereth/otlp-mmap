@@ -615,6 +615,10 @@ pub struct CollectorConfig {
     /// Scope for multi-file `HAS_FILE_PRIORITY` scheduling (`pod` default or `global`, ADR-010).
     pub file_priority_scope: FilePriorityScope,
     pub enable_sigbus_guard: bool,
+    /// Grace window after `shutdown` (`SIGTERM`/`SIGINT`) during which active `.otlp` files keep
+    /// draining and exporting before final shutdown (`Duration::ZERO` = immediate shutdown).
+    /// Exits early as soon as all watched files transition to `CLOSED` and drain cleanly.
+    pub shutdown_drain_grace: Duration,
 }
 
 impl CollectorConfig {
@@ -657,6 +661,7 @@ impl Default for CollectorConfig {
             priority_signals: PrioritySignals::default(),
             file_priority_scope: FilePriorityScope::Pod,
             enable_sigbus_guard: true,
+            shutdown_drain_grace: Duration::ZERO,
         }
     }
 }
@@ -1059,6 +1064,10 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
         tracing::warn!(error = %e, "failed to install POSIX SIGBUS quarantine guard");
     }
 
+    // Two-phase shutdown flag: `shutdown` triggers the optional drain grace window, while
+    // `worker_shutdown` flips only once the grace window completes (or exits early when all
+    // watched files close cleanly), keeping file workers and downstream retries active during grace.
+    let worker_shutdown = Arc::new(AtomicBool::new(false));
     let export_shutdown_notify = Arc::new(Notify::new());
     let export_concurrency = cfg.export_concurrency.clamp(1, 16);
     let export_connections = cfg.effective_export_connections();
@@ -1073,7 +1082,10 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
             )?
             .with_otlp_compression(cfg.otlp_compression)
             .with_otap_grpc_compression(cfg.otap_grpc_compression)
-            .with_shutdown(Arc::clone(&shutdown), Arc::clone(&export_shutdown_notify)),
+            .with_shutdown(
+                Arc::clone(&worker_shutdown),
+                Arc::clone(&export_shutdown_notify),
+            ),
         ));
     }
 
@@ -1134,11 +1146,29 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
     let mut workers: AHashMap<PathBuf, ActiveWorker> = AHashMap::new();
     let mut completed_generations: AHashMap<PathBuf, u64> = AHashMap::new();
     let poll_interval = Duration::from_millis(100);
+    let grace_poll_interval = Duration::from_millis(25);
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
 
     // Pinned single deadline timer (ADR-004: zero per-event timer churn)
     let mut next_scan = tokio::time::Instant::now();
 
-    while !shutdown.load(Ordering::Acquire) {
+    loop {
+        if shutdown.load(Ordering::Acquire) && grace_deadline.is_none() {
+            if cfg.shutdown_drain_grace.is_zero() {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            let deadline = now
+                .checked_add(cfg.shutdown_drain_grace)
+                .unwrap_or_else(|| now + Duration::from_secs(3600));
+            grace_deadline = Some(deadline);
+            tracing::info!(
+                grace_ms = cfg.shutdown_drain_grace.as_millis(),
+                active_files = workers.len(),
+                "shutdown signal received; draining active files during grace window"
+            );
+        }
+
         let candidate_paths = discover_candidate_paths(&cfg);
 
         // Prune `completed_generations` for files that no longer exist on disk (`R-08`).
@@ -1160,12 +1190,15 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
             }
         }
 
+        let mut any_initializing = false;
+
         // Spawn or rotate workers based on `file_generation`
         for path in candidate_paths {
             let Some(generation) = peek_file_generation(&path) else {
                 continue;
             };
             if generation == 0 {
+                any_initializing = true;
                 continue;
             }
             if completed_generations.get(&path) == Some(&generation) {
@@ -1201,7 +1234,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                 let w_stop = Arc::clone(&stop);
                 let w_done = Arc::clone(&done);
                 let w_mark_completed = Arc::clone(&mark_completed);
-                let w_shutdown = Arc::clone(&shutdown);
+                let w_shutdown = Arc::clone(&worker_shutdown);
                 let w_cfg = cfg.clone();
                 let w_hub = Arc::clone(&export_hub);
                 let w_path = path.clone();
@@ -1405,15 +1438,36 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
             }
         }
 
-        next_scan += poll_interval;
-        let now = tokio::time::Instant::now();
-        if next_scan < now {
-            next_scan = now + poll_interval;
+        if let Some(deadline) = grace_deadline {
+            if workers.is_empty() && !any_initializing {
+                tracing::info!(
+                    completed_files = completed_generations.len(),
+                    "all watched files closed and drained; exiting shutdown grace window early"
+                );
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                tracing::info!(
+                    remaining_active_files = workers.len(),
+                    "shutdown drain grace window elapsed; forcing final drain and flush"
+                );
+                break;
+            }
+            let next_tick = (now + grace_poll_interval).min(deadline);
+            tokio::time::sleep_until(next_tick).await;
+        } else {
+            next_scan += poll_interval;
+            let now = tokio::time::Instant::now();
+            if next_scan < now {
+                next_scan = now + poll_interval;
+            }
+            tokio::time::sleep_until(next_scan).await;
         }
-        tokio::time::sleep_until(next_scan).await;
     }
 
-    // Cancel any in-flight exporter retry backoff sleeps (`R-12`).
+    // Cancel any in-flight exporter retry backoff sleeps and stop remaining workers (`R-12`).
+    worker_shutdown.store(true, Ordering::Release);
     export_shutdown_notify.notify_waiters();
 
     // Graceful shutdown: stop and join all active file workers off the Tokio runtime (`R-12`).

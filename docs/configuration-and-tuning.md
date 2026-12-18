@@ -23,7 +23,7 @@ A practical rule of thumb is **at least 2×** your ring buffer preset per servic
 
 ## Graceful Shutdown & Crash Behavior
 
-- **Normal shutdown**: Call your SDK's `shutdown()` or `close()` method when your service stops. This flushes any buffered metrics, marks the file as closed, and signals `otlp-mmap-collector` to drain and export all remaining data.
+- **Normal shutdown**: Call your SDK's `shutdown()` or `close()` method when your service stops. This flushes any buffered metrics, marks the file as closed, and signals `otlp-mmap-collector` to drain and export all remaining data. In Kubernetes sidecar and DaemonSet deployments, set `--shutdown-drain-grace-ms` / `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS` (for example `3000`) so `otlp-mmap-collector` continues draining co-terminating apps on `SIGTERM` and exits early as soon as all watched files close cleanly.
 - **Unexpected crashes**: Traces and logs are written directly into shared memory on every call. If your process crashes or is killed unexpectedly, `otlp-mmap-collector` detects the exited process and exports what was already written.
 - **Collector restarts**: If `otlp-mmap-collector` restarts, your service keeps running without blocking (under the default `drop` policy). Telemetry queues in the fixed-size memory buffers until the collector returns and drains them. If a buffer fills during a long outage, new records follow your configured overflow policy (tail-drop by default) and drop counters are incremented.
 

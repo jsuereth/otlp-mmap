@@ -60,6 +60,8 @@ spec:
               value: none
             - name: OTLP_MMAP_OTAP_GRPC_COMPRESSION
               value: zstd
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 50m
@@ -106,13 +108,14 @@ Full 5-language native sidecar E2E manifests are available in [`deploy/e2e/k8s/p
 ### How It Works on Each Node
 
 One DaemonSet Pod per node runs three containers in the infrastructure namespace (default: `observability`):
-1. **`otlp-mmap-csi-driver`** (`ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0`) — Lightweight Rust CSI v1 Ephemeral node plugin implementing `NodePublishVolume` / `NodeUnpublishVolume`. When a Pod starts, it mounts a **dedicated, bounded `tmpfs`** (`size=<sizeLimit>,mode=0770,noexec,nosuid,nodev`) at `/run/otlp-mmap/pods/<volume-id>` and bind-mounts it into the Pod. When the Pod is deleted, it gives the collector a brief drain window and unmounts/removes the `tmpfs`.
+1. **`otlp-mmap-csi-driver`** (`ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0`) — Lightweight static CSI v1 Ephemeral node plugin packaged in a minimal zero-shell container image. When a Pod starts, it mounts a **dedicated, bounded `tmpfs`** (`size=<sizeLimit>,mode=0770,noexec,nosuid,nodev`) at `/run/otlp-mmap/pods/<volume-id>` and bind-mounts it into the Pod. When the Pod is deleted, it gives the collector a brief drain window and unmounts/removes the `tmpfs`.
 2. **`csi-node-driver-registrar`** — Standard Kubernetes SIG-Storage registrar sidecar that registers `mmap-collector.otlp.io` with Kubelet.
-3. **`otlp-mmap-collector`** (`ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0`) — Runs **unprivileged** (`UID/GID 10001:10001`, `readOnlyRootFilesystem: true`, `cap_drop: [ALL]`) with:
+3. **`otlp-mmap-collector`** (`ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0`) — Runs **unprivileged** in a minimal zero-shell container image (`UID/GID 10001:10001`, `readOnlyRootFilesystem: true`, `cap_drop: [ALL]`, CA certificates bundled) with:
    - `OTLP_MMAP_DIR=/otlp/pods` + `OTLP_MMAP_WATCH_SUBDIRS=true` (depth-1 non-symlink scan)
    - `OTLP_MMAP_MAX_FILES_PER_SUBDIR=4` (prevents one rogue Pod from exhausting `max_active_files`)
    - `OTLP_MMAP_EXPORT_CONCURRENCY=4` + `OTLP_MMAP_EXPORT_CONNECTIONS=0` (auto-matches concurrency to give each worker its own HTTP/2 channel / OTAP stream session) + fair per-file bounded export queues (round-robin dispatch limits noisy-neighbor impact)
    - `OTLP_MMAP_SIGBUS_GUARD=true` (automatic fault isolation protects sibling Pods if a misbehaving Pod truncates or corrupts its `.otlp` file)
+   - `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS=3000` (grace window on `SIGTERM` to finish draining active files, exiting early once all watched files close cleanly)
 
 ### Option 2A: Install with Helm (Recommended)
 
@@ -131,6 +134,7 @@ Useful Helm overrides in [`deploy/helm/otlp-mmap-collector/values.yaml`](../depl
 - `collector.exportConcurrency`: concurrent async downstream export tasks (default `4`)
 - `collector.exportConnections`: downstream gRPC/OTAP connection pool size (`0` = auto-match `exportConcurrency`, `1` = single shared connection; default `0`)
 - `collector.maxFilesPerSubdir`: per-pod `.otlp` file quota (default `4`)
+- `collector.shutdownDrainGraceMs`: grace window in milliseconds after `SIGTERM` to keep draining active files (default `3000`; exits early once all watched files close)
 - `csiDriver.defaultSizeBytes` / `csiDriver.maxSizeBytes`: default (`64Mi`) and hard ceiling (`256Mi`) for per-pod `tmpfs` mounts
 - `csiDriver.kubeletDir`: override if your cluster uses a non-default kubelet root (e.g., `/var/lib/k0s/kubelet` or MicroK8s)
 
