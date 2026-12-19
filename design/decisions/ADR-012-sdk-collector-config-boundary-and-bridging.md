@@ -37,10 +37,10 @@ These features operate entirely after frames land in the `.otlp` ring buffer and
 | **`meter_provider.exemplar_filter`** (`trace_based`, `always_on`, `always_off`) | Wire `Measurement` already carries `SpanContext.flags` (`0x01 = SAMPLED`); collector filters exemplars in 1 branch with `0` allocs. |
 | **`tracer_provider.processors`** (`batch` / `simple`, `schedule_delay`, `export_timeout`, `max_export_batch_size`, `max_queue_size`, `exporter`) | Collector assembles spans (`ActiveSpans`) and drives downstream batching/export. |
 | **`logger_provider.processors`** (`batch` / `simple`, `schedule_delay`, `export_timeout`, `max_export_batch_size`, `max_queue_size`, `exporter`) | Collector batches logs (`EventCollector`) and drives downstream export. |
-| **`resource` enrichment** (cluster/node/environment defaults via `fill_missing`, plus `schema_url`) | Collector merges static/node attributes onto cached Dictionary v2 `Resource` entries per file. |
+| **`resource` enrichment** (Entity-aware `fill_missing` / `override` / `sdk_only` merge of attributes & `entity_refs`, plus `schema_url`) | Collector merges static/node attributes and Entities (`k8s.cluster`, `k8s.node`, etc.) onto cached Dictionary v2 `Resource` entries per file without clobbering SDK Entity identities. |
 | **`attribute_limits`, `tracer_provider.limits`, `logger_provider.limits`** (correctness enforcement) | Collector enforces count & UTF-8-safe length limits uniformly on OTLP (`convert.rs`) and OTAP (`compact.rs`) paths. |
 | **`logger_provider.logger_configurator`** (`enabled`, `minimum_severity`, `trace_based` — correctness enforcement) | Collector caches resolved per-`scope_ref` rules and drops filtered logs before `CompactLogRecord` materialization. |
-| **`distribution.otlp_mmap`** (`input`, `export`, `otap_grpc`, `overrides`) | Inherently collector-daemon runtime configuration. |
+| **`distribution.otlp_mmap`** (`input`, `export`, `policies`, `policy_rules`, `otap_grpc`) | Inherently collector-daemon runtime configuration. |
 
 ### Category II — In-Process SDK Cooperation Mandatory (Cannot Run Collector-Side)
 

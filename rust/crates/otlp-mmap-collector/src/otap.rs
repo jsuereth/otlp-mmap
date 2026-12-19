@@ -20,9 +20,10 @@
 //! batches.
 
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
+use crate::config::RedactedHeaders;
 use crate::exporter::{
-    OtlpCompression, is_oversized_resource_exhausted_msg, is_plaintext_non_loopback,
-    is_status_retryable, normalize_endpoint,
+    OtlpCompression, apply_redacted_headers, is_oversized_resource_exhausted_msg,
+    is_plaintext_non_loopback, is_status_retryable, normalize_endpoint,
 };
 use crate::otap_views::{ProtoLogsView, ProtoMetricsView, ProtoTracesView};
 use anyhow::Result;
@@ -427,10 +428,12 @@ struct OtapStreamSession {
 }
 
 impl OtapStreamSession {
+    #[allow(clippy::too_many_arguments)]
     async fn open_with_first_batch(
         signal: OtapSignal,
         channel: Channel,
         grpc_compression: OtlpCompression,
+        headers: &RedactedHeaders,
         encoder: OtapEncoder,
         first_bar: BatchArrowRecords,
         connect_timeout: Duration,
@@ -447,7 +450,8 @@ impl OtapStreamSession {
             .map_err(|_| OtapError::OutboundStreamClosed {
                 batch_id: first_batch_id,
             })?;
-        let stream = ReceiverStream::new(rx);
+        let mut req = tonic::Request::new(ReceiverStream::new(rx));
+        apply_redacted_headers(&mut req, headers);
         let open_fut = async {
             let responses = match signal {
                 OtapSignal::Metrics => {
@@ -455,21 +459,21 @@ impl OtapStreamSession {
                     if let Some(enc) = grpc_compression.to_tonic_encoding() {
                         client = client.send_compressed(enc);
                     }
-                    client.arrow_metrics(stream).await?.into_inner()
+                    client.arrow_metrics(req).await?.into_inner()
                 }
                 OtapSignal::Traces => {
                     let mut client = ArrowTracesServiceClient::new(channel);
                     if let Some(enc) = grpc_compression.to_tonic_encoding() {
                         client = client.send_compressed(enc);
                     }
-                    client.arrow_traces(stream).await?.into_inner()
+                    client.arrow_traces(req).await?.into_inner()
                 }
                 OtapSignal::Logs => {
                     let mut client = ArrowLogsServiceClient::new(channel);
                     if let Some(enc) = grpc_compression.to_tonic_encoding() {
                         client = client.send_compressed(enc);
                     }
-                    client.arrow_logs(stream).await?.into_inner()
+                    client.arrow_logs(req).await?.into_inner()
                 }
             };
             Ok::<_, OtapError>(responses)
@@ -562,6 +566,7 @@ pub struct OtapGrpcExporter {
     channel: Channel,
     ipc_compression: IpcCompression,
     grpc_compression: OtlpCompression,
+    headers: RedactedHeaders,
     max_retries: usize,
     initial_backoff: Duration,
     connect_timeout: Duration,
@@ -595,6 +600,7 @@ impl OtapGrpcExporter {
             channel,
             ipc_compression,
             grpc_compression: OtlpCompression::None,
+            headers: RedactedHeaders::default(),
             max_retries,
             initial_backoff: Duration::from_millis(50),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -610,6 +616,13 @@ impl OtapGrpcExporter {
     #[must_use]
     pub const fn with_grpc_compression(mut self, compression: OtlpCompression) -> Self {
         self.grpc_compression = compression;
+        self
+    }
+
+    /// Configures gRPC metadata headers sent when opening OTAP streams.
+    #[must_use]
+    pub fn with_headers(mut self, headers: RedactedHeaders) -> Self {
+        self.headers = headers;
         self
     }
 
@@ -682,6 +695,7 @@ impl OtapGrpcExporter {
                             signal,
                             self.channel.clone(),
                             self.grpc_compression,
+                            &self.headers,
                             encoder,
                             first_bar,
                             self.connect_timeout,
@@ -1279,6 +1293,7 @@ mod tests {
                 resource: Some(CompactResource {
                     attributes: vec![attr_str("service.name", "direct-arrow-svc")],
                     dropped_attributes_count: 1,
+                    entity_refs: vec![],
                 }),
                 schema_url: CompactStr::from_str_opt("https://opentelemetry.io/schemas/1.26.0"),
                 scope_spans: vec![CompactScopeSpans {
@@ -1363,6 +1378,7 @@ mod tests {
                 resource: Some(CompactResource {
                     attributes: vec![attr_str("service.name", "direct-arrow-logs")],
                     dropped_attributes_count: 0,
+                    entity_refs: vec![],
                 }),
                 schema_url: CompactStr::Empty,
                 scope_logs: vec![CompactScopeLogs {

@@ -13,9 +13,9 @@
 | :--- | :--- | :--- |
 | **Cluster prerequisites** | Kubernetes 1.29+ (`initContainers` with `restartPolicy: Always`); zero cluster-scoped objects | One cluster-scoped `CSIDriver` (`storage.k8s.io/v1`, GA since K8s 1.21) + DaemonSet in `observability` |
 | **Application Pod PSS** | `restricted` | `restricted` (`csi` inline ephemeral volumes are allowed in Restricted PSS; zero `hostPath` on app Pods) |
-| **Pod-to-Pod Isolation** | Separate Pod, separate `emptyDir`, separate collector process | Separate per-pod bounded `tmpfs` mount (`sizeLimit`), separate mount namespace, `0770`/`0660` permissions, per-subdir file cap (`--max-files-per-subdir`) |
-| **Noisy-Neighbor Protection** | Complete (separate collector cgroup & export queue) | Per-file bounded export queues + fair round-robin dispatch + `--export-concurrency` so a flooding pod only drops its own overflow |
-| **Corrupt / Truncated File Isolation** | Blast radius limited to that Pod's own sidecar | Built-in fault isolation (`--sigbus-guard=true`) automatically quarantines an offending pod's `.otlp` file without crashing the node collector or disrupting sibling Pods |
+| **Pod-to-Pod Isolation** | Separate Pod, separate `emptyDir`, separate collector process | Separate per-pod bounded `tmpfs` mount (`sizeLimit`), separate mount namespace, `0770`/`0660` permissions, per-subdir file cap (`max_files_per_subdir` / `OTLP_MMAP_MAX_FILES_PER_SUBDIR`) |
+| **Noisy-Neighbor Protection** | Complete (separate collector cgroup & export queue) | Per-file bounded export queues + fair round-robin dispatch + `export.concurrency` (`OTLP_MMAP_EXPORT_CONCURRENCY`) so a flooding pod only drops its own overflow |
+| **Corrupt / Truncated File Isolation** | Blast radius limited to that Pod's own sidecar | Built-in fault isolation (`sigbus_guard: true` / `OTLP_MMAP_SIGBUS_GUARD=true`) automatically quarantines an offending pod's `.otlp` file without crashing the node collector or disrupting sibling Pods |
 | **Collector Memory Footprint** | `N × ~8–10 MiB` RAM across `N` pods/node | **1× shared collector** (`~15–40 MiB` total for dozens of pods) + 1 shared OTAP/OTLP downstream connection pool |
 | **Best fit** | Small-to-medium pod density (< ~20–30 pods/node), zero cluster-admin privileges, or strict per-tenant process isolation | Dense Kubernetes nodes (30–100+ pods/node), platform teams installing a shared `observability` stack via Helm/Kustomize |
 

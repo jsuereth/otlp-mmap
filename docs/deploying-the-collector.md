@@ -4,34 +4,282 @@
 
 A single `otlp-mmap-collector` instance can watch multiple `.otlp` files in the same directory and handles services starting, restarting, or crashing automatically.
 
-## Configuration Options
+## Configuring `otlp-mmap-collector`
 
-Configure `otlp-mmap-collector` with command-line flags or environment variables:
+`otlp-mmap-collector` is configured using **OpenTelemetry Declarative Configuration (`file_format: "1.0"`)** YAML files.
 
-| Flag | Environment Variable | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `--dir` | `OTLP_MMAP_DIR` | `/otlp/export` | Directory to watch for `*.otlp` files. Recommended for most deployments. |
-| `--file` | `OTLP_MMAP_FILE` | *(unset)* | Watch a single `.otlp` file instead of a directory. Takes precedence over `--dir` if both are set. |
-| `--endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | Downstream OTLP/gRPC or OTAP endpoint (your OpenTelemetry Collector or backend). |
-| `--export-protocol` | `OTLP_MMAP_EXPORT_PROTOCOL` | `otlp` | Downstream wire protocol: `otlp` (OTLP/gRPC) or `otap` (Apache Arrow streaming). |
-| `--otlp-compression` | `OTEL_EXPORTER_OTLP_COMPRESSION` | `none` | Wire compression for OTLP/gRPC (`none`, `gzip`, or `zstd`). |
-| `--otap-ipc-compression` | `OTLP_MMAP_OTAP_IPC_COMPRESSION` | `zstd` | Arrow IPC buffer compression in OTAP mode (`zstd`, `lz4`, or `none`). |
-| `--otap-grpc-compression` | `OTLP_MMAP_OTAP_GRPC_COMPRESSION` | `zstd` | Wire gRPC stream compression in OTAP mode (`zstd`, `gzip`, or `none`). |
-| `--flush-interval-ms` | `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | Trace and log flush interval in milliseconds (minimum `10`). |
-| `--metric-interval-ms` | `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | Aggregated metric export interval in milliseconds (minimum `10`). |
-| `--max-retries` | `OTLP_MMAP_MAX_RETRIES` | `3` | Maximum retry attempts when the downstream endpoint is temporarily unavailable. |
-| `--watch-subdirs` | `OTLP_MMAP_WATCH_SUBDIRS` | `false` | Also scan immediate depth-1 non-symlink subdirectories of `--dir` (for isolated per-pod DaemonSet mounts). |
-| `--max-files-per-subdir` | `OTLP_MMAP_MAX_FILES_PER_SUBDIR` | `4` | Per-subdirectory `.otlp` file cap when `--watch-subdirs` is enabled. |
-| `--export-concurrency` | `OTLP_MMAP_EXPORT_CONCURRENCY` | `1` | Concurrent downstream async export workers (`1..=16`) pulling round-robin from fair per-file queues. |
-| `--export-connections` | `OTLP_MMAP_EXPORT_CONNECTIONS` | `0` | Downstream gRPC/OTAP connection pool size (`0..=16`). `0` automatically matches `--export-concurrency` so each worker gets its own HTTP/2 channel and OTAP stream session; set `1` to share a single connection. |
-| `--export-backpressure` | `OTLP_MMAP_EXPORT_BACKPRESSURE` | `drop` | Per-file export queue overflow policy (`drop` or `block`). `block` pauses only the saturated file's drain loop, propagating backpressure back into that pod's shared-memory ring without affecting sibling pods. Files configured as high-priority blocking by the SDK automatically use `block` regardless of this default. |
-| `--per-file-export-queue-cap` | `OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP` | `64` | Bounded export queue depth per watched `.otlp` file. |
-| `--priority-signals` | `OTLP_MMAP_PRIORITY_SIGNALS` | *(empty)* | Optional comma-separated list of signals (`metrics,traces,logs`) given a dedicated priority slot inside each file's export queue. Empty by default so no fixed signal hierarchy is assumed. |
-| `--file-priority-scope` | `OTLP_MMAP_FILE_PRIORITY_SCOPE` | `pod` | Scope for multi-file priority scheduling (`pod` = inter-pod fair round-robin + intra-pod strict priority; `global` = cross-pod strict priority). |
-| `--sigbus-guard` | `OTLP_MMAP_SIGBUS_GUARD` | `true` | Enable automatic fault isolation that quarantines a truncated or corrupted `.otlp` file without affecting sibling services. |
-| `--shutdown-drain-grace-ms` | `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS` | `0` | Grace window (ms) after `SIGTERM`/`SIGINT` to keep draining active `.otlp` files before final flush (`0` = immediate final drain). Exits early once all watched files close cleanly; recommended `3000` in Kubernetes sidecar and DaemonSet deployments. |
+### Command-Line Interface
 
-> **Multi-File Priority Channels**: To strictly isolate critical telemetry (such as compliance/audit logs or head-sampled traces) from high-volume regular telemetry without sharing a ring buffer or dictionary budget, open a separate `.otlp` file in the same pod mount (for example, `audit.otlp` configured as high-priority blocking alongside `app.otlp` configured with `drop` or `shed`). `otlp-mmap-collector` discovers up to `--max-files-per-subdir` files per pod and drains high-priority files ahead of sibling normal-priority files within each pod's fair turn. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for deployment profiles.
+| Flag | Environment Variable | Description |
+| :--- | :--- | :--- |
+| `-c, --config <PATH>` | `OTEL_CONFIG_FILE` | Path to an OpenTelemetry Declarative Configuration YAML file. When omitted, the collector uses its embedded default configuration. |
+| `--validate-config` | — | Parse and validate the configuration (including `${ENV_VAR:-default}` substitution), print a redacted summary, and exit without starting the collector. |
+| `--print-default-config` | — | Print the embedded default configuration YAML to standard output and exit. |
+
+### Default Configuration & Environment Variables
+
+When `--config` and `OTEL_CONFIG_FILE` are not set, `otlp-mmap-collector` runs with its embedded default configuration. That default YAML interpolates environment variables via `${ENV_VAR:-default}` syntax, so standard container and Kubernetes deployments can tune common settings with environment variables alone or export the template as a starting point (`otlp-mmap-collector --print-default-config > otel-config.yaml`):
+
+```yaml
+file_format: "1.0"
+
+attribute_limits:
+  attribute_count_limit: 128
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: ${OTLP_MMAP_METRIC_INTERVAL_MS:-1000}
+        timeout: 10000
+        cardinality_limits:
+          default: 2000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+            compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
+            timeout: 10000
+
+tracer_provider:
+  limits:
+    attribute_count_limit: 128
+    event_count_limit: 128
+    link_count_limit: 128
+    event_attribute_count_limit: 128
+    link_attribute_count_limit: 128
+  processors:
+    - batch:
+        schedule_delay: ${OTLP_MMAP_FLUSH_INTERVAL_MS:-1000}
+        export_timeout: 10000
+        max_export_batch_size: 4096
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+            compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
+            timeout: 10000
+
+logger_provider:
+  limits:
+    attribute_count_limit: 128
+  processors:
+    - batch:
+        schedule_delay: ${OTLP_MMAP_FLUSH_INTERVAL_MS:-1000}
+        export_timeout: 10000
+        max_export_batch_size: 2048
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+            compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
+            timeout: 10000
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: fill_missing
+    shutdown_drain_grace_ms: ${OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS:-0}
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/otlp/export}
+      watch_subdirs: ${OTLP_MMAP_WATCH_SUBDIRS:-false}
+      max_files_per_subdir: ${OTLP_MMAP_MAX_FILES_PER_SUBDIR:-4}
+      max_active_files: 128
+      sigbus_guard: ${OTLP_MMAP_SIGBUS_GUARD:-true}
+      max_inflight_spans: 16384
+      span_stale_timeout_ms: 60000
+      default_policy: default
+    export:
+      default_protocol: ${OTLP_MMAP_EXPORT_PROTOCOL:-otlp}
+      otap_ipc_compression: ${OTLP_MMAP_OTAP_IPC_COMPRESSION:-zstd}
+      otap_grpc_compression: ${OTLP_MMAP_OTAP_GRPC_COMPRESSION:-zstd}
+      concurrency: ${OTLP_MMAP_EXPORT_CONCURRENCY:-1}
+      connections: ${OTLP_MMAP_EXPORT_CONNECTIONS:-0}
+      file_priority_scope: ${OTLP_MMAP_FILE_PRIORITY_SCOPE:-pod}
+      max_retries: ${OTLP_MMAP_MAX_RETRIES:-3}
+    policies:
+      default:
+        priority: normal
+        export_backpressure: ${OTLP_MMAP_EXPORT_BACKPRESSURE:-drop}
+        queue_cap: ${OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP:-64}
+        priority_signals: ${OTLP_MMAP_PRIORITY_SIGNALS:-}
+```
+
+When you pass a custom YAML file via `--config` or `OTEL_CONFIG_FILE`, environment variables are only applied where explicitly referenced using `${ENV_VAR}`, `${env:ENV_VAR}`, `${ENV_VAR:-default}`, or `${env:ENV_VAR:-default}` inside that file.
+
+### Environment Variables in the Default Configuration
+
+| Environment Variable | Default | Description |
+| :--- | :--- | :--- |
+| `OTLP_MMAP_DIR` | `/otlp/export` | Directory to watch for `*.otlp` files. Recommended for most deployments. |
+| `OTLP_MMAP_FILE` | *(unset)* | Watch a single `.otlp` file instead of a directory. Takes precedence over `OTLP_MMAP_DIR` if set. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | Downstream OTLP/gRPC or OTAP endpoint (your OpenTelemetry Collector or backend). |
+| `OTLP_MMAP_EXPORT_PROTOCOL` | `otlp` | Downstream wire protocol: `otlp` (OTLP/gRPC) or `otap` (Apache Arrow streaming). |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | `none` | Wire compression for OTLP/gRPC (`none`, `gzip`, or `zstd`). |
+| `OTLP_MMAP_OTAP_IPC_COMPRESSION` | `zstd` | Arrow IPC buffer compression in OTAP mode (`zstd`, `lz4`, or `none`). |
+| `OTLP_MMAP_OTAP_GRPC_COMPRESSION` | `zstd` | Wire gRPC stream compression in OTAP mode (`zstd`, `gzip`, or `none`). |
+| `OTLP_MMAP_FLUSH_INTERVAL_MS` | `1000` | Trace and log flush interval in milliseconds (minimum `10`). |
+| `OTLP_MMAP_METRIC_INTERVAL_MS` | `1000` | Aggregated metric export interval in milliseconds (minimum `10`). |
+| `OTLP_MMAP_MAX_RETRIES` | `3` | Maximum retry attempts when the downstream endpoint is temporarily unavailable. |
+| `OTLP_MMAP_WATCH_SUBDIRS` | `false` | Also scan immediate depth-1 non-symlink subdirectories of `OTLP_MMAP_DIR` (for isolated per-pod DaemonSet mounts). |
+| `OTLP_MMAP_MAX_FILES_PER_SUBDIR` | `4` | Per-subdirectory `.otlp` file cap when `OTLP_MMAP_WATCH_SUBDIRS` is enabled. |
+| `OTLP_MMAP_EXPORT_CONCURRENCY` | `1` | Concurrent downstream async export workers (`1..=16`) pulling round-robin from fair per-file queues. |
+| `OTLP_MMAP_EXPORT_CONNECTIONS` | `0` | Downstream gRPC/OTAP connection pool size (`0..=16`). `0` automatically matches `OTLP_MMAP_EXPORT_CONCURRENCY` so each worker gets its own HTTP/2 channel and OTAP stream session; set `1` to share a single connection. |
+| `OTLP_MMAP_EXPORT_BACKPRESSURE` | `drop` | Per-file export queue overflow policy (`drop` or `block`). `block` pauses only the saturated file's drain loop, propagating backpressure back into that pod's shared-memory ring without affecting sibling pods. Files configured as high-priority blocking by the SDK automatically use `block` regardless of this default. |
+| `OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP` | `64` | Bounded export queue depth per watched `.otlp` file. |
+| `OTLP_MMAP_PRIORITY_SIGNALS` | *(empty)* | Optional comma-separated list of signals (`metrics,traces,logs`) given a dedicated priority slot inside each file's export queue. Empty by default so no fixed signal hierarchy is assumed. |
+| `OTLP_MMAP_FILE_PRIORITY_SCOPE` | `pod` | Scope for multi-file priority scheduling (`pod` = inter-pod fair round-robin + intra-pod strict priority; `global` = cross-pod strict priority). |
+| `OTLP_MMAP_SIGBUS_GUARD` | `true` | Enable automatic fault isolation that quarantines a truncated or corrupted `.otlp` file without affecting sibling services. |
+| `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS` | `0` | Grace window (ms) after `SIGTERM`/`SIGINT` to keep draining active `.otlp` files before final flush (`0` = immediate final drain). Exits early once all watched files close cleanly; recommended `3000` in Kubernetes sidecar and DaemonSet deployments. |
+
+> **Multi-File Priority Channels**: To strictly isolate critical telemetry (such as compliance/audit logs or head-sampled traces) from high-volume regular telemetry without sharing a ring buffer or dictionary budget, open a separate `.otlp` file in the same pod mount (for example, `audit.otlp` matched to a high-priority blocking policy alongside `app.otlp` configured with `drop` or `shed`). `otlp-mmap-collector` discovers up to `max_files_per_subdir` files per pod and drains high-priority files ahead of sibling normal-priority files within each pod's fair turn. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for deployment profiles.
+
+### Custom Declarative Configuration Example
+
+For Metric Views, cardinality limits, attribute length/count limits, per-scope log filtering, Entity-aware resource enrichment, per-signal exporters/headers, and named file/lane policies, pass a YAML configuration file with `--config /etc/otel/otel-config.yaml` (or `OTEL_CONFIG_FILE=/etc/otel/otel-config.yaml`):
+
+```yaml
+file_format: "1.0"
+
+resource:
+  attributes:
+    - name: deployment.environment.name
+      value: ${DEPLOY_ENV:-production}
+  entities:
+    - type: k8s.cluster
+      identifying_attributes:
+        - name: k8s.cluster.name
+          value: ${K8S_CLUSTER_NAME:-prod-us-east1}
+
+attribute_limits:
+  attribute_value_length_limit: 4096
+  attribute_count_limit: 128
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: 15000
+        timeout: 10000
+        cardinality_limits:
+          default: 2000
+          histogram: 1000
+        exporter:
+          otap_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+            ipc_compression: none
+            grpc_compression: zstd
+            temporality_preference: delta
+            headers:
+              - name: x-tenant-id
+                value: ${TENANT_ID:-default}
+  views:
+    - selector:
+        instrument_name: "http.server.request.duration"
+        instrument_type: histogram
+      stream:
+        aggregation:
+          base2_exponential_bucket_histogram:
+            max_size: 160
+            max_scale: 20
+        attribute_keys:
+          included:
+            - http.request.method
+            - http.route
+            - http.response.status_code
+    - selector:
+        instrument_name: "debug.*"
+      stream:
+        aggregation:
+          drop: {}
+
+tracer_provider:
+  limits:
+    attribute_count_limit: 64
+    event_count_limit: 64
+    link_count_limit: 32
+  processors:
+    - batch:
+        schedule_delay: 1000
+        max_export_batch_size: 4096
+        exporter:
+          otap_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+            ipc_compression: none
+            grpc_compression: zstd
+
+logger_provider:
+  limits:
+    attribute_count_limit: 64
+  logger_configurator/development:
+    default_config:
+      enabled: true
+      minimum_severity: info
+      trace_based: false
+    loggers:
+      - name: "noisy.library.*"
+        config:
+          enabled: true
+          minimum_severity: warn
+          trace_based: true
+  processors:
+    - batch:
+        schedule_delay: 1000
+        max_export_batch_size: 2048
+        exporter:
+          otap_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+            ipc_compression: none
+            grpc_compression: zstd
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: fill_missing
+    shutdown_drain_grace_ms: ${OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS:-0}
+    input:
+      dir: /otlp/pods
+      watch_subdirs: true
+      max_files_per_subdir: 4
+      sigbus_guard: true
+      default_policy: standard
+      policy_rules:
+        - file_starts_with: "audit-"
+          policy: audit_lossless
+        - subdir_regex: "^payments-"
+          policy: high_priority_shed
+    export:
+      concurrency: 4
+      connections: 0
+      file_priority_scope: pod
+      max_retries: 3
+    policies:
+      standard:
+        priority: normal
+        export_backpressure: drop
+        queue_cap: 64
+      audit_lossless:
+        priority: critical
+        export_backpressure: block
+        queue_cap: 128
+        priority_signals: [logs, traces]
+      high_priority_shed:
+        priority: high
+        export_backpressure: drop
+        queue_cap: 64
+        priority_signals: [metrics]
+        lanes:
+          logs:
+            backpressure: shed
+            shed_watermark_pct: 75
+            min_severity: warn
+          traces:
+            backpressure: shed
+            shed_watermark_pct: 75
+            trace_sample_rate: 0.1
+```
+
+Validate any configuration file before rollout with:
+
+```bash
+otlp-mmap-collector --config /etc/otel/otel-config.yaml --validate-config
+```
 
 > **Kubernetes users**: See the dedicated [Kubernetes Deployment Guide](kubernetes-deployment.md) for a full comparison and Helm/Kustomize setup for both **Native Sidecars** and the **Per-Node DaemonSet + CSI Ephemeral Driver (`mmap-collector.otlp.io`)**.
 
@@ -104,6 +352,8 @@ spec:
             sizeLimit: 64Mi
 ```
 
+To use a custom YAML configuration in Kubernetes, mount a read-only `ConfigMap` at `/etc/otel/otel-config.yaml` and set `OTEL_CONFIG_FILE=/etc/otel/otel-config.yaml`.
+
 See [`deploy/e2e/k8s/polyglot-sidecar-pods.yaml`](../deploy/e2e/k8s/polyglot-sidecar-pods.yaml) for a full working manifest.
 
 ## Option 2: Docker Compose
@@ -149,9 +399,15 @@ On a Linux host, use a directory on `/dev/shm` (or another local `tmpfs` mount) 
 mkdir -p /dev/shm/otlp-export
 chmod 0770 /dev/shm/otlp-export
 
-otlp-mmap-collector \
-  --dir /dev/shm/otlp-export \
-  --endpoint http://127.0.0.1:4317
+OTLP_MMAP_DIR=/dev/shm/otlp-export \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 \
+  otlp-mmap-collector
+```
+
+Or pass an explicit configuration file:
+
+```bash
+otlp-mmap-collector --config /etc/otel/otel-config.yaml
 ```
 
 Point each local service at its own file inside `/dev/shm/otlp-export/` (for example `/dev/shm/otlp-export/checkout.otlp`).
@@ -160,18 +416,18 @@ Always place `.otlp` files on a local filesystem (`tmpfs`, `/dev/shm`, or local 
 
 ## Exporting with OTAP (Apache Arrow)
 
-By default, `otlp-mmap-collector` exports standard OTLP/gRPC (`--export-protocol otlp`). To export metrics, traces, and logs over OTAP streaming (`ArrowMetricsService`, `ArrowTracesService`, and `ArrowLogsService`), set `--export-protocol otap` or `OTLP_MMAP_EXPORT_PROTOCOL=otap`:
+By default, `otlp-mmap-collector` exports standard OTLP/gRPC. To export metrics, traces, and logs over OTAP streaming (`ArrowMetricsService`, `ArrowTracesService`, and `ArrowLogsService`), either configure `otap_grpc:` in your YAML exporter blocks or set `OTLP_MMAP_EXPORT_PROTOCOL=otap` when using the default configuration:
 
 ```bash
-otlp-mmap-collector \
-  --dir /dev/shm/otlp-export \
-  --endpoint http://otel-collector:4317 \
-  --export-protocol otap \
-  --otap-ipc-compression none \
-  --otap-grpc-compression zstd
+OTLP_MMAP_DIR=/dev/shm/otlp-export \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317 \
+OTLP_MMAP_EXPORT_PROTOCOL=otap \
+OTLP_MMAP_OTAP_IPC_COMPRESSION=none \
+OTLP_MMAP_OTAP_GRPC_COMPRESSION=zstd \
+  otlp-mmap-collector
 ```
 
-In OTAP mode, shared-memory ingestion and aggregation stay unchanged; each periodic export batch is encoded into stateful Arrow streams that reuse schemas and delta dictionaries per signal. On transient stream failures, the collector reopens the stream with fresh encoder state. Using single-pass gRPC `zstd` compression (`--otap-ipc-compression none --otap-grpc-compression zstd`) avoids double-compressing buffers and keeps sidecar memory low.
+In OTAP mode, shared-memory ingestion and aggregation stay unchanged; each periodic export batch is encoded into stateful Arrow streams that reuse schemas and delta dictionaries per signal. On transient stream failures, the collector reopens the stream with fresh encoder state. Using single-pass gRPC `zstd` compression (`ipc_compression: none` and `grpc_compression: zstd`) avoids double-compressing buffers and keeps collector memory low.
 
 To receive OTAP in the OpenTelemetry Collector Contrib distribution, enable the `otelarrow` receiver:
 
@@ -195,4 +451,4 @@ service:
       exporters: [debug]
 ```
 
-For buffer sizing, overflow tuning, and production security settings, see [Configuration & Tuning](configuration-and-tuning.md) and [Tuning & Load-Shedding](tuning-and-load-shedding.md).
+For buffer sizing, overflow tuning, named policies, Entity-aware resource merging, and production security settings, see [Configuration & Tuning](configuration-and-tuning.md) and [Tuning & Load-Shedding](tuning-and-load-shedding.md).
