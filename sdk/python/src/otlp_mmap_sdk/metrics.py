@@ -31,6 +31,7 @@ _MAX_CACHED_METERS = 4096
 _MAX_CACHED_INSTRUMENTS = 4096
 _MAX_ASYNC_INSTRUMENTS = 4096
 _MAX_CALLBACKS_PER_INSTRUMENT = 64
+_MAX_TRACKED_ASYNC_SERIES = 4096
 
 DEFAULT_HISTOGRAM_BOUNDARIES: tuple[float, ...] = (
     0.0,
@@ -323,7 +324,7 @@ class MmapGauge(_BoundMetricBase, _Gauge):
 
 
 class _AsyncInstrumentMixin(_BoundMetricBase):
-    __slots__ = ("_callbacks", "_cb_lock", "_monotonic")
+    __slots__ = ("_callbacks", "_cb_lock", "_is_sum", "_monotonic", "_last_values")
 
     def __init__(
         self,
@@ -331,12 +332,15 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
         metric_ref: int,
         callbacks: Sequence[CallbackT] | CallbackT | None,
         *,
+        is_sum: bool = False,
         monotonic: bool = False,
     ) -> None:
         _BoundMetricBase.__init__(self, client, metric_ref)
         self._callbacks = _normalize_callbacks(callbacks)[:_MAX_CALLBACKS_PER_INSTRUMENT]
         self._cb_lock = threading.Lock()
+        self._is_sum = is_sum
         self._monotonic = monotonic
+        self._last_values: dict[Any, int | float] = {}
 
     def add_callbacks(self, callbacks: Sequence[CallbackT] | CallbackT | None) -> None:
         extra = _normalize_callbacks(callbacks)
@@ -348,6 +352,49 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
                     break
                 if cb not in self._callbacks:
                     self._callbacks.append(cb)
+
+    def remove_callback(self, callback: CallbackT) -> None:
+        with self._cb_lock:
+            try:
+                self._callbacks.remove(callback)
+            except ValueError:
+                pass
+
+    def _compute_sum_delta(
+        self, val: int | float, attributes: otel_types.Attributes
+    ) -> int | float | None:
+        """Converts cumulative async Sum observation into an exact delta for collector aggregation."""
+        key: Any = _canonical_attr_key(attributes)
+        if key is None:
+            if isinstance(attributes, Mapping):
+                try:
+                    key = tuple(
+                        sorted(
+                            (str(k), type(v).__name__, repr(v))
+                            for k, v in attributes.items()
+                            if v is not None
+                        )
+                    )
+                except Exception:
+                    self._client.record_sdk_drop(1)
+                    return None
+            else:
+                key = ()
+        with self._cb_lock:
+            prev = self._last_values.get(key)
+            if prev is None:
+                if len(self._last_values) >= _MAX_TRACKED_ASYNC_SERIES:
+                    self._client.record_sdk_drop(1)
+                    return None
+                self._last_values[key] = val
+                return val
+            if self._monotonic and val < prev:
+                return None
+            delta = val - prev
+            if isinstance(delta, float) and not math.isfinite(delta):
+                return None
+            self._last_values[key] = val
+            return delta
 
     def collect(self, options: CallbackOptions) -> None:
         if self._metric_ref <= 0 or self._client.is_shutdown:
@@ -368,7 +415,13 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
                         else:
                             if not _is_valid_finite_number(val):
                                 continue
-                        self._record_value(val, obs.attributes, obs.context)
+                        if self._is_sum:
+                            emit_val = self._compute_sum_delta(val, obs.attributes)
+                            if emit_val is None:
+                                continue
+                        else:
+                            emit_val = val
+                        self._record_value(emit_val, obs.attributes, obs.context)
                     except Exception:
                         self._client.record_sdk_drop(1)
             except Exception:
@@ -388,7 +441,7 @@ class MmapObservableCounter(_AsyncInstrumentMixin, ObservableCounter):
         description: str = "",
     ) -> None:
         _AsyncInstrumentMixin.__init__(
-            self, client, metric_ref, callbacks, monotonic=True
+            self, client, metric_ref, callbacks, is_sum=True, monotonic=True
         )
         ObservableCounter.__init__(
             self, name=name, callbacks=callbacks, unit=unit, description=description
@@ -408,7 +461,7 @@ class MmapObservableUpDownCounter(_AsyncInstrumentMixin, ObservableUpDownCounter
         description: str = "",
     ) -> None:
         _AsyncInstrumentMixin.__init__(
-            self, client, metric_ref, callbacks, monotonic=False
+            self, client, metric_ref, callbacks, is_sum=True, monotonic=False
         )
         ObservableUpDownCounter.__init__(
             self, name=name, callbacks=callbacks, unit=unit, description=description
@@ -428,7 +481,7 @@ class MmapObservableGauge(_AsyncInstrumentMixin, ObservableGauge):
         description: str = "",
     ) -> None:
         _AsyncInstrumentMixin.__init__(
-            self, client, metric_ref, callbacks, monotonic=False
+            self, client, metric_ref, callbacks, is_sum=False, monotonic=False
         )
         ObservableGauge.__init__(
             self, name=name, callbacks=callbacks, unit=unit, description=description
@@ -747,7 +800,11 @@ class MmapMeterProvider(MeterProvider):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._collect_thread: threading.Thread | None = None
-        if async_collect_interval_secs is not None and async_collect_interval_secs > 0:
+        if (
+            async_collect_interval_secs is not None
+            and math.isfinite(async_collect_interval_secs)
+            and async_collect_interval_secs > 0
+        ):
             self._collect_thread = threading.Thread(
                 target=self._periodic_collect,
                 args=(async_collect_interval_secs,),

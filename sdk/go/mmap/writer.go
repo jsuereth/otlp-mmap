@@ -497,6 +497,16 @@ func (w *Writer) MetricsDroppedFrames() uint64 {
 	return w.metricsLane.laneDrops.Load()
 }
 
+// RecordMetricDrop safely records a dropped metric observation on the Metrics lane.
+func (w *Writer) RecordMetricDrop() {
+	w.closeMu.RLock()
+	defer w.closeMu.RUnlock()
+	if w.closed.Load() {
+		return
+	}
+	w.metricsLane.recordDrop(0)
+}
+
 // TracesDroppedFrames returns dropped frames on the Traces lane.
 func (w *Writer) TracesDroppedFrames() uint64 {
 	w.closeMu.RLock()

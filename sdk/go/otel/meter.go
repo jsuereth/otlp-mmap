@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 
 	"github.com/jsuereth/otlp-mmap/sdk/go/mmap"
 )
+
+const maxTrackedAsyncSeries = 4096
 
 var defaultHistogramBoundaries = []float64{
 	0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000,
@@ -348,7 +351,10 @@ func (m *meter) Int64ObservableCounter(name string, options ...metric.Int64Obser
 	if err != nil {
 		return nil, err
 	}
-	inst := &int64ObservableCounter{observableBase: observableBase{provider: m.mp.provider, metricRef: ref}}
+	inst := &int64ObservableCounter{
+		observableBase: observableBase{provider: m.mp.provider, metricRef: ref},
+		delta:          int64DeltaState{monotonic: true},
+	}
 	for _, cb := range cfg.Callbacks() {
 		cbCopy := cb
 		_, _ = m.mp.registerCallback(func(ctx context.Context, o metric.Observer) error {
@@ -364,7 +370,10 @@ func (m *meter) Int64ObservableUpDownCounter(name string, options ...metric.Int6
 	if err != nil {
 		return nil, err
 	}
-	inst := &int64ObservableUpDownCounter{observableBase: observableBase{provider: m.mp.provider, metricRef: ref}}
+	inst := &int64ObservableUpDownCounter{
+		observableBase: observableBase{provider: m.mp.provider, metricRef: ref},
+		delta:          int64DeltaState{monotonic: false},
+	}
 	for _, cb := range cfg.Callbacks() {
 		cbCopy := cb
 		_, _ = m.mp.registerCallback(func(ctx context.Context, o metric.Observer) error {
@@ -396,7 +405,10 @@ func (m *meter) Float64ObservableCounter(name string, options ...metric.Float64O
 	if err != nil {
 		return nil, err
 	}
-	inst := &float64ObservableCounter{observableBase: observableBase{provider: m.mp.provider, metricRef: ref}}
+	inst := &float64ObservableCounter{
+		observableBase: observableBase{provider: m.mp.provider, metricRef: ref},
+		delta:          float64DeltaState{monotonic: true},
+	}
 	for _, cb := range cfg.Callbacks() {
 		cbCopy := cb
 		_, _ = m.mp.registerCallback(func(ctx context.Context, o metric.Observer) error {
@@ -412,7 +424,10 @@ func (m *meter) Float64ObservableUpDownCounter(name string, options ...metric.Fl
 	if err != nil {
 		return nil, err
 	}
-	inst := &float64ObservableUpDownCounter{observableBase: observableBase{provider: m.mp.provider, metricRef: ref}}
+	inst := &float64ObservableUpDownCounter{
+		observableBase: observableBase{provider: m.mp.provider, metricRef: ref},
+		delta:          float64DeltaState{monotonic: false},
+	}
 	for _, cb := range cfg.Callbacks() {
 		cbCopy := cb
 		_, _ = m.mp.registerCallback(func(ctx context.Context, o metric.Observer) error {
@@ -542,8 +557,12 @@ func (i *float64Gauge) Enabled(context.Context) bool { return !i.provider.closed
 
 // --- Concrete Async Observable Instruments & Observers ---
 
-type observableMetricRef interface {
-	metricRefID() uint32
+type int64ObservableTarget interface {
+	observeInt64(value int64, set attribute.Set)
+}
+
+type float64ObservableTarget interface {
+	observeFloat64(value float64, set attribute.Set)
 }
 
 type observableBase struct {
@@ -551,18 +570,111 @@ type observableBase struct {
 	metricRef uint32
 }
 
-func (o *observableBase) metricRefID() uint32 { return o.metricRef }
+// int64DeltaState converts cumulative async Sum observations into exact deltas
+// per attribute set so otlp-mmap-collector's additive Sum aggregation maintains
+// exact cumulative totals without N*x inflation (bounded per G-04).
+type int64DeltaState struct {
+	monotonic bool
+	mu        sync.Mutex
+	last      map[attribute.Distinct]int64
+}
+
+func (s *int64DeltaState) computeDelta(provider *Provider, value int64, set attribute.Set) (int64, bool) {
+	if s.monotonic && value < 0 {
+		return 0, false
+	}
+	key := set.Equivalent()
+	s.mu.Lock()
+	if s.last == nil {
+		s.last = make(map[attribute.Distinct]int64, 8)
+	}
+	if prev, ok := s.last[key]; ok {
+		if s.monotonic && value < prev {
+			s.mu.Unlock()
+			return 0, false
+		}
+		delta := value - prev
+		s.last[key] = value
+		s.mu.Unlock()
+		return delta, true
+	}
+	if len(s.last) >= maxTrackedAsyncSeries {
+		s.mu.Unlock()
+		provider.writer.RecordMetricDrop()
+		return 0, false
+	}
+	s.last[key] = value
+	s.mu.Unlock()
+	return value, true
+}
+
+// float64DeltaState is the floating-point counterpart to int64DeltaState.
+type float64DeltaState struct {
+	monotonic bool
+	mu        sync.Mutex
+	last      map[attribute.Distinct]float64
+}
+
+func (s *float64DeltaState) computeDelta(provider *Provider, value float64, set attribute.Set) (float64, bool) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	if s.monotonic && value < 0 {
+		return 0, false
+	}
+	key := set.Equivalent()
+	s.mu.Lock()
+	if s.last == nil {
+		s.last = make(map[attribute.Distinct]float64, 8)
+	}
+	if prev, ok := s.last[key]; ok {
+		if s.monotonic && value < prev {
+			s.mu.Unlock()
+			return 0, false
+		}
+		delta := value - prev
+		if math.IsNaN(delta) || math.IsInf(delta, 0) {
+			s.mu.Unlock()
+			return 0, false
+		}
+		s.last[key] = value
+		s.mu.Unlock()
+		return delta, true
+	}
+	if len(s.last) >= maxTrackedAsyncSeries {
+		s.mu.Unlock()
+		provider.writer.RecordMetricDrop()
+		return 0, false
+	}
+	s.last[key] = value
+	s.mu.Unlock()
+	return value, true
+}
 
 type int64ObservableCounter struct {
 	embedded.Int64ObservableCounter
 	metric.Int64Observable
 	observableBase
+	delta int64DeltaState
+}
+
+func (o *int64ObservableCounter) observeInt64(value int64, set attribute.Set) {
+	if d, ok := o.delta.computeDelta(o.provider, value, set); ok {
+		o.provider.recordInt64(context.Background(), o.metricRef, d, set)
+	}
 }
 
 type int64ObservableUpDownCounter struct {
 	embedded.Int64ObservableUpDownCounter
 	metric.Int64Observable
 	observableBase
+	delta int64DeltaState
+}
+
+func (o *int64ObservableUpDownCounter) observeInt64(value int64, set attribute.Set) {
+	if d, ok := o.delta.computeDelta(o.provider, value, set); ok {
+		o.provider.recordInt64(context.Background(), o.metricRef, d, set)
+	}
 }
 
 type int64ObservableGauge struct {
@@ -571,22 +683,47 @@ type int64ObservableGauge struct {
 	observableBase
 }
 
+func (o *int64ObservableGauge) observeInt64(value int64, set attribute.Set) {
+	o.provider.recordInt64(context.Background(), o.metricRef, value, set)
+}
+
 type float64ObservableCounter struct {
 	embedded.Float64ObservableCounter
 	metric.Float64Observable
 	observableBase
+	delta float64DeltaState
+}
+
+func (o *float64ObservableCounter) observeFloat64(value float64, set attribute.Set) {
+	if d, ok := o.delta.computeDelta(o.provider, value, set); ok {
+		o.provider.recordFloat64(context.Background(), o.metricRef, d, set)
+	}
 }
 
 type float64ObservableUpDownCounter struct {
 	embedded.Float64ObservableUpDownCounter
 	metric.Float64Observable
 	observableBase
+	delta float64DeltaState
+}
+
+func (o *float64ObservableUpDownCounter) observeFloat64(value float64, set attribute.Set) {
+	if d, ok := o.delta.computeDelta(o.provider, value, set); ok {
+		o.provider.recordFloat64(context.Background(), o.metricRef, d, set)
+	}
 }
 
 type float64ObservableGauge struct {
 	embedded.Float64ObservableGauge
 	metric.Float64Observable
 	observableBase
+}
+
+func (o *float64ObservableGauge) observeFloat64(value float64, set attribute.Set) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return
+	}
+	o.provider.recordFloat64(context.Background(), o.metricRef, value, set)
 }
 
 type multiObserver struct {
@@ -599,9 +736,9 @@ func (o *multiObserver) ObserveInt64(obsrv metric.Int64Observable, value int64, 
 	if _, ok := o.allowed[obsrv]; !ok {
 		return
 	}
-	if mr, ok := obsrv.(observableMetricRef); ok {
+	if target, ok := obsrv.(int64ObservableTarget); ok {
 		cfg := metric.NewObserveConfig(opts)
-		o.provider.recordInt64(context.Background(), mr.metricRefID(), value, cfg.Attributes())
+		target.observeInt64(value, cfg.Attributes())
 	}
 }
 
@@ -609,9 +746,9 @@ func (o *multiObserver) ObserveFloat64(obsrv metric.Float64Observable, value flo
 	if _, ok := o.allowed[obsrv]; !ok {
 		return
 	}
-	if mr, ok := obsrv.(observableMetricRef); ok {
+	if target, ok := obsrv.(float64ObservableTarget); ok {
 		cfg := metric.NewObserveConfig(opts)
-		o.provider.recordFloat64(context.Background(), mr.metricRefID(), value, cfg.Attributes())
+		target.observeFloat64(value, cfg.Attributes())
 	}
 }
 
