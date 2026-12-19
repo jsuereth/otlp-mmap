@@ -23,8 +23,10 @@ use std::sync::Arc;
 const STACK_PROBE_CAP: usize = 16;
 /// Maximum number of filtered-out attributes captured per sampled exemplar (`P1-1`).
 const MAX_EXEMPLAR_FILTERED_ATTRS: usize = 32;
-/// Fixed slot count for OTel `SimpleFixedSizeExemplarReservoir` (`P1-1`).
-const SIMPLE_EXEMPLAR_RESERVOIR_SIZE: usize = 4;
+/// Default fixed slot count for OTel `SimpleFixedSizeExemplarReservoir` on Sum and Gauge series (`P1-1`).
+const SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE: usize = 2;
+/// Default fixed slot count for OTel `SimpleFixedSizeExemplarReservoir` on ExponentialHistogram series (`P1-1`).
+const EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE: usize = 8;
 /// Default maximum distinct `MetricRef` tables retained per file (`R-06`).
 pub const DEFAULT_MAX_METRICS: usize = 4096;
 /// Default maximum distinct series per metric before routing to overflow bucket (`R-06`).
@@ -246,17 +248,17 @@ fn reservoir_seed(time_unix_nano: u64, span_context: &SpanContext) -> u64 {
 /// zero heap allocation and minimal inline footprint. On non-replaced hits, `offer`
 /// returns before invoking `build_filtered` (zero heap allocation).
 #[derive(Debug, Clone)]
-struct SimpleFixedSizeReservoir {
-    slots: [Option<RecordedExemplar>; SIMPLE_EXEMPLAR_RESERVOIR_SIZE],
+struct SimpleFixedSizeReservoir<const N: usize> {
+    slots: [Option<RecordedExemplar>; N],
     seen: u64,
     rng_state: u64,
 }
 
-impl SimpleFixedSizeReservoir {
+impl<const N: usize> SimpleFixedSizeReservoir<N> {
     #[inline]
     fn new(seed: u64) -> Self {
         Self {
-            slots: [const { None }; SIMPLE_EXEMPLAR_RESERVOIR_SIZE],
+            slots: [const { None }; N],
             seen: 0,
             rng_state: if seed == 0 {
                 0x9E37_79B9_7F4A_7C15
@@ -280,16 +282,12 @@ impl SimpleFixedSizeReservoir {
     fn select_slot(&mut self) -> Option<usize> {
         let idx = self.seen;
         self.seen = self.seen.saturating_add(1);
-        if idx < SIMPLE_EXEMPLAR_RESERVOIR_SIZE as u64 {
+        if idx < N as u64 {
             return Some(idx as usize);
         }
         let bound = idx.saturating_add(1);
         let r = self.next_u64() % bound;
-        if r < SIMPLE_EXEMPLAR_RESERVOIR_SIZE as u64 {
-            Some(r as usize)
-        } else {
-            None
-        }
+        if r < N as u64 { Some(r as usize) } else { None }
     }
 
     #[inline]
@@ -333,8 +331,8 @@ impl SimpleFixedSizeReservoir {
 }
 
 #[inline]
-fn record_simple_exemplar<F>(
-    reservoir: &mut Option<Box<SimpleFixedSizeReservoir>>,
+fn record_simple_exemplar<const N: usize, F>(
+    reservoir: &mut Option<Box<SimpleFixedSizeReservoir<N>>>,
     time_unix_nano: u64,
     value: MetricValue,
     span_context: SpanContext,
@@ -343,7 +341,7 @@ fn record_simple_exemplar<F>(
     F: FnOnce() -> Option<Box<[OwnedTlvAttr]>>,
 {
     let res = reservoir.get_or_insert_with(|| {
-        Box::new(SimpleFixedSizeReservoir::new(reservoir_seed(
+        Box::new(SimpleFixedSizeReservoir::<N>::new(reservoir_seed(
             time_unix_nano,
             &span_context,
         )))
@@ -358,7 +356,8 @@ enum AggregationState {
         has_value: bool,
         last_value: MetricValue,
         time_unix_nano: u64,
-        exemplar_reservoir: Option<Box<SimpleFixedSizeReservoir>>,
+        exemplar_reservoir:
+            Option<Box<SimpleFixedSizeReservoir<SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE>>>,
     },
     Sum {
         has_value: bool,
@@ -366,7 +365,8 @@ enum AggregationState {
         int_sum: i64,
         double_sum: f64,
         last_time_unix_nano: u64,
-        exemplar_reservoir: Option<Box<SimpleFixedSizeReservoir>>,
+        exemplar_reservoir:
+            Option<Box<SimpleFixedSizeReservoir<SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE>>>,
     },
     ExplicitHistogram {
         no_min_max: bool,
@@ -395,7 +395,8 @@ enum AggregationState {
         pos_buckets: ExpBuckets,
         neg_buckets: ExpBuckets,
         last_time_unix_nano: u64,
-        exemplar_reservoir: Option<Box<SimpleFixedSizeReservoir>>,
+        exemplar_reservoir:
+            Option<Box<SimpleFixedSizeReservoir<EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE>>>,
     },
     Summary {
         quantiles: Arc<[f64]>,
@@ -3669,7 +3670,8 @@ mod tests {
         let reader = MmapReader::open(&path).unwrap();
         let dict = reader.dict();
 
-        let mut res = SimpleFixedSizeReservoir::new(0x1234_5678);
+        let mut res =
+            SimpleFixedSizeReservoir::<EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE>::new(0x1234_5678);
         let mut build_calls = 0usize;
         for i in 0..500u64 {
             res.offer(
@@ -3685,12 +3687,12 @@ mod tests {
         // Algorithm R selects O(K * ln(N/K)) candidates out of 500 -> lazy builder is skipped on
         // almost all non-replaced hits!
         assert!(
-            build_calls < 80,
+            build_calls < 100,
             "expected lazy filtered builder to be skipped on non-replaced hits, got {build_calls} calls out of 500"
         );
 
         let exported = res.collect(dict);
-        assert_eq!(exported.len(), SIMPLE_EXEMPLAR_RESERVOIR_SIZE);
+        assert_eq!(exported.len(), EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE);
         let values: Vec<i64> = exported
             .iter()
             .map(|e| match e.value {
@@ -3698,9 +3700,15 @@ mod tests {
                 other => panic!("expected AsInt, got {other:?}"),
             })
             .collect();
-        // Confirm uniform sampling occurred (neither frozen at [0,1,2,3] nor last-write-wins [496..499])
-        assert_ne!(values, vec![0, 1, 2, 3]);
-        assert_ne!(values, vec![496, 497, 498, 499]);
+        // Confirm uniform sampling occurred (neither frozen at initial K nor last-write-wins tail K)
+        assert_ne!(
+            values,
+            (0..EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE as i64).collect::<Vec<_>>()
+        );
+        assert_ne!(
+            values,
+            ((500 - EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE as i64)..500).collect::<Vec<_>>()
+        );
 
         // After collect(), seen counter is reset to 0: next 1 observation is deterministically stored!
         assert_eq!(res.seen, 0);
@@ -3712,5 +3720,132 @@ mod tests {
 
         // Subsequent collect with no offers yields 0 exemplars.
         assert!(res.collect(dict).is_empty());
+    }
+
+    #[test]
+    fn default_reservoir_sizes_differ_between_sum_gauge_and_exponential_histogram() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("reservoir_sizes.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+
+        let scope_name = d.intern_string("test.scope").unwrap();
+        let res = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let scope = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res,
+                name_ref: scope_name,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+
+        let mk = |name: &str, agg: AggregationConfig| {
+            let nr = d.intern_string(name).unwrap();
+            d.write_metric_ref(&MetricRefEntry {
+                scope_ref: scope,
+                name_ref: nr,
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: agg,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![],
+            })
+            .unwrap()
+        };
+
+        let m_sum = mk("res.sum", AggregationConfig::Sum { is_monotonic: true });
+        let m_gauge = mk("res.gauge", AggregationConfig::Gauge);
+        let m_exp = mk(
+            "res.exp_hist",
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 20,
+                zero_threshold: 0.0,
+            },
+        );
+
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1000);
+        for i in 1..=50u64 {
+            let ctx = Some(make_ctx((i % 250) as u8 + 1));
+            record_one(
+                &mut storage,
+                dict,
+                m_sum,
+                1000 + i,
+                MetricValue::Int(1),
+                None,
+                ctx,
+                &[],
+            );
+            record_one(
+                &mut storage,
+                dict,
+                m_gauge,
+                1000 + i,
+                MetricValue::Int(i as i64),
+                None,
+                ctx,
+                &[],
+            );
+            record_one(
+                &mut storage,
+                dict,
+                m_exp,
+                1000 + i,
+                MetricValue::Double(i as f64),
+                None,
+                ctx,
+                &[],
+            );
+        }
+
+        let exported = storage.export_otlp(dict, 2000).unwrap();
+        if let Data::Sum(s) = extract_metric(&exported, "res.sum").data.as_ref().unwrap() {
+            assert_eq!(
+                s.data_points[0].exemplars.len(),
+                SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE
+            );
+        } else {
+            panic!("expected Sum");
+        }
+        if let Data::Gauge(g) = extract_metric(&exported, "res.gauge")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            assert_eq!(
+                g.data_points[0].exemplars.len(),
+                SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE
+            );
+        } else {
+            panic!("expected Gauge");
+        }
+        if let Data::ExponentialHistogram(eh) = extract_metric(&exported, "res.exp_hist")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            assert_eq!(
+                eh.data_points[0].exemplars.len(),
+                EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE
+            );
+        } else {
+            panic!("expected ExponentialHistogram");
+        }
     }
 }
