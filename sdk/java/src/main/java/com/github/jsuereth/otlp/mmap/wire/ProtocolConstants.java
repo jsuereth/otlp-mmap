@@ -233,6 +233,7 @@ public final class ProtocolConstants {
     public static final int MAX_SOA_ROWS = 256;
     public static final int MAX_SOA_TOTAL_ATTRS = 4096;
     public static final int MAX_TLV_DEPTH = 64;
+    public static final int MAX_HISTOGRAM_BOUNDARIES = 1024;
     public static final long DEFAULT_MAX_DICT_BYTES = 64L * 1024L * 1024L; // 64 MiB
     public static final int DEFAULT_TOMBSTONE_TIMEOUT_MS = 50;
 

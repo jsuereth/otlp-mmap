@@ -107,6 +107,25 @@ try (Scope ignored = span.makeCurrent()) {
 }
 ```
 
+## JVM Runtime Metrics
+
+Because `MmapOpenTelemetry` implements the standard OpenTelemetry `OpenTelemetry` API, you can attach the official OpenTelemetry Java runtime telemetry library (`io.opentelemetry.instrumentation:opentelemetry-runtime-telemetry` — see [`demos/vs-pure-sdk/java-server/pom.xml`](../../demos/vs-pure-sdk/java-server/pom.xml) for a working dependency setup) directly:
+
+```java
+import io.opentelemetry.instrumentation.runtimetelemetry.RuntimeTelemetry;
+
+RuntimeTelemetry runtimeTelemetry = RuntimeTelemetry.create(otel);
+
+// Close runtime telemetry before closing MmapOpenTelemetry on shutdown:
+Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+    runtimeTelemetry.close();
+    otel.flush();
+    otel.close();
+}));
+```
+
+Use `.asyncMetricIntervalMs(...)` on `MmapOpenTelemetry.Builder` to adjust how often asynchronous runtime callbacks are collected (default `1000` ms).
+
 ## Notes
 
 - **Virtual Threads**: Works with both platform threads and Java Virtual Threads without pinning carrier threads.

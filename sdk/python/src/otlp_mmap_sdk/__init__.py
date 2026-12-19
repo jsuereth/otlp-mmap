@@ -44,7 +44,7 @@ class OtlpMmapSdk:
         use_columnar_metrics: bool = True,
         max_dict_bytes: int | None = None,
         max_cached_attr_sets: int = 4096,
-        async_collect_interval_secs: float | None = None,
+        async_collect_interval_secs: float | None = 5.0,
         min_log_severity: SeverityNumber | int = 0,
     ) -> None:
         self.client = OtlpMmapClient(

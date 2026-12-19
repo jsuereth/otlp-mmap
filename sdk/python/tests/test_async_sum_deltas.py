@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 
 import otlp_mmap_pybindings as native
@@ -191,3 +192,57 @@ def test_bounded_async_series_cap_prevents_oom(tmp_path: Path) -> None:
 
     obs.remove_callback(flood_cb)
     sdk.shutdown()
+
+
+def test_lazy_periodic_async_collection_flushes_without_manual_flush(
+    tmp_path: Path,
+) -> None:
+    mmap_file = str(tmp_path / "py_lazy_periodic.otlp")
+    sdk = OtlpMmapSdk(
+        mmap_file,
+        service_name="py-lazy-periodic",
+        preset="edge",
+        async_collect_interval_secs=0.05,
+    )
+    # Thread must NOT start before any observable instrument is registered.
+    assert sdk.meter_provider._collect_thread is None
+
+    meter = sdk.meter_provider.get_meter("async.periodic", "1.0.0")
+    ticks = 0
+
+    def cb(_opts: CallbackOptions):
+        nonlocal ticks
+        ticks += 1
+        yield Observation(ticks)
+
+    meter.create_observable_counter("test.lazy.counter", callbacks=[cb])
+    assert sdk.meter_provider._collect_thread is not None
+
+    reader = native.TestReader(mmap_file)
+    found: list[dict] = []
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        time.sleep(0.06)
+        found.extend(
+            r for r in reader.drain_all()["metrics"] if r["metric_name"] == "test.lazy.counter"
+        )
+        if len(found) >= 2:
+            break
+
+    assert len(found) >= 2, f"expected periodic flushed rows without manual flush, got {found}"
+    sdk.shutdown()
+
+    # Explicitly disabling with 0 spawns no thread even after registering an observable.
+    disabled_file = str(tmp_path / "py_disabled_periodic.otlp")
+    disabled_sdk = OtlpMmapSdk(
+        disabled_file,
+        service_name="py-disabled-periodic",
+        preset="edge",
+        async_collect_interval_secs=0,
+    )
+    disabled_sdk.meter_provider.get_meter("async.disabled").create_observable_gauge(
+        "test.disabled.gauge",
+        callbacks=[lambda _o: [Observation(1)]],
+    )
+    assert disabled_sdk.meter_provider._collect_thread is None
+    disabled_sdk.shutdown()

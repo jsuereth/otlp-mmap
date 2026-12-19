@@ -89,6 +89,28 @@ sdk.force_flush()
 sdk.shutdown()
 ```
 
+## Python & System Runtime Metrics
+
+Because `OtlpMmapSdk.meter_provider` implements the standard OpenTelemetry `MeterProvider` API, you can attach the official OpenTelemetry Python system and CPython runtime metrics instrumentation library directly:
+
+```bash
+pip install opentelemetry-instrumentation-system-metrics
+```
+
+```python
+from opentelemetry.instrumentation.system_metrics import SystemMetricsInstrumentor
+
+instrumentor = SystemMetricsInstrumentor()
+instrumentor.instrument(meter_provider=sdk.meter_provider)
+
+# On shutdown:
+instrumentor.uninstrument()
+sdk.force_flush()
+sdk.shutdown()
+```
+
+Asynchronous callbacks are collected automatically on a background daemon thread once an observable instrument is registered (default `5.0` seconds). Pass `async_collect_interval_secs` to `OtlpMmapSdk(...)` to customize the interval, or `0` to collect only on manual `force_flush()`.
+
 ## Notes
 
 - **Multi-process servers (Gunicorn, uWSGI, `os.fork()`)**: Initialize `OtlpMmapSdk` after forking (for example, in a Gunicorn `post_fork` hook) and give each worker its own filename such as `/otlp/export/my-service-<pid>.otlp`. Do not share a parent SDK instance across forked children.

@@ -149,15 +149,19 @@ jobs:
           save: "true"
 
       - name: Build & Test (Maven)
-        working-directory: sdk/java
-        run: mvn -o test || mvn test
+        run: |
+          (cd sdk/java && (mvn -B -o install || mvn -B install))
+          (cd demos/vs-pure-sdk/java-server && (mvn -B -o test || mvn -B test))
 
       - name: Pre-warm shared Maven cache for Docker & release builds
         if: steps.m2.outputs.cache-hit != 'true'
         run: |
-          (cd sdk/java && mvn -DskipTests deploy -DaltDeploymentRepository="warmup::file:${RUNNER_TEMP}/m2-deploy-warmup")
+          (cd sdk/java && (mvn -B -o -DskipTests deploy -DaltDeploymentRepository="warmup::file:${RUNNER_TEMP}/m2-deploy-warmup" || mvn -B -DskipTests deploy -DaltDeploymentRepository="warmup::file:${RUNNER_TEMP}/m2-deploy-warmup"))
           rm -rf "${RUNNER_TEMP}/m2-deploy-warmup"
-          (cd demos/vs-pure-sdk/java-server && mvn -DskipTests package)
+          (cd demos/vs-pure-sdk/java-server && (mvn -B -o -DskipTests package || mvn -B -DskipTests package))
+
+      - name: Clean local snapshot artifacts from shared Maven cache
+        run: |
           rm -rf "${HOME}/.m2/repository/com/github/jsuereth"
           find "${HOME}/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete
 

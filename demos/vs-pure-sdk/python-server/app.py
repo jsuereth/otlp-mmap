@@ -35,6 +35,18 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip()) if raw and raw.strip() else default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "yes"):
+        return True
+    if norm in ("0", "false", "no"):
+        return False
+    return default
+
+
 def _fib(n: int) -> int:
     if n <= 1:
         return n
@@ -48,7 +60,7 @@ def _init_pure_otel(
     bsp_delay_ms: int,
     metric_interval_ms: int,
     blrp_delay_ms: int,
-) -> tuple[Any, Any, Any, Callable[[], None], Callable[[], None]]:
+) -> tuple[Any, Any, Any, Any, Callable[[], None], Callable[[], None]]:
     """Lazy-imports and initializes Traditional OpenTelemetry Python SDK + OTLP/gRPC."""
     from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
     from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
@@ -118,7 +130,7 @@ def _init_pure_otel(
         meter_provider.shutdown()
         logger_provider.shutdown()
 
-    return tracer, meter, otel_logger, flush, shutdown
+    return tracer, meter, otel_logger, meter_provider, flush, shutdown
 
 
 def _init_mmap_otel(
@@ -126,7 +138,8 @@ def _init_mmap_otel(
     instance_id: str,
     mmap_file: str,
     preset: str,
-) -> tuple[Any, Any, Any, Callable[[], None], Callable[[], None]]:
+    metric_interval_ms: int,
+) -> tuple[Any, Any, Any, Any, Callable[[], None], Callable[[], None]]:
     """Lazy-imports and initializes OTLP-MMAP v2 Python PyO3 SDK."""
     from otlp_mmap_sdk import OtlpMmapSdk
 
@@ -135,6 +148,7 @@ def _init_mmap_otel(
         service_name=service_name,
         preset=preset,
         resource_attributes={"service.instance.id": instance_id},
+        async_collect_interval_secs=max(0.05, metric_interval_ms / 1000.0),
     )
 
     tracer = sdk.tracer_provider.get_tracer("bench.http.server", "0.2.0")
@@ -148,7 +162,7 @@ def _init_mmap_otel(
         sdk.force_flush()
         sdk.shutdown()
 
-    return tracer, meter, otel_logger, flush, shutdown
+    return tracer, meter, otel_logger, sdk.meter_provider, flush, shutdown
 
 
 def _make_log_emitter(otel_logger: Any, mode: str) -> Callable[[str, str, dict[str, Any]], None]:
@@ -203,17 +217,18 @@ def create_app() -> tuple[Flask, Callable[[], None]]:
     mode = os.environ.get("OTEL_MODE", "mmap").strip().lower()
     service_name = os.environ.get("OTEL_SERVICE_NAME", f"bench-python-{mode}")
     instance_id = os.environ.get("HOSTNAME", f"python-{mode}")
+    metric_interval_ms = _env_int("OTEL_METRIC_EXPORT_INTERVAL_MS", 1000)
+    enable_runtime_metrics = _env_bool("OTLP_MMAP_ENABLE_RUNTIME_METRICS", True)
 
     if mode == "pure":
         endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4317")
         bsp_delay_ms = _env_int("OTEL_BSP_SCHEDULE_DELAY_MS", 1000)
-        metric_interval_ms = _env_int("OTEL_METRIC_EXPORT_INTERVAL_MS", 1000)
         blrp_delay_ms = _env_int("OTEL_BLRP_SCHEDULE_DELAY_MS", 1000)
         print(
-            f"Starting Python Benchmark Server: mode=pure endpoint={endpoint} service={service_name}",
+            f"Starting Python Benchmark Server: mode=pure endpoint={endpoint} service={service_name} runtime_metrics={enable_runtime_metrics}",
             flush=True,
         )
-        tracer, meter, otel_logger, flush_fn, shutdown_fn = _init_pure_otel(
+        tracer, meter, otel_logger, meter_provider, flush_fn, raw_shutdown_fn = _init_pure_otel(
             service_name,
             instance_id,
             endpoint,
@@ -225,17 +240,41 @@ def create_app() -> tuple[Flask, Callable[[], None]]:
         mmap_file = os.environ.get("OTLP_MMAP_FILE", "/otlp/export/python.otlp")
         preset = os.environ.get("OTLP_MMAP_PRESET", "standard")
         print(
-            f"Starting Python Benchmark Server: mode=mmap file={mmap_file} preset={preset} service={service_name}",
+            f"Starting Python Benchmark Server: mode=mmap file={mmap_file} preset={preset} service={service_name} runtime_metrics={enable_runtime_metrics}",
             flush=True,
         )
-        tracer, meter, otel_logger, flush_fn, shutdown_fn = _init_mmap_otel(
+        tracer, meter, otel_logger, meter_provider, flush_fn, raw_shutdown_fn = _init_mmap_otel(
             service_name,
             instance_id,
             mmap_file,
             preset,
+            metric_interval_ms,
         )
     else:
         raise ValueError(f"Unsupported OTEL_MODE={mode!r} (expected 'pure' or 'mmap')")
+
+    system_metrics_instrumentor: Any = None
+    if enable_runtime_metrics:
+        from opentelemetry.instrumentation.system_metrics import (
+            SystemMetricsInstrumentor,
+        )
+
+        system_metrics_instrumentor = SystemMetricsInstrumentor()
+        system_metrics_instrumentor.instrument(meter_provider=meter_provider)
+
+    shut_down = False
+
+    def shutdown_fn() -> None:
+        nonlocal shut_down
+        if shut_down:
+            return
+        shut_down = True
+        if system_metrics_instrumentor is not None:
+            try:
+                system_metrics_instrumentor.uninstrument()
+            except Exception:
+                pass
+        raw_shutdown_fn()
 
     atexit.register(shutdown_fn)
 

@@ -15,6 +15,7 @@ import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Scope;
+import io.opentelemetry.instrumentation.runtimetelemetry.RuntimeTelemetry;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -67,28 +68,30 @@ public final class BenchmarkHttpServer {
         int threads = envInt("HTTP_THREADS", 16);
         String serviceName = env("OTEL_SERVICE_NAME", "bench-java-" + mode);
         String instanceId = env("HOSTNAME", "java-" + mode);
+        long metricIntervalMs = envLong("OTEL_METRIC_EXPORT_INTERVAL_MS", 1000L);
+        boolean enableRuntimeMetrics = envBool("OTLP_MMAP_ENABLE_RUNTIME_METRICS", true);
 
         OtelHandle handle;
         if ("pure".equals(mode)) {
             String endpoint = env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4317");
             long bspDelayMs = envLong("OTEL_BSP_SCHEDULE_DELAY_MS", 1000L);
-            long metricIntervalMs = envLong("OTEL_METRIC_EXPORT_INTERVAL_MS", 1000L);
             long blrpDelayMs = envLong("OTEL_BLRP_SCHEDULE_DELAY_MS", 1000L);
-            System.out.printf("Starting Java Benchmark Server: mode=pure endpoint=%s port=%d threads=%d%n",
-                    endpoint, port, threads);
+            System.out.printf("Starting Java Benchmark Server: mode=pure endpoint=%s port=%d threads=%d runtimeMetrics=%b%n",
+                    endpoint, port, threads, enableRuntimeMetrics);
             handle = PureOtelFactory.create(
                     serviceName, instanceId, endpoint, bspDelayMs, metricIntervalMs, blrpDelayMs);
         } else if ("mmap".equals(mode)) {
             String mmapFile = env("OTLP_MMAP_FILE", "/otlp/export/java.otlp");
             String preset = env("OTLP_MMAP_PRESET", "standard");
-            System.out.printf("Starting Java Benchmark Server: mode=mmap file=%s preset=%s port=%d threads=%d%n",
-                    mmapFile, preset, port, threads);
-            handle = MmapOtelFactory.create(serviceName, instanceId, mmapFile, preset);
+            System.out.printf("Starting Java Benchmark Server: mode=mmap file=%s preset=%s port=%d threads=%d runtimeMetrics=%b%n",
+                    mmapFile, preset, port, threads, enableRuntimeMetrics);
+            handle = MmapOtelFactory.create(serviceName, instanceId, mmapFile, preset, metricIntervalMs);
         } else {
             throw new IllegalArgumentException("Unsupported OTEL_MODE=" + mode + " (expected 'pure' or 'mmap')");
         }
 
         OpenTelemetry otel = handle.openTelemetry();
+        RuntimeTelemetry runtimeTelemetry = enableRuntimeMetrics ? RuntimeTelemetry.create(otel) : null;
         Tracer tracer = otel.getTracer("bench.http.server", "0.2.0");
         Meter meter = otel.getMeter("bench.http.server");
         Logger logger = otel.getLogsBridge().get("bench.http.server");
@@ -177,6 +180,9 @@ public final class BenchmarkHttpServer {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop(1);
             executor.shutdown();
+            if (runtimeTelemetry != null) {
+                runtimeTelemetry.close();
+            }
             handle.close();
             shutdownLatch.countDown();
         }, "shutdown-hook"));
@@ -242,5 +248,20 @@ public final class BenchmarkHttpServer {
     private static long envLong(String key, long defaultVal) {
         String v = System.getenv(key);
         return (v == null || v.isEmpty()) ? defaultVal : Long.parseLong(v.trim());
+    }
+
+    private static boolean envBool(String key, boolean defaultVal) {
+        String v = System.getenv(key);
+        if (v == null || v.isBlank()) {
+            return defaultVal;
+        }
+        String norm = v.trim().toLowerCase(Locale.ROOT);
+        if ("true".equals(norm) || "1".equals(norm) || "yes".equals(norm)) {
+            return true;
+        }
+        if ("false".equals(norm) || "0".equals(norm) || "no".equals(norm)) {
+            return false;
+        }
+        return defaultVal;
     }
 }
