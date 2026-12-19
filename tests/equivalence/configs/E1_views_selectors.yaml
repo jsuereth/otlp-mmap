@@ -1,0 +1,41 @@
+# Scenario E1: View selectors (case-insensitive glob, ?, unit, instrument_type, meter identity), rename & description.
+file_format: "1.0"
+
+meter_provider:
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+  views:
+    - selector:
+        instrument_name: "http.server.*"
+      stream:
+        name: "http.server.renamed"
+        description: "Renamed via wildcard view"
+    - selector:
+        instrument_name: "db.?.time"
+        unit: "ms"
+      stream:
+        name: "db.query.time_ms"
+        description: "Matched single-char glob and unit"
+    - selector:
+        instrument_type: counter
+        meter_name: "e1.special.meter"
+        meter_version: "2.0.0"
+        meter_schema_url: "https://opentelemetry.io/schemas/1.28.0"
+      stream:
+        name: "e1.meter.matched"
+        description: "Matched by full meter identity"
+
+distribution:
+  otlp_mmap:
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

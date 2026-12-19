@@ -2821,6 +2821,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "otlp-mmap-equivalence"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "opentelemetry-proto",
+ "otlp-mmap-collector",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "otlp-mmap-pybindings"
 version = "0.2.0"
 dependencies = [

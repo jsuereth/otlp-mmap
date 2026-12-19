@@ -1,0 +1,22 @@
+# Scenario B7: Batch processor with long schedule_delay (5000ms) & small batch size (16) drained cleanly on shutdown.
+file_format: "1.0"
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 5000
+        export_timeout: 5000
+        max_export_batch_size: 16
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

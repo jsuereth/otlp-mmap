@@ -1,0 +1,40 @@
+# Scenario H1_otap: OTAP/gRPC export parity across traces, metrics, and logs.
+file_format: "1.0"
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otap_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otap_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+logger_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otap_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otap
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

@@ -1,0 +1,25 @@
+# Scenario B6_shared_sdk: shared_sdk_config: true accepts tracer_provider.sampler without post-sampling.
+file_format: "1.0"
+
+tracer_provider:
+  sampler:
+    always_off: {}
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    shared_sdk_config: true
+    allow_collector_post_sampling: false
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

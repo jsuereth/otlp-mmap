@@ -1,0 +1,28 @@
+# Scenario E5: Reader default cardinality_limits (5) and per-view aggregation_cardinality_limit (3) with overflow bucket.
+file_format: "1.0"
+
+meter_provider:
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        cardinality_limits:
+          default: 5
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+  views:
+    - selector:
+        instrument_name: "e5.view_limited"
+      stream:
+        aggregation_cardinality_limit: 3
+
+distribution:
+  otlp_mmap:
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

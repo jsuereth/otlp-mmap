@@ -1,0 +1,65 @@
+# Scenario A5: ${ENV:-default} substitution, $$ escape, leading underscore, no double-sub, and type coercion.
+file_format: "1.0"
+
+resource:
+  attributes:
+    - name: env.svc
+      value: ${OTLP_EQ_ENV_SVC:-default-svc}
+    - name: env.fallback
+      value: ${OTLP_EQ_UNSET:-fallback-val}
+    - name: env.escaped
+      value: "$$LITERAL"
+    - name: env.leading_underscore
+      value: ${_OTLP_EQ_LEADING_UNDERSCORE:-missing}
+    - name: env.no_double_sub
+      value: ${OTLP_EQ_NO_DOUBLE_SUB:-missing}
+    - name: env.int
+      value: ${OTLP_EQ_ENV_INT:-0}
+      type: int
+    - name: env.bool
+      value: ${OTLP_EQ_ENV_BOOL:-false}
+      type: bool
+    - name: env.double
+      value: ${OTLP_EQ_ENV_DOUBLE:-0.0}
+      type: double
+    - name: env.str_coerced
+      value: ${OTLP_EQ_ENV_INT:-0}
+      type: string
+
+meter_provider:
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+logger_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: fill_missing
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

@@ -1,0 +1,56 @@
+# Scenario A4: Resource Entities (entity_refs) preserved & protected under fill_missing merge.
+file_format: "1.0"
+
+resource:
+  attributes:
+    - name: service.name
+      value: yaml-override-attempt
+    - name: cloud.provider
+      value: gcp
+  entities:
+    - type: k8s.cluster
+      schema_url: "https://opentelemetry.io/schemas/1.28.0"
+      identifying_attributes:
+        - name: k8s.cluster.name
+          value: eq-cluster
+      descriptive_attributes:
+        - name: k8s.cluster.region
+          value: us-central1
+
+meter_provider:
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+logger_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: fill_missing
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
