@@ -22,8 +22,9 @@
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
 use crate::config::RedactedHeaders;
 use crate::exporter::{
-    OtlpCompression, apply_redacted_headers, is_oversized_resource_exhausted_msg,
-    is_plaintext_non_loopback, is_status_retryable, normalize_endpoint,
+    MAX_BACKOFF, OtlpCompression, RetryDecision, apply_redacted_headers, classify_grpc_status,
+    is_oversized_resource_exhausted_msg, is_plaintext_non_loopback, is_status_retryable,
+    jittered_backoff, normalize_endpoint,
 };
 use crate::otap_views::{ProtoLogsView, ProtoMetricsView, ProtoTracesView};
 use anyhow::Result;
@@ -178,8 +179,9 @@ pub enum OtapError {
 /// Returns `true` if an [`OtapError`] represents a transient failure safe to retry
 /// by reopening the bidirectional Arrow stream (`R-12`).
 ///
-/// Permanent rejections (such as `InvalidArgument`, `Unimplemented`, `PermissionDenied`,
-/// encoding errors, and oversized `ResourceExhausted` payloads) are NOT retried.
+/// Permanent rejections (such as `InvalidArgument`, `Internal`, `Unimplemented`,
+/// `PermissionDenied`, encoding errors, and `ResourceExhausted` gRPC errors without
+/// `google.rpc.RetryInfo`) are NOT retried.
 pub fn is_otap_error_retryable(err: &OtapError) -> bool {
     match err {
         OtapError::Transport(_)
@@ -197,8 +199,14 @@ pub fn is_otap_error_retryable(err: &OtapError) -> bool {
             | StatusCode::DeadlineExceeded
             | StatusCode::Aborted
             | StatusCode::Canceled => true,
+            // OTAP's `BatchStatus` protobuf message carries no `google.rpc.Status` details or
+            // `RetryInfo`, so retain the oversized-payload guard for in-stream rejections.
             StatusCode::ResourceExhausted => !is_oversized_resource_exhausted_msg(status_message),
-            _ => false,
+            StatusCode::Ok
+            | StatusCode::InvalidArgument
+            | StatusCode::PermissionDenied
+            | StatusCode::Internal
+            | StatusCode::Unauthenticated => false,
         },
         OtapError::OtlpEncode(_)
         | OtapError::OtlpDecode(_)
@@ -721,14 +729,22 @@ impl OtapGrpcExporter {
                     // a fresh stream with synchronized Arrow IPC schemas and delta dictionaries.
                     *guard = None;
                     if attempt < self.max_retries && is_otap_error_retryable(&err) {
-                        if self.sleep_or_cancelled(backoff).await {
+                        let retry_delay = match &err {
+                            OtapError::GrpcStatus(status) => match classify_grpc_status(status) {
+                                RetryDecision::Retry { retry_delay } => retry_delay,
+                                RetryDecision::DoNotRetry => None,
+                            },
+                            _ => None,
+                        };
+                        let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                        if self.sleep_or_cancelled(delay).await {
                             return Err(OtapError::Cancelled {
                                 signal: signal.as_str(),
                                 cause: err.to_string(),
                             }
                             .into());
                         }
-                        backoff = (backoff * 2).min(Duration::from_secs(2));
+                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                         continue;
                     }
                     return Err(err.into());
@@ -1243,11 +1259,21 @@ mod tests {
         assert!(is_otap_error_retryable(&OtapError::OutboundStreamClosed {
             batch_id: 1
         }));
-        assert!(is_otap_error_retryable(&OtapError::BatchRejected {
-            batch_id: 1,
-            status_code: StatusCode::Unavailable,
-            status_message: "backend overloaded".to_owned(),
-        }));
+        for code in [
+            StatusCode::Unavailable,
+            StatusCode::DeadlineExceeded,
+            StatusCode::Aborted,
+            StatusCode::Canceled,
+        ] {
+            assert!(
+                is_otap_error_retryable(&OtapError::BatchRejected {
+                    batch_id: 1,
+                    status_code: code,
+                    status_message: "transient".to_owned(),
+                }),
+                "BatchRejected({code:?}) should be retryable"
+            );
+        }
         assert!(!is_otap_error_retryable(&OtapError::BatchRejected {
             batch_id: 1,
             status_code: StatusCode::ResourceExhausted,
@@ -1258,14 +1284,55 @@ mod tests {
             status_code: StatusCode::ResourceExhausted,
             status_message: "queue backpressure".to_owned(),
         }));
-        assert!(!is_otap_error_retryable(&OtapError::BatchRejected {
-            batch_id: 1,
-            status_code: StatusCode::InvalidArgument,
-            status_message: "malformed batch".to_owned(),
-        }));
-        assert!(!is_otap_error_retryable(&OtapError::GrpcStatus(
-            tonic::Status::unimplemented("OTAP not enabled on server")
-        )));
+        for code in [
+            StatusCode::InvalidArgument,
+            StatusCode::PermissionDenied,
+            StatusCode::Internal,
+            StatusCode::Unauthenticated,
+        ] {
+            assert!(
+                !is_otap_error_retryable(&OtapError::BatchRejected {
+                    batch_id: 1,
+                    status_code: code,
+                    status_message: "permanent".to_owned(),
+                }),
+                "BatchRejected({code:?}) must NOT be retryable"
+            );
+        }
+
+        // gRPC stream-level statuses align with the exact OTel OTLP/gRPC retry matrix.
+        for code in [
+            tonic::Code::Cancelled,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Aborted,
+            tonic::Code::OutOfRange,
+            tonic::Code::Unavailable,
+            tonic::Code::DataLoss,
+        ] {
+            assert!(
+                is_otap_error_retryable(&OtapError::GrpcStatus(tonic::Status::new(
+                    code,
+                    "transient",
+                ))),
+                "GrpcStatus({code:?}) should be retryable"
+            );
+        }
+        for code in [
+            tonic::Code::Internal,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unimplemented,
+            tonic::Code::PermissionDenied,
+            tonic::Code::Unauthenticated,
+            tonic::Code::ResourceExhausted,
+        ] {
+            assert!(
+                !is_otap_error_retryable(&OtapError::GrpcStatus(tonic::Status::new(
+                    code,
+                    "permanent or missing retry info",
+                ))),
+                "GrpcStatus({code:?}) without RetryInfo must NOT be retryable"
+            );
+        }
     }
 
     #[test]

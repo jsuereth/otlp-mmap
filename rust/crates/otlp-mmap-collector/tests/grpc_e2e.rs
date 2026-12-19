@@ -1085,3 +1085,313 @@ async fn collector_grpc_exports_exemplar_filtered_attributes_and_resets_cumulati
         );
     }
 }
+
+#[tokio::test]
+async fn otlp_exporter_does_not_retry_partial_success_across_all_signals() {
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsPartialSuccess;
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess;
+    use otlp_mmap_collector::OtlpGrpcExporter;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Default)]
+    struct PartialSuccessServer {
+        metrics_calls: Arc<AtomicUsize>,
+        traces_calls: Arc<AtomicUsize>,
+        logs_calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl MetricsService for PartialSuccessServer {
+        async fn export(
+            &self,
+            _request: Request<ExportMetricsServiceRequest>,
+        ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+            self.metrics_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(ExportMetricsServiceResponse {
+                partial_success: Some(ExportMetricsPartialSuccess {
+                    rejected_data_points: 2,
+                    error_message: "2 invalid metric points".to_owned(),
+                }),
+            }))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl TraceService for PartialSuccessServer {
+        async fn export(
+            &self,
+            _request: Request<ExportTraceServiceRequest>,
+        ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+            self.traces_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(ExportTraceServiceResponse {
+                partial_success: Some(ExportTracePartialSuccess {
+                    rejected_spans: 0,
+                    error_message: "deprecated span attribute".to_owned(),
+                }),
+            }))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl LogsService for PartialSuccessServer {
+        async fn export(
+            &self,
+            _request: Request<ExportLogsServiceRequest>,
+        ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+            self.logs_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(ExportLogsServiceResponse {
+                partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: 4,
+                    error_message: String::new(),
+                }),
+            }))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = PartialSuccessServer::default();
+    let srv_clone = srv.clone();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(srv_clone.clone()))
+            .add_service(TraceServiceServer::new(srv_clone.clone()))
+            .add_service(LogsServiceServer::new(srv_clone))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    // Test with retries enabled (non-final attempt path) and with max_retries == 0 (final move path).
+    for (idx, max_retries) in [3usize, 0usize].into_iter().enumerate() {
+        let exporter = OtlpGrpcExporter::new(format!("http://{addr}"), max_retries).unwrap();
+        exporter
+            .export_metrics(ExportMetricsServiceRequest::default())
+            .await
+            .unwrap();
+        exporter
+            .export_traces(ExportTraceServiceRequest::default())
+            .await
+            .unwrap();
+        exporter
+            .export_logs(ExportLogsServiceRequest::default())
+            .await
+            .unwrap();
+
+        let expected = idx + 1;
+        assert_eq!(srv.metrics_calls.load(Ordering::SeqCst), expected);
+        assert_eq!(srv.traces_calls.load(Ordering::SeqCst), expected);
+        assert_eq!(srv.logs_calls.load(Ordering::SeqCst), expected);
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn otlp_exporter_honors_retry_info_delay_and_spec_status_codes() {
+    use otlp_mmap_collector::OtlpGrpcExporter;
+    use prost::Message;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+    use tokio::sync::Notify;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestRpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<TestAny>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestAny {
+        #[prost(string, tag = "1")]
+        type_url: String,
+        #[prost(bytes = "vec", tag = "2")]
+        value: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestRetryInfo {
+        #[prost(message, optional, tag = "1")]
+        retry_delay: Option<TestDuration>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestDuration {
+        #[prost(int64, tag = "1")]
+        seconds: i64,
+        #[prost(int32, tag = "2")]
+        nanos: i32,
+    }
+
+    fn status_with_retry_info(code: tonic::Code, msg: &str, secs: i64, nanos: i32) -> Status {
+        let info = TestRetryInfo {
+            retry_delay: Some(TestDuration {
+                seconds: secs,
+                nanos,
+            }),
+        };
+        let rpc_status = TestRpcStatus {
+            code: code as i32,
+            message: msg.to_owned(),
+            details: vec![TestAny {
+                type_url: "type.googleapis.com/google.rpc.RetryInfo".to_owned(),
+                value: info.encode_to_vec(),
+            }],
+        };
+        Status::with_details(code, msg, rpc_status.encode_to_vec().into())
+    }
+
+    #[derive(Clone)]
+    struct ScriptedMetricsServer {
+        responses: Arc<Mutex<VecDeque<Result<(), Status>>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl MetricsService for ScriptedMetricsServer {
+        async fn export(
+            &self,
+            _request: Request<ExportMetricsServiceRequest>,
+        ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.responses.lock().pop_front().unwrap_or(Ok(()));
+            next.map(|()| {
+                Response::new(ExportMetricsServiceResponse {
+                    partial_success: None,
+                })
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let responses = Arc::new(Mutex::new(VecDeque::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let srv = ScriptedMetricsServer {
+        responses: Arc::clone(&responses),
+        calls: Arc::clone(&calls),
+    };
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(srv))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let exporter = OtlpGrpcExporter::new(format!("http://{addr}"), 3).unwrap();
+
+    // 1. ResourceExhausted WITHOUT RetryInfo MUST NOT be retried.
+    calls.store(0, Ordering::SeqCst);
+    responses
+        .lock()
+        .push_back(Err(Status::resource_exhausted("no retry info")));
+    let err = exporter
+        .export_metrics(ExportMetricsServiceRequest::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no retry info"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Internal MUST NOT be retried per OTLP/gRPC spec.
+    calls.store(0, Ordering::SeqCst);
+    responses
+        .lock()
+        .push_back(Err(Status::internal("server bug")));
+    let err = exporter
+        .export_metrics(ExportMetricsServiceRequest::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("server bug"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. ResourceExhausted WITH RetryInfo(150ms) MUST retry and honor the server delay (> default 50ms).
+    calls.store(0, Ordering::SeqCst);
+    {
+        let mut q = responses.lock();
+        q.push_back(Err(status_with_retry_info(
+            tonic::Code::ResourceExhausted,
+            "throttled",
+            0,
+            150_000_000,
+        )));
+        q.push_back(Ok(()));
+    }
+    let t0 = Instant::now();
+    exporter
+        .export_metrics(ExportMetricsServiceRequest::default())
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "expected RetryInfo 150ms delay to be honored, elapsed = {elapsed:?}"
+    );
+
+    // 4. Cancelled / OutOfRange / DataLoss MUST retry and succeed.
+    for code in [
+        tonic::Code::Cancelled,
+        tonic::Code::OutOfRange,
+        tonic::Code::DataLoss,
+    ] {
+        calls.store(0, Ordering::SeqCst);
+        {
+            let mut q = responses.lock();
+            q.push_back(Err(Status::new(code, "transient")));
+            q.push_back(Ok(()));
+        }
+        exporter
+            .export_metrics(ExportMetricsServiceRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "{code:?} should be retried once and succeed"
+        );
+    }
+
+    // 5. Large RetryInfo delay (30s) MUST remain immediately shutdown-cancellable.
+    calls.store(0, Ordering::SeqCst);
+    responses.lock().push_back(Err(status_with_retry_info(
+        tonic::Code::Unavailable,
+        "long backoff",
+        30,
+        0,
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let exporter_sd = OtlpGrpcExporter::new(format!("http://{addr}"), 3)
+        .unwrap()
+        .with_shutdown(Arc::clone(&shutdown), Arc::clone(&notify));
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        shutdown.store(true, Ordering::Release);
+        notify.notify_waiters();
+    });
+    let t_sd = Instant::now();
+    let err = exporter_sd
+        .export_metrics(ExportMetricsServiceRequest::default())
+        .await
+        .unwrap_err();
+    cancel_task.await.unwrap();
+    assert!(
+        err.to_string().contains("cancelled during shutdown"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        t_sd.elapsed() < Duration::from_secs(2),
+        "shutdown must cancel long RetryInfo sleep promptly, took {:?}",
+        t_sd.elapsed()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
