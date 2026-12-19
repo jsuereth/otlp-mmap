@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
+use crate::config::{RedactedHeaders, SignalExporterSpec};
 use crate::otap::{IpcCompression, OtapGrpcExporter};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::{
@@ -17,7 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tonic::Request;
 use tonic::codec::CompressionEncoding;
+use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
 
 /// Wire-level gRPC compression applied to OTLP/gRPC exports (`--otlp-compression` /
@@ -82,6 +85,21 @@ pub enum TelemetryExporter {
 }
 
 impl TelemetryExporter {
+    /// Creates a lazy-connecting exporter from a declarative [`SignalExporterSpec`].
+    pub fn from_spec(spec: &SignalExporterSpec, max_retries: usize) -> Result<Self> {
+        let exp = Self::new(
+            spec.protocol,
+            &spec.endpoint,
+            max_retries,
+            spec.otap_ipc_compression,
+        )?
+        .with_otlp_compression(spec.otlp_compression)
+        .with_otap_grpc_compression(spec.otap_grpc_compression)
+        .with_timeout(spec.timeout)
+        .with_headers(spec.headers.clone());
+        Ok(exp)
+    }
+
     /// Creates a lazy-connecting exporter for the selected `protocol`.
     pub fn new(
         protocol: ExportProtocol,
@@ -96,6 +114,24 @@ impl TelemetryExporter {
                 max_retries,
                 otap_ipc_compression,
             )?))),
+        }
+    }
+
+    /// Configures per-request / per-batch export timeout.
+    #[must_use]
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        match self {
+            Self::Otlp(e) => Self::Otlp(e.with_timeout(timeout)),
+            Self::Otap(e) => Self::Otap(Box::new(e.with_ack_timeout(timeout))),
+        }
+    }
+
+    /// Configures gRPC request headers (values redacted in logs/Debug).
+    #[must_use]
+    pub fn with_headers(self, headers: RedactedHeaders) -> Self {
+        match self {
+            Self::Otlp(e) => Self::Otlp(e.with_headers(headers)),
+            Self::Otap(e) => Self::Otap(Box::new(e.with_headers(headers))),
         }
     }
 
@@ -195,6 +231,8 @@ pub struct OtlpGrpcExporter {
     endpoint: String,
     channel: Channel,
     compression: OtlpCompression,
+    timeout: Duration,
+    headers: RedactedHeaders,
     max_retries: usize,
     initial_backoff: Duration,
     shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
@@ -218,10 +256,33 @@ impl OtlpGrpcExporter {
             endpoint,
             channel,
             compression: OtlpCompression::None,
+            timeout: Duration::from_secs(10),
+            headers: RedactedHeaders::default(),
             max_retries,
             initial_backoff: Duration::from_millis(50),
             shutdown: None,
         })
+    }
+
+    /// Configures per-request export timeout.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Configures gRPC metadata headers attached to every export RPC.
+    #[must_use]
+    pub fn with_headers(mut self, headers: RedactedHeaders) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    fn build_request<T>(&self, payload: T) -> Request<T> {
+        let mut req = Request::new(payload);
+        req.set_timeout(self.timeout);
+        apply_redacted_headers(&mut req, &self.headers);
+        req
     }
 
     /// Configures wire-level gRPC compression (`none`, `gzip`, or `zstd`).
@@ -268,17 +329,16 @@ impl OtlpGrpcExporter {
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
             let is_last = attempt == self.max_retries;
-            let payload = if is_last {
+            if is_last {
                 // Zero-clone move on final attempt (or when max_retries == 0)!
                 return client
-                    .export(req)
+                    .export(self.build_request(req))
                     .await
                     .map(|_| ())
                     .map_err(|e| anyhow::anyhow!("OTLP metrics export failed: {e}"));
-            } else {
-                req.clone()
-            };
-            match client.export(payload).await {
+            }
+            let payload = req.clone();
+            match client.export(self.build_request(payload)).await {
                 Ok(_) => return Ok(()),
                 Err(status) if is_status_retryable(&status) => {
                     if self.sleep_or_cancelled(backoff).await {
@@ -304,16 +364,15 @@ impl OtlpGrpcExporter {
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
             let is_last = attempt == self.max_retries;
-            let payload = if is_last {
+            if is_last {
                 return client
-                    .export(req)
+                    .export(self.build_request(req))
                     .await
                     .map(|_| ())
                     .map_err(|e| anyhow::anyhow!("OTLP traces export failed: {e}"));
-            } else {
-                req.clone()
-            };
-            match client.export(payload).await {
+            }
+            let payload = req.clone();
+            match client.export(self.build_request(payload)).await {
                 Ok(_) => return Ok(()),
                 Err(status) if is_status_retryable(&status) => {
                     if self.sleep_or_cancelled(backoff).await {
@@ -339,16 +398,15 @@ impl OtlpGrpcExporter {
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
             let is_last = attempt == self.max_retries;
-            let payload = if is_last {
+            if is_last {
                 return client
-                    .export(req)
+                    .export(self.build_request(req))
                     .await
                     .map(|_| ())
                     .map_err(|e| anyhow::anyhow!("OTLP logs export failed: {e}"));
-            } else {
-                req.clone()
-            };
-            match client.export(payload).await {
+            }
+            let payload = req.clone();
+            match client.export(self.build_request(payload)).await {
                 Ok(_) => return Ok(()),
                 Err(status) if is_status_retryable(&status) => {
                     if self.sleep_or_cancelled(backoff).await {
@@ -364,6 +422,22 @@ impl OtlpGrpcExporter {
             }
         }
         Ok(())
+    }
+}
+
+/// Attaches configured ASCII gRPC headers from [`RedactedHeaders`] to a tonic request.
+pub(crate) fn apply_redacted_headers<T>(req: &mut Request<T>, headers: &RedactedHeaders) {
+    if headers.is_empty() {
+        return;
+    }
+    let meta = req.metadata_mut();
+    for (k, v) in headers.entries() {
+        if let (Ok(key), Ok(val)) = (
+            MetadataKey::from_bytes(k.as_bytes()),
+            MetadataValue::try_from(v.as_str()),
+        ) {
+            meta.insert(key, val);
+        }
     }
 }
 

@@ -2,9 +2,11 @@
 //! across cached Dictionary v2 reads, Codec `0x01`/`0x02` decoding, and warm `MetricStorage`
 //! aggregation (ADR-003 / ADR-004 / NFR-4).
 
-use otlp_mmap_collector::MetricStorage;
+use otlp_mmap_collector::config::parse_config_str;
+use otlp_mmap_collector::{EventCollector, MetricStorage};
 use otlp_mmap_core::codec01::{
-    MeasurementWrite, MetricValue, decode_measurement, encode_measurement,
+    LogEventWrite, MeasurementWrite, MetricValue, decode_log_event, decode_measurement,
+    encode_log_event, encode_measurement,
 };
 use otlp_mmap_core::codec02::{MetricsBatchBuilder, decode_metrics_batch};
 use otlp_mmap_core::dict_codec::{
@@ -12,8 +14,9 @@ use otlp_mmap_core::dict_codec::{
 };
 use otlp_mmap_core::file::{MmapReader, MmapWriter};
 use otlp_mmap_core::layout::FileConfig;
-use otlp_mmap_core::tlv::{AnyValueRef, OwnedAnyValue, OwnedTlvAttr, TlvAttrRef};
+use otlp_mmap_core::tlv::{AnyValueRef, OwnedAnyValue, OwnedTlvAttr, SpanContext, TlvAttrRef};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 
@@ -286,5 +289,273 @@ fn steady_state_metric_aggregation_and_dict_cache_zero_allocs() {
         (drain_allocs, drain_bytes),
         (0, 0),
         "R-01 atomic snapshot copy ring drain + decode + aggregation must perform 0 heap allocations"
+    );
+
+    // 6. Verify 0.00 allocs with active pre-compiled Declarative Views & LoggerConfig!
+    audit_precompiled_views_and_logger_config_zero_allocs(
+        &writer,
+        dict,
+        scope_ref,
+        metric_ref,
+        aset_ref,
+        k1,
+        k2,
+        k3,
+        k4,
+        &buf_aset[..len_aset],
+        &buf_inline[..len_inline],
+        &inline_attrs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_precompiled_views_and_logger_config_zero_allocs(
+    writer: &MmapWriter,
+    dict: &otlp_mmap_core::dict::DictionaryReader,
+    scope_ref: u32,
+    metric_ref: u32,
+    _aset_ref_1: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+    k4: u32,
+    buf_aset_1: &[u8],
+    buf_inline: &[u8],
+    inline_attrs: &[TlvAttrRef<'_>],
+) {
+    let d = writer.dict();
+    // Second distinct AttributeSet differing only in `server.address` (which the View drops!).
+    let aset_ref_2 = d
+        .write_attribute_set(&AttributeSetEntry {
+            attributes: vec![
+                OwnedTlvAttr {
+                    key_ref: k1 as u64,
+                    value: OwnedAnyValue::String("GET".into()),
+                },
+                OwnedTlvAttr {
+                    key_ref: k2 as u64,
+                    value: OwnedAnyValue::String("/api/v1/items".into()),
+                },
+                OwnedTlvAttr {
+                    key_ref: k3 as u64,
+                    value: OwnedAnyValue::Int(200),
+                },
+                OwnedTlvAttr {
+                    key_ref: k4 as u64,
+                    value: OwnedAnyValue::String("prod-99".into()),
+                },
+            ],
+        })
+        .unwrap();
+    let mut buf_aset_2 = [0u8; 256];
+    let len_aset_2 = encode_measurement(
+        &mut buf_aset_2,
+        &MeasurementWrite {
+            metric_ref,
+            time_unix_nano: 1_700_000_002_000_000_000,
+            value: MetricValue::Double(22.5),
+            no_recorded_value: false,
+            attr_set_ref: Some(aset_ref_2),
+            span_context: Some(SpanContext {
+                trace_id: [1; 16],
+                span_id: [2; 8],
+                flags: 0x01,
+            }),
+            attrs: &[],
+        },
+    )
+    .unwrap();
+
+    // 6a. 10 non-matching views active -> 0.00 allocs
+    let cfg_nm = parse_config_str(
+        r#"
+file_format: "1.0"
+meter_provider:
+  views:
+    - { selector: { instrument_name: "db.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "rpc.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "jvm.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "process.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "system.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "messaging.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "gen_ai.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "net.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "dns.*" }, stream: { aggregation: { drop: {} } } }
+    - { selector: { instrument_name: "tls.*" }, stream: { aggregation: { drop: {} } } }
+"#,
+    )
+    .unwrap();
+    let mut st_nm = MetricStorage::with_policies(
+        1_700_000_000_000_000_000,
+        None,
+        Arc::clone(&cfg_nm.views),
+        cfg_nm.exemplar_filter,
+        cfg_nm.temporality_preference,
+        cfg_nm.default_histogram_aggregation,
+        cfg_nm.cardinality_limits,
+        Arc::clone(&cfg_nm.resource_merger),
+    );
+    st_nm.record_measurement_view(&decode_measurement(buf_aset_1).unwrap(), dict);
+    st_nm.record_measurement_view(&decode_measurement(buf_inline).unwrap(), dict);
+    reset_allocs();
+    for _ in 0..5_000 {
+        st_nm.record_measurement_view(&decode_measurement(buf_aset_1).unwrap(), dict);
+        st_nm.record_measurement_view(&decode_measurement(buf_inline).unwrap(), dict);
+    }
+    assert_eq!(
+        read_allocs(),
+        (0, 0),
+        "10 non-matching views active must perform 0 steady-state heap allocations"
+    );
+
+    // 6b. Drop view -> 0.00 allocs
+    let cfg_drop = parse_config_str(
+        r#"
+file_format: "1.0"
+meter_provider:
+  views:
+    - { selector: { instrument_name: "http.server.*" }, stream: { aggregation: { drop: {} } } }
+"#,
+    )
+    .unwrap();
+    let mut st_drop = MetricStorage::with_policies(
+        1_700_000_000_000_000_000,
+        None,
+        Arc::clone(&cfg_drop.views),
+        cfg_drop.exemplar_filter,
+        cfg_drop.temporality_preference,
+        cfg_drop.default_histogram_aggregation,
+        cfg_drop.cardinality_limits,
+        Arc::clone(&cfg_drop.resource_merger),
+    );
+    st_drop.record_measurement_view(&decode_measurement(buf_aset_1).unwrap(), dict);
+    assert_eq!(st_drop.metric_count(), 0);
+    reset_allocs();
+    for _ in 0..10_000 {
+        st_drop.record_measurement_view(&decode_measurement(buf_aset_1).unwrap(), dict);
+        st_drop.record_measurement_view(&decode_measurement(buf_inline).unwrap(), dict);
+    }
+    assert_eq!(
+        read_allocs(),
+        (0, 0),
+        "Drop view hot path must perform 0 heap allocations"
+    );
+
+    // 6c. Attribute-filtering view + attr_set_ref dedup collapse + multi-view fan-out (2 views) -> 0.00 allocs!
+    let cfg_multi = parse_config_str(
+        r#"
+file_format: "1.0"
+meter_provider:
+  exemplar_filter: trace_based
+  views:
+    - selector: { instrument_name: "http.server.duration" }
+      stream:
+        name: "http.server.duration.explicit"
+        attribute_keys:
+          included: ["http.method", "http.route", "http.status"]
+          excluded: ["server.*"]
+    - selector: { instrument_name: "http.server.duration" }
+      stream:
+        name: "http.server.duration.exp"
+        aggregation:
+          base2_exponential_bucket_histogram:
+            max_size: 160
+            max_scale: 4
+        attribute_keys:
+          included: ["http.method", "http.status"]
+"#,
+    )
+    .unwrap();
+    let mut st_multi = MetricStorage::with_policies(
+        1_700_000_000_000_000_000,
+        None,
+        Arc::clone(&cfg_multi.views),
+        cfg_multi.exemplar_filter,
+        cfg_multi.temporality_preference,
+        cfg_multi.default_histogram_aggregation,
+        cfg_multi.cardinality_limits,
+        Arc::clone(&cfg_multi.resource_merger),
+    );
+    // Warm cold registration + cold key_decision_cache + cold attr_set_ref dedup
+    st_multi.record_measurement_view(&decode_measurement(buf_aset_1).unwrap(), dict);
+    st_multi.record_measurement_view(
+        &decode_measurement(&buf_aset_2[..len_aset_2]).unwrap(),
+        dict,
+    );
+    st_multi.record_measurement_view(&decode_measurement(buf_inline).unwrap(), dict);
+    // Verify aset_ref_1 & aset_ref_2 collapsed onto 1 series per view (2 regular series per view = 4 total)
+    assert_eq!(st_multi.metric_count(), 2);
+    assert_eq!(st_multi.series_count(), 4);
+
+    reset_allocs();
+    for _ in 0..5_000 {
+        st_multi.record_measurement_view(&decode_measurement(buf_aset_1).unwrap(), dict);
+        st_multi.record_measurement_view(
+            &decode_measurement(&buf_aset_2[..len_aset_2]).unwrap(),
+            dict,
+        );
+        st_multi.record_measurement_view(&decode_measurement(buf_inline).unwrap(), dict);
+    }
+    assert_eq!(
+        read_allocs(),
+        (0, 0),
+        "Multi-view fan-out + attribute_keys filter + attr_set_ref dedup + inline stack probe must perform 0 steady-state heap allocations"
+    );
+
+    // 6d. Scope-cached LoggerConfig filtering -> 0.00 allocs on dropped logs!
+    let cfg_log = parse_config_str(
+        r#"
+file_format: "1.0"
+logger_provider:
+  logger_configurator/development:
+    default_config:
+      enabled: true
+      minimum_severity: warn
+      trace_based: true
+"#,
+    )
+    .unwrap();
+    let mut log_col = EventCollector::with_policies(
+        2048,
+        256,
+        cfg_log.log_limits,
+        Arc::clone(&cfg_log.logger_configurator),
+        Default::default(),
+        Arc::clone(&cfg_log.resource_merger),
+    );
+    let mut buf_log = [0u8; 512];
+    let len_log = encode_log_event(
+        &mut buf_log,
+        &LogEventWrite {
+            scope_ref,
+            time_unix_nano: 1_700_000_001_000_000_000,
+            observed_time_unix_nano: None,
+            severity_number: 5, // DEBUG -> filtered out before body/attr decode!
+            severity_text: Some("DEBUG"),
+            event_name_ref: None,
+            dropped_attributes_count: None,
+            span_context: Some(SpanContext {
+                trace_id: [1; 16],
+                span_id: [2; 8],
+                flags: 0x01,
+            }),
+            body: Some(AnyValueRef::String("debug body that must never allocate")),
+            attrs: inline_attrs,
+        },
+    )
+    .unwrap();
+    // Warm scope_config_cache once
+    log_col.record_log_view(&decode_log_event(&buf_log[..len_log]).unwrap(), dict);
+    assert_eq!(log_col.len(), 0);
+    assert_eq!(log_col.filtered_records(), 1);
+
+    reset_allocs();
+    for _ in 0..10_000 {
+        log_col.record_log_view(&decode_log_event(&buf_log[..len_log]).unwrap(), dict);
+    }
+    assert_eq!(
+        read_allocs(),
+        (0, 0),
+        "Scope-cached LoggerConfig filtered log path must perform 0 heap allocations"
     );
 }

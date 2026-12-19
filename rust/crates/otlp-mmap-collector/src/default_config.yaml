@@ -1,0 +1,69 @@
+# Default OpenTelemetry Declarative Configuration for otlp-mmap-collector.
+# Inspect via `otlp-mmap-collector --print-default-config` or supply a custom file
+# with `--config <path>` (or `OTEL_CONFIG_FILE=<path>`).
+file_format: "1.0"
+
+attribute_limits:
+  attribute_count_limit: 128
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: ${OTLP_MMAP_METRIC_INTERVAL_MS:-1000}
+        timeout: 10000
+        cardinality_limits:
+          default: 2000
+
+tracer_provider:
+  limits:
+    attribute_count_limit: 128
+    event_count_limit: 128
+    link_count_limit: 128
+    event_attribute_count_limit: 128
+    link_attribute_count_limit: 128
+  processors:
+    - batch:
+        schedule_delay: ${OTLP_MMAP_FLUSH_INTERVAL_MS:-1000}
+        export_timeout: 10000
+        max_export_batch_size: 4096
+
+logger_provider:
+  limits:
+    attribute_count_limit: 128
+  processors:
+    - batch:
+        schedule_delay: ${OTLP_MMAP_FLUSH_INTERVAL_MS:-1000}
+        export_timeout: 10000
+        max_export_batch_size: 2048
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: fill_missing
+    shutdown_drain_grace_ms: ${OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS:-0}
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/otlp/export}
+      watch_subdirs: ${OTLP_MMAP_WATCH_SUBDIRS:-false}
+      max_files_per_subdir: ${OTLP_MMAP_MAX_FILES_PER_SUBDIR:-4}
+      max_active_files: 128
+      sigbus_guard: ${OTLP_MMAP_SIGBUS_GUARD:-true}
+      max_inflight_spans: 16384
+      span_stale_timeout_ms: 60000
+      default_policy: default
+    export:
+      default_protocol: ${OTLP_MMAP_EXPORT_PROTOCOL:-otlp}
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+      default_compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
+      otap_ipc_compression: ${OTLP_MMAP_OTAP_IPC_COMPRESSION:-zstd}
+      otap_grpc_compression: ${OTLP_MMAP_OTAP_GRPC_COMPRESSION:-zstd}
+      concurrency: ${OTLP_MMAP_EXPORT_CONCURRENCY:-1}
+      connections: ${OTLP_MMAP_EXPORT_CONNECTIONS:-0}
+      file_priority_scope: ${OTLP_MMAP_FILE_PRIORITY_SCOPE:-pod}
+      max_retries: ${OTLP_MMAP_MAX_RETRIES:-3}
+    policies:
+      default:
+        priority: normal
+        export_backpressure: ${OTLP_MMAP_EXPORT_BACKPRESSURE:-drop}
+        queue_cap: ${OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP:-64}
+        priority_signals: ${OTLP_MMAP_PRIORITY_SIGNALS:-}

@@ -4,19 +4,28 @@ use crate::compact::{
     CompactAnyValue, CompactAttr, CompactAttrVec, CompactLogRecord, CompactLogsBatch,
     CompactResource, CompactResourceLogs, CompactScope, CompactScopeLogs, CompactStr,
 };
+use crate::config::{
+    CompiledLanePolicy, CompiledLoggerConfigurator, EntityResourceMerger, LaneBackpressureMode,
+    LogLimits, ResolvedLoggerConfig,
+};
 use ahash::{AHashMap, RandomState};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use otlp_mmap_core::codec01::LogEventView;
 use otlp_mmap_core::codec02::{LogAuxView, LogsBatchView};
 use otlp_mmap_core::dict::DictionaryReader;
+use otlp_mmap_core::shm::now_unix_nanos;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Default maximum distinct `scope_ref` buckets buffered per log batch (`R-11`).
 pub const DEFAULT_MAX_SCOPE_BUCKETS: usize = 256;
 const LINEAR_BUCKET_THRESHOLD: usize = 8;
+const MAX_SCOPE_CONFIG_CACHE: usize = 4096;
+const MAX_MERGED_RESOURCE_CACHE: usize = 256;
 
 /// Flat per-scope bucket collector with a single-scope fast path (ADR-004),
-/// O(1) indexed lookup above 8 scopes, compact dictionary-interned records, and strict
+/// O(1) indexed lookup above 8 scopes, per-`scope_ref` cached `logger_configurator`,
+/// Entity-aware Resource merging, compact dictionary-interned records, and strict
 /// batch/bucket caps (`R-11`).
 pub struct EventCollector {
     /// `(scope_ref, Vec<CompactLogRecord>)` buckets. Fast path checks `last_scope_idx` first.
@@ -29,6 +38,15 @@ pub struct EventCollector {
     max_batch_size: usize,
     max_buckets: usize,
     dropped_records: u64,
+    filtered_records: u64,
+    shed_records: u64,
+    limits: LogLimits,
+    logger_configurator: Arc<CompiledLoggerConfigurator>,
+    scope_config_cache: AHashMap<u32, ResolvedLoggerConfig>,
+    lane_policy: CompiledLanePolicy,
+    shedding_active: bool,
+    resource_merger: Arc<EntityResourceMerger>,
+    merged_resource_cache: AHashMap<u32, (Option<CompactResource>, CompactStr)>,
 }
 
 impl EventCollector {
@@ -37,6 +55,24 @@ impl EventCollector {
     }
 
     pub fn with_limits(max_batch_size: usize, max_buckets: usize) -> Self {
+        Self::with_policies(
+            max_batch_size,
+            max_buckets,
+            LogLimits::default(),
+            Arc::new(CompiledLoggerConfigurator::default()),
+            CompiledLanePolicy::default(),
+            Arc::new(EntityResourceMerger::default()),
+        )
+    }
+
+    pub fn with_policies(
+        max_batch_size: usize,
+        max_buckets: usize,
+        limits: LogLimits,
+        logger_configurator: Arc<CompiledLoggerConfigurator>,
+        lane_policy: CompiledLanePolicy,
+        resource_merger: Arc<EntityResourceMerger>,
+    ) -> Self {
         Self {
             buckets: Vec::with_capacity(4),
             bucket_index: None,
@@ -46,7 +82,64 @@ impl EventCollector {
             max_batch_size: max_batch_size.max(1),
             max_buckets: max_buckets.max(1),
             dropped_records: 0,
+            filtered_records: 0,
+            shed_records: 0,
+            limits,
+            logger_configurator,
+            scope_config_cache: AHashMap::new(),
+            lane_policy,
+            shedding_active: false,
+            resource_merger,
+            merged_resource_cache: AHashMap::new(),
         }
+    }
+
+    /// Updates collector-side queue-pressure shedding state based on the file's export queue fill.
+    #[inline]
+    pub fn set_queue_fill_pct(&mut self, fill_pct: u8) {
+        self.shedding_active = self.lane_policy.backpressure == LaneBackpressureMode::Shed
+            && fill_pct >= self.lane_policy.shed_watermark_pct;
+    }
+
+    /// Updates the logs lane backpressure/shedding policy (e.g., when a `service_name` policy rule matches).
+    #[inline]
+    pub fn set_lane_policy(&mut self, lane_policy: CompiledLanePolicy) {
+        self.lane_policy = lane_policy;
+    }
+
+    #[inline]
+    pub fn filtered_records(&self) -> u64 {
+        self.filtered_records
+    }
+
+    #[inline]
+    pub fn shed_records(&self) -> u64 {
+        self.shed_records
+    }
+
+    /// Resolves and caches the `ResolvedLoggerConfig` for an immutable `scope_ref` (O(1), 0 allocs warm).
+    #[inline]
+    fn resolve_scope_config(
+        &mut self,
+        scope_ref: u32,
+        dict: &DictionaryReader,
+    ) -> ResolvedLoggerConfig {
+        if self.logger_configurator.is_passthrough() {
+            return ResolvedLoggerConfig::default();
+        }
+        if let Some(&cfg) = self.scope_config_cache.get(&scope_ref) {
+            return cfg;
+        }
+        let cfg = dict
+            .get_scope(scope_ref)
+            .ok()
+            .and_then(|s| dict.get_string(s.name_ref).ok())
+            .map(|name| self.logger_configurator.resolve_scope_name(name.as_str()))
+            .unwrap_or(self.logger_configurator.default_config);
+        if self.scope_config_cache.len() < MAX_SCOPE_CONFIG_CACHE {
+            self.scope_config_cache.insert(scope_ref, cfg);
+        }
+        cfg
     }
 
     #[inline]
@@ -131,10 +224,24 @@ impl EventCollector {
 
     /// Ingests a Codec `0x01` `LogEventView` directly into compact per-scope buckets.
     pub fn record_log_view(&mut self, view: &LogEventView<'_>, dict: &DictionaryReader) {
+        // Zero-alloc pre-decode logger_configurator & queue-shedding gates!
+        let scope_cfg = self.resolve_scope_config(view.scope_ref, dict);
+        if !scope_cfg.should_keep(view.severity_number, view.span_context) {
+            self.filtered_records = self.filtered_records.saturating_add(1);
+            return;
+        }
+        if self.shedding_active
+            && view.severity_number > 0
+            && view.severity_number < self.lane_policy.min_severity
+        {
+            self.shed_records = self.shed_records.saturating_add(1);
+            return;
+        }
         if self.total_records >= self.max_batch_size {
             self.dropped_records = self.dropped_records.saturating_add(1);
             return;
         }
+        let lim = self.limits;
         let event_name = view
             .event_name_ref
             .map(|r| CompactStr::from_dict_ref(dict, r))
@@ -143,19 +250,32 @@ impl EventCollector {
             .body
             .as_ref()
             .map(|b| CompactAnyValue::from_tlv_view(b, dict));
-        let attributes: CompactAttrVec = view
-            .attrs()
-            .flatten()
-            .map(|a| CompactAttr::from_tlv_view(&a, dict))
-            .collect();
+        let mut attributes = CompactAttrVec::new();
+        let mut extra_dropped = 0u32;
+        for a in view.attrs().flatten() {
+            if attributes.len() < lim.attribute_count_limit {
+                attributes.push(CompactAttr::from_tlv_view_with_limit(
+                    &a,
+                    dict,
+                    lim.attribute_value_length_limit,
+                ));
+            } else {
+                extra_dropped = extra_dropped.saturating_add(1);
+            }
+        }
         let (flags, trace_id, span_id) = match view.span_context {
             Some(ctx) => (ctx.flags, Some(ctx.trace_id), Some(ctx.span_id)),
             None => (0, None, None),
         };
 
+        let observed_time_unix_nano = match view.observed_time_unix_nano {
+            Some(ts) if ts != 0 => ts,
+            _ => now_unix_nanos(),
+        };
+
         let record = CompactLogRecord {
             time_unix_nano: view.time_unix_nano,
-            observed_time_unix_nano: view.observed_time_unix_nano.unwrap_or(0),
+            observed_time_unix_nano,
             severity_number: view.severity_number as i32,
             severity_text: view
                 .severity_text
@@ -163,7 +283,7 @@ impl EventCollector {
                 .unwrap_or(CompactStr::Empty),
             body,
             attributes,
-            dropped_attributes_count: view.dropped_attributes_count,
+            dropped_attributes_count: view.dropped_attributes_count.saturating_add(extra_dropped),
             flags,
             trace_id,
             span_id,
@@ -186,32 +306,51 @@ impl EventCollector {
         } else {
             Vec::new()
         };
+        let lim = self.limits;
+        let mut batch_observed_ns: Option<u64> = None;
 
         for row in 0..batch.row_count() {
+            let scope_ref = batch.scope_ref(row);
+            let sev = batch.severity_number(row);
+            let aux = if batch.row_flags(row) != 0 {
+                aux_entries.iter().find(|a| a.row_idx as usize == row)
+            } else {
+                None
+            };
+            let span_ctx = aux.and_then(|a| a.span_context);
+            let scope_cfg = self.resolve_scope_config(scope_ref, dict);
+            if !scope_cfg.should_keep(sev, span_ctx) {
+                self.filtered_records = self.filtered_records.saturating_add(1);
+                continue;
+            }
+            if self.shedding_active && sev > 0 && sev < self.lane_policy.min_severity {
+                self.shed_records = self.shed_records.saturating_add(1);
+                continue;
+            }
             if self.total_records >= self.max_batch_size {
                 self.dropped_records = self
                     .dropped_records
                     .saturating_add((batch.row_count() - row) as u64);
                 break;
             }
-            let scope_ref = batch.scope_ref(row);
             let event_name = CompactStr::from_dict_ref(dict, batch.event_name_ref(row));
             let body = batch
                 .body(row)
                 .ok()
                 .map(|b| CompactAnyValue::from_tlv_view(&b, dict));
-            let attributes: CompactAttrVec = batch
-                .csr
-                .row_attrs(row)
-                .flatten()
-                .map(|a| CompactAttr::from_tlv_view(&a, dict))
-                .collect();
-
-            let aux = if batch.row_flags(row) != 0 {
-                aux_entries.iter().find(|a| a.row_idx as usize == row)
-            } else {
-                None
-            };
+            let mut attributes = CompactAttrVec::new();
+            let mut extra_dropped = 0u32;
+            for a in batch.csr.row_attrs(row).flatten() {
+                if attributes.len() < lim.attribute_count_limit {
+                    attributes.push(CompactAttr::from_tlv_view_with_limit(
+                        &a,
+                        dict,
+                        lim.attribute_value_length_limit,
+                    ));
+                } else {
+                    extra_dropped = extra_dropped.saturating_add(1);
+                }
+            }
 
             let (
                 observed_time_unix_nano,
@@ -240,14 +379,20 @@ impl EventCollector {
                 None => (0, CompactStr::Empty, 0, 0, None, None),
             };
 
+            let observed_time_unix_nano = if observed_time_unix_nano == 0 {
+                *batch_observed_ns.get_or_insert_with(now_unix_nanos)
+            } else {
+                observed_time_unix_nano
+            };
+
             let record = CompactLogRecord {
                 time_unix_nano: batch.timestamp_ns(row),
                 observed_time_unix_nano,
-                severity_number: batch.severity_number(row) as i32,
+                severity_number: sev as i32,
                 severity_text,
                 body,
                 attributes,
-                dropped_attributes_count,
+                dropped_attributes_count: dropped_attributes_count.saturating_add(extra_dropped),
                 flags,
                 trace_id,
                 span_id,
@@ -293,14 +438,7 @@ impl EventCollector {
 
         let mut resource_logs = Vec::with_capacity(by_resource.len());
         for (res_ref, scope_logs) in by_resource {
-            let (resource, schema_url) = if res_ref != 0 {
-                dict.get_resource(res_ref)
-                    .map(|r| CompactResource::from_entry(&r, dict))
-                    .map(|(r, u)| (Some(r), u))
-                    .unwrap_or((None, CompactStr::Empty))
-            } else {
-                (None, CompactStr::Empty)
-            };
+            let (resource, schema_url) = self.resolve_merged_resource(res_ref, dict);
             resource_logs.push(CompactResourceLogs {
                 resource,
                 scope_logs,
@@ -309,6 +447,36 @@ impl EventCollector {
         }
 
         Some(CompactLogsBatch { resource_logs })
+    }
+
+    fn resolve_merged_resource(
+        &mut self,
+        res_ref: u32,
+        dict: &DictionaryReader,
+    ) -> (Option<CompactResource>, CompactStr) {
+        if self.resource_merger.is_noop() {
+            return if res_ref != 0 {
+                dict.get_resource(res_ref)
+                    .map(|r| CompactResource::from_entry(&r, dict))
+                    .map(|(r, u)| (Some(r), u))
+                    .unwrap_or((None, CompactStr::Empty))
+            } else {
+                (None, CompactStr::Empty)
+            };
+        }
+        if let Some(cached) = self.merged_resource_cache.get(&res_ref) {
+            return cached.clone();
+        }
+        let sdk_res = if res_ref != 0 {
+            dict.get_resource(res_ref).ok()
+        } else {
+            None
+        };
+        let merged = self.resource_merger.merge_compact(sdk_res.as_deref(), dict);
+        if self.merged_resource_cache.len() < MAX_MERGED_RESOURCE_CACHE {
+            self.merged_resource_cache.insert(res_ref, merged.clone());
+        }
+        merged
     }
 
     /// Drains all buffered log records into an OTLP `ExportLogsServiceRequest`.
