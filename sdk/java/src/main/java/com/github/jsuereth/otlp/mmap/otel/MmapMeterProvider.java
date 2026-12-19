@@ -127,18 +127,24 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
     }
 
     /**
-     * Triggers an immediate collection pass of all registered async observable callbacks.
+     * Triggers an immediate collection pass of all registered async observable callbacks
+     * and flushes any staged Codec {@code 0x02} rows recorded on this thread.
      */
     public void collectAsyncInstruments() {
         if (mmapFile.isClosed()) {
             return;
         }
+        boolean ranAny = false;
         for (Runnable cb : asyncCallbacks) {
+            ranAny = true;
             try {
                 cb.run();
             } catch (Exception ignored) {
                 // Keep collecting remaining callbacks
             }
+        }
+        if (ranAny && !mmapFile.isClosed()) {
+            mmapFile.flush();
         }
     }
 
@@ -685,14 +691,14 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public DoubleHistogramBuilder setExplicitBucketBoundariesAdvice(List<Double> bucketBoundaries) {
             if (bucketBoundaries != null) {
-                double[] tmp = new double[bucketBoundaries.size()];
+                double[] tmp = new double[Math.min(bucketBoundaries.size(), MAX_HISTOGRAM_BOUNDARIES)];
                 int count = 0;
                 for (Double v : bucketBoundaries) {
-                    if (v != null && Double.isFinite(v.doubleValue())) {
+                    if (v != null && Double.isFinite(v.doubleValue()) && count < tmp.length) {
                         tmp[count++] = v.doubleValue();
                     }
                 }
-                this.boundaries = count == tmp.length ? tmp : java.util.Arrays.copyOf(tmp, count);
+                this.boundaries = normalizeBoundaries(tmp, count);
             }
             return this;
         }
@@ -736,14 +742,14 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public LongHistogramBuilder setExplicitBucketBoundariesAdvice(List<Long> bucketBoundaries) {
             if (bucketBoundaries != null) {
-                double[] tmp = new double[bucketBoundaries.size()];
+                double[] tmp = new double[Math.min(bucketBoundaries.size(), MAX_HISTOGRAM_BOUNDARIES)];
                 int count = 0;
                 for (Long v : bucketBoundaries) {
-                    if (v != null) {
+                    if (v != null && count < tmp.length) {
                         tmp[count++] = v.doubleValue();
                     }
                 }
-                this.boundaries = count == tmp.length ? tmp : java.util.Arrays.copyOf(tmp, count);
+                this.boundaries = normalizeBoundaries(tmp, count);
             }
             return this;
         }
@@ -957,5 +963,20 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
             }
             recordDouble(metricRef, delta, key, null);
         }
+    }
+
+    private static double[] normalizeBoundaries(double[] raw, int count) {
+        if (count == 0) {
+            return new double[0];
+        }
+        double[] sorted = java.util.Arrays.copyOf(raw, count);
+        java.util.Arrays.sort(sorted);
+        int unique = 1;
+        for (int i = 1; i < sorted.length; i++) {
+            if (sorted[i] > sorted[unique - 1]) {
+                sorted[unique++] = sorted[i];
+            }
+        }
+        return unique == sorted.length ? sorted : java.util.Arrays.copyOf(sorted, unique);
     }
 }

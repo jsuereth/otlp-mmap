@@ -20,7 +20,8 @@ public final class MmapOtelFactory {
             String serviceName,
             String instanceId,
             String mmapFilePath,
-            String preset) throws IOException {
+            String preset,
+            long asyncMetricIntervalMs) throws IOException {
         MmapConfig config = switch (preset.toLowerCase(Locale.ROOT)) {
             case "edge", "2m" -> MmapConfig.edge2MiB();
             case "high", "high_throughput", "32m" -> MmapConfig.highThroughput32MiB();
@@ -31,6 +32,7 @@ public final class MmapOtelFactory {
         MmapOpenTelemetry otel = MmapOpenTelemetry.builder(Path.of(mmapFilePath))
                 .serviceName(serviceName)
                 .resourceAttribute("service.instance.id", instanceId)
+                .asyncMetricIntervalMs(asyncMetricIntervalMs)
                 .config(config)
                 .build();
 

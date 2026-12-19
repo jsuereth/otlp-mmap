@@ -788,7 +788,7 @@ class MmapMeterProvider(MeterProvider):
         client: OtlpMmapClient,
         *,
         owns_client: bool = False,
-        async_collect_interval_secs: float | None = None,
+        async_collect_interval_secs: float | None = 5.0,
         max_cached_meters: int = _MAX_CACHED_METERS,
     ) -> None:
         self._client = client
@@ -805,13 +805,11 @@ class MmapMeterProvider(MeterProvider):
             and math.isfinite(async_collect_interval_secs)
             and async_collect_interval_secs > 0
         ):
-            self._collect_thread = threading.Thread(
-                target=self._periodic_collect,
-                args=(async_collect_interval_secs,),
-                daemon=True,
-                name="otlp-mmap-async-metrics",
+            self._async_collect_interval_secs: float | None = float(
+                async_collect_interval_secs
             )
-            self._collect_thread.start()
+        else:
+            self._async_collect_interval_secs = None
 
     def _periodic_collect(self, interval_secs: float) -> None:
         while not self._stop_event.wait(interval_secs):
@@ -819,6 +817,7 @@ class MmapMeterProvider(MeterProvider):
                 break
             try:
                 self.collect()
+                self._client.flush()
             except Exception:
                 self._client.record_sdk_drop(1)
 
@@ -828,6 +827,19 @@ class MmapMeterProvider(MeterProvider):
         with self._lock:
             if len(self._async_instruments) < _MAX_ASYNC_INSTRUMENTS:
                 self._async_instruments.append(instrument)
+            if (
+                self._collect_thread is None
+                and self._async_collect_interval_secs is not None
+                and not self._stop_event.is_set()
+                and os.getpid() == self._creator_pid
+            ):
+                self._collect_thread = threading.Thread(
+                    target=self._periodic_collect,
+                    args=(self._async_collect_interval_secs,),
+                    daemon=True,
+                    name="otlp-mmap-async-metrics",
+                )
+                self._collect_thread.start()
 
     def get_meter(
         self,
