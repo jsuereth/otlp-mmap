@@ -4,13 +4,13 @@ use crate::compact::{
     CompactAttr, CompactAttrVec, CompactEvent, CompactLink, CompactResource, CompactResourceSpans,
     CompactScope, CompactScopeSpans, CompactSpan, CompactStr, CompactTracesBatch,
 };
-use ahash::{AHashMap, RandomState};
+use ahash::{AHashMap, AHashSet, RandomState};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use otlp_mmap_core::codec01::{LinkRecordView, SpanEventBodyView, SpanEventKind, SpanEventView};
 use otlp_mmap_core::codec02::{TraceAuxView, TracesBatchView};
 use otlp_mmap_core::dict::DictionaryReader;
 use otlp_mmap_core::tlv::TlvAttrIter;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,54 @@ pub const MAX_EVENTS_PER_SPAN: usize = 128;
 pub const MAX_LINKS_PER_SPAN: usize = 128;
 /// Default maximum completed spans buffered before triggering immediate export flush (`R-07`).
 pub const DEFAULT_MAX_COMPLETED_SPANS: usize = 4096;
+/// Default maximum recently-ended span keys tracked for post-`EndSpan` immutability (`R-07`).
+pub const MAX_RECENTLY_ENDED_SPANS: usize = 4096;
 
 type SpanKey = ([u8; 16], [u8; 8]);
+
+/// Bounded O(1) FIFO-set of recently ended or evicted span keys.
+/// Prevents post-`EndSpan` mutations or duplicate `EndSpan` events from resurrecting phantom spans
+/// while strictly bounding memory (`R-07`).
+struct RecentlyEndedSpans {
+    order: VecDeque<SpanKey>,
+    set: AHashSet<SpanKey>,
+    cap: usize,
+}
+
+impl RecentlyEndedSpans {
+    fn new(cap: usize) -> Self {
+        let initial = cap.min(256);
+        Self {
+            order: VecDeque::with_capacity(initial),
+            set: AHashSet::with_capacity(initial),
+            cap,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: &SpanKey) -> bool {
+        self.set.contains(key)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    #[inline]
+    fn record(&mut self, key: SpanKey) {
+        if self.cap == 0 || self.set.contains(&key) {
+            return;
+        }
+        if self.order.len() >= self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(key);
+        self.order.push_back(key);
+    }
+}
 
 struct InFlightSpan {
     scope_ref: u32,
@@ -141,6 +187,35 @@ impl InFlightSpan {
         }
     }
 
+    /// Applies a span status update enforcing the OpenTelemetry Traces SDK strict total order
+    /// **`Ok` (1) > `Error` (2) > `Unset` (0)** and description rules:
+    /// - `Unset` (0) (or any unknown status code) is ignored completely.
+    /// - Once `Ok` (1) is set, it is terminal and cannot be overwritten.
+    /// - Setting `Ok` (1) always clears `status_message` (description MUST NOT be stored for `Ok`).
+    /// - Setting `Error` (2) updates `status_code` and replaces `status_message`.
+    #[inline]
+    fn apply_status(&mut self, code: u8, msg: Option<&str>) {
+        if self.status_code == 1 {
+            return;
+        }
+        match code {
+            0 => {}
+            1 => {
+                self.status_code = 1;
+                self.status_message = CompactStr::Empty;
+                self.has_status = true;
+            }
+            2 => {
+                self.status_code = 2;
+                self.status_message = msg
+                    .map(CompactStr::from_str_opt)
+                    .unwrap_or(CompactStr::Empty);
+                self.has_status = true;
+            }
+            _ => {}
+        }
+    }
+
     #[inline]
     fn into_compact(self) -> (u32, CompactSpan) {
         (
@@ -174,6 +249,7 @@ impl InFlightSpan {
 /// and O(N) stale-span GC.
 pub struct ActiveSpans {
     inflight: HashMap<SpanKey, InFlightSpan, RandomState>,
+    recently_ended: RecentlyEndedSpans,
     completed_buckets: Vec<(u32, Vec<CompactSpan>)>,
     last_completed_scope_ref: u32,
     last_completed_bucket_idx: usize,
@@ -194,6 +270,7 @@ impl ActiveSpans {
     pub fn with_limits(max_inflight: usize, max_completed: usize, stale_timeout: Duration) -> Self {
         Self {
             inflight: HashMap::with_capacity_and_hasher(256, RandomState::new()),
+            recently_ended: RecentlyEndedSpans::new(MAX_RECENTLY_ENDED_SPANS),
             completed_buckets: Vec::with_capacity(4),
             last_completed_scope_ref: 0,
             last_completed_bucket_idx: usize::MAX,
@@ -210,6 +287,11 @@ impl ActiveSpans {
     #[inline]
     pub fn inflight_len(&self) -> usize {
         self.inflight.len()
+    }
+
+    #[inline]
+    pub fn recently_ended_len(&self) -> usize {
+        self.recently_ended.len()
     }
 
     #[inline]
@@ -309,6 +391,9 @@ impl ActiveSpans {
     /// Processes a Codec `0x01` `SpanEventView`.
     pub fn apply_event(&mut self, ev: &SpanEventView<'_>, dict: &DictionaryReader, now: Instant) {
         let key = (ev.trace_id, ev.span_id);
+        if self.recently_ended.contains(&key) {
+            return;
+        }
         match ev.body {
             SpanEventBodyView::StartSpan {
                 span_kind,
@@ -352,13 +437,7 @@ impl ActiveSpans {
                     span.scope_ref = ev.scope_ref;
                 }
                 span.end_time_unix_nano = ev.timestamp_ns;
-                if status_code != 0 || status_message.is_some() {
-                    span.status_code = status_code as i32;
-                    if let Some(msg) = status_message {
-                        span.status_message = CompactStr::from_str_opt(msg);
-                    }
-                    span.has_status = true;
-                }
+                span.apply_status(status_code, status_message);
                 span.dropped_attributes_count = span
                     .dropped_attributes_count
                     .saturating_add(dropped_attributes_count);
@@ -367,6 +446,7 @@ impl ActiveSpans {
                     .saturating_add(dropped_events_count);
                 span.dropped_links_count =
                     span.dropped_links_count.saturating_add(dropped_links_count);
+                self.recently_ended.record(key);
                 self.push_completed(span.into_compact());
             }
             SpanEventBodyView::ChangeSpanName { name } => {
@@ -412,11 +492,7 @@ impl ActiveSpans {
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
                 };
-                span.status_code = status_code as i32;
-                span.status_message = status_message
-                    .map(CompactStr::from_str_opt)
-                    .unwrap_or(CompactStr::Empty);
-                span.has_status = true;
+                span.apply_status(status_code, status_message);
                 span.last_updated = now;
             }
             SpanEventBodyView::AddEvent {
@@ -459,11 +535,14 @@ impl ActiveSpans {
             };
             let trace_id = batch.trace_id(row);
             let span_id = batch.span_id(row);
+            let key = (trace_id, span_id);
+            if self.recently_ended.contains(&key) {
+                continue;
+            }
             let scope_ref = batch.scope_ref(row);
             let ts = batch.timestamp_ns(row);
             let name = batch.name(row);
             let meta = batch.row_meta_low4(row);
-            let key = (trace_id, span_id);
             let attrs: CompactAttrVec = batch
                 .csr
                 .row_attrs(row)
@@ -516,13 +595,7 @@ impl ActiveSpans {
                         span.scope_ref = scope_ref;
                     }
                     span.end_time_unix_nano = ts;
-                    if meta != 0 || !name.is_empty() {
-                        span.status_code = meta as i32;
-                        if !name.is_empty() {
-                            span.status_message = CompactStr::from_str_opt(name);
-                        }
-                        span.has_status = true;
-                    }
+                    span.apply_status(meta, (!name.is_empty()).then_some(name));
                     if let Some(TraceAuxView::EndDroppedAux {
                         dropped_attributes_count,
                         dropped_events_count,
@@ -540,6 +613,7 @@ impl ActiveSpans {
                             .dropped_links_count
                             .saturating_add(*dropped_links_count);
                     }
+                    self.recently_ended.record(key);
                     self.push_completed(span.into_compact());
                 }
                 SpanEventKind::ChangeSpanName => {
@@ -582,9 +656,7 @@ impl ActiveSpans {
                     let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
                         continue;
                     };
-                    span.status_code = meta as i32;
-                    span.status_message = CompactStr::from_str_opt(name);
-                    span.has_status = true;
+                    span.apply_status(meta, (!name.is_empty()).then_some(name));
                     span.last_updated = now;
                 }
                 SpanEventKind::AddEvent => {
@@ -614,9 +686,11 @@ impl ActiveSpans {
     pub fn gc_stale_spans(&mut self, now: Instant) -> usize {
         let mut evicted = 0usize;
         let timeout = self.stale_timeout;
-        self.inflight.retain(|_, span| {
+        let recently_ended = &mut self.recently_ended;
+        self.inflight.retain(|&key, span| {
             let keep = now.duration_since(span.last_updated) < timeout;
             if !keep {
+                recently_ended.record(key);
                 evicted += 1;
             }
             keep
@@ -634,6 +708,7 @@ impl ActiveSpans {
             }
             for &(k, _) in &entries[..excess.min(entries.len())] {
                 if self.inflight.remove(&k).is_some() {
+                    self.recently_ended.record(k);
                     evicted += 1;
                 }
             }
@@ -644,7 +719,8 @@ impl ActiveSpans {
     /// Flushes any remaining in-flight spans as partial/salvaged spans (e.g., on producer crash/close).
     pub fn flush_inflight_on_shutdown(&mut self) {
         let remaining: Vec<_> = self.inflight.drain().collect();
-        for (_, span) in remaining {
+        for (key, span) in remaining {
+            self.recently_ended.record(key);
             self.push_completed_unbounded(span.into_compact());
         }
     }
@@ -738,5 +814,1079 @@ fn link_view_to_compact(link: &LinkRecordView<'_>, dict: &DictionaryReader) -> C
         attributes,
         dropped_attributes_count: link.dropped_attributes_count,
         flags: link.flags,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otlp_mmap_core::codec01::{
+        LinkRecordWrite, SpanEventBodyWrite, SpanEventWrite, decode_span_event, encode_span_event,
+    };
+    use otlp_mmap_core::codec02::{TraceAuxWrite, TracesBatchBuilder, decode_traces_batch};
+    use otlp_mmap_core::dict_codec::{ResourceEntry, ScopeEntry};
+    use otlp_mmap_core::file::{MmapReader, MmapWriter};
+    use otlp_mmap_core::layout::FileConfig;
+    use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+    use tempfile::tempdir;
+
+    fn test_dict() -> (tempfile::TempDir, MmapWriter, MmapReader, u32, u32) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("traces_test.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+        let k_ref = d.intern_string("test.key").unwrap();
+        let scope_name = d.intern_string("test.scope").unwrap();
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: scope_name,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+        let reader = MmapReader::open(&path).unwrap();
+        (dir, writer, reader, scope_ref, k_ref)
+    }
+
+    fn apply_c01(
+        spans: &mut ActiveSpans,
+        dict: &DictionaryReader,
+        now: Instant,
+        ev: &SpanEventWrite<'_>,
+    ) {
+        let mut buf = [0u8; 4096];
+        let len = encode_span_event(&mut buf, ev).unwrap();
+        spans.apply_event(&decode_span_event(&buf[..len]).unwrap(), dict, now);
+    }
+
+    fn apply_c02(
+        spans: &mut ActiveSpans,
+        dict: &DictionaryReader,
+        now: Instant,
+        builder: &TracesBatchBuilder,
+    ) {
+        let mut buf = [0u8; 8192];
+        let len = builder.finish(&mut buf).unwrap();
+        let batch = decode_traces_batch(&buf[..len]).unwrap();
+        spans.apply_batch(&batch, dict, now);
+    }
+
+    fn take_single_span(
+        spans: &mut ActiveSpans,
+        dict: &DictionaryReader,
+    ) -> opentelemetry_proto::tonic::trace::v1::Span {
+        let req = spans
+            .take_completed_otlp(dict)
+            .expect("expected completed batch");
+        assert_eq!(req.resource_spans.len(), 1);
+        assert_eq!(req.resource_spans[0].scope_spans.len(), 1);
+        assert_eq!(req.resource_spans[0].scope_spans[0].spans.len(), 1);
+        req.resource_spans[0].scope_spans[0].spans[0].clone()
+    }
+
+    fn make_key(id: u64) -> ([u8; 16], [u8; 8]) {
+        let mut trace_id = [0u8; 16];
+        trace_id[8..16].copy_from_slice(&(id + 1).to_be_bytes());
+        let span_id = (id + 1).to_be_bytes();
+        (trace_id, span_id)
+    }
+
+    #[test]
+    fn codec01_status_precedence_and_description_rules() {
+        let (_dir, _writer, reader, scope_ref, _) = test_dict();
+        let dict = reader.dict();
+        let now = Instant::now();
+        let mut spans = ActiveSpans::new(64, Duration::from_secs(60));
+
+        // 1. Unset -> Error("boom") -> Ok (clears msg) -> Error("ignored") -> Unset => Ok with empty msg
+        let (tid1, sid1) = make_key(1);
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid1,
+                span_id: sid1,
+                timestamp_ns: 100,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "s1",
+                    trace_state: None,
+                    attrs: &[],
+                },
+            },
+        );
+        for (code, msg) in [
+            (0, Some("unset-msg-ignored")),
+            (2, Some("boom")),
+            (1, Some("ok-msg-must-clear")),
+            (2, Some("ignored-after-ok")),
+            (0, Some("unset-after-ok")),
+            (9, Some("unknown-code")),
+        ] {
+            apply_c01(
+                &mut spans,
+                dict,
+                now,
+                &SpanEventWrite {
+                    scope_ref,
+                    trace_id: tid1,
+                    span_id: sid1,
+                    timestamp_ns: 110,
+                    body: SpanEventBodyWrite::SetStatus {
+                        status_code: code,
+                        status_message: msg,
+                    },
+                },
+            );
+        }
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid1,
+                span_id: sid1,
+                timestamp_ns: 200,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 0,
+                    dropped_counts: None,
+                    status_message: None,
+                },
+            },
+        );
+        let s1 = take_single_span(&mut spans, dict);
+        let st1 = s1.status.expect("status present");
+        assert_eq!(st1.code, 1);
+        assert_eq!(st1.message, "");
+
+        // 2. Error("first") -> Error("second") -> Unset => Error("second")
+        let (tid2, sid2) = make_key(2);
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid2,
+                span_id: sid2,
+                timestamp_ns: 100,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "s2",
+                    trace_state: None,
+                    attrs: &[],
+                },
+            },
+        );
+        for (code, msg) in [
+            (2, Some("first")),
+            (2, Some("second")),
+            (0, Some("unset-ignored")),
+        ] {
+            apply_c01(
+                &mut spans,
+                dict,
+                now,
+                &SpanEventWrite {
+                    scope_ref,
+                    trace_id: tid2,
+                    span_id: sid2,
+                    timestamp_ns: 120,
+                    body: SpanEventBodyWrite::SetStatus {
+                        status_code: code,
+                        status_message: msg,
+                    },
+                },
+            );
+        }
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid2,
+                span_id: sid2,
+                timestamp_ns: 200,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 0,
+                    dropped_counts: None,
+                    status_message: Some("end-unset-ignored"),
+                },
+            },
+        );
+        let s2 = take_single_span(&mut spans, dict);
+        let st2 = s2.status.expect("status present");
+        assert_eq!(st2.code, 2);
+        assert_eq!(st2.message, "second");
+
+        // 3. SetStatus(Ok) followed by EndSpan(Error("late")) stays Ok with empty message
+        let (tid3, sid3) = make_key(3);
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid3,
+                span_id: sid3,
+                timestamp_ns: 100,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "s3",
+                    trace_state: None,
+                    attrs: &[],
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid3,
+                span_id: sid3,
+                timestamp_ns: 110,
+                body: SpanEventBodyWrite::SetStatus {
+                    status_code: 1,
+                    status_message: Some("should be ignored"),
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid3,
+                span_id: sid3,
+                timestamp_ns: 200,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 2,
+                    dropped_counts: None,
+                    status_message: Some("late"),
+                },
+            },
+        );
+        let s3 = take_single_span(&mut spans, dict);
+        let st3 = s3.status.expect("status present");
+        assert_eq!(st3.code, 1);
+        assert_eq!(st3.message, "");
+
+        // 4. Unset only (with message) leaves status omitted/Unset with no description
+        let (tid4, sid4) = make_key(4);
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid4,
+                span_id: sid4,
+                timestamp_ns: 100,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "s4",
+                    trace_state: None,
+                    attrs: &[],
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid4,
+                span_id: sid4,
+                timestamp_ns: 110,
+                body: SpanEventBodyWrite::SetStatus {
+                    status_code: 0,
+                    status_message: Some("must be ignored"),
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid4,
+                span_id: sid4,
+                timestamp_ns: 200,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 0,
+                    dropped_counts: None,
+                    status_message: Some("must also be ignored"),
+                },
+            },
+        );
+        let s4 = take_single_span(&mut spans, dict);
+        assert!(s4.status.is_none());
+    }
+
+    #[test]
+    fn codec02_status_precedence_and_description_rules() {
+        let (_dir, _writer, reader, scope_ref, _) = test_dict();
+        let dict = reader.dict();
+        let now = Instant::now();
+        let mut spans = ActiveSpans::new(64, Duration::from_secs(60));
+
+        // 1. Unset -> Error("boom") -> Ok("should be ignored") -> Error("ignored") -> Unset => Ok("")
+        let (tid1, sid1) = make_key(10);
+        let mut b = TracesBatchBuilder::new(8192);
+        b.push_row(
+            100,
+            scope_ref,
+            1,
+            "c02-s1",
+            tid1,
+            sid1,
+            SpanEventKind::StartSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            105,
+            scope_ref,
+            0,
+            "unset-ignored",
+            tid1,
+            sid1,
+            SpanEventKind::SetStatus,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            110,
+            scope_ref,
+            0,
+            "boom",
+            tid1,
+            sid1,
+            SpanEventKind::SetStatus,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            120,
+            scope_ref,
+            0,
+            "should be ignored",
+            tid1,
+            sid1,
+            SpanEventKind::SetStatus,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            130,
+            scope_ref,
+            0,
+            "ignored",
+            tid1,
+            sid1,
+            SpanEventKind::SetStatus,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            140,
+            scope_ref,
+            0,
+            "still-ignored",
+            tid1,
+            sid1,
+            SpanEventKind::SetStatus,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            200,
+            scope_ref,
+            0,
+            "",
+            tid1,
+            sid1,
+            SpanEventKind::EndSpan,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        apply_c02(&mut spans, dict, now, &b);
+
+        let s1 = take_single_span(&mut spans, dict);
+        let st1 = s1.status.expect("status present");
+        assert_eq!(st1.code, 1);
+        assert_eq!(st1.message, "");
+
+        // 2. Error("first") -> Error("second") -> Unset => Error("second")
+        let (tid2, sid2) = make_key(11);
+        b.clear();
+        b.push_row(
+            100,
+            scope_ref,
+            1,
+            "c02-s2",
+            tid2,
+            sid2,
+            SpanEventKind::StartSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            110,
+            scope_ref,
+            0,
+            "first",
+            tid2,
+            sid2,
+            SpanEventKind::SetStatus,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            120,
+            scope_ref,
+            0,
+            "second",
+            tid2,
+            sid2,
+            SpanEventKind::SetStatus,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            130,
+            scope_ref,
+            0,
+            "unset",
+            tid2,
+            sid2,
+            SpanEventKind::SetStatus,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            200,
+            scope_ref,
+            0,
+            "end-unset",
+            tid2,
+            sid2,
+            SpanEventKind::EndSpan,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        apply_c02(&mut spans, dict, now, &b);
+
+        let s2 = take_single_span(&mut spans, dict);
+        let st2 = s2.status.expect("status present");
+        assert_eq!(st2.code, 2);
+        assert_eq!(st2.message, "second");
+
+        // 3. SetStatus(Ok, "should be ignored") followed by EndSpan(Error("late")) => Ok("")
+        let (tid3, sid3) = make_key(12);
+        b.clear();
+        b.push_row(
+            100,
+            scope_ref,
+            1,
+            "c02-s3",
+            tid3,
+            sid3,
+            SpanEventKind::StartSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            110,
+            scope_ref,
+            0,
+            "should be ignored",
+            tid3,
+            sid3,
+            SpanEventKind::SetStatus,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            200,
+            scope_ref,
+            0,
+            "late",
+            tid3,
+            sid3,
+            SpanEventKind::EndSpan,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        apply_c02(&mut spans, dict, now, &b);
+
+        let s3 = take_single_span(&mut spans, dict);
+        let st3 = s3.status.expect("status present");
+        assert_eq!(st3.code, 1);
+        assert_eq!(st3.message, "");
+
+        // 4. Error("boom") followed by EndSpan(Ok, "ignored") => Ok("")
+        let (tid4, sid4) = make_key(13);
+        b.clear();
+        b.push_row(
+            100,
+            scope_ref,
+            1,
+            "c02-s4",
+            tid4,
+            sid4,
+            SpanEventKind::StartSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            110,
+            scope_ref,
+            0,
+            "boom",
+            tid4,
+            sid4,
+            SpanEventKind::SetStatus,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            200,
+            scope_ref,
+            0,
+            "ok-desc-ignored",
+            tid4,
+            sid4,
+            SpanEventKind::EndSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        apply_c02(&mut spans, dict, now, &b);
+
+        let s4 = take_single_span(&mut spans, dict);
+        let st4 = s4.status.expect("status present");
+        assert_eq!(st4.code, 1);
+        assert_eq!(st4.message, "");
+    }
+
+    #[test]
+    fn codec01_post_end_immutability_prevents_phantom_resurrection() {
+        let (_dir, _writer, reader, scope_ref, k_ref) = test_dict();
+        let dict = reader.dict();
+        let now = Instant::now();
+        let mut spans = ActiveSpans::new(64, Duration::from_secs(60));
+        let (tid, sid) = make_key(100);
+
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 1000,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "original",
+                    trace_state: None,
+                    attrs: &[],
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2000,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 1,
+                    dropped_counts: None,
+                    status_message: None,
+                },
+            },
+        );
+        assert_eq!(spans.inflight_len(), 0);
+        assert_eq!(spans.completed_len(), 1);
+        assert_eq!(spans.recently_ended_len(), 1);
+
+        // Attempt every mutation + duplicate EndSpan + late StartSpan after EndSpan.
+        let attrs = [TlvAttrRef::new(k_ref as u64, AnyValueRef::String("late"))];
+        let links = [LinkRecordWrite {
+            trace_id: [0xAB; 16],
+            span_id: [0xCD; 8],
+            flags: 1,
+            dropped_attributes_count: 0,
+            trace_state: "",
+            attrs: &[],
+        }];
+        let late_events = [
+            SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2001,
+                body: SpanEventBodyWrite::ChangeSpanName { name: "mutated" },
+            },
+            SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2002,
+                body: SpanEventBodyWrite::UpdateAttributes {
+                    dropped_attributes_count: Some(1),
+                    attrs: &attrs,
+                },
+            },
+            SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2003,
+                body: SpanEventBodyWrite::AddEvent {
+                    dropped_attributes_count: None,
+                    name: "late-event",
+                    attrs: &attrs,
+                },
+            },
+            SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2004,
+                body: SpanEventBodyWrite::AddLink { links: &links },
+            },
+            SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2005,
+                body: SpanEventBodyWrite::SetStatus {
+                    status_code: 2,
+                    status_message: Some("late-error"),
+                },
+            },
+            SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2006,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 2,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "resurrected",
+                    trace_state: None,
+                    attrs: &[],
+                },
+            },
+            SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2007,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 2,
+                    dropped_counts: None,
+                    status_message: Some("dup-end"),
+                },
+            },
+        ];
+        for ev in &late_events {
+            apply_c01(&mut spans, dict, now, ev);
+        }
+
+        // No phantom span resurrected, and no duplicate completed span emitted!
+        assert_eq!(spans.inflight_len(), 0);
+        assert_eq!(spans.completed_len(), 1);
+        spans.flush_inflight_on_shutdown();
+        assert_eq!(spans.completed_len(), 1);
+
+        let span = take_single_span(&mut spans, dict);
+        assert_eq!(span.name, "original");
+        assert!(span.attributes.is_empty());
+        assert!(span.events.is_empty());
+        assert!(span.links.is_empty());
+        assert_eq!(span.status.as_ref().unwrap().code, 1);
+        assert_eq!(span.status.as_ref().unwrap().message, "");
+    }
+
+    #[test]
+    fn codec02_post_end_immutability_prevents_phantom_resurrection() {
+        let (_dir, _writer, reader, scope_ref, k_ref) = test_dict();
+        let dict = reader.dict();
+        let now = Instant::now();
+        let mut spans = ActiveSpans::new(64, Duration::from_secs(60));
+        let (tid, sid) = make_key(200);
+        let attrs = [TlvAttrRef::new(k_ref as u64, AnyValueRef::String("late"))];
+        let links = [LinkRecordWrite {
+            trace_id: [0xAB; 16],
+            span_id: [0xCD; 8],
+            flags: 1,
+            dropped_attributes_count: 0,
+            trace_state: "",
+            attrs: &[],
+        }];
+
+        // Put StartSpan, EndSpan, and immediate post-EndSpan mutations in the same batch!
+        let mut b = TracesBatchBuilder::new(8192);
+        b.push_row(
+            1000,
+            scope_ref,
+            1,
+            "original-c02",
+            tid,
+            sid,
+            SpanEventKind::StartSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            2000,
+            scope_ref,
+            0,
+            "",
+            tid,
+            sid,
+            SpanEventKind::EndSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            2001,
+            scope_ref,
+            0,
+            "mutated",
+            tid,
+            sid,
+            SpanEventKind::ChangeSpanName,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            2002,
+            scope_ref,
+            0,
+            "",
+            tid,
+            sid,
+            SpanEventKind::UpdateAttributes,
+            0,
+            &attrs,
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            2003,
+            scope_ref,
+            0,
+            "late-ev",
+            tid,
+            sid,
+            SpanEventKind::AddEvent,
+            0,
+            &attrs,
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            2004,
+            scope_ref,
+            0,
+            "",
+            tid,
+            sid,
+            SpanEventKind::AddLink,
+            0,
+            &[],
+            Some(TraceAuxWrite::LinksAux {
+                row_idx: 5,
+                links: &links,
+            }),
+        )
+        .unwrap();
+        b.push_row(
+            2005,
+            scope_ref,
+            0,
+            "late-err",
+            tid,
+            sid,
+            SpanEventKind::SetStatus,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            2006,
+            scope_ref,
+            0,
+            "dup-end",
+            tid,
+            sid,
+            SpanEventKind::EndSpan,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        apply_c02(&mut spans, dict, now, &b);
+
+        // Also send a subsequent batch with late mutations and duplicate EndSpan.
+        b.clear();
+        b.push_row(
+            3000,
+            scope_ref,
+            0,
+            "",
+            tid,
+            sid,
+            SpanEventKind::UpdateAttributes,
+            0,
+            &attrs,
+            None,
+        )
+        .unwrap();
+        b.push_row(
+            3001,
+            scope_ref,
+            0,
+            "dup-end-2",
+            tid,
+            sid,
+            SpanEventKind::EndSpan,
+            2,
+            &[],
+            None,
+        )
+        .unwrap();
+        apply_c02(&mut spans, dict, now, &b);
+
+        assert_eq!(spans.inflight_len(), 0);
+        assert_eq!(spans.completed_len(), 1);
+        spans.flush_inflight_on_shutdown();
+        assert_eq!(spans.completed_len(), 1);
+
+        let span = take_single_span(&mut spans, dict);
+        assert_eq!(span.name, "original-c02");
+        assert!(span.attributes.is_empty());
+        assert!(span.events.is_empty());
+        assert!(span.links.is_empty());
+        assert_eq!(span.status.as_ref().unwrap().code, 1);
+        assert_eq!(span.status.as_ref().unwrap().message, "");
+    }
+
+    #[test]
+    fn stale_evicted_span_is_recorded_in_recently_ended() {
+        let (_dir, _writer, reader, scope_ref, k_ref) = test_dict();
+        let dict = reader.dict();
+        let t0 = Instant::now();
+        let mut spans = ActiveSpans::new(16, Duration::from_secs(5));
+        let (tid, sid) = make_key(300);
+
+        apply_c01(
+            &mut spans,
+            dict,
+            t0,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 1000,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "stale-op",
+                    trace_state: None,
+                    attrs: &[],
+                },
+            },
+        );
+        assert_eq!(spans.inflight_len(), 1);
+
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(spans.gc_stale_spans(t1), 1);
+        assert_eq!(spans.inflight_len(), 0);
+        assert_eq!(spans.recently_ended_len(), 1);
+
+        // Stray update after stale eviction must NOT resurrect a phantom span.
+        let attrs = [TlvAttrRef::new(k_ref as u64, AnyValueRef::Int(1))];
+        apply_c01(
+            &mut spans,
+            dict,
+            t1,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 2000,
+                body: SpanEventBodyWrite::UpdateAttributes {
+                    dropped_attributes_count: None,
+                    attrs: &attrs,
+                },
+            },
+        );
+        assert_eq!(spans.inflight_len(), 0);
+        assert_eq!(spans.completed_len(), 0);
+    }
+
+    #[test]
+    fn recently_ended_fifo_ring_enforces_capacity_cap() {
+        // 1. Direct FIFO ring invariant check with tiny cap.
+        let mut ring = RecentlyEndedSpans::new(3);
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        let k3 = make_key(3);
+        let k4 = make_key(4);
+
+        ring.record(k1);
+        ring.record(k2);
+        ring.record(k3);
+        // Duplicate insert must be a no-op and must not desync order vs set.
+        ring.record(k2);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.order.len(), 3);
+        assert!(ring.contains(&k1));
+        assert!(ring.contains(&k2));
+        assert!(ring.contains(&k3));
+
+        // 4th distinct key evicts oldest (k1).
+        ring.record(k4);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.order.len(), 3);
+        assert!(!ring.contains(&k1));
+        assert!(ring.contains(&k2));
+        assert!(ring.contains(&k3));
+        assert!(ring.contains(&k4));
+
+        // 2. ActiveSpans bounded cap verification at MAX_RECENTLY_ENDED_SPANS (4096).
+        let (_dir, _writer, reader, scope_ref, _) = test_dict();
+        let dict = reader.dict();
+        let now = Instant::now();
+        let mut spans = ActiveSpans::with_limits(64, 64, Duration::from_secs(60));
+        let overflow = 64u64;
+        let total = (MAX_RECENTLY_ENDED_SPANS as u64) + overflow;
+
+        for i in 0..total {
+            let (tid, sid) = make_key(10_000 + i);
+            apply_c01(
+                &mut spans,
+                dict,
+                now,
+                &SpanEventWrite {
+                    scope_ref,
+                    trace_id: tid,
+                    span_id: sid,
+                    timestamp_ns: 1000 + i,
+                    body: SpanEventBodyWrite::EndSpan {
+                        status_code: 1,
+                        dropped_counts: None,
+                        status_message: None,
+                    },
+                },
+            );
+            if spans.is_completed_full() {
+                let _ = spans.take_completed_compact(dict);
+            }
+        }
+        let _ = spans.take_completed_compact(dict);
+
+        assert_eq!(spans.recently_ended_len(), MAX_RECENTLY_ENDED_SPANS);
+        assert_eq!(spans.recently_ended.order.len(), MAX_RECENTLY_ENDED_SPANS);
+
+        // Oldest keys (0..overflow) were evicted; newest keys (overflow..total) remain protected.
+        assert!(!spans.recently_ended.contains(&make_key(10_000)));
+        assert!(
+            !spans
+                .recently_ended
+                .contains(&make_key(10_000 + overflow - 1))
+        );
+        assert!(spans.recently_ended.contains(&make_key(10_000 + overflow)));
+        assert!(spans.recently_ended.contains(&make_key(10_000 + total - 1)));
     }
 }
