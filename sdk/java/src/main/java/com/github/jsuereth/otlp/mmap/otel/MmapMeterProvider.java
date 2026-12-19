@@ -64,6 +64,7 @@ import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
     public static final int MAX_SCOPES = 4_096;
+    public static final int MAX_TRACKED_ASYNC_SERIES = 4_096;
 
     private static final double[] DEFAULT_HISTOGRAM_BOUNDARIES = {
         0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0
@@ -526,10 +527,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public ObservableLongMeasurement buildObserver() {
             int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
-            return new ObservableLongMeasurement() {
-                @Override public void record(long value) { recordLong(ref, value, Attributes.empty(), null); }
-                @Override public void record(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }
-            };
+            return new DeltaTrackingLongObserver(ref, true);
         }
     }
 
@@ -572,10 +570,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public ObservableDoubleMeasurement buildObserver() {
             int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
-            return new ObservableDoubleMeasurement() {
-                @Override public void record(double value) { recordDouble(ref, value, Attributes.empty(), null); }
-                @Override public void record(double value, Attributes attributes) { recordDouble(ref, value, attributes, null); }
-            };
+            return new DeltaTrackingDoubleObserver(ref, true);
         }
     }
 
@@ -623,10 +618,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public ObservableLongMeasurement buildObserver() {
             int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0, DictionaryCodec.SumConfig.INSTANCE);
-            return new ObservableLongMeasurement() {
-                @Override public void record(long value) { recordLong(ref, value, Attributes.empty(), null); }
-                @Override public void record(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }
-            };
+            return new DeltaTrackingLongObserver(ref, false);
         }
     }
 
@@ -669,10 +661,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         @Override
         public ObservableDoubleMeasurement buildObserver() {
             int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0, DictionaryCodec.SumConfig.INSTANCE);
-            return new ObservableDoubleMeasurement() {
-                @Override public void record(double value) { recordDouble(ref, value, Attributes.empty(), null); }
-                @Override public void record(double value, Attributes attributes) { recordDouble(ref, value, attributes, null); }
-            };
+            return new DeltaTrackingDoubleObserver(ref, false);
         }
     }
 
@@ -866,6 +855,107 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                 @Override public void record(long value) { recordLong(ref, value, Attributes.empty(), null); }
                 @Override public void record(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }
             };
+        }
+    }
+
+    /**
+     * Converts OpenTelemetry asynchronous cumulative Sum observations ({@code ObservableLongCounter}
+     * and {@code ObservableLongUpDownCounter}) into exact deltas before writing to OTLP-MMAP,
+     * so {@code otlp-mmap-collector}'s additive {@code AggregationState::Sum} maintains exact
+     * cumulative totals without multi-collection inflation.
+     */
+    private final class DeltaTrackingLongObserver implements ObservableLongMeasurement {
+        private final int metricRef;
+        private final boolean monotonic;
+        private final java.util.HashMap<Attributes, Long> lastObserved = new java.util.HashMap<>();
+
+        DeltaTrackingLongObserver(int metricRef, boolean monotonic) {
+            this.metricRef = metricRef;
+            this.monotonic = monotonic;
+        }
+
+        @Override
+        public void record(long value) {
+            record(value, Attributes.empty());
+        }
+
+        @Override
+        public void record(long value, Attributes attributes) {
+            if (monotonic && value < 0L) {
+                return;
+            }
+            Attributes key = attributes == null ? Attributes.empty() : attributes;
+            long delta;
+            synchronized (lastObserved) {
+                Long prev = lastObserved.get(key);
+                if (prev == null) {
+                    if (lastObserved.size() >= MAX_TRACKED_ASYNC_SERIES) {
+                        mmapFile.metricsLane().recordDrop(0);
+                        return;
+                    }
+                    lastObserved.put(key, value);
+                    delta = value;
+                } else {
+                    long prevVal = prev.longValue();
+                    if (monotonic && value < prevVal) {
+                        return;
+                    }
+                    delta = value - prevVal;
+                    lastObserved.put(key, value);
+                }
+            }
+            recordLong(metricRef, delta, key, null);
+        }
+    }
+
+    /**
+     * Floating-point counterpart to {@link DeltaTrackingLongObserver} for
+     * {@code ObservableDoubleCounter} and {@code ObservableDoubleUpDownCounter}.
+     */
+    private final class DeltaTrackingDoubleObserver implements ObservableDoubleMeasurement {
+        private final int metricRef;
+        private final boolean monotonic;
+        private final java.util.HashMap<Attributes, Double> lastObserved = new java.util.HashMap<>();
+
+        DeltaTrackingDoubleObserver(int metricRef, boolean monotonic) {
+            this.metricRef = metricRef;
+            this.monotonic = monotonic;
+        }
+
+        @Override
+        public void record(double value) {
+            record(value, Attributes.empty());
+        }
+
+        @Override
+        public void record(double value, Attributes attributes) {
+            if (!Double.isFinite(value) || (monotonic && value < 0.0d)) {
+                return;
+            }
+            Attributes key = attributes == null ? Attributes.empty() : attributes;
+            double delta;
+            synchronized (lastObserved) {
+                Double prev = lastObserved.get(key);
+                if (prev == null) {
+                    if (lastObserved.size() >= MAX_TRACKED_ASYNC_SERIES) {
+                        mmapFile.metricsLane().recordDrop(0);
+                        return;
+                    }
+                    lastObserved.put(key, value);
+                    delta = value;
+                } else {
+                    double prevVal = prev.doubleValue();
+                    if (monotonic && value < prevVal) {
+                        return;
+                    }
+                    delta = value - prevVal;
+                    if (!Double.isFinite(delta)) {
+                        return;
+                    }
+                    lastObserved.put(key, value);
+                }
+            }
+            recordDouble(metricRef, delta, key, null);
         }
     }
 }

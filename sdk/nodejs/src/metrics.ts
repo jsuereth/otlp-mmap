@@ -37,6 +37,8 @@ const DEFAULT_HISTOGRAM_BOUNDARIES = [
   0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000,
 ];
 
+const MAX_TRACKED_ASYNC_SERIES = 4096;
+
 function safeValueKey(v: unknown): string | null {
   if (Array.isArray(v)) {
     try {
@@ -136,6 +138,10 @@ class MetricRecorder {
     this.client = client;
     this.metricRef = metricRef;
     this.isDouble = isDouble;
+  }
+
+  recordDrop(): void {
+    this.client.recordDrop(0);
   }
 
   record(value: number, attributes?: Attributes, ctx?: Context): void {
@@ -327,11 +333,15 @@ class MmapObservable<T extends Attributes = Attributes>
   implements ObservableCounter<T>, ObservableUpDownCounter<T>, ObservableGauge<T>
 {
   readonly recorder: MetricRecorder;
+  readonly isSum: boolean;
   readonly monotonic: boolean;
   private readonly callbacks = new Set<ObservableCallback<T>>();
+  // Bounded cumulative-to-delta tracking for async Sum instruments (N-07)
+  private readonly lastValues = new Map<string, number>();
 
-  constructor(recorder: MetricRecorder, monotonic = false) {
+  constructor(recorder: MetricRecorder, isSum = false, monotonic = false) {
     this.recorder = recorder;
+    this.isSum = isSum;
     this.monotonic = monotonic;
   }
 
@@ -343,12 +353,53 @@ class MmapObservable<T extends Attributes = Attributes>
     this.callbacks.delete(callback);
   }
 
+  observe(value: number, attributes?: T): void {
+    try {
+      if (!this.isSum) {
+        this.recorder.record(value, attributes);
+        return;
+      }
+      if (!Number.isFinite(value)) return;
+      const normalized = this.recorder.isDouble ? value : Math.trunc(value);
+      if (this.monotonic && normalized < 0) return;
+
+      let key = '';
+      if (attributes !== undefined) {
+        const canonical = canonicalAttrKey(attributes);
+        if (canonical === null) {
+          this.recorder.recordDrop();
+          return;
+        }
+        key = canonical;
+      }
+
+      const prev = this.lastValues.get(key);
+      let delta: number;
+      if (prev === undefined) {
+        if (this.lastValues.size >= MAX_TRACKED_ASYNC_SERIES) {
+          this.recorder.recordDrop();
+          return;
+        }
+        this.lastValues.set(key, normalized);
+        delta = normalized;
+      } else {
+        if (this.monotonic && normalized < prev) return;
+        delta = normalized - prev;
+        if (!Number.isFinite(delta)) return;
+        this.lastValues.set(key, normalized);
+      }
+      this.recorder.record(delta, attributes);
+    } catch {
+      // OTel no-throw guarantee: drop cleanly on malformed attributes/getters (N-07)
+      this.recorder.recordDrop();
+    }
+  }
+
   async collect(): Promise<void> {
     if (this.callbacks.size === 0) return;
     const result: ObservableResult<T> = {
       observe: (value: number, attributes?: T) => {
-        if (this.monotonic && (!Number.isFinite(value) || value < 0)) return;
-        this.recorder.record(value, attributes);
+        this.observe(value, attributes);
       },
     };
     for (const cb of this.callbacks) {
@@ -456,7 +507,7 @@ export class MmapMeter implements Meter {
       AggFlags.IS_MONOTONIC,
       options,
     );
-    const obs = new MmapObservable<T>(rec, true);
+    const obs = new MmapObservable<T>(rec, true, true);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();
     return obs;
@@ -467,7 +518,7 @@ export class MmapMeter implements Meter {
     options?: MetricOptions,
   ): ObservableUpDownCounter<T> {
     const rec = this.registerInstrument(name, AggKind.SUM, Temporality.CUMULATIVE, 0, options);
-    const obs = new MmapObservable<T>(rec, false);
+    const obs = new MmapObservable<T>(rec, true, false);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();
     return obs;
@@ -478,7 +529,7 @@ export class MmapMeter implements Meter {
     options?: MetricOptions,
   ): ObservableGauge<T> {
     const rec = this.registerInstrument(name, AggKind.GAUGE, Temporality.UNSPECIFIED, 0, options);
-    const obs = new MmapObservable<T>(rec, false);
+    const obs = new MmapObservable<T>(rec, false, false);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();
     return obs;
@@ -513,8 +564,7 @@ export class MmapMeter implements Meter {
       const batchResult: BatchObservableResult = {
         observe: (metric, value, attributes) => {
           if (metric instanceof MmapObservable && allowed.has(metric)) {
-            if (metric.monotonic && (!Number.isFinite(value) || value < 0)) return;
-            metric.recorder.record(value, attributes);
+            metric.observe(value, attributes);
           }
         },
       };

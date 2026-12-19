@@ -785,3 +785,124 @@ async fn collector_restart_resets_cumulative_start_time_epoch() {
     assert_eq!(sum_by_epoch.values().sum::<i64>(), 500);
     assert_eq!(hist_by_epoch.values().sum::<u64>(), 500);
 }
+
+#[test]
+fn metric_storage_cumulative_sum_delta_aggregation_and_gauge_last_value() {
+    use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point};
+    use otlp_mmap_collector::MetricStorage;
+    use otlp_mmap_core::codec01::{
+        MeasurementWrite, MetricValue, decode_measurement, encode_measurement,
+    };
+    use otlp_mmap_core::file::MmapReader;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sum_gauge_semantics.otlp");
+    let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+    let d = writer.dict();
+
+    let scope_name = d.intern_string("async.verify").unwrap();
+    let res = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+
+    let mk = |name: &str, agg: AggregationConfig| {
+        let nr = d.intern_string(name).unwrap();
+        d.write_metric_ref(&MetricRefEntry {
+            scope_ref: scope,
+            name_ref: nr,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: agg,
+            allowed_attr_key_refs: vec![],
+            metadata_attrs: vec![],
+        })
+        .unwrap()
+    };
+
+    let m_cnt = mk("obs.counter", AggregationConfig::Sum { is_monotonic: true });
+    let m_ud = mk(
+        "obs.updown",
+        AggregationConfig::Sum {
+            is_monotonic: false,
+        },
+    );
+    let m_gauge = mk("obs.gauge", AggregationConfig::Gauge);
+
+    let reader = MmapReader::open(&path).unwrap();
+    let dict = reader.dict();
+    let mut storage = MetricStorage::new(1000);
+    let mut buf = [0u8; 256];
+
+    let mut ingest = |mref: u32, val: MetricValue, ts: u64| {
+        let n = encode_measurement(
+            &mut buf,
+            &MeasurementWrite {
+                metric_ref: mref,
+                time_unix_nano: ts,
+                value: val,
+                no_recorded_value: false,
+                attr_set_ref: None,
+                span_context: None,
+                attrs: &[],
+            },
+        )
+        .unwrap();
+        let view = decode_measurement(&buf[..n]).unwrap();
+        storage.record_measurement_view(&view, dict);
+    };
+
+    // Counter cumulative sequence 10 -> 10 -> 15 emits deltas +10, 0, +5 -> cumulative sum 15.
+    ingest(m_cnt, MetricValue::Int(10), 2000);
+    ingest(m_cnt, MetricValue::Int(0), 3000);
+    ingest(m_cnt, MetricValue::Int(5), 4000);
+
+    // UpDownCounter cumulative sequence 10 -> 14 -> 9 -> 9 emits signed deltas +10, +4, -5, 0 -> sum 9.
+    ingest(m_ud, MetricValue::Int(10), 2000);
+    ingest(m_ud, MetricValue::Int(4), 3000);
+    ingest(m_ud, MetricValue::Int(-5), 4000);
+    ingest(m_ud, MetricValue::Int(0), 5000);
+
+    // Gauge receives raw observations 10 -> 14 -> 9 and retains last value 9.
+    ingest(m_gauge, MetricValue::Int(10), 2000);
+    ingest(m_gauge, MetricValue::Int(14), 3000);
+    ingest(m_gauge, MetricValue::Int(9), 4000);
+
+    let req = storage.export_otlp(dict, 6000).expect("metrics export");
+    let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
+
+    let find_int = |name: &str| -> i64 {
+        let m = metrics.iter().find(|m| m.name == name).unwrap();
+        match m.data.as_ref().unwrap() {
+            Data::Sum(s) => match s.data_points[0].value.as_ref().unwrap() {
+                number_data_point::Value::AsInt(v) => *v,
+                other => panic!("unexpected sum value: {other:?}"),
+            },
+            Data::Gauge(g) => match g.data_points[0].value.as_ref().unwrap() {
+                number_data_point::Value::AsInt(v) => *v,
+                other => panic!("unexpected gauge value: {other:?}"),
+            },
+            other => panic!("unexpected data: {other:?}"),
+        }
+    };
+
+    assert_eq!(find_int("obs.counter"), 15);
+    assert_eq!(find_int("obs.updown"), 9);
+    assert_eq!(find_int("obs.gauge"), 9);
+}
