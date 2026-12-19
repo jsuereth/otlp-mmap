@@ -849,6 +849,14 @@ impl MetricTable {
             .saturating_sub(usize::from(self.overflow_slot.is_some()))
     }
 
+    /// Maximum number of regular (non-overflow) series allowed so that total emitted
+    /// data points (regular + overflow) NEVER exceed `max_series` (`cardinality_limit`).
+    /// Per the OTel Metrics SDK specification, reserves 1 slot for `otel.metric.overflow: true`.
+    #[inline]
+    fn regular_series_limit(&self) -> usize {
+        self.max_series.saturating_sub(1)
+    }
+
     #[inline]
     fn new_state(&self) -> AggregationState {
         AggregationState::from_config(
@@ -884,16 +892,17 @@ impl MetricTable {
         self.overflow_slot = Some(slot);
     }
 
-    /// Evaluates whether `key_ref` passes both SDK `allowed_attr_key_refs` and any View
-    /// `attribute_keys` filter. Memoizes View glob results per immutable `key_ref` for
-    /// 0-alloc O(1) warm checks.
+    /// Evaluates whether `key_ref` is allowed for this stream.
+    ///
+    /// Per the OpenTelemetry Metrics SDK specification, when a View defines `attribute_keys`
+    /// (`self.key_filter.is_some()`), it **replaces** the instrument's advisory
+    /// `allowed_attr_key_refs` rather than intersecting with them. Memoizes View glob results
+    /// per immutable `key_ref` for 0-alloc O(1) warm checks.
     #[inline]
     fn key_allowed(&mut self, key_ref: u32, dict: &DictionaryReader) -> bool {
-        if !self.allowed_keys.is_empty() && self.allowed_keys.binary_search(&key_ref).is_err() {
-            return false;
-        }
         let Some(ref filter) = self.key_filter else {
-            return true;
+            return self.allowed_keys.is_empty()
+                || self.allowed_keys.binary_search(&key_ref).is_ok();
         };
         if let Some(&cached) = self.key_decision_cache.get(&key_ref) {
             return cached;
@@ -975,7 +984,7 @@ impl MetricTable {
             bidx = (bidx + 1) & mask;
         }
 
-        if self.regular_series_count() >= self.max_series {
+        if self.regular_series_count() >= self.regular_series_limit() {
             self.record_overflow(value, time_unix_nano, exemplar);
             return;
         }
@@ -1037,7 +1046,7 @@ impl MetricTable {
         }
 
         // Enforce per-metric cardinality ceiling via overflow bucket (`R-06`).
-        if self.regular_series_count() >= self.max_series {
+        if self.regular_series_count() >= self.regular_series_limit() {
             self.record_overflow(value, time_unix_nano, exemplar);
             return;
         }

@@ -92,6 +92,15 @@ impl fmt::Display for RedactedHeaders {
     }
 }
 
+/// Compiled gRPC TLS / mTLS settings for OTLP/gRPC and OTAP/gRPC exporters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrpcTlsConfig {
+    pub insecure: Option<bool>,
+    pub ca_file: Option<PathBuf>,
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+}
+
 /// Per-signal resolved exporter specification (`otlp_grpc` or `otap_grpc`).
 #[derive(Debug, Clone)]
 pub struct SignalExporterSpec {
@@ -102,6 +111,7 @@ pub struct SignalExporterSpec {
     pub otap_ipc_compression: IpcCompression,
     pub otap_grpc_compression: OtlpCompression,
     pub headers: RedactedHeaders,
+    pub tls: GrpcTlsConfig,
 }
 
 impl Default for SignalExporterSpec {
@@ -114,6 +124,7 @@ impl Default for SignalExporterSpec {
             otap_ipc_compression: IpcCompression::Zstd,
             otap_grpc_compression: OtlpCompression::Zstd,
             headers: RedactedHeaders::default(),
+            tls: GrpcTlsConfig::default(),
         }
     }
 }
@@ -501,6 +512,7 @@ impl CompiledViewSet {
                 ViewAggregationOverride::Sum => AggregationConfig::Sum {
                     is_monotonic: match meta.aggregation {
                         AggregationConfig::Sum { is_monotonic } => is_monotonic,
+                        AggregationConfig::Gauge => false,
                         _ => true,
                     },
                 },
@@ -657,12 +669,19 @@ impl ResolvedLoggerConfig {
         }
         if self.trace_based
             && let Some(ctx) = span_context
+            && is_valid_span_context(&ctx)
             && (ctx.flags & 0x01) == 0
         {
             return false;
         }
         true
     }
+}
+
+/// Returns `true` iff `ctx` is a valid W3C/OTel `SpanContext` (non-zero `trace_id` and `span_id`).
+#[inline]
+fn is_valid_span_context(ctx: &SpanContext) -> bool {
+    ctx.trace_id != [0u8; 16] && ctx.span_id != [0u8; 8]
 }
 
 #[derive(Debug, Clone)]
@@ -936,18 +955,20 @@ impl EntityResourceMerger {
             }
         }
 
-        // 3. Merge schema_url.
+        // 3. Merge schema_url per OTel Resource Merge specification:
+        //    - empty + non-empty => non-empty
+        //    - equal => shared URL
+        //    - both non-empty and unequal => empty + warning
         if !self.schema_url.is_empty() {
-            match self.mode {
-                ResourceMergeMode::FillMissing => {
-                    if base_schema.is_empty() {
-                        base_schema = self.schema_url.clone();
-                    }
-                }
-                ResourceMergeMode::Override => {
-                    base_schema = self.schema_url.clone();
-                }
-                ResourceMergeMode::SdkOnly => {}
+            if base_schema.is_empty() {
+                base_schema = self.schema_url.clone();
+            } else if base_schema.as_str() != self.schema_url.as_str() {
+                tracing::warn!(
+                    sdk_schema_url = %base_schema.as_str(),
+                    config_schema_url = %self.schema_url.as_str(),
+                    "conflicting non-empty Resource schema_url during merge; clearing merged schema_url per OTel Resource Merge specification"
+                );
+                base_schema = CompactStr::Empty;
             }
         }
 
@@ -1169,6 +1190,12 @@ impl Default for CompiledPolicyEngine {
 }
 
 impl CompiledPolicyEngine {
+    /// Returns `true` if any policy rule matches on SDK `Resource` `service.name`.
+    #[inline]
+    pub fn has_service_name_rules(&self) -> bool {
+        self.rules.iter().any(|r| r.service_name.is_some())
+    }
+
     /// Resolves the effective policy for a discovered `.otlp` file by evaluating `policy_rules`
     /// top-to-bottom (first match wins) and falling back to `default_policy`.
     pub fn resolve(
@@ -1220,6 +1247,7 @@ impl CompiledPolicyEngine {
 /// Validates and compiles an `OtelConfigSchema` into a ready-to-run `CollectorConfig`.
 pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     validate_file_format(&schema.file_format)?;
+    let log_level = parse_log_level(schema.log_level.as_deref())?;
 
     let dist = schema
         .distribution
@@ -1268,6 +1296,33 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
         exp_dist.otap_grpc_compression.as_deref(),
         OtlpCompression::Zstd,
     )?;
+    let default_endpoint = exp_dist
+        .default_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
+    let default_tls = compile_grpc_tls(
+        "distribution.otlp_mmap.export.default_endpoint",
+        &default_endpoint,
+        None,
+        None,
+    )?;
+    let default_otlp_compression = parse_otlp_compression(
+        exp_dist.default_compression.as_deref(),
+        OtlpCompression::None,
+    )?;
+    let default_exporter_spec = SignalExporterSpec {
+        protocol: default_protocol,
+        endpoint: default_endpoint,
+        timeout: Duration::from_secs(10),
+        otlp_compression: default_otlp_compression,
+        otap_ipc_compression: default_otap_ipc,
+        otap_grpc_compression: default_otap_grpc,
+        headers: RedactedHeaders::default(),
+        tls: default_tls,
+    };
     let export_concurrency = exp_dist.concurrency.unwrap_or(1).clamp(1, 16);
     let export_connections = exp_dist.connections.unwrap_or(0).min(16);
     let max_retries = exp_dist.max_retries.unwrap_or(3).min(32);
@@ -1294,7 +1349,7 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     let global_attr_count = clamp_limit(
         "attribute_limits.attribute_count_limit",
         global_attr_limits.attribute_count_limit.unwrap_or(128),
-        1,
+        0,
         MAX_SAFE_ATTR_COUNT,
     );
 
@@ -1316,12 +1371,7 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
 
     // Meter Provider (STRICT: at most 1 reader, only otlp_grpc or otap_grpc!)
     let mut metric_interval = Duration::from_millis(60_000);
-    let mut metrics_exporter = SignalExporterSpec {
-        protocol: default_protocol,
-        otap_ipc_compression: default_otap_ipc,
-        otap_grpc_compression: default_otap_grpc,
-        ..SignalExporterSpec::default()
-    };
+    let mut metrics_exporter = default_exporter_spec.clone();
     let mut temporality_preference = TemporalityPreference::SdkDefault;
     let mut default_histogram_aggregation = DefaultHistogramAggregation::ExplicitBucketHistogram;
     let mut cardinality_limits = CardinalityLimits::default();
@@ -1355,25 +1405,27 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             if let Some(cl) = periodic.cardinality_limits {
                 cardinality_limits = compile_cardinality_limits(cl);
             }
-            let exporter_union = periodic.exporter.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "meter_provider.readers[0].periodic must configure an `otlp_grpc` or `otap_grpc` exporter"
-                )
-            })?;
-            let (spec, temp_pref, hist_pref) = compile_exporter_union(
-                "meter_provider.readers[0].periodic.exporter",
-                exporter_union,
-                default_protocol,
-                default_otap_ipc,
-                default_otap_grpc,
-                reader_timeout,
-            )?;
-            metrics_exporter = spec;
-            if let Some(tp) = temp_pref {
-                temporality_preference = tp;
-            }
-            if let Some(hp) = hist_pref {
-                default_histogram_aggregation = hp;
+            if let Some(exporter_union) = periodic.exporter {
+                let (spec, temp_pref, hist_pref) = compile_exporter_union(
+                    "meter_provider.readers[0].periodic.exporter",
+                    exporter_union,
+                    default_otap_ipc,
+                    default_otap_grpc,
+                    reader_timeout,
+                )?;
+                metrics_exporter = spec;
+                if let Some(tp) = temp_pref {
+                    temporality_preference = tp;
+                }
+                if let Some(hp) = hist_pref {
+                    default_histogram_aggregation = hp;
+                }
+            } else {
+                let mut spec = default_exporter_spec.clone();
+                if let Some(to) = reader_timeout {
+                    spec.timeout = to;
+                }
+                metrics_exporter = spec;
             }
         }
 
@@ -1400,12 +1452,8 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     let mut trace_sampler = TraceSamplerPolicy::AlwaysOn;
     let mut trace_flush_interval = Duration::from_millis(1000);
     let mut max_completed_spans = crate::traces::DEFAULT_MAX_COMPLETED_SPANS;
-    let mut traces_exporter = SignalExporterSpec {
-        protocol: default_protocol,
-        otap_ipc_compression: default_otap_ipc,
-        otap_grpc_compression: default_otap_grpc,
-        ..SignalExporterSpec::default()
-    };
+    let mut trace_max_queue_size: Option<usize> = None;
+    let mut traces_exporter = default_exporter_spec.clone();
 
     if let Some(tp) = schema.tracer_provider {
         if let Some(lim) = tp.limits {
@@ -1418,31 +1466,31 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
                 attribute_count_limit: clamp_limit(
                     "tracer_provider.limits.attribute_count_limit",
                     lim.attribute_count_limit.unwrap_or(global_attr_count),
-                    1,
+                    0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
                 event_count_limit: clamp_limit(
                     "tracer_provider.limits.event_count_limit",
                     lim.event_count_limit.unwrap_or(128),
-                    1,
+                    0,
                     MAX_SAFE_EVENTS_PER_SPAN,
                 ),
                 link_count_limit: clamp_limit(
                     "tracer_provider.limits.link_count_limit",
                     lim.link_count_limit.unwrap_or(128),
-                    1,
+                    0,
                     MAX_SAFE_LINKS_PER_SPAN,
                 ),
                 event_attribute_count_limit: clamp_limit(
                     "tracer_provider.limits.event_attribute_count_limit",
                     lim.event_attribute_count_limit.unwrap_or(128),
-                    1,
+                    0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
                 link_attribute_count_limit: clamp_limit(
                     "tracer_provider.limits.link_attribute_count_limit",
                     lim.link_attribute_count_limit.unwrap_or(128),
-                    1,
+                    0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
             };
@@ -1457,17 +1505,18 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             );
         }
         if let Some(proc_union) = tp.processors.into_iter().next() {
-            let (flush_iv, batch_sz, exp) = compile_processor_union(
+            let (flush_iv, batch_sz, queue_sz, exp) = compile_processor_union(
                 "tracer_provider.processors[0]",
                 proc_union,
                 Duration::from_millis(5000),
                 crate::traces::DEFAULT_MAX_COMPLETED_SPANS,
-                default_protocol,
+                &default_exporter_spec,
                 default_otap_ipc,
                 default_otap_grpc,
             )?;
             trace_flush_interval = flush_iv;
             max_completed_spans = batch_sz;
+            trace_max_queue_size = queue_sz;
             traces_exporter = exp;
         }
     }
@@ -1480,12 +1529,8 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     let mut logger_configurator = CompiledLoggerConfigurator::default();
     let mut log_flush_interval = Duration::from_millis(1000);
     let mut max_log_batch_size = 2048usize;
-    let mut logs_exporter = SignalExporterSpec {
-        protocol: default_protocol,
-        otap_ipc_compression: default_otap_ipc,
-        otap_grpc_compression: default_otap_grpc,
-        ..SignalExporterSpec::default()
-    };
+    let mut log_max_queue_size: Option<usize> = None;
+    let mut logs_exporter = default_exporter_spec.clone();
 
     if let Some(lp) = schema.logger_provider {
         if let Some(lim) = lp.limits {
@@ -1498,7 +1543,7 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
                 attribute_count_limit: clamp_limit(
                     "logger_provider.limits.attribute_count_limit",
                     lim.attribute_count_limit.unwrap_or(global_attr_count),
-                    1,
+                    0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
             };
@@ -1516,17 +1561,18 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             );
         }
         if let Some(proc_union) = lp.processors.into_iter().next() {
-            let (flush_iv, batch_sz, exp) = compile_processor_union(
+            let (flush_iv, batch_sz, queue_sz, exp) = compile_processor_union(
                 "logger_provider.processors[0]",
                 proc_union,
                 Duration::from_millis(1000),
                 2048,
-                default_protocol,
+                &default_exporter_spec,
                 default_otap_ipc,
                 default_otap_grpc,
             )?;
             log_flush_interval = flush_iv;
             max_log_batch_size = batch_sz;
+            log_max_queue_size = queue_sz;
             logs_exporter = exp;
         }
     }
@@ -1569,8 +1615,17 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     let span_stale_timeout =
         Duration::from_millis(input.span_stale_timeout_ms.unwrap_or(60_000).max(1000));
 
-    let policy_engine =
-        compile_policy_engine(dist.policies, input.default_policy, input.policy_rules)?;
+    let default_queue_cap = match (trace_max_queue_size, log_max_queue_size) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => DEFAULT_PER_FILE_EXPORT_QUEUE_CAP,
+    };
+    let policy_engine = compile_policy_engine(
+        dist.policies,
+        input.default_policy,
+        input.policy_rules,
+        default_queue_cap,
+    )?;
     let default_policy = policy_engine.resolve("", "", None);
 
     Ok(CollectorConfig {
@@ -1605,6 +1660,7 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
         enable_sigbus_guard,
         shutdown_drain_grace,
         disabled: schema.disabled.unwrap_or(false),
+        log_level,
         resource_merger: Arc::new(resource_merger),
         views: Arc::new(compiled_views),
         exemplar_filter,
@@ -1670,8 +1726,24 @@ fn clamp_limit(name: &str, val: usize, min: usize, max: usize) -> usize {
     }
 }
 
+fn parse_log_level(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "trace" | "debug" | "info" | "warn" | "error" | "off" => Ok(Some(lower)),
+        // YAML 1.1 parsers decode unquoted `off` / `OFF` as boolean `false`, which
+        // `YamlNodeDeserializer::deserialize_string` renders as `"false"`.
+        "false" => Ok(Some("off".to_owned())),
+        _ => bail!(
+            "invalid root `log_level` '{trimmed}' (expected 'trace', 'debug', 'info', 'warn', 'error', or 'off')"
+        ),
+    }
+}
+
 fn clamp_opt_limit(name: &str, val: Option<usize>, max: usize) -> Option<usize> {
-    val.map(|v| clamp_limit(name, v, 1, max))
+    val.map(|v| clamp_limit(name, v, 0, max))
 }
 
 fn parse_otlp_compression(raw: Option<&str>, default: OtlpCompression) -> Result<OtlpCompression> {
@@ -1755,10 +1827,70 @@ fn compile_headers(
     RedactedHeaders::new(map)
 }
 
+fn compile_grpc_tls(
+    path: &str,
+    endpoint: &str,
+    top_level_insecure: Option<bool>,
+    tls: Option<GrpcTlsSchema>,
+) -> Result<GrpcTlsConfig> {
+    let tls = tls.unwrap_or_default();
+    if let (Some(top), Some(nested)) = (top_level_insecure, tls.insecure)
+        && top != nested
+    {
+        bail!("{path}: conflicting `insecure: {top}` and `tls.insecure: {nested}`");
+    }
+    let insecure = tls.insecure.or(top_level_insecure);
+    let trim_opt = |v: Option<String>| -> Option<String> {
+        v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    };
+    let ca_file = trim_opt(tls.ca_file);
+    let cert_file = trim_opt(tls.cert_file);
+    let key_file = trim_opt(tls.key_file);
+
+    if cert_file.is_some() != key_file.is_some() {
+        bail!(
+            "{path}.tls: `cert_file` and `key_file` must both be specified together for client mTLS"
+        );
+    }
+
+    let ep_lc = endpoint.trim().to_ascii_lowercase();
+    let is_https = ep_lc.starts_with("https://");
+    let is_http = ep_lc.starts_with("http://");
+    let has_tls_files = ca_file.is_some() || cert_file.is_some() || key_file.is_some();
+
+    if insecure == Some(true) {
+        if is_https {
+            bail!("{path}: `tls.insecure: true` conflicts with `https://` endpoint '{endpoint}'");
+        }
+        if has_tls_files {
+            bail!(
+                "{path}.tls: `insecure: true` cannot be combined with `ca_file`, `cert_file`, or `key_file`"
+            );
+        }
+    }
+    if insecure == Some(false) && is_http {
+        bail!(
+            "{path}: `tls.insecure: false` conflicts with plaintext `http://` endpoint '{endpoint}'; use an `https://` endpoint or set `tls.insecure: true`"
+        );
+    }
+
+    if is_https || has_tls_files || insecure == Some(false) {
+        bail!(
+            "{path}: TLS/mTLS downstream transport (`https://`, `tls.ca_file`/`cert_file`/`key_file`, or `tls.insecure: false`) is not enabled in this build yet; use a plaintext `http://` endpoint (with optional `tls.insecure: true`) or build with downstream TLS support"
+        );
+    }
+
+    Ok(GrpcTlsConfig {
+        insecure,
+        ca_file: ca_file.map(PathBuf::from),
+        cert_file: cert_file.map(PathBuf::from),
+        key_file: key_file.map(PathBuf::from),
+    })
+}
+
 fn compile_exporter_union(
     path: &str,
     union: ExporterUnionSchema,
-    default_protocol: ExportProtocol,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -1786,6 +1918,12 @@ fn compile_exporter_union(
                 .endpoint
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
+            let tls = compile_grpc_tls(
+                &format!("{path}.otlp_grpc"),
+                &endpoint,
+                otlp.insecure,
+                otlp.tls,
+            )?;
             let timeout = otlp
                 .timeout
                 .map(|ms| Duration::from_millis(ms.max(100)))
@@ -1798,13 +1936,14 @@ fn compile_exporter_union(
             let headers = compile_headers(otlp.headers, otlp.headers_list);
             Ok((
                 SignalExporterSpec {
-                    protocol: default_protocol,
+                    protocol: ExportProtocol::Otlp,
                     endpoint,
                     timeout,
                     otlp_compression: compression,
                     otap_ipc_compression: default_otap_ipc,
                     otap_grpc_compression: default_otap_grpc,
                     headers,
+                    tls,
                 },
                 temp,
                 hist,
@@ -1815,6 +1954,7 @@ fn compile_exporter_union(
                 .endpoint
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
+            let tls = compile_grpc_tls(&format!("{path}.otap_grpc"), &endpoint, None, otap.tls)?;
             let timeout = otap
                 .timeout
                 .map(|ms| Duration::from_millis(ms.max(100)))
@@ -1836,6 +1976,7 @@ fn compile_exporter_union(
                     otap_ipc_compression: ipc_compression,
                     otap_grpc_compression: grpc_compression,
                     headers,
+                    tls,
                 },
                 temp,
                 hist,
@@ -1849,10 +1990,10 @@ fn compile_processor_union(
     union: ProcessorUnionSchema,
     default_flush: Duration,
     default_batch: usize,
-    default_protocol: ExportProtocol,
+    default_exporter_spec: &SignalExporterSpec,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
-) -> Result<(Duration, usize, SignalExporterSpec)> {
+) -> Result<(Duration, usize, Option<usize>, SignalExporterSpec)> {
     if !union.unknown.is_empty() {
         let keys: Vec<&str> = union.unknown.keys().map(String::as_str).collect();
         bail!(
@@ -1874,35 +2015,49 @@ fn compile_processor_union(
                 1,
                 MAX_SAFE_BATCH_SIZE,
             );
+            let queue_sz = batch.max_queue_size.map(|q| {
+                clamp_limit(
+                    &format!("{path}.batch.max_queue_size"),
+                    q,
+                    1,
+                    MAX_SAFE_QUEUE_CAP,
+                )
+            });
             let timeout = batch
                 .export_timeout
                 .map(|ms| Duration::from_millis(ms.max(100)));
-            let exp_union = batch.exporter.ok_or_else(|| {
-                anyhow::anyhow!("{path}.batch must specify an `otlp_grpc` or `otap_grpc` exporter")
-            })?;
-            let (spec, _, _) = compile_exporter_union(
-                &format!("{path}.batch.exporter"),
-                exp_union,
-                default_protocol,
-                default_otap_ipc,
-                default_otap_grpc,
-                timeout,
-            )?;
-            Ok((flush_iv, batch_sz, spec))
+            let spec = if let Some(exp_union) = batch.exporter {
+                let (spec, _, _) = compile_exporter_union(
+                    &format!("{path}.batch.exporter"),
+                    exp_union,
+                    default_otap_ipc,
+                    default_otap_grpc,
+                    timeout,
+                )?;
+                spec
+            } else {
+                let mut spec = default_exporter_spec.clone();
+                if let Some(to) = timeout {
+                    spec.timeout = to;
+                }
+                spec
+            };
+            Ok((flush_iv, batch_sz, queue_sz, spec))
         }
         (None, Some(simple)) => {
-            let exp_union = simple.exporter.ok_or_else(|| {
-                anyhow::anyhow!("{path}.simple must specify an `otlp_grpc` or `otap_grpc` exporter")
-            })?;
-            let (spec, _, _) = compile_exporter_union(
-                &format!("{path}.simple.exporter"),
-                exp_union,
-                default_protocol,
-                default_otap_ipc,
-                default_otap_grpc,
-                None,
-            )?;
-            Ok((Duration::from_millis(10), 1, spec))
+            let spec = if let Some(exp_union) = simple.exporter {
+                let (spec, _, _) = compile_exporter_union(
+                    &format!("{path}.simple.exporter"),
+                    exp_union,
+                    default_otap_ipc,
+                    default_otap_grpc,
+                    None,
+                )?;
+                spec
+            } else {
+                default_exporter_spec.clone()
+            };
+            Ok((Duration::from_millis(10), 1, None, spec))
         }
     }
 }
@@ -2147,15 +2302,10 @@ fn compile_sampler(
             return Ok(TraceSamplerPolicy::AlwaysOn);
         }
         if allow_post_sampling {
-            let ratio = pb
-                .root
-                .and_then(|r| r.trace_id_ratio_based)
-                .and_then(|r| r.ratio)
-                .unwrap_or(1.0);
-            if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
-                bail!("tracer_provider.sampler.parent_based.root ratio must be in [0.0, 1.0]");
-            }
-            return Ok(TraceSamplerPolicy::PostSampleRatio(ratio));
+            return match pb.root {
+                Some(root) => compile_sampler(*root, shared_sdk_config, allow_post_sampling),
+                None => Ok(TraceSamplerPolicy::AlwaysOn),
+            };
         }
         bail!(
             "tracer_provider.sampler.parent_based requires in-process SDK head sampling; set distribution.otlp_mmap.shared_sdk_config: true or distribution.otlp_mmap.allow_collector_post_sampling: true"
@@ -2420,6 +2570,7 @@ fn compile_policy_engine(
     raw_policies: BTreeMap<String, NamedPolicySchema>,
     default_policy: Option<String>,
     raw_rules: Vec<PolicyRuleSchema>,
+    default_queue_cap: usize,
 ) -> Result<CompiledPolicyEngine> {
     if raw_rules.len() > MAX_SAFE_POLICY_RULES {
         bail!(
@@ -2458,7 +2609,7 @@ fn compile_policy_engine(
         };
         let queue_cap = clamp_limit(
             &format!("distribution.otlp_mmap.policies.{name}.queue_cap"),
-            p.queue_cap.unwrap_or(DEFAULT_PER_FILE_EXPORT_QUEUE_CAP),
+            p.queue_cap.unwrap_or(default_queue_cap),
             1,
             MAX_SAFE_QUEUE_CAP,
         );
@@ -2498,7 +2649,13 @@ fn compile_policy_engine(
         }
         None => {
             if !policies.contains_key("default") {
-                policies.insert("default".to_owned(), CompiledNamedPolicy::default());
+                policies.insert(
+                    "default".to_owned(),
+                    CompiledNamedPolicy {
+                        queue_cap: default_queue_cap.clamp(1, MAX_SAFE_QUEUE_CAP),
+                        ..CompiledNamedPolicy::default()
+                    },
+                );
             }
             "default".to_owned()
         }

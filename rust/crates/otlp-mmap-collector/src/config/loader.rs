@@ -268,13 +268,13 @@ fn substitute_node<E: EnvLookup>(
     Ok(())
 }
 
-/// Validates `[A-Za-z][A-Za-z0-9_]*` per OTel Declarative Configuration ABNF.
+/// Validates `[A-Za-z_][A-Za-z0-9_]*` per OTel Declarative Configuration ABNF.
 fn is_valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
-    if !first.is_ascii_alphabetic() {
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -338,7 +338,7 @@ fn substitute_scalar<E: EnvLookup>(
 
                 if !is_valid_env_name(var_name) {
                     bail!(
-                        "invalid environment variable name '{var_name}' in '${{{expr}}}' (must match [A-Za-z][A-Za-z0-9_]*)"
+                        "invalid environment variable name '{var_name}' in '${{{expr}}}' (must match [A-Za-z_][A-Za-z0-9_]*)"
                     );
                 }
 

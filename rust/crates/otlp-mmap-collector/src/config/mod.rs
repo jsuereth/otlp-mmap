@@ -19,7 +19,7 @@ pub use compiled::{
     CompiledLoggerConfigurator, CompiledLoggerRule, CompiledNamedPolicy, CompiledPolicyEngine,
     CompiledPolicyRule, CompiledView, CompiledViewSelector, CompiledViewSet,
     DefaultHistogramAggregation, EffectiveFilePolicy, EntityResourceMerger, ExemplarFilter,
-    HeaderPriorityPrecedence, InstrumentFamily, LaneBackpressureMode, LogLimits,
+    GrpcTlsConfig, HeaderPriorityPrecedence, InstrumentFamily, LaneBackpressureMode, LogLimits,
     MAX_SAFE_ACTIVE_FILES, MAX_SAFE_ATTR_COUNT, MAX_SAFE_ATTR_VALUE_BYTES, MAX_SAFE_BATCH_SIZE,
     MAX_SAFE_EVENTS_PER_SPAN, MAX_SAFE_LINKS_PER_SPAN, MAX_SAFE_QUEUE_CAP,
     MAX_SAFE_SERIES_PER_METRIC, RedactedHeaders, ResolvedLoggerConfig, ResolvedMetricStream,
