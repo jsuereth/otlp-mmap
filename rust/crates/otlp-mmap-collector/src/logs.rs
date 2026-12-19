@@ -13,6 +13,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use otlp_mmap_core::codec01::LogEventView;
 use otlp_mmap_core::codec02::{LogAuxView, LogsBatchView};
 use otlp_mmap_core::dict::DictionaryReader;
+use otlp_mmap_core::shm::now_unix_nanos;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -98,6 +99,12 @@ impl EventCollector {
     pub fn set_queue_fill_pct(&mut self, fill_pct: u8) {
         self.shedding_active = self.lane_policy.backpressure == LaneBackpressureMode::Shed
             && fill_pct >= self.lane_policy.shed_watermark_pct;
+    }
+
+    /// Updates the logs lane backpressure/shedding policy (e.g., when a `service_name` policy rule matches).
+    #[inline]
+    pub fn set_lane_policy(&mut self, lane_policy: CompiledLanePolicy) {
+        self.lane_policy = lane_policy;
     }
 
     #[inline]
@@ -261,9 +268,14 @@ impl EventCollector {
             None => (0, None, None),
         };
 
+        let observed_time_unix_nano = match view.observed_time_unix_nano {
+            Some(ts) if ts != 0 => ts,
+            _ => now_unix_nanos(),
+        };
+
         let record = CompactLogRecord {
             time_unix_nano: view.time_unix_nano,
-            observed_time_unix_nano: view.observed_time_unix_nano.unwrap_or(0),
+            observed_time_unix_nano,
             severity_number: view.severity_number as i32,
             severity_text: view
                 .severity_text
@@ -295,6 +307,7 @@ impl EventCollector {
             Vec::new()
         };
         let lim = self.limits;
+        let mut batch_observed_ns: Option<u64> = None;
 
         for row in 0..batch.row_count() {
             let scope_ref = batch.scope_ref(row);
@@ -364,6 +377,12 @@ impl EventCollector {
                     )
                 }
                 None => (0, CompactStr::Empty, 0, 0, None, None),
+            };
+
+            let observed_time_unix_nano = if observed_time_unix_nano == 0 {
+                *batch_observed_ns.get_or_insert_with(now_unix_nanos)
+            } else {
+                observed_time_unix_nano
             };
 
             let record = CompactLogRecord {

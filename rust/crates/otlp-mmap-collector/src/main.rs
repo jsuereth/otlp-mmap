@@ -39,17 +39,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cfg = match args.config.as_deref() {
         Some(path) => load_config_from_path(path)?,
         None => load_default_config()?,
     };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(cfg.log_level.as_deref().unwrap_or("info"))
+            }),
+        )
+        .init();
 
     let m_exp = cfg.effective_metrics_exporter();
     let t_exp = cfg.effective_traces_exporter();
@@ -65,6 +66,10 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| "<embedded default_config.yaml>".to_owned())
         );
         println!("  disabled: {}", cfg.disabled);
+        println!(
+            "  log_level: {}",
+            cfg.log_level.as_deref().unwrap_or("info")
+        );
         println!("  file: {:?}", cfg.mmap_file);
         println!("  dir: {:?}", cfg.mmap_dir);
         println!(

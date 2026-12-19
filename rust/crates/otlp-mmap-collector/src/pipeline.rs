@@ -18,10 +18,12 @@ use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequ
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use otlp_mmap_core::codec01::{decode_log_event, decode_measurement, decode_span_event};
 use otlp_mmap_core::codec02::{decode_logs_batch, decode_metrics_batch, decode_traces_batch};
+use otlp_mmap_core::dict::DictionaryReader;
 use otlp_mmap_core::error::ProtocolError;
 use otlp_mmap_core::file::{MmapReader, peek_file_generation};
 use otlp_mmap_core::layout::{CodecId, FilePriority, SignalKind};
 use otlp_mmap_core::shm::{install_sigbus_guard, now_unix_nanos};
+use otlp_mmap_core::tlv::OwnedAnyValue;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -482,6 +484,27 @@ impl FairExportSender {
         self.fill_pct.load(Ordering::Relaxed)
     }
 
+    /// Updates queue priority, cap, backpressure, and priority signals when a `service_name`
+    /// policy rule resolves after file open.
+    fn update_policy(
+        &mut self,
+        priority: FilePriority,
+        cap: usize,
+        backpressure: ExportBackpressure,
+        priority_signals: PrioritySignals,
+    ) {
+        self.backpressure = backpressure;
+        let mut st = self.hub.state.lock();
+        if let Some(q) = st.queues.iter_mut().find(|q| q.id == self.id) {
+            q.priority = priority;
+            q.cap = cap.max(1);
+            q.priority_signals = priority_signals;
+            q.update_fill_pct();
+        }
+        drop(st);
+        self.hub.space_cvar.notify_all();
+    }
+
     /// In `ExportBackpressure::Block` mode, pauses only this file's drain worker while its queue
     /// is full, returning periodically (every `max_wait`) so the worker can refresh
     /// `collector_heartbeat_ns` and check `stop`/`shutdown`.
@@ -684,6 +707,8 @@ pub struct CollectorConfig {
     pub shutdown_drain_grace: Duration,
     /// When `true` (`disabled: true` in OTel declarative config), disables ingest and export.
     pub disabled: bool,
+    /// Optional validated root `log_level` from OTel declarative config (`trace`/`debug`/`info`/`warn`/`error`/`off`).
+    pub log_level: Option<String>,
     /// Entity-aware collector Resource merger (`fill_missing` default, `override`, `sdk_only`).
     pub resource_merger: Arc<EntityResourceMerger>,
     /// Pre-compiled OpenTelemetry Metric Views (evaluated once per `MetricRef`).
@@ -751,6 +776,7 @@ impl CollectorConfig {
             otap_ipc_compression: self.otap_ipc_compression,
             otap_grpc_compression: self.otap_grpc_compression,
             headers: spec.headers.clone(),
+            tls: spec.tls.clone(),
         }
     }
 
@@ -808,6 +834,7 @@ impl Default for CollectorConfig {
             enable_sigbus_guard: true,
             shutdown_drain_grace: Duration::ZERO,
             disabled: false,
+            log_level: None,
             resource_merger: Arc::new(EntityResourceMerger::default()),
             views: Arc::new(CompiledViewSet::default()),
             exemplar_filter: ExemplarFilter::TraceBased,
@@ -834,12 +861,39 @@ pub enum ExportMessage {
     OtapLogs(CompactLogsBatch),
 }
 
+/// Extracts the SDK `Resource` `service.name` string attribute from a file's Dictionary v2,
+/// if a `Resource` entry has already been committed.
+pub fn extract_service_name_from_dict(dict: &DictionaryReader) -> Option<String> {
+    let res = dict.find_first_resource(256)?;
+    for attr in &res.attributes {
+        let Ok(key_ref) = u32::try_from(attr.key_ref) else {
+            continue;
+        };
+        let Ok(key) = dict.get_string(key_ref) else {
+            continue;
+        };
+        if key.as_str() == "service.name" {
+            return match &attr.value {
+                OwnedAnyValue::String(s) if !s.is_empty() => Some(s.clone()),
+                OwnedAnyValue::ValueRef(r) => u32::try_from(*r)
+                    .ok()
+                    .and_then(|r32| dict.get_string(r32).ok())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.as_str().to_owned()),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 /// Synchronous single-file processor combining `MetricStorage`, `ActiveSpans`, and `EventCollector`.
 pub struct FileProcessor {
     reader: MmapReader,
     metrics: MetricStorage,
     traces: ActiveSpans,
     logs: EventCollector,
+    policy_name: String,
     traces_protocol: ExportProtocol,
     logs_protocol: ExportProtocol,
     last_trace_flush: Instant,
@@ -864,8 +918,20 @@ impl FileProcessor {
         } else {
             "default"
         };
-        let policy = cfg.policy_engine.resolve(file_name, subdir, None);
-        Self::open_with_policy(path, cfg, &policy)
+        let reader = Self::open_reader(path, cfg)?;
+        let service_name = if cfg.policy_engine.has_service_name_rules() {
+            extract_service_name_from_dict(reader.dict())
+        } else {
+            None
+        };
+        let mut policy = cfg
+            .policy_engine
+            .resolve(file_name, subdir, service_name.as_deref());
+        policy.apply_header_hints(
+            reader.header().file_priority(),
+            reader.header().requests_collector_backpressure_block(),
+        );
+        Ok(Self::from_reader(path, reader, cfg, &policy))
     }
 
     pub fn open_with_policy(
@@ -873,6 +939,11 @@ impl FileProcessor {
         cfg: &CollectorConfig,
         policy: &EffectiveFilePolicy,
     ) -> Result<Self> {
+        let reader = Self::open_reader(path, cfg)?;
+        Ok(Self::from_reader(path, reader, cfg, policy))
+    }
+
+    fn open_reader(path: &Path, cfg: &CollectorConfig) -> Result<MmapReader> {
         let trace_flush_interval = cfg.effective_trace_flush_interval();
         let log_flush_interval = cfg.effective_log_flush_interval();
         let min_flush_ms = trace_flush_interval
@@ -880,8 +951,21 @@ impl FileProcessor {
             .min(cfg.metric_interval)
             .as_millis()
             .clamp(20, 250) as u32;
-        let reader =
-            MmapReader::open_with_options(path, Duration::from_secs(2), Some(min_flush_ms))?;
+        Ok(MmapReader::open_with_options(
+            path,
+            Duration::from_secs(2),
+            Some(min_flush_ms),
+        )?)
+    }
+
+    fn from_reader(
+        path: &Path,
+        reader: MmapReader,
+        cfg: &CollectorConfig,
+        policy: &EffectiveFilePolicy,
+    ) -> Self {
+        let trace_flush_interval = cfg.effective_trace_flush_interval();
+        let log_flush_interval = cfg.effective_log_flush_interval();
         let start_ns = reader.header().start_time_unix_nano;
         let reattached_epoch = if reader.is_reattached() {
             let floor = start_ns.max(reader.prev_collector_heartbeat_ns());
@@ -924,11 +1008,12 @@ impl FileProcessor {
             Arc::clone(&cfg.resource_merger),
         );
         let now = Instant::now();
-        Ok(Self {
+        Self {
             reader,
             metrics,
             traces,
             logs,
+            policy_name: policy.policy_name.clone(),
             traces_protocol: cfg.effective_traces_exporter().protocol,
             logs_protocol: cfg.effective_logs_exporter().protocol,
             last_trace_flush: now,
@@ -940,7 +1025,25 @@ impl FileProcessor {
             log_flush_interval,
             metric_interval: cfg.metric_interval,
             dropped_exports: 0,
-        })
+        }
+    }
+
+    /// Returns the name of the resolved file policy currently applied to this processor.
+    #[inline]
+    pub fn policy_name(&self) -> &str {
+        &self.policy_name
+    }
+
+    /// Attempts to read `service.name` from the attached file's Dictionary v2 `Resource`.
+    pub fn discover_service_name(&self) -> Option<String> {
+        extract_service_name_from_dict(self.reader.dict())
+    }
+
+    /// Updates per-lane policies and active policy name when a `service_name` policy rule matches.
+    pub fn apply_policy(&mut self, policy: &EffectiveFilePolicy) {
+        self.policy_name = policy.policy_name.clone();
+        self.traces.set_lane_policy(policy.traces_lane);
+        self.logs.set_lane_policy(policy.logs_lane);
     }
 
     /// Updates per-lane collector shedding watermarks from the file's export queue fill percentage.
@@ -1530,26 +1633,38 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("");
-                        let mut eff_policy = w_cfg.policy_engine.resolve(file_name, &w_pod_group, None);
-                        // Preserve direct Rust `CollectorConfig` field overrides when no YAML rules exist.
-                        if w_cfg.policy_engine.rules.is_empty()
-                            && w_cfg.policy_engine.policies.len() <= 1
-                        {
-                            eff_policy.queue_cap = per_file_queue_cap;
-                            eff_policy.export_backpressure = w_cfg.export_backpressure;
-                            eff_policy.priority_signals = w_cfg.priority_signals;
-                        }
+                        let has_svc_rules = w_cfg.policy_engine.has_service_name_rules();
 
-                        match FileProcessor::open_with_policy(&w_path, &w_cfg, &eff_policy) {
-                            Ok(mut proc) => {
-                                eff_policy.apply_header_hints(
-                                    proc.file_priority(),
-                                    proc.requests_collector_backpressure_block(),
+                        match FileProcessor::open_reader(&w_path, &w_cfg) {
+                            Ok(reader) => {
+                                let mut resolved_service_name = if has_svc_rules {
+                                    extract_service_name_from_dict(reader.dict())
+                                } else {
+                                    None
+                                };
+                                let mut eff_policy = w_cfg.policy_engine.resolve(
+                                    file_name,
+                                    &w_pod_group,
+                                    resolved_service_name.as_deref(),
                                 );
+                                // Preserve direct Rust `CollectorConfig` field overrides when no YAML rules exist.
+                                if w_cfg.policy_engine.rules.is_empty()
+                                    && w_cfg.policy_engine.policies.len() <= 1
+                                {
+                                    eff_policy.queue_cap = per_file_queue_cap;
+                                    eff_policy.export_backpressure = w_cfg.export_backpressure;
+                                    eff_policy.priority_signals = w_cfg.priority_signals;
+                                }
+                                eff_policy.apply_header_hints(
+                                    reader.header().file_priority(),
+                                    reader.header().requests_collector_backpressure_block(),
+                                );
+                                let mut proc =
+                                    FileProcessor::from_reader(&w_path, reader, &w_cfg, &eff_policy);
                                 let file_prio = eff_policy.priority;
                                 let effective_bp = eff_policy.export_backpressure;
-                                let w_tx = w_hub.register_file_with_priority_signals(
-                                    w_pod_group,
+                                let mut w_tx = w_hub.register_file_with_priority_signals(
+                                    w_pod_group.clone(),
                                     file_prio,
                                     eff_policy.queue_cap,
                                     effective_bp,
@@ -1561,6 +1676,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                     path = %w_path.display(),
                                     generation = proc.file_generation(),
                                     policy = %eff_policy.policy_name,
+                                    service_name = ?resolved_service_name,
                                     priority = ?file_prio,
                                     export_backpressure = %effective_bp,
                                     queue_cap = eff_policy.queue_cap,
@@ -1571,6 +1687,38 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                 while !w_stop.load(Ordering::Acquire)
                                     && !w_shutdown.load(Ordering::Acquire)
                                 {
+                                    // If a `policy_rules.service_name` rule is configured and the SDK
+                                    // hadn't committed its `Resource` at open time, re-resolve once it arrives.
+                                    if has_svc_rules
+                                        && resolved_service_name.is_none()
+                                        && let Some(svc) = proc.discover_service_name()
+                                    {
+                                        let mut updated = w_cfg.policy_engine.resolve(
+                                            file_name,
+                                            &w_pod_group,
+                                            Some(svc.as_str()),
+                                        );
+                                        updated.apply_header_hints(
+                                            proc.file_priority(),
+                                            proc.requests_collector_backpressure_block(),
+                                        );
+                                        proc.apply_policy(&updated);
+                                        w_tx.update_policy(
+                                            updated.priority,
+                                            updated.queue_cap,
+                                            updated.export_backpressure,
+                                            updated.priority_signals,
+                                        );
+                                        tracing::info!(
+                                            path = %w_path.display(),
+                                            service_name = %svc,
+                                            policy = %updated.policy_name,
+                                            priority = ?updated.priority,
+                                            queue_cap = updated.queue_cap,
+                                            "updated file policy after discovering SDK service.name"
+                                        );
+                                        resolved_service_name = Some(svc);
+                                    }
                                     // In `ExportBackpressure::Block` mode, pause draining *only this file*
                                     // while its export queue is full, refreshing collector_heartbeat_ns
                                     // so producers' dead-collector watchdog stays healthy (ADR-010).

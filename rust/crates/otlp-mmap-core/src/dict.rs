@@ -577,6 +577,43 @@ impl DictionaryReader {
         Ok(entry)
     }
 
+    /// Scans up to `max_scan_entries` committed Dictionary v2 entries sequentially starting at
+    /// `DICT_FIRST_ENTRY_OFFSET` and returns the first valid `Resource` entry found.
+    ///
+    /// Uses `read_raw_snapshot` so every read is atomic (`R-01`), bounded (`R-05`), and
+    /// `SIGBUS`-safe. Returns `None` if no `Resource` entry has been committed yet.
+    pub fn find_first_resource(&self, max_scan_entries: usize) -> Option<Arc<ResourceEntry>> {
+        if self.is_poisoned() || max_scan_entries == 0 {
+            return None;
+        }
+        let mut offset = DICT_FIRST_ENTRY_OFFSET;
+        for _ in 0..max_scan_entries {
+            let Ok(dict_ref) = u32::try_from(offset) else {
+                break;
+            };
+            let Ok((kind, entry_len)) = self.read_raw_snapshot(dict_ref, |raw| Ok(raw[4])) else {
+                break;
+            };
+            if kind == DictEntryKind::Resource as u8
+                && let Ok(res) = self.get_resource(dict_ref)
+            {
+                return Some(res);
+            }
+            let aligned_len = align_up_u64(entry_len as u64, 8);
+            if aligned_len < 8 {
+                break;
+            }
+            let Some(next) = offset.checked_add(aligned_len) else {
+                break;
+            };
+            if next <= offset || next > self.max_dict_bytes {
+                break;
+            }
+            offset = next;
+        }
+        None
+    }
+
     #[inline]
     fn validate_ref_format(&self, dict_ref: u32) -> Result<(), DictError> {
         let r = dict_ref as u64;

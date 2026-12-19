@@ -330,6 +330,12 @@ impl ActiveSpans {
             && fill_pct >= self.lane_policy.shed_watermark_pct;
     }
 
+    /// Updates the traces lane backpressure/shedding policy (e.g., when a `service_name` policy rule matches).
+    #[inline]
+    pub fn set_lane_policy(&mut self, lane_policy: CompiledLanePolicy) {
+        self.lane_policy = lane_policy;
+    }
+
     #[inline]
     pub fn shed_spans(&self) -> u64 {
         self.shed_spans

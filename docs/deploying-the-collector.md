@@ -34,11 +34,6 @@ meter_provider:
         timeout: 10000
         cardinality_limits:
           default: 2000
-        exporter:
-          otlp_grpc:
-            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
-            compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
-            timeout: 10000
 
 tracer_provider:
   limits:
@@ -52,11 +47,6 @@ tracer_provider:
         schedule_delay: ${OTLP_MMAP_FLUSH_INTERVAL_MS:-1000}
         export_timeout: 10000
         max_export_batch_size: 4096
-        exporter:
-          otlp_grpc:
-            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
-            compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
-            timeout: 10000
 
 logger_provider:
   limits:
@@ -66,11 +56,6 @@ logger_provider:
         schedule_delay: ${OTLP_MMAP_FLUSH_INTERVAL_MS:-1000}
         export_timeout: 10000
         max_export_batch_size: 2048
-        exporter:
-          otlp_grpc:
-            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
-            compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
-            timeout: 10000
 
 distribution:
   otlp_mmap:
@@ -88,6 +73,8 @@ distribution:
       default_policy: default
     export:
       default_protocol: ${OTLP_MMAP_EXPORT_PROTOCOL:-otlp}
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+      default_compression: ${OTEL_EXPORTER_OTLP_COMPRESSION:-none}
       otap_ipc_compression: ${OTLP_MMAP_OTAP_IPC_COMPRESSION:-zstd}
       otap_grpc_compression: ${OTLP_MMAP_OTAP_GRPC_COMPRESSION:-zstd}
       concurrency: ${OTLP_MMAP_EXPORT_CONCURRENCY:-1}
@@ -232,7 +219,7 @@ logger_provider:
 distribution:
   otlp_mmap:
     resource_merge_mode: fill_missing
-    shutdown_drain_grace_ms: ${OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS:-0}
+    shutdown_drain_grace_ms: 3000
     input:
       dir: /otlp/pods
       watch_subdirs: true

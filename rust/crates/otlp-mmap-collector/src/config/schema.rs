@@ -15,6 +15,8 @@ pub struct OtelConfigSchema {
     #[serde(default)]
     pub disabled: Option<bool>,
     #[serde(default)]
+    pub log_level: Option<String>,
+    #[serde(default)]
     pub resource: Option<ResourceSchema>,
     #[serde(default)]
     pub attribute_limits: Option<AttributeLimitsSchema>,
@@ -99,6 +101,20 @@ pub struct HeaderEntrySchema {
     pub value: Option<String>,
 }
 
+/// Standard OpenTelemetry Declarative Configuration `1.0` gRPC TLS block (`otlp_grpc.tls` / `otap_grpc.tls`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrpcTlsSchema {
+    #[serde(default)]
+    pub insecure: Option<bool>,
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    #[serde(default)]
+    pub cert_file: Option<String>,
+    #[serde(default)]
+    pub key_file: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpGrpcExporterSchema {
@@ -114,6 +130,8 @@ pub struct OtlpGrpcExporterSchema {
     pub headers_list: Option<String>,
     #[serde(default)]
     pub insecure: Option<bool>,
+    #[serde(default)]
+    pub tls: Option<GrpcTlsSchema>,
     #[serde(default)]
     pub temporality_preference: Option<String>,
     #[serde(default)]
@@ -135,6 +153,8 @@ pub struct OtapGrpcExporterSchema {
     pub headers: Vec<HeaderEntrySchema>,
     #[serde(default)]
     pub headers_list: Option<String>,
+    #[serde(default)]
+    pub tls: Option<GrpcTlsSchema>,
     #[serde(default)]
     pub temporality_preference: Option<String>,
     #[serde(default)]
@@ -516,6 +536,10 @@ pub struct OtlpMmapInputSchema {
 pub struct OtlpMmapExportSchema {
     #[serde(default)]
     pub default_protocol: Option<String>,
+    #[serde(default)]
+    pub default_endpoint: Option<String>,
+    #[serde(default)]
+    pub default_compression: Option<String>,
     #[serde(default)]
     pub otap_ipc_compression: Option<String>,
     #[serde(default)]
