@@ -763,3 +763,188 @@ async fn otap_exporter_interoperates_with_deferred_response_headers_server() {
         "second-streamed-span"
     );
 }
+
+#[test]
+fn otap_roundtrip_preserves_exemplar_filtered_attributes_and_cumulative_reset() {
+    use otlp_mmap_collector::MetricStorage;
+    use otlp_mmap_collector::otap::OtapEncoder;
+    use otlp_mmap_core::codec01::{
+        MeasurementWrite, MetricValue, decode_measurement, encode_measurement,
+    };
+    use otlp_mmap_core::dict_codec::{
+        AggregationConfig, MetricRefEntry, ResourceEntry, ScopeEntry, Temporality,
+    };
+    use otlp_mmap_core::file::{MmapReader, MmapWriter};
+    use otlp_mmap_core::layout::FileConfig;
+    use otlp_mmap_core::tlv::{AnyValueRef, SpanContext, TlvAttrRef};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("otap_exemplars.otlp");
+    let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+    let d = writer.dict();
+
+    let k_keep = d.intern_string("http.route").unwrap();
+    let k_drop = d.intern_string("trace.user_id").unwrap();
+    let scope_name = d.intern_string("otap.exemplar.scope").unwrap();
+    let sum_name = d.intern_string("otap.filtered.sum").unwrap();
+    let hist_name = d.intern_string("otap.filtered.hist").unwrap();
+
+    let res_ref = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope_ref = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res_ref,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+    let sum_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: sum_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::Sum { is_monotonic: true },
+            allowed_attr_key_refs: vec![k_keep],
+            metadata_attrs: vec![],
+        })
+        .unwrap();
+    let hist_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: hist_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![10.0, 50.0],
+            },
+            allowed_attr_key_refs: vec![k_keep],
+            metadata_attrs: vec![],
+        })
+        .unwrap();
+
+    let reader = MmapReader::open(&path).unwrap();
+    let dict = reader.dict();
+    let mut storage = MetricStorage::new(1000);
+    let mut buf = [0u8; 512];
+    let attrs = [
+        TlvAttrRef::new(k_keep as u64, AnyValueRef::String("/checkout")),
+        TlvAttrRef::new(k_drop as u64, AnyValueRef::String("usr-999")),
+    ];
+
+    let n1 = encode_measurement(
+        &mut buf,
+        &MeasurementWrite {
+            metric_ref: sum_ref,
+            time_unix_nano: 2000,
+            value: MetricValue::Int(4),
+            no_recorded_value: false,
+            attr_set_ref: None,
+            span_context: Some(SpanContext {
+                trace_id: [0x12; 16],
+                span_id: [0x34; 8],
+                flags: 1,
+            }),
+            attrs: &attrs,
+        },
+    )
+    .unwrap();
+    storage.record_measurement_view(&decode_measurement(&buf[..n1]).unwrap(), dict);
+
+    let n2 = encode_measurement(
+        &mut buf,
+        &MeasurementWrite {
+            metric_ref: hist_ref,
+            time_unix_nano: 2001,
+            value: MetricValue::Double(25.0),
+            no_recorded_value: false,
+            attr_set_ref: None,
+            span_context: Some(SpanContext {
+                trace_id: [0x56; 16],
+                span_id: [0x78; 8],
+                flags: 1,
+            }),
+            attrs: &attrs,
+        },
+    )
+    .unwrap();
+    storage.record_measurement_view(&decode_measurement(&buf[..n2]).unwrap(), dict);
+
+    let req_cycle1 = storage.export_otlp(dict, 3000).unwrap();
+    let req_cycle2 = storage.export_otlp(dict, 4000).unwrap();
+
+    let mut encoder = OtapEncoder::with_compression(IpcCompression::Zstd);
+    let mut decoder = OtapDecoder::new();
+
+    let mut bar1 = encoder.encode_metrics(&req_cycle1).unwrap();
+    let decoded1 = decoder.decode_metrics(&mut bar1).unwrap();
+    let metrics1 = &decoded1.resource_metrics[0].scope_metrics[0].metrics;
+
+    let sum_m = metrics1
+        .iter()
+        .find(|m| m.name == "otap.filtered.sum")
+        .unwrap();
+    if let Some(MetricData::Sum(ref s)) = sum_m.data {
+        let dp = &s.data_points[0];
+        assert_eq!(dp.attributes.len(), 1);
+        assert_eq!(dp.attributes[0].key, "http.route");
+        assert_eq!(dp.exemplars.len(), 1);
+        assert_eq!(dp.exemplars[0].filtered_attributes.len(), 1);
+        assert_eq!(dp.exemplars[0].filtered_attributes[0].key, "trace.user_id");
+        assert_eq!(
+            dp.exemplars[0].filtered_attributes[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.value.as_ref()),
+            Some(&ProtoValue::StringValue("usr-999".to_owned()))
+        );
+    } else {
+        panic!("expected Sum");
+    }
+
+    let hist_m = metrics1
+        .iter()
+        .find(|m| m.name == "otap.filtered.hist")
+        .unwrap();
+    if let Some(MetricData::Histogram(ref h)) = hist_m.data {
+        let dp = &h.data_points[0];
+        assert_eq!(dp.attributes.len(), 1);
+        assert_eq!(dp.attributes[0].key, "http.route");
+        assert_eq!(dp.exemplars.len(), 1);
+        assert_eq!(dp.exemplars[0].filtered_attributes.len(), 1);
+        assert_eq!(dp.exemplars[0].filtered_attributes[0].key, "trace.user_id");
+        assert_eq!(
+            dp.exemplars[0].filtered_attributes[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.value.as_ref()),
+            Some(&ProtoValue::StringValue("usr-999".to_owned()))
+        );
+    } else {
+        panic!("expected Histogram");
+    }
+
+    let mut bar2 = encoder.encode_metrics(&req_cycle2).unwrap();
+    let decoded2 = decoder.decode_metrics(&mut bar2).unwrap();
+    for m in &decoded2.resource_metrics[0].scope_metrics[0].metrics {
+        match m.data.as_ref().unwrap() {
+            MetricData::Sum(s) => assert!(s.data_points[0].exemplars.is_empty()),
+            MetricData::Histogram(h) => assert!(h.data_points[0].exemplars.is_empty()),
+            other => panic!("unexpected metric data {other:?}"),
+        }
+    }
+}
