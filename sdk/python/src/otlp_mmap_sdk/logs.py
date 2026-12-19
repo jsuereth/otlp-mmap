@@ -129,6 +129,7 @@ class MmapLogger(otel_logs.Logger):
         attributes: otel_types.Attributes = None,
         *,
         min_severity: SeverityNumber | int = 0,
+        can_reregister: bool = True,
     ) -> None:
         super().__init__(
             name=name,
@@ -138,7 +139,43 @@ class MmapLogger(otel_logs.Logger):
         )
         self._client = client
         self._scope_ref = scope_ref
+        self._scope_name = name
+        self._scope_version = version or ""
+        self._scope_schema_url = schema_url or ""
+        self._scope_attributes = (
+            dict(attributes) if attributes is not None else None
+        )
+        self._can_reregister = can_reregister and scope_ref > 0
+        self._writer_epoch = client.writer_epoch
+        self._lock = threading.Lock()
         self._min_severity = _severity_to_int(min_severity)
+        client._register_fork_listener(self)
+
+    def _on_after_fork_in_child(self) -> None:
+        self._lock = threading.Lock()
+
+    def _resolve_scope_ref(self) -> int:
+        client = self._client
+        if not client.ensure_active():
+            return 0
+        epoch = client.writer_epoch
+        if self._writer_epoch == epoch and self._scope_ref > 0:
+            return self._scope_ref
+        if not self._can_reregister:
+            return self._scope_ref if self._writer_epoch == epoch else 0
+        with self._lock:
+            epoch = client.writer_epoch
+            if self._writer_epoch == epoch and self._scope_ref > 0:
+                return self._scope_ref
+            new_ref = client.register_scope(
+                self._scope_name,
+                self._scope_version,
+                self._scope_schema_url,
+                self._scope_attributes,
+            )
+            self._scope_ref = new_ref
+            self._writer_epoch = epoch
+            return new_ref
 
     def enabled(
         self,
@@ -149,7 +186,12 @@ class MmapLogger(otel_logs.Logger):
         **_kwargs: Any,
     ) -> bool:
         try:
-            if self._client.is_shutdown or self._scope_ref <= 0:
+            if self._client.is_shutdown:
+                return False
+            if self._writer_epoch == self._client.writer_epoch:
+                if self._scope_ref <= 0:
+                    return False
+            elif not self._can_reregister:
                 return False
             if severity_number is not None and self._min_severity > 0:
                 return _severity_to_int(severity_number) >= self._min_severity
@@ -172,7 +214,8 @@ class MmapLogger(otel_logs.Logger):
         exception: BaseException | None = None,
         **_kwargs: Any,
     ) -> None:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        scope_ref = self._resolve_scope_ref()
+        if scope_ref <= 0:
             return
         try:
             if record is not None:
@@ -220,7 +263,7 @@ class MmapLogger(otel_logs.Logger):
             merged_attrs = _merge_exception_attrs(rec_attrs, exc)
 
             self._client.writer.emit_log(
-                self._scope_ref,
+                scope_ref,
                 severity_number=sev_int,
                 severity_text=sev_text,
                 event_name=ev_name,
@@ -251,6 +294,10 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
         self._max_cached_loggers = max(0, max_cached_loggers)
         self._loggers: dict[tuple[str, str, str, Any], MmapLogger] = {}
         self._lock = threading.Lock()
+        client._register_fork_listener(self)
+
+    def _on_after_fork_in_child(self) -> None:
+        self._lock = threading.Lock()
 
     def get_logger(
         self,
@@ -260,7 +307,7 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
         attributes: otel_types.Attributes = None,
         **_kwargs: Any,
     ) -> MmapLogger:
-        if self._client.is_shutdown:
+        if not self._client.ensure_active():
             return MmapLogger(
                 self._client,
                 0,
@@ -268,6 +315,7 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
                 version=version,
                 schema_url=schema_url,
                 min_severity=self._min_severity,
+                can_reregister=False,
             )
         try:
             n = name or ""
@@ -283,8 +331,9 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
                     cached = self._loggers.get(key)
                     if cached is not None:
                         return cached
+                    effective_attrs = attributes if attr_key else None
                     scope_ref = self._client.register_scope(
-                        n, v, s, attributes if attr_key else None
+                        n, v, s, effective_attrs
                     )
                     logger = MmapLogger(
                         self._client,
@@ -292,7 +341,7 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
                         n,
                         version=version,
                         schema_url=schema_url,
-                        attributes=attributes if attr_key else None,
+                        attributes=effective_attrs,
                         min_severity=self._min_severity,
                     )
                     if (
@@ -320,6 +369,7 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
                 version=version,
                 schema_url=schema_url,
                 min_severity=self._min_severity,
+                can_reregister=False,
             )
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:

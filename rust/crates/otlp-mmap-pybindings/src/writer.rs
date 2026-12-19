@@ -226,8 +226,22 @@ static FORK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Called by Python's `os.register_at_fork(after_in_child=...)` so hot-path fork
 /// checks need only a single atomic load (zero `getpid()` syscalls).
+///
+/// Also clears inherited thread-local writer lease references and re-seeds the
+/// thread-local trace/span ID PRNG with the child's PID so forked workers never
+/// emit colliding trace or span IDs.
 pub fn bump_fork_epoch() {
-    FORK_EPOCH.fetch_add(1, Ordering::Release);
+    let epoch = FORK_EPOCH.fetch_add(1, Ordering::Release).wrapping_add(1);
+    TL_STATE.with(|cell| {
+        if let Ok(mut entries) = cell.try_borrow_mut() {
+            entries.clear();
+        }
+    });
+    TL_STANDALONE_RNG.with(|cell| {
+        if let Ok(mut rng) = cell.try_borrow_mut() {
+            *rng = mix_seed(0x517C_C1B7_2722_0A95 ^ epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+    });
 }
 
 #[inline]
