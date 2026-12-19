@@ -111,5 +111,5 @@ try (Scope ignored = span.makeCurrent()) {
 
 - **Virtual Threads**: Works with both platform threads and Java Virtual Threads without pinning carrier threads.
 - **Reuse `Attributes` and `AttributeKey`**: Define `AttributeKey` constants and reuse common `Attributes` sets (such as HTTP method and route) to avoid repeated allocations on busy paths.
-- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- See [Configuration & Tuning](../configuration-and-tuning.md) and [Tuning & Load-Shedding](../tuning-and-load-shedding.md) for buffer preset sizing, overflow policies, and shutdown details.
 - Full example: [`sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java`](../../sdk/java/src/main/java/com/github/jsuereth/otlp/mmap/demo/MmapDemoApp.java).

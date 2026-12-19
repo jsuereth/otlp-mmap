@@ -19,7 +19,7 @@ Size your `tmpfs` mount or Kubernetes `emptyDir` `sizeLimit` with room for:
 1. Each active service's `.otlp` file, including dictionary growth if your service emits many unique attribute names or metric instruments.
 2. Brief overlap when a service restarts and opens a new file before the collector finishes draining the old one.
 
-A practical rule of thumb is at least 2× to 4× your ring buffer preset per service (for example, `64Mi` for a single service using the `Standard` 8 MiB preset, which also leaves headroom for dictionary growth).
+A practical rule of thumb is **at least 2×** your ring buffer preset per service (typically **2× to 4×**, for example `64Mi` for a single service using the `Standard` `8 MiB` preset). Because `sizeLimit` caps how large both the ring buffers and dictionaries can grow in shared memory, leaving extra headroom ensures dictionary growth and restart overlap never hit out-of-space errors.
 
 ## Graceful Shutdown & Crash Behavior
 
@@ -29,7 +29,7 @@ A practical rule of thumb is at least 2× to 4× your ring buffer preset per ser
 
 ## Overflow Policies, Backpressure & Load-Shedding
 
-Every SDK shim supports per-lane overflow policies via environment variables (or programmatic config), paired with collector-side backpressure controls ([ADR-010](../design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md)):
+Every SDK shim supports per-lane overflow and load-shedding policies via environment variables (or programmatic config), paired with collector-side backpressure controls. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for recommended production profiles (starting with **Resilient Production Service**) and measured overload tradeoffs.
 
 | Environment Variable | Default | Values | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -47,14 +47,14 @@ Every SDK shim supports per-lane overflow policies via environment variables (or
 
 - **Non-blocking / Low-latency (`drop` or `shed`)**: Keep collector defaults (`--export-backpressure drop`). Application writes never stall.
 - **Lossless (`block` or `block_timeout`)**: Pair with `--export-backpressure block` on `otlp-mmap-collector` so downstream backpressure pauses only the saturated file's drain thread and reflects cleanly back into that pod's ring without affecting sibling pods.
-- **Multi-file priority isolation**: Open a second `.otlp` file in the same shared directory (for example `audit.otlp` with `FilePriority::Critical` + `block`, alongside `app.otlp` with `Normal` + `drop`/`shed`). The collector drains `Critical` files ahead of `Normal` files within each pod's fair round-robin turn (`--file-priority-scope pod`).
+- **Multi-file priority isolation**: Open a second `.otlp` file in the same shared directory (for example, `audit.otlp` configured as high-priority blocking alongside `app.otlp` using `drop` or `shed`). The collector drains critical files ahead of normal files within each pod's fair round-robin turn (`--file-priority-scope pod`).
 - **Intra-file signal priority**: Use `--priority-signals=metrics` (empty by default) if you run a single `.otlp` file per service and want periodic metric flushes prioritized ahead of trace/log bursts inside the export queue.
 
 ## Production Security Checklist
 
 Because OTLP-MMAP shares memory between processes on the same machine, apply these practices in production:
 
-1. **Choose the right Kubernetes isolation model**: Use either **one native sidecar per Pod** (`emptyDir: { medium: Memory }`) or the **Per-Node DaemonSet + CSI Ephemeral `tmpfs` driver** ([`deploy/helm/otlp-mmap-collector/`](../deploy/helm/otlp-mmap-collector/), [`deploy/k8s/`](../deploy/k8s/), see [Kubernetes Deployment Guide](kubernetes-deployment.md)), which gives every Restricted-PSS Pod its own bounded `tmpfs` mount (`0770`/`0660`), per-pod file caps, fair export queuing, and in-process `SIGBUS` quarantine (`--sigbus-guard=true`).
+1. **Choose the right Kubernetes isolation model**: Use either **one native sidecar per Pod** (`emptyDir: { medium: Memory }`) or the **Per-Node DaemonSet + CSI Ephemeral `tmpfs` driver** ([`deploy/helm/otlp-mmap-collector/`](../deploy/helm/otlp-mmap-collector/), [`deploy/k8s/`](../deploy/k8s/), see [Kubernetes Deployment Guide](kubernetes-deployment.md)), which gives every Restricted-PSS Pod its own bounded `tmpfs` mount (`0770`/`0660`), per-pod file caps, fair export queuing, and automatic file fault isolation (`--sigbus-guard=true`).
 2. **Cap the shared memory volume**: Set `sizeLimit` on Kubernetes `emptyDir: { medium: Memory }` or CSI `volumeAttributes.sizeLimit` (or `size=` on Docker `tmpfs`) so a misbehaving process cannot exhaust node RAM.
 3. **Restrict shared directory permissions**: Run your app and collector under a dedicated non-root UID/GID (such as `10001:10001`) and mount the shared directory with `0770` or `0750` permissions—never world-writable (`1777`) or world-readable (`0755`).
 4. **Lock down container privileges**: Enable `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `automountServiceAccountToken: false`, and a Kubernetes `NetworkPolicy` restricting egress to your downstream OpenTelemetry Collector. Use `https://` when exporting to a non-loopback collector across a network.

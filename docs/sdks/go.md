@@ -96,5 +96,5 @@ func main() {
 
 - **Pre-build `attribute.NewSet(...)`**: Passing a reused `metric.WithAttributeSet(...)` option avoids repeated allocations on busy metric paths.
 - **Static binaries**: Pure Go with no `cgo`, so `CGO_ENABLED=0` builds work out of the box.
-- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- See [Configuration & Tuning](../configuration-and-tuning.md) and [Tuning & Load-Shedding](../tuning-and-load-shedding.md) for buffer preset sizing, overflow policies, and shutdown details.
 - Full example: [`sdk/go/cmd/demo/main.go`](../../sdk/go/cmd/demo/main.go).

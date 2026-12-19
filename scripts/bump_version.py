@@ -387,7 +387,7 @@ def sync_all(
                 (
                     rf'(github\.com/jsuereth/otlp-mmap\.git",\s*tag\s*=\s*")v{ANY_VER}(")',
                     rf"\g<1>{tag}\g<2>",
-                    2,
+                    1,
                 )
             ],
         ),
@@ -422,7 +422,7 @@ def sync_all(
                 (
                     rf'(github\.com/jsuereth/otlp-mmap\.git",\s*tag\s*=\s*")v{ANY_VER}(")',
                     rf"\g<1>{tag}\g<2>",
-                    2,
+                    1,
                 ),
                 (rf"(github\.com/jsuereth/otlp-mmap/sdk/go@)v{ANY_VER}", rf"\g<1>{tag}", 1),
                 (rf"(com\.github\.jsuereth:otlp-mmap-sdk:){ANY_VER}", rf"\g<1>{version}", 1),

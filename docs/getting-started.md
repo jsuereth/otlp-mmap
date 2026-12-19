@@ -5,7 +5,11 @@ This guide walks through running the local OTLP-MMAP demo and adopting OTLP-MMAP
 ## Prerequisites
 
 - Docker and Docker Compose (for the local demo)
-- A Linux environment or container runtime with a memory-backed directory (such as `tmpfs` or a Kubernetes memory-backed `emptyDir`)
+- A Linux environment or container runtime with a local memory-backed directory shared between your service and `otlp-mmap-collector`
+
+## When to use OTLP-MMAP
+
+Use OTLP-MMAP when your service runs on Linux (Kubernetes, Docker, or VMs) and can share a memory-backed directory with a co-located `otlp-mmap-collector`. Stick with a standard in-process OTLP/gRPC or OTLP/HTTP exporter where a local collector cannot run alongside your service (such as serverless functions without sidecar support, browsers, or mobile clients).
 
 ## 1. Run the local demo
 

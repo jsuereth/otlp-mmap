@@ -103,5 +103,5 @@ process.on('SIGTERM', async () => {
 
 - **Reused attribute objects**: Freezing constant attribute objects with `Object.freeze(...)` lets the SDK skip per-call key checks and reuse cached encodings.
 - **Event loop timers**: Internal flush and heartbeat timers are `.unref()`'d so they do not keep short-lived scripts or CLIs from exiting.
-- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- See [Configuration & Tuning](../configuration-and-tuning.md) and [Tuning & Load-Shedding](../tuning-and-load-shedding.md) for buffer preset sizing, overflow policies, and shutdown details.
 - Full examples: [`sdk/nodejs/demo/index.mjs`](../../sdk/nodejs/demo/index.mjs) and [`demos/vs-pure-sdk/nodejs-server/server.mjs`](../../demos/vs-pure-sdk/nodejs-server/server.mjs).

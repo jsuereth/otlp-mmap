@@ -92,5 +92,5 @@ sdk.shutdown()
 ## Notes
 
 - **Multi-process servers (Gunicorn, uWSGI, `os.fork()`)**: Initialize `OtlpMmapSdk` after forking (for example, in a Gunicorn `post_fork` hook) and give each worker its own filename such as `/otlp/export/my-service-<pid>.otlp`. Do not share a parent SDK instance across forked children.
-- See [Configuration & Tuning](../configuration-and-tuning.md) for buffer preset sizing and shutdown details.
+- See [Configuration & Tuning](../configuration-and-tuning.md) and [Tuning & Load-Shedding](../tuning-and-load-shedding.md) for buffer preset sizing, overflow policies, and shutdown details.
 - Full examples: [`sdk/python/demo.py`](../../sdk/python/demo.py) and [`demos/vs-pure-sdk/python-server/app.py`](../../demos/vs-pure-sdk/python-server/app.py).
