@@ -26,6 +26,171 @@ pub const DEFAULT_MAX_METRICS: usize = 4096;
 /// Default maximum distinct series per metric before routing to overflow bucket (`R-06`).
 pub const DEFAULT_MAX_SERIES_PER_METRIC: usize = 2000;
 
+/// Minimum allowed OpenTelemetry Base2 Exponential Histogram scale (`base = 2^1024`).
+const MIN_EXP_SCALE: i32 = -10;
+/// Maximum allowed OpenTelemetry Base2 Exponential Histogram scale (`base = 2^(2^-20)`).
+const MAX_EXP_SCALE: i32 = 20;
+/// Minimum bucket cap guaranteeing every finite `f64` fits at `MIN_EXP_SCALE = -10`.
+const MIN_EXP_BUCKETS: u32 = 2;
+/// Security cap on exponential histogram buckets per sign side (`R-06`).
+const MAX_EXP_BUCKETS: u32 = 1024;
+
+const F64_EXPONENT_MASK: u64 = 0x7FF0_0000_0000_0000;
+const F64_SIGNIFICAND_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
+const F64_EXPONENT_BIAS: i32 = 1023;
+const F64_MIN_NORMAL_EXPONENT: i32 = -1022;
+const F64_UNIT_EXPONENT_BITS: u64 = 0x3FF0_0000_0000_0000;
+
+/// Maps a positive finite value `abs_v > 0.0` to its OpenTelemetry Base2 Exponential Histogram
+/// bucket index `i` such that `base^i < abs_v <= base^(i + 1)` where `base = 2^(2^-scale)`.
+///
+/// Exact powers of two (`significand == 0`) are mapped bit-exactly via IEEE-754 decomposition:
+/// - `scale <= 0`: exact `2^e` maps to `(e - 1) >> (-scale)`; non-powers-of-two map to `e >> (-scale)`.
+/// - `scale > 0`: exact `2^e` maps to `(e << scale) - 1`; non-powers-of-two decompose
+///   `abs_v = 2^e * m` (`m in (1, 2)`) and compute `(e << scale) + ceil(log2(m) * 2^scale) - 1`.
+///
+/// Subnormal values (`raw_exp == 0`) map to the minimum normal boundary index, preserving
+/// downscaling invariance (`map(v, s - k) == map(v, s) >> k`) and fitting in 2 buckets at
+/// `MIN_EXP_SCALE = -10`.
+#[inline]
+fn exp_map_to_index(abs_v: f64, scale: i32) -> i32 {
+    debug_assert!(abs_v.is_finite() && abs_v > 0.0);
+    debug_assert!((MIN_EXP_SCALE..=MAX_EXP_SCALE).contains(&scale));
+    let bits = abs_v.to_bits();
+    let raw_exp = ((bits & F64_EXPONENT_MASK) >> 52) as i32;
+    let frac = bits & F64_SIGNIFICAND_MASK;
+
+    if scale <= 0 {
+        let shift = (-scale) as u32;
+        if raw_exp == 0 {
+            return (F64_MIN_NORMAL_EXPONENT - 1) >> shift;
+        }
+        let exp = raw_exp - F64_EXPONENT_BIAS;
+        if frac == 0 {
+            (exp - 1) >> shift
+        } else {
+            exp >> shift
+        }
+    } else {
+        let s = scale as u32;
+        if raw_exp == 0 {
+            return (F64_MIN_NORMAL_EXPONENT << s) - 1;
+        }
+        let exp = raw_exp - F64_EXPONENT_BIAS;
+        if frac == 0 {
+            return (exp << s) - 1;
+        }
+        // Decompose `abs_v = 2^exp * m` (`m in (1.0, 2.0)`) to preserve full 53-bit significand
+        // precision near large powers of two (e.g. `2^1023 * (1 +/- 2^-52)`).
+        let m = f64::from_bits(frac | F64_UNIT_EXPONENT_BITS);
+        let scale_factor = f64::from(1u32 << s) * std::f64::consts::LOG2_E;
+        let frac_log = (m - 1.0).ln_1p() * scale_factor;
+        let max_frac_idx = (1i32 << s) - 1;
+        let frac_idx = ((frac_log.ceil() as i32) - 1).clamp(0, max_frac_idx);
+        (exp << s) + frac_idx
+    }
+}
+
+/// Contiguous dense bucket array for one sign side (positive or negative) of a
+/// `Base2ExponentialBucketHistogram`, storing counts for bucket indices
+/// `[offset, offset + counts.len() - 1]`.
+#[derive(Debug, Clone, Default)]
+struct ExpBuckets {
+    offset: i32,
+    counts: Vec<u64>,
+}
+
+impl ExpBuckets {
+    #[inline]
+    fn clear(&mut self) {
+        self.offset = 0;
+        self.counts.clear();
+    }
+
+    /// Computes the minimum scale shift `>= 0` (capped at `max_shift`) needed so that
+    /// inserting `bucket_idx` into this bucket array fits within `max_buckets`.
+    #[inline]
+    fn required_downscale(&self, bucket_idx: i32, max_buckets: u32, max_shift: u32) -> u32 {
+        if self.counts.is_empty() {
+            return 0;
+        }
+        let old_min = i64::from(self.offset);
+        let old_max = old_min + (self.counts.len() as i64) - 1;
+        let idx = i64::from(bucket_idx);
+        let mut low = old_min.min(idx);
+        let mut high = old_max.max(idx);
+        let limit = i64::from(max_buckets);
+        let mut shift = 0u32;
+        while (high - low + 1) > limit && shift < max_shift {
+            low >>= 1;
+            high >>= 1;
+            shift += 1;
+        }
+        shift
+    }
+
+    /// Downscales existing buckets in-place by `shift` (`scale -= shift`), merging each
+    /// aligned block of `2^shift` adjacent buckets without heap allocation.
+    fn downscale(&mut self, shift: u32) {
+        if self.counts.is_empty() || shift == 0 {
+            return;
+        }
+        let old_offset = i64::from(self.offset);
+        let new_offset = old_offset >> shift;
+        let mut prev_dest = 0usize;
+        for i in 1..self.counts.len() {
+            let dest = (((old_offset + i as i64) >> shift) - new_offset) as usize;
+            let count = self.counts[i];
+            if dest == prev_dest {
+                self.counts[dest] = self.counts[dest].saturating_add(count);
+            } else {
+                self.counts[dest] = count;
+                prev_dest = dest;
+            }
+        }
+        self.counts.truncate(prev_dest + 1);
+        self.offset = new_offset as i32;
+    }
+
+    /// Increments the bucket at `bucket_idx`, shifting `offset` downward or growing upward
+    /// as needed (caller has already downscaled so the span fits within `max_buckets`).
+    #[inline]
+    fn increment(&mut self, bucket_idx: i32, max_buckets: u32) {
+        if self.counts.is_empty() {
+            self.offset = bucket_idx;
+            self.counts.push(1);
+            return;
+        }
+        let old_offset = i64::from(self.offset);
+        let idx = i64::from(bucket_idx);
+        if idx < old_offset {
+            let delta = (old_offset - idx) as usize;
+            let old_len = self.counts.len();
+            let new_len = old_len.saturating_add(delta);
+            if new_len <= max_buckets as usize {
+                self.counts.resize(new_len, 0);
+                self.counts.copy_within(0..old_len, delta);
+                self.counts[..delta].fill(0);
+                self.offset = bucket_idx;
+                self.counts[0] = 1;
+            } else if let Some(first) = self.counts.first_mut() {
+                *first = first.saturating_add(1);
+            }
+        } else {
+            let rel = (idx - old_offset) as usize;
+            if rel < self.counts.len() {
+                // Warm steady-state fast path: 0 heap allocations, O(1).
+                self.counts[rel] = self.counts[rel].saturating_add(1);
+            } else if rel < max_buckets as usize {
+                self.counts.resize(rel + 1, 0);
+                self.counts[rel] = 1;
+            } else if let Some(last) = self.counts.last_mut() {
+                *last = last.saturating_add(1);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RecordedExemplar {
     time_unix_nano: u64,
@@ -74,12 +239,14 @@ enum AggregationState {
         count: u64,
         min: f64,
         max: f64,
+        has_negative: bool,
         last_time_unix_nano: u64,
         bucket_exemplars: Option<Vec<Option<RecordedExemplar>>>,
     },
     ExponentialHistogram {
         no_min_max: bool,
         max_buckets: u32,
+        max_scale: i32,
         scale: i32,
         zero_threshold: f64,
         zero_count: u64,
@@ -87,10 +254,9 @@ enum AggregationState {
         count: u64,
         min: f64,
         max: f64,
-        pos_offset: i32,
-        pos_buckets: Vec<u64>,
-        neg_offset: i32,
-        neg_buckets: Vec<u64>,
+        has_negative: bool,
+        pos_buckets: ExpBuckets,
+        neg_buckets: ExpBuckets,
         last_time_unix_nano: u64,
         exemplar: Option<RecordedExemplar>,
     },
@@ -132,6 +298,7 @@ impl AggregationState {
                 count: 0,
                 min: f64::INFINITY,
                 max: f64::NEG_INFINITY,
+                has_negative: false,
                 last_time_unix_nano: 0,
                 bucket_exemplars: None,
             },
@@ -140,23 +307,32 @@ impl AggregationState {
                 max_buckets,
                 max_scale,
                 zero_threshold,
-            } => Self::ExponentialHistogram {
-                no_min_max: *no_min_max,
-                max_buckets: (*max_buckets).clamp(2, 1024),
-                scale: (*max_scale).clamp(-10, 20),
-                zero_threshold: *zero_threshold,
-                zero_count: 0,
-                sum: 0.0,
-                count: 0,
-                min: f64::INFINITY,
-                max: f64::NEG_INFINITY,
-                pos_offset: 0,
-                pos_buckets: Vec::new(),
-                neg_offset: 0,
-                neg_buckets: Vec::new(),
-                last_time_unix_nano: 0,
-                exemplar: None,
-            },
+            } => {
+                let clamped_scale = (*max_scale).clamp(MIN_EXP_SCALE, MAX_EXP_SCALE);
+                let sanitized_zero_threshold =
+                    if zero_threshold.is_finite() && *zero_threshold >= 0.0 {
+                        *zero_threshold
+                    } else {
+                        0.0
+                    };
+                Self::ExponentialHistogram {
+                    no_min_max: *no_min_max,
+                    max_buckets: (*max_buckets).clamp(MIN_EXP_BUCKETS, MAX_EXP_BUCKETS),
+                    max_scale: clamped_scale,
+                    scale: clamped_scale,
+                    zero_threshold: sanitized_zero_threshold,
+                    zero_count: 0,
+                    sum: 0.0,
+                    count: 0,
+                    min: f64::INFINITY,
+                    max: f64::NEG_INFINITY,
+                    has_negative: false,
+                    pos_buckets: ExpBuckets::default(),
+                    neg_buckets: ExpBuckets::default(),
+                    last_time_unix_nano: 0,
+                    exemplar: None,
+                }
+            }
             AggregationConfig::Summary { .. } => Self::Summary {
                 quantiles: Arc::clone(shared_quantiles),
                 count: 0,
@@ -191,6 +367,11 @@ impl AggregationState {
                 time_unix_nano: ts,
                 exemplar,
             } => {
+                if let MetricValue::Double(d) = value
+                    && d.is_nan()
+                {
+                    return;
+                }
                 *has_value = true;
                 *last_value = value;
                 *ts = time_unix_nano;
@@ -211,6 +392,11 @@ impl AggregationState {
                 exemplar,
                 ..
             } => {
+                if let MetricValue::Double(d) = value
+                    && d.is_nan()
+                {
+                    return;
+                }
                 *has_value = true;
                 *last_time_unix_nano = time_unix_nano;
                 match value {
@@ -245,16 +431,20 @@ impl AggregationState {
                 count,
                 min,
                 max,
+                has_negative,
                 last_time_unix_nano,
                 bucket_exemplars,
             } => {
                 let v = value.as_f64();
-                if v.is_nan() {
+                if !v.is_finite() {
                     return;
                 }
                 *last_time_unix_nano = time_unix_nano;
                 *count += 1;
                 *sum += v;
+                if v < 0.0 {
+                    *has_negative = true;
+                }
                 if !*no_min_max {
                     if v < *min {
                         *min = v;
@@ -296,12 +486,12 @@ impl AggregationState {
                 count,
                 min,
                 max,
-                pos_offset,
+                has_negative,
                 pos_buckets,
-                neg_offset,
                 neg_buckets,
                 last_time_unix_nano,
                 exemplar,
+                ..
             } => {
                 let v = value.as_f64();
                 if !v.is_finite() {
@@ -310,6 +500,9 @@ impl AggregationState {
                 *last_time_unix_nano = time_unix_nano;
                 *count += 1;
                 *sum += v;
+                if v < 0.0 {
+                    *has_negative = true;
+                }
                 if !*no_min_max {
                     if v < *min {
                         *min = v;
@@ -318,41 +511,27 @@ impl AggregationState {
                         *max = v;
                     }
                 }
-                if v.abs() <= *zero_threshold {
+                let abs_v = v.abs();
+                if abs_v <= *zero_threshold {
                     *zero_count += 1;
                 } else {
-                    let abs_v = v.abs();
-                    let factor = 2.0f64.powi(*scale);
-                    let raw_idx = (abs_v.log2() * factor).floor();
-                    if raw_idx.is_finite() {
-                        let bucket_idx = raw_idx.clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-                        let (offset, buckets) = if v > 0.0 {
-                            (pos_offset, pos_buckets)
-                        } else {
-                            (neg_offset, neg_buckets)
-                        };
-                        if buckets.is_empty() {
-                            *offset = bucket_idx;
-                            buckets.push(1);
-                        } else {
-                            // Widen to i64 before subtracting to avoid i32 overflow at extreme
-                            // scale=20 dynamic ranges (`R-13`).
-                            let rel_i64 = i64::from(bucket_idx) - i64::from(*offset);
-                            if rel_i64 >= 0 {
-                                if let Ok(rel) = usize::try_from(rel_i64)
-                                    && rel < *max_buckets as usize
-                                {
-                                    if rel >= buckets.len() {
-                                        buckets.resize(rel + 1, 0);
-                                    }
-                                    buckets[rel] += 1;
-                                } else if let Some(last) = buckets.last_mut() {
-                                    *last += 1;
-                                }
-                            } else if let Some(first) = buckets.first_mut() {
-                                *first += 1;
-                            }
-                        }
+                    let mut bucket_idx = exp_map_to_index(abs_v, *scale);
+                    let max_shift = (*scale - MIN_EXP_SCALE).max(0) as u32;
+                    let shift = if v > 0.0 {
+                        pos_buckets.required_downscale(bucket_idx, *max_buckets, max_shift)
+                    } else {
+                        neg_buckets.required_downscale(bucket_idx, *max_buckets, max_shift)
+                    };
+                    if shift > 0 {
+                        *scale -= shift as i32;
+                        pos_buckets.downscale(shift);
+                        neg_buckets.downscale(shift);
+                        bucket_idx >>= shift;
+                    }
+                    if v > 0.0 {
+                        pos_buckets.increment(bucket_idx, *max_buckets);
+                    } else {
+                        neg_buckets.increment(bucket_idx, *max_buckets);
                     }
                 }
                 if let Some(span_context) = exemplar_ctx {
@@ -412,6 +591,7 @@ impl AggregationState {
                 count,
                 min,
                 max,
+                has_negative,
                 bucket_exemplars,
                 ..
             } => {
@@ -420,26 +600,32 @@ impl AggregationState {
                 *count = 0;
                 *min = f64::INFINITY;
                 *max = f64::NEG_INFINITY;
+                *has_negative = false;
                 if let Some(ex) = bucket_exemplars {
                     ex.fill(None);
                 }
             }
             Self::ExponentialHistogram {
+                max_scale,
+                scale,
                 zero_count,
                 sum,
                 count,
                 min,
                 max,
+                has_negative,
                 pos_buckets,
                 neg_buckets,
                 exemplar,
                 ..
             } => {
+                *scale = *max_scale;
                 *zero_count = 0;
                 *sum = 0.0;
                 *count = 0;
                 *min = f64::INFINITY;
                 *max = f64::NEG_INFINITY;
+                *has_negative = false;
                 pos_buckets.clear();
                 neg_buckets.clear();
                 *exemplar = None;
@@ -1140,7 +1326,7 @@ impl MetricStorage {
             let effective_export_ns = export_time_ns.max(start_ts);
 
             let mut any_idle_delta = false;
-            let data = match &meta.aggregation {
+            let data: Option<Data> = match &meta.aggregation {
                 AggregationConfig::Gauge => {
                     let mut dps = Vec::new();
                     for s in &mut table.series {
@@ -1179,10 +1365,7 @@ impl MetricStorage {
                     if is_delta && any_idle_delta {
                         table.prune_idle_delta();
                     }
-                    if dps.is_empty() {
-                        continue;
-                    }
-                    Data::Gauge(Gauge { data_points: dps })
+                    (!dps.is_empty()).then_some(Data::Gauge(Gauge { data_points: dps }))
                 }
                 AggregationConfig::Sum { is_monotonic } => {
                     let mut dps = Vec::new();
@@ -1226,14 +1409,11 @@ impl MetricStorage {
                     if is_delta && any_idle_delta {
                         table.prune_idle_delta();
                     }
-                    if dps.is_empty() {
-                        continue;
-                    }
-                    Data::Sum(Sum {
+                    (!dps.is_empty()).then_some(Data::Sum(Sum {
                         data_points: dps,
                         aggregation_temporality: proto_temp,
                         is_monotonic: *is_monotonic,
-                    })
+                    }))
                 }
                 AggregationConfig::ExplicitHistogram { .. } => {
                     let mut dps = Vec::new();
@@ -1247,6 +1427,7 @@ impl MetricStorage {
                             count,
                             min,
                             max,
+                            has_negative,
                             last_time_unix_nano,
                             bucket_exemplars,
                         } = &s.state
@@ -1262,7 +1443,7 @@ impl MetricStorage {
                                 start_time_unix_nano: start_ts,
                                 time_unix_nano: (*last_time_unix_nano).max(effective_export_ns),
                                 count: *count,
-                                sum: Some(*sum),
+                                sum: if *has_negative { None } else { Some(*sum) },
                                 bucket_counts: counts.clone(),
                                 explicit_bounds: boundaries.to_vec(),
                                 exemplars,
@@ -1284,13 +1465,10 @@ impl MetricStorage {
                     if is_delta && any_idle_delta {
                         table.prune_idle_delta();
                     }
-                    if dps.is_empty() {
-                        continue;
-                    }
-                    Data::Histogram(Histogram {
+                    (!dps.is_empty()).then_some(Data::Histogram(Histogram {
                         data_points: dps,
                         aggregation_temporality: proto_temp,
-                    })
+                    }))
                 }
                 AggregationConfig::ExponentialHistogram { .. } => {
                     let mut dps = Vec::new();
@@ -1305,9 +1483,8 @@ impl MetricStorage {
                             count,
                             min,
                             max,
-                            pos_offset,
+                            has_negative,
                             pos_buckets,
-                            neg_offset,
                             neg_buckets,
                             last_time_unix_nano,
                             exemplar,
@@ -1321,16 +1498,16 @@ impl MetricStorage {
                                 start_time_unix_nano: start_ts,
                                 time_unix_nano: (*last_time_unix_nano).max(effective_export_ns),
                                 count: *count,
-                                sum: Some(*sum),
+                                sum: if *has_negative { None } else { Some(*sum) },
                                 scale: *scale,
                                 zero_count: *zero_count,
                                 positive: Some(Buckets {
-                                    offset: *pos_offset,
-                                    bucket_counts: pos_buckets.clone(),
+                                    offset: pos_buckets.offset,
+                                    bucket_counts: pos_buckets.counts.clone(),
                                 }),
                                 negative: Some(Buckets {
-                                    offset: *neg_offset,
-                                    bucket_counts: neg_buckets.clone(),
+                                    offset: neg_buckets.offset,
+                                    bucket_counts: neg_buckets.counts.clone(),
                                 }),
                                 flags: 0,
                                 exemplars: exemplar.map(|e| e.to_proto()).into_iter().collect(),
@@ -1352,13 +1529,10 @@ impl MetricStorage {
                     if is_delta && any_idle_delta {
                         table.prune_idle_delta();
                     }
-                    if dps.is_empty() {
-                        continue;
-                    }
-                    Data::ExponentialHistogram(ExponentialHistogram {
+                    (!dps.is_empty()).then_some(Data::ExponentialHistogram(ExponentialHistogram {
                         data_points: dps,
                         aggregation_temporality: proto_temp,
-                    })
+                    }))
                 }
                 AggregationConfig::Summary { .. } => {
                     let mut dps = Vec::new();
@@ -1413,16 +1587,17 @@ impl MetricStorage {
                     if is_delta && any_idle_delta {
                         table.prune_idle_delta();
                     }
-                    if dps.is_empty() {
-                        continue;
-                    }
-                    Data::Summary(Summary { data_points: dps })
+                    (!dps.is_empty()).then_some(Data::Summary(Summary { data_points: dps }))
                 }
             };
 
             if is_delta {
-                table.last_export_ns = export_time_ns;
+                table.last_export_ns = effective_export_ns;
             }
+
+            let Some(data) = data else {
+                continue;
+            };
 
             let name = dict
                 .get_string(meta.name_ref)
@@ -1519,4 +1694,856 @@ fn materialize_series_attrs(
         .iter()
         .map(|a| owned_tlv_attr_to_proto(a, dict))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otlp_mmap_core::codec01::{MeasurementWrite, decode_measurement, encode_measurement};
+    use otlp_mmap_core::dict_codec::{ResourceEntry, ScopeEntry};
+    use otlp_mmap_core::file::{MmapReader, MmapWriter};
+    use otlp_mmap_core::layout::FileConfig;
+    use tempfile::tempdir;
+
+    fn make_test_env() -> (tempfile::TempDir, MmapWriter, MmapReader, u32) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metrics_unit.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+        let scope_name = d.intern_string("test-meter").unwrap();
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: scope_name,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+        let reader = MmapReader::open(&path).unwrap();
+        (dir, writer, reader, scope_ref)
+    }
+
+    fn register_metric(
+        writer: &MmapWriter,
+        scope_ref: u32,
+        name: &str,
+        temporality: Temporality,
+        aggregation: AggregationConfig,
+    ) -> u32 {
+        let d = writer.dict();
+        let name_ref = d.intern_string(name).unwrap();
+        d.write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality,
+            aggregation,
+            allowed_attr_key_refs: vec![],
+            metadata_attrs: vec![],
+        })
+        .unwrap()
+    }
+
+    fn record_val(
+        storage: &mut MetricStorage,
+        dict: &DictionaryReader,
+        metric_ref: u32,
+        time_unix_nano: u64,
+        value: MetricValue,
+    ) {
+        let mut buf = [0u8; 256];
+        let len = encode_measurement(
+            &mut buf,
+            &MeasurementWrite {
+                metric_ref,
+                time_unix_nano,
+                value,
+                no_recorded_value: false,
+                attr_set_ref: None,
+                span_context: None,
+                attrs: &[],
+            },
+        )
+        .unwrap();
+        let view = decode_measurement(&buf[..len]).unwrap();
+        storage.record_measurement_view(&view, dict);
+    }
+
+    #[test]
+    fn exp_map_to_index_exact_upper_inclusive_boundaries_and_downscale_invariance() {
+        // scale = 0: base = 2, bucket i covers (2^i, 2^(i+1)]
+        assert_eq!(exp_map_to_index(0.25, 0), -3); // (0.125, 0.25]
+        assert_eq!(exp_map_to_index(0.5, 0), -2); // (0.25, 0.5]
+        assert_eq!(exp_map_to_index(0.75, 0), -1); // (0.5, 1.0]
+        assert_eq!(exp_map_to_index(1.0, 0), -1); // (0.5, 1.0]
+        assert_eq!(exp_map_to_index(1.0 + f64::EPSILON, 0), 0); // (1.0, 2.0]
+        assert_eq!(exp_map_to_index(2.0, 0), 0); // (1.0, 2.0]
+        assert_eq!(exp_map_to_index(2.0001, 0), 1); // (2.0, 4.0]
+        assert_eq!(exp_map_to_index(4.0, 0), 1); // (2.0, 4.0]
+        assert_eq!(exp_map_to_index(8.0, 0), 2); // (4.0, 8.0]
+
+        // scale = -1: base = 4, bucket i covers (4^i, 4^(i+1)]
+        assert_eq!(exp_map_to_index(0.25, -1), -2); // (0.0625, 0.25]
+        assert_eq!(exp_map_to_index(0.5, -1), -1); // (0.25, 1.0]
+        assert_eq!(exp_map_to_index(1.0, -1), -1); // (0.25, 1.0]
+        assert_eq!(exp_map_to_index(2.0, -1), 0); // (1.0, 4.0]
+        assert_eq!(exp_map_to_index(4.0, -1), 0); // (1.0, 4.0]
+        assert_eq!(exp_map_to_index(4.0001, -1), 1); // (4.0, 16.0]
+        assert_eq!(exp_map_to_index(16.0, -1), 1); // (4.0, 16.0]
+
+        // scale = -10: base = 2^1024 -> all finite values map into [-1, 0] (2 buckets!)
+        assert_eq!(exp_map_to_index(5e-324, -10), -1);
+        assert_eq!(exp_map_to_index(f64::MIN_POSITIVE, -10), -1);
+        assert_eq!(exp_map_to_index(1.0, -10), -1);
+        assert_eq!(exp_map_to_index(1.0 + f64::EPSILON, -10), 0);
+        assert_eq!(exp_map_to_index(f64::MAX, -10), 0);
+
+        // scale > 0: exact powers of 2 map bit-exactly to (exp << scale) - 1
+        for scale in [1, 2, 3, 8, 20] {
+            assert_eq!(exp_map_to_index(1.0, scale), -1);
+            assert_eq!(exp_map_to_index(2.0, scale), (1 << scale) - 1);
+            assert_eq!(exp_map_to_index(4.0, scale), (2 << scale) - 1);
+            assert_eq!(exp_map_to_index(0.5, scale), (-1 << scale) - 1);
+            assert_eq!(
+                exp_map_to_index(f64::MIN_POSITIVE, scale),
+                (-1022 << scale) - 1
+            );
+            assert_eq!(exp_map_to_index(5e-324, scale), (-1022 << scale) - 1);
+            assert_eq!(exp_map_to_index(f64::MAX, scale), (1024 << scale) - 1);
+        }
+
+        // Exact precision around large powers of two (2^1023 +/- 1 ULP) at scale = 20
+        let pow2_1023 = 2.0_f64.powi(1023);
+        let just_below = f64::from_bits(pow2_1023.to_bits() - 1);
+        let just_above = f64::from_bits(pow2_1023.to_bits() + 1);
+        assert_eq!(exp_map_to_index(just_below, 20), (1023 << 20) - 1);
+        assert_eq!(exp_map_to_index(pow2_1023, 20), (1023 << 20) - 1);
+        assert_eq!(exp_map_to_index(just_above, 20), 1023 << 20);
+
+        // Exact base^k boundary check at scale = 2 (base = 2^0.25):
+        // Value strictly below base^k must map to <= k - 1; value slightly above base^k maps to k.
+        let base_s2 = 2.0_f64.powf(0.25);
+        for k in 1..=3 {
+            let b_k = base_s2.powi(k);
+            let below = f64::from_bits(b_k.to_bits() - 2);
+            let above = f64::from_bits(b_k.to_bits() + 2);
+            assert_eq!(exp_map_to_index(below, 2), k - 1);
+            assert_eq!(exp_map_to_index(above, 2), k);
+        }
+
+        // Verify downscale invariance: map(v, s) >> shift == map(v, s - shift)
+        let probe_values = [
+            5e-324,
+            f64::MIN_POSITIVE,
+            1e-9,
+            1e-3,
+            0.5,
+            0.75,
+            1.0,
+            1.0 + f64::EPSILON,
+            1.5,
+            2.0,
+            std::f64::consts::PI,
+            4.0,
+            100.0,
+            1e6,
+            pow2_1023,
+            f64::MAX,
+        ];
+        for &v in &probe_values {
+            let idx_20 = exp_map_to_index(v, 20);
+            for s in MIN_EXP_SCALE..=MAX_EXP_SCALE {
+                let shift = (20 - s) as u32;
+                assert_eq!(
+                    idx_20 >> shift,
+                    exp_map_to_index(v, s),
+                    "downscale invariance violated for v={v} at scale={s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exp_histogram_wide_range_dynamic_downscaling_and_bucket_bounds() {
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let mref = register_metric(
+            &writer,
+            scope_ref,
+            "wide_exp",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 20,
+                zero_threshold: 0.0,
+            },
+        );
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1000);
+        let samples = [1e-3, 0.05, 1.0, 2.0, 42.5, 1_000.0, 1e6];
+        for &v in &samples {
+            record_val(&mut storage, dict, mref, 2000, MetricValue::Double(v));
+        }
+
+        let exported = storage.export_otlp(dict, 3000).unwrap();
+        let metric = &exported.resource_metrics[0].scope_metrics[0].metrics[0];
+        let Some(Data::ExponentialHistogram(ref eh)) = metric.data else {
+            panic!("expected ExponentialHistogram");
+        };
+        let dp = &eh.data_points[0];
+        assert_eq!(dp.count, samples.len() as u64);
+        assert_eq!(dp.sum, Some(samples.iter().sum::<f64>()));
+        assert_eq!(dp.min, Some(1e-3));
+        assert_eq!(dp.max, Some(1e6));
+        assert_eq!(dp.scale, 2); // 29.9 octaves * 4 buckets/octave = 120 <= 160 (scale=3 needs ~240)
+
+        let pos = dp.positive.as_ref().unwrap();
+        assert!(pos.bucket_counts.len() <= 160);
+        assert_eq!(pos.bucket_counts.iter().sum::<u64>(), samples.len() as u64);
+
+        // Verify every recorded sample landed in its exact bucket at the final scale.
+        let mut expected_counts = vec![0u64; pos.bucket_counts.len()];
+        for &v in &samples {
+            let idx = exp_map_to_index(v, dp.scale);
+            let rel = (idx - pos.offset) as usize;
+            expected_counts[rel] += 1;
+            let lower = 2.0_f64.powf(f64::from(idx) * 2.0_f64.powi(-dp.scale));
+            let upper = 2.0_f64.powf(f64::from(idx + 1) * 2.0_f64.powi(-dp.scale));
+            assert!(
+                lower < v && v <= upper,
+                "v={v} not in ({lower}, {upper}] for idx={idx} at scale={}",
+                dp.scale
+            );
+        }
+        assert_eq!(pos.bucket_counts, expected_counts);
+    }
+
+    #[test]
+    fn exp_histogram_min_buckets_and_security_cap_and_downward_offset_shift() {
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let dict = reader.dict();
+
+        // 1. Pure downward offset shift without downscaling at scale = 0
+        let m_shift = register_metric(
+            &writer,
+            scope_ref,
+            "shift_only",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 0,
+                zero_threshold: 0.0,
+            },
+        );
+        // 2. Downward offset shift WITH downscaling (max_scale=2, max_buckets=4)
+        let m_shift_downscale = register_metric(
+            &writer,
+            scope_ref,
+            "shift_and_downscale",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 4,
+                max_scale: 2,
+                zero_threshold: 0.0,
+            },
+        );
+        // 3. Minimum max_buckets=2 downscaling all the way to MIN_EXP_SCALE=-10
+        let m_min_buckets = register_metric(
+            &writer,
+            scope_ref,
+            "min_buckets",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 1, // clamped to MIN_EXP_BUCKETS (2)
+                max_scale: 20,
+                zero_threshold: 0.0,
+            },
+        );
+        // 4. Security cap max_buckets=5000 clamped to MAX_EXP_BUCKETS (1024)
+        let m_sec_cap = register_metric(
+            &writer,
+            scope_ref,
+            "sec_cap",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 5000,
+                max_scale: 20,
+                zero_threshold: 0.0,
+            },
+        );
+
+        let mut storage = MetricStorage::new(1000);
+        for v in [8.0, 2.0, 0.5] {
+            record_val(&mut storage, dict, m_shift, 2000, MetricValue::Double(v));
+        }
+        for v in [4.0, 1.0] {
+            record_val(
+                &mut storage,
+                dict,
+                m_shift_downscale,
+                2000,
+                MetricValue::Double(v),
+            );
+        }
+        for v in [5e-324, f64::MAX] {
+            record_val(
+                &mut storage,
+                dict,
+                m_min_buckets,
+                2000,
+                MetricValue::Double(v),
+            );
+        }
+        for v in [1.0, 1024.0] {
+            record_val(&mut storage, dict, m_sec_cap, 2000, MetricValue::Double(v));
+        }
+
+        let exported = storage.export_otlp(dict, 3000).unwrap();
+        let metrics = &exported.resource_metrics[0].scope_metrics[0].metrics;
+
+        let find_eh = |name: &str| -> &ExponentialHistogramDataPoint {
+            let m = metrics.iter().find(|m| m.name == name).unwrap();
+            let Some(Data::ExponentialHistogram(ref eh)) = m.data else {
+                panic!("expected ExponentialHistogram for {name}");
+            };
+            &eh.data_points[0]
+        };
+
+        // 1. shift_only: 8.0 -> idx 2, 2.0 -> idx 0, 0.5 -> idx -2
+        let dp1 = find_eh("shift_only");
+        assert_eq!(dp1.scale, 0);
+        let pos1 = dp1.positive.as_ref().unwrap();
+        assert_eq!(pos1.offset, -2);
+        assert_eq!(pos1.bucket_counts, vec![1, 0, 1, 0, 1]);
+
+        // 2. shift_and_downscale: 4.0 -> idx 7, 1.0 -> idx -1 -> shifts by 2 to scale=0
+        let dp2 = find_eh("shift_and_downscale");
+        assert_eq!(dp2.scale, 0);
+        let pos2 = dp2.positive.as_ref().unwrap();
+        assert_eq!(pos2.offset, -1);
+        assert_eq!(pos2.bucket_counts, vec![1, 0, 1]);
+
+        // 3. min_buckets: downscales to scale=-10 with exact buckets [-1, 0]
+        let dp3 = find_eh("min_buckets");
+        assert_eq!(dp3.scale, MIN_EXP_SCALE);
+        let pos3 = dp3.positive.as_ref().unwrap();
+        assert_eq!(pos3.offset, -1);
+        assert_eq!(pos3.bucket_counts, vec![1, 1]);
+
+        // 4. sec_cap: 1024 buckets max (10 octaves -> scale 6 uses 641 <= 1024, scale 7 needs 1282 > 1024)
+        let dp4 = find_eh("sec_cap");
+        assert_eq!(dp4.scale, 6);
+        let pos4 = dp4.positive.as_ref().unwrap();
+        assert!(pos4.bucket_counts.len() <= MAX_EXP_BUCKETS as usize);
+        assert_eq!(pos4.bucket_counts.iter().sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn exp_histogram_negative_values_suppress_sum_and_downscale_both_sides() {
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let dict = reader.dict();
+
+        let m_both = register_metric(
+            &writer,
+            scope_ref,
+            "neg_and_pos",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 8,
+                max_scale: 4,
+                zero_threshold: 0.0,
+            },
+        );
+        let m_zero_neg = register_metric(
+            &writer,
+            scope_ref,
+            "neg_in_zero_threshold",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 4,
+                zero_threshold: 0.01,
+            },
+        );
+        let m_neg_zero = register_metric(
+            &writer,
+            scope_ref,
+            "neg_zero_keeps_sum",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 4,
+                zero_threshold: 0.0,
+            },
+        );
+
+        let mut storage = MetricStorage::new(1000);
+        // Record positive, then negative, then large positive that forces scale downscale
+        record_val(&mut storage, dict, m_both, 2000, MetricValue::Double(1.5));
+        record_val(&mut storage, dict, m_both, 2001, MetricValue::Double(-2.0));
+        record_val(&mut storage, dict, m_both, 2002, MetricValue::Double(-4.0));
+        record_val(&mut storage, dict, m_both, 2003, MetricValue::Double(100.0));
+
+        // Negative value inside zero_threshold must still suppress sum!
+        record_val(
+            &mut storage,
+            dict,
+            m_zero_neg,
+            2000,
+            MetricValue::Double(-0.005),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_zero_neg,
+            2001,
+            MetricValue::Double(5.0),
+        );
+
+        // -0.0 is NOT negative; sum must still be emitted!
+        record_val(
+            &mut storage,
+            dict,
+            m_neg_zero,
+            2000,
+            MetricValue::Double(-0.0),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_neg_zero,
+            2001,
+            MetricValue::Double(3.0),
+        );
+
+        let exported = storage.export_otlp(dict, 3000).unwrap();
+        let metrics = &exported.resource_metrics[0].scope_metrics[0].metrics;
+        let find_eh = |name: &str| -> &ExponentialHistogramDataPoint {
+            let m = metrics.iter().find(|m| m.name == name).unwrap();
+            let Some(Data::ExponentialHistogram(ref eh)) = m.data else {
+                panic!("expected ExponentialHistogram for {name}");
+            };
+            &eh.data_points[0]
+        };
+
+        let dp_both = find_eh("neg_and_pos");
+        assert_eq!(dp_both.count, 4);
+        assert_eq!(dp_both.sum, None, "negative values must suppress sum");
+        assert_eq!(dp_both.min, Some(-4.0));
+        assert_eq!(dp_both.max, Some(100.0));
+        assert!(dp_both.scale < 4, "must have downscaled from max_scale=4");
+        let pos = dp_both.positive.as_ref().unwrap();
+        let neg = dp_both.negative.as_ref().unwrap();
+        assert_eq!(pos.bucket_counts.iter().sum::<u64>(), 2);
+        assert_eq!(neg.bucket_counts.iter().sum::<u64>(), 2);
+        // Verify negative buckets match the downscaled shared scale!
+        let idx_neg2 = exp_map_to_index(2.0, dp_both.scale);
+        let idx_neg4 = exp_map_to_index(4.0, dp_both.scale);
+        let mut expected_neg = vec![0u64; (idx_neg4 - idx_neg2 + 1) as usize];
+        expected_neg[0] += 1;
+        expected_neg[(idx_neg4 - idx_neg2) as usize] += 1;
+        assert_eq!(neg.offset, idx_neg2);
+        assert_eq!(neg.bucket_counts, expected_neg);
+
+        let dp_zero_neg = find_eh("neg_in_zero_threshold");
+        assert_eq!(dp_zero_neg.count, 2);
+        assert_eq!(dp_zero_neg.zero_count, 1);
+        assert_eq!(
+            dp_zero_neg.sum, None,
+            "negative value inside zero_threshold must suppress sum"
+        );
+
+        let dp_neg_zero = find_eh("neg_zero_keeps_sum");
+        assert_eq!(dp_neg_zero.count, 2);
+        assert_eq!(dp_neg_zero.zero_count, 1);
+        assert_eq!(dp_neg_zero.sum, Some(3.0));
+    }
+
+    #[test]
+    fn exp_histogram_reset_delta_restores_max_scale_and_sum_eligibility() {
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let dict = reader.dict();
+        let mref = register_metric(
+            &writer,
+            scope_ref,
+            "delta_exp",
+            Temporality::Delta,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 20,
+                zero_threshold: 0.0,
+            },
+        );
+
+        let mut storage = MetricStorage::new(1000);
+        // Interval 1: wide range + negative -> downscales to scale=2 and suppresses sum
+        record_val(&mut storage, dict, mref, 1500, MetricValue::Double(1e-3));
+        record_val(&mut storage, dict, mref, 1600, MetricValue::Double(1e6));
+        record_val(&mut storage, dict, mref, 1700, MetricValue::Double(-1.0));
+
+        let exp1 = storage.export_otlp(dict, 2000).unwrap();
+        let Data::ExponentialHistogram(eh1) = exp1.resource_metrics[0].scope_metrics[0].metrics[0]
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected ExponentialHistogram");
+        };
+        assert_eq!(eh1.data_points[0].scale, 2);
+        assert_eq!(eh1.data_points[0].sum, None);
+
+        // Interval 2: single positive value -> must restore scale=20 and sum=Some(1.5)!
+        record_val(&mut storage, dict, mref, 2500, MetricValue::Double(1.5));
+        let exp2 = storage.export_otlp(dict, 3000).unwrap();
+        let Data::ExponentialHistogram(eh2) = exp2.resource_metrics[0].scope_metrics[0].metrics[0]
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected ExponentialHistogram");
+        };
+        let dp2 = &eh2.data_points[0];
+        assert_eq!(dp2.scale, 20, "reset_delta must restore max_scale");
+        assert_eq!(dp2.sum, Some(1.5), "reset_delta must clear has_negative");
+        assert_eq!(dp2.count, 1);
+        assert_eq!(dp2.positive.as_ref().unwrap().bucket_counts, vec![1]);
+        assert!(dp2.negative.as_ref().unwrap().bucket_counts.is_empty());
+    }
+
+    #[test]
+    fn explicit_histogram_rejects_non_finite_and_suppresses_sum_on_negative() {
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let dict = reader.dict();
+        let m_pos = register_metric(
+            &writer,
+            scope_ref,
+            "explicit_pos",
+            Temporality::Cumulative,
+            AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![0.0, 10.0, 100.0],
+            },
+        );
+        let m_neg = register_metric(
+            &writer,
+            scope_ref,
+            "explicit_neg",
+            Temporality::Delta,
+            AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![0.0, 10.0, 100.0],
+            },
+        );
+
+        let mut storage = MetricStorage::new(1000);
+        // Non-finite values (+Inf, -Inf, NaN) must be ignored completely
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 5.0, 20.0] {
+            record_val(&mut storage, dict, m_pos, 2000, MetricValue::Double(v));
+        }
+        // Negative value suppresses sum, while ±Inf/NaN are ignored
+        for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -2.5, 5.0] {
+            record_val(&mut storage, dict, m_neg, 2000, MetricValue::Double(v));
+        }
+
+        let exp1 = storage.export_otlp(dict, 3000).unwrap();
+        let metrics = &exp1.resource_metrics[0].scope_metrics[0].metrics;
+
+        let find_h = |name: &str| -> &HistogramDataPoint {
+            let m = metrics.iter().find(|m| m.name == name).unwrap();
+            let Some(Data::Histogram(ref h)) = m.data else {
+                panic!("expected Histogram for {name}");
+            };
+            &h.data_points[0]
+        };
+
+        let dp_pos = find_h("explicit_pos");
+        assert_eq!(dp_pos.count, 2);
+        assert_eq!(dp_pos.sum, Some(25.0));
+        assert_eq!(dp_pos.min, Some(5.0));
+        assert_eq!(dp_pos.max, Some(20.0));
+        assert_eq!(dp_pos.bucket_counts, vec![0, 1, 1, 0]);
+
+        let dp_neg = find_h("explicit_neg");
+        assert_eq!(dp_neg.count, 2);
+        assert_eq!(dp_neg.sum, None, "negative value must suppress sum");
+        assert_eq!(dp_neg.min, Some(-2.5));
+        assert_eq!(dp_neg.max, Some(5.0));
+        assert_eq!(dp_neg.bucket_counts, vec![1, 1, 0, 0]);
+
+        // Next Delta cycle with only positive values restores sum
+        record_val(&mut storage, dict, m_neg, 3500, MetricValue::Double(7.0));
+        let exp2 = storage.export_otlp(dict, 4000).unwrap();
+        let m_neg2 = exp2.resource_metrics[0].scope_metrics[0]
+            .metrics
+            .iter()
+            .find(|m| m.name == "explicit_neg")
+            .unwrap();
+        let Data::Histogram(h2) = m_neg2.data.as_ref().unwrap() else {
+            panic!("expected Histogram");
+        };
+        assert_eq!(h2.data_points[0].sum, Some(7.0));
+    }
+
+    #[test]
+    fn sum_and_gauge_reject_nan_without_poisoning_state() {
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let dict = reader.dict();
+        let m_sum_only_nan = register_metric(
+            &writer,
+            scope_ref,
+            "sum_only_nan",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_gauge_only_nan = register_metric(
+            &writer,
+            scope_ref,
+            "gauge_only_nan",
+            Temporality::Cumulative,
+            AggregationConfig::Gauge,
+        );
+        let m_sum_int = register_metric(
+            &writer,
+            scope_ref,
+            "sum_int",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_sum_dbl = register_metric(
+            &writer,
+            scope_ref,
+            "sum_dbl",
+            Temporality::Cumulative,
+            AggregationConfig::Sum {
+                is_monotonic: false,
+            },
+        );
+        let m_gauge = register_metric(
+            &writer,
+            scope_ref,
+            "gauge_val",
+            Temporality::Cumulative,
+            AggregationConfig::Gauge,
+        );
+
+        let mut storage = MetricStorage::new(1000);
+        record_val(
+            &mut storage,
+            dict,
+            m_sum_only_nan,
+            2000,
+            MetricValue::Double(f64::NAN),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_gauge_only_nan,
+            2000,
+            MetricValue::Double(f64::NAN),
+        );
+        assert!(
+            storage.export_otlp(dict, 2500).is_none(),
+            "NaN-only Sum/Gauge must not emit data points"
+        );
+
+        // Int Sum followed by NaN must stay Int and keep value
+        record_val(&mut storage, dict, m_sum_int, 2000, MetricValue::Int(10));
+        record_val(
+            &mut storage,
+            dict,
+            m_sum_int,
+            2001,
+            MetricValue::Double(f64::NAN),
+        );
+        record_val(&mut storage, dict, m_sum_int, 2002, MetricValue::Int(5));
+
+        // Double Sum followed by NaN must not become NaN
+        record_val(
+            &mut storage,
+            dict,
+            m_sum_dbl,
+            2000,
+            MetricValue::Double(12.5),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_sum_dbl,
+            2001,
+            MetricValue::Double(f64::NAN),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_sum_dbl,
+            2002,
+            MetricValue::Double(2.5),
+        );
+
+        // Gauge followed by NaN must retain last valid value
+        record_val(&mut storage, dict, m_gauge, 2000, MetricValue::Double(42.0));
+        record_val(
+            &mut storage,
+            dict,
+            m_gauge,
+            2001,
+            MetricValue::Double(f64::NAN),
+        );
+
+        let exported = storage.export_otlp(dict, 3000).unwrap();
+        let metrics = &exported.resource_metrics[0].scope_metrics[0].metrics;
+        assert_eq!(metrics.len(), 3);
+
+        let sum_int = metrics.iter().find(|m| m.name == "sum_int").unwrap();
+        let Data::Sum(si) = sum_int.data.as_ref().unwrap() else {
+            panic!("expected Sum");
+        };
+        assert_eq!(
+            si.data_points[0].value,
+            Some(number_data_point::Value::AsInt(15))
+        );
+
+        let sum_dbl = metrics.iter().find(|m| m.name == "sum_dbl").unwrap();
+        let Data::Sum(sd) = sum_dbl.data.as_ref().unwrap() else {
+            panic!("expected Sum");
+        };
+        assert_eq!(
+            sd.data_points[0].value,
+            Some(number_data_point::Value::AsDouble(15.0))
+        );
+
+        let gauge = metrics.iter().find(|m| m.name == "gauge_val").unwrap();
+        let Data::Gauge(g) = gauge.data.as_ref().unwrap() else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(
+            g.data_points[0].value,
+            Some(number_data_point::Value::AsDouble(42.0))
+        );
+    }
+
+    #[test]
+    fn delta_idle_cycles_advance_start_time_unix_nano() {
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let dict = reader.dict();
+
+        let m_sum = register_metric(
+            &writer,
+            scope_ref,
+            "d_sum",
+            Temporality::Delta,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_gauge = register_metric(
+            &writer,
+            scope_ref,
+            "d_gauge",
+            Temporality::Delta,
+            AggregationConfig::Gauge,
+        );
+        let m_hist = register_metric(
+            &writer,
+            scope_ref,
+            "d_hist",
+            Temporality::Delta,
+            AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![1.0, 10.0],
+            },
+        );
+        let m_exp = register_metric(
+            &writer,
+            scope_ref,
+            "d_exp",
+            Temporality::Delta,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 4,
+                zero_threshold: 0.0,
+            },
+        );
+        let m_summary = register_metric(
+            &writer,
+            scope_ref,
+            "d_summary",
+            Temporality::Delta,
+            AggregationConfig::Summary {
+                quantiles: vec![0.5],
+            },
+        );
+        let all_metrics = [m_sum, m_gauge, m_hist, m_exp, m_summary];
+
+        let mut storage = MetricStorage::new(1000);
+        for &mref in &all_metrics {
+            record_val(&mut storage, dict, mref, 1500, MetricValue::Double(2.0));
+        }
+
+        // Export 1 at t=2000: interval [1000, 2000]
+        let exp1 = storage.export_otlp(dict, 2000).unwrap();
+        assert_eq!(exp1.resource_metrics[0].scope_metrics[0].metrics.len(), 5);
+
+        // Two idle export cycles at t=3000 and t=4000 (dps empty for all Delta tables)
+        assert!(storage.export_otlp(dict, 3000).is_none());
+        assert!(storage.export_otlp(dict, 4000).is_none());
+
+        // New measurements at t=4500, exported at t=5000 -> start_time must be 4000 (not 2000!)
+        for &mref in &all_metrics {
+            record_val(&mut storage, dict, mref, 4500, MetricValue::Double(3.0));
+        }
+        let exp4 = storage.export_otlp(dict, 5000).unwrap();
+        let metrics = &exp4.resource_metrics[0].scope_metrics[0].metrics;
+        assert_eq!(metrics.len(), 5);
+        for m in metrics {
+            let (start_ts, end_ts) = match m.data.as_ref().unwrap() {
+                Data::Gauge(g) => (
+                    g.data_points[0].start_time_unix_nano,
+                    g.data_points[0].time_unix_nano,
+                ),
+                Data::Sum(s) => (
+                    s.data_points[0].start_time_unix_nano,
+                    s.data_points[0].time_unix_nano,
+                ),
+                Data::Histogram(h) => (
+                    h.data_points[0].start_time_unix_nano,
+                    h.data_points[0].time_unix_nano,
+                ),
+                Data::ExponentialHistogram(eh) => (
+                    eh.data_points[0].start_time_unix_nano,
+                    eh.data_points[0].time_unix_nano,
+                ),
+                Data::Summary(s) => (
+                    s.data_points[0].start_time_unix_nano,
+                    s.data_points[0].time_unix_nano,
+                ),
+            };
+            assert_eq!(
+                start_ts, 4000,
+                "Delta metric {} start_time_unix_nano drifted across idle intervals",
+                m.name
+            );
+            assert_eq!(end_ts, 5000);
+        }
+    }
 }
