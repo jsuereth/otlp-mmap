@@ -61,6 +61,8 @@ collector:
   flushIntervalMs: 1000
   metricIntervalMs: 1000
   maxRetries: 3
+  # Grace window (ms) after SIGTERM to finish draining active .otlp files (exits early when closed)
+  shutdownDrainGraceMs: 3000
   maxFilesPerSubdir: 4
   exportConcurrency: 4
   # 0 = auto-match exportConcurrency (each worker gets its own HTTP/2 & OTAP stream connection)

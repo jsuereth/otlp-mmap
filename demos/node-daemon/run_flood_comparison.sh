@@ -161,25 +161,100 @@ build_images() {
   log "All images ready."
 }
 
+resolve_cgroup_dir() {
+  local cname="$1"
+  local cid
+  cid="$(docker inspect -f '{{.Id}}' "${cname}" 2>/dev/null || true)"
+  if [[ -z "${cid}" ]]; then
+    echo ""
+    return
+  fi
+  for candidate in \
+    "/sys/fs/cgroup/system.slice/docker-${cid}.scope" \
+    "/sys/fs/cgroup/docker/${cid}"; do
+    if [[ -r "${candidate}/cpu.stat" && -r "${candidate}/memory.current" ]]; then
+      echo "${candidate}"
+      return
+    fi
+  done
+  echo ""
+}
+
+read_docker_stats_field() {
+  local cname="$1"
+  local field="$2"
+  if [[ -S /var/run/docker.sock ]]; then
+    curl -sf --unix-socket /var/run/docker.sock \
+      "http://localhost/containers/${cname}/stats?stream=false&one-shot=true" 2>/dev/null \
+      | "${PYTHON_BIN}" -c '
+import json, sys
+field = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+    if field == "cpu_usec":
+        print(int(d.get("cpu_stats", {}).get("cpu_usage", {}).get("total_usage", 0)) // 1000)
+    elif field == "mem_current":
+        print(int(d.get("memory_stats", {}).get("usage", 0)))
+    elif field == "mem_peak":
+        ms = d.get("memory_stats", {})
+        print(int(ms.get("max_usage") or ms.get("usage", 0)))
+    elif field == "mem_anon":
+        st = d.get("memory_stats", {}).get("stats") or {}
+        print(int(st.get("anon", st.get("rss", 0))))
+    else:
+        print(0)
+except Exception:
+    print(0)
+' "${field}"
+  else
+    echo "0"
+  fi
+}
+
 read_cpu_usec() {
   local cname="$1"
-  local v
-  v="$(docker exec "${cname}" sh -c 'while read k v; do if [ "$k" = "usage_usec" ]; then echo "$v"; exit 0; fi; done < /sys/fs/cgroup/cpu.stat; echo 0' 2>/dev/null | tr -d '\r\n' || true)"
+  local cgdir v
+  cgdir="$(resolve_cgroup_dir "${cname}")"
+  if [[ -n "${cgdir}" && -r "${cgdir}/cpu.stat" ]]; then
+    v="$(awk '/^usage_usec /{print $2}' "${cgdir}/cpu.stat" 2>/dev/null || true)"
+  else
+    # Works for shell-free scratch/distroless containers (like otlp-mmap-collector)
+    v="$(read_docker_stats_field "${cname}" cpu_usec)"
+    if [[ -z "${v}" || "${v}" == "0" ]]; then
+      v="$(docker exec "${cname}" sh -c 'while read k v; do if [ "$k" = "usage_usec" ]; then echo "$v"; exit 0; fi; done < /sys/fs/cgroup/cpu.stat; echo 0' 2>/dev/null | tr -d '\r\n' || true)"
+    fi
+  fi
   echo "${v:-0}"
 }
 
 read_mem_current_bytes() {
   local cname="$1"
-  local v
-  v="$(docker exec "${cname}" cat /sys/fs/cgroup/memory.current 2>/dev/null | tr -d '\r\n' || true)"
+  local cgdir v
+  cgdir="$(resolve_cgroup_dir "${cname}")"
+  if [[ -n "${cgdir}" && -r "${cgdir}/memory.current" ]]; then
+    v="$(cat "${cgdir}/memory.current" 2>/dev/null | tr -d '\r\n' || true)"
+  else
+    v="$(read_docker_stats_field "${cname}" mem_current)"
+    if [[ -z "${v}" || "${v}" == "0" ]]; then
+      v="$(docker exec "${cname}" cat /sys/fs/cgroup/memory.current 2>/dev/null | tr -d '\r\n' || true)"
+    fi
+  fi
   echo "${v:-0}"
 }
 
 read_mem_peak_bytes() {
   local cname="$1"
-  local v
-  v="$(docker exec "${cname}" cat /sys/fs/cgroup/memory.peak 2>/dev/null | tr -d '\r\n' || true)"
-  if [[ -z "${v}" ]]; then
+  local cgdir v
+  cgdir="$(resolve_cgroup_dir "${cname}")"
+  if [[ -n "${cgdir}" && -r "${cgdir}/memory.peak" ]]; then
+    v="$(cat "${cgdir}/memory.peak" 2>/dev/null | tr -d '\r\n' || true)"
+  else
+    v="$(read_docker_stats_field "${cname}" mem_peak)"
+    if [[ -z "${v}" || "${v}" == "0" ]]; then
+      v="$(docker exec "${cname}" cat /sys/fs/cgroup/memory.peak 2>/dev/null | tr -d '\r\n' || true)"
+    fi
+  fi
+  if [[ -z "${v}" || "${v}" == "0" ]]; then
     read_mem_current_bytes "${cname}"
   else
     echo "${v}"
@@ -188,8 +263,16 @@ read_mem_peak_bytes() {
 
 read_mem_anon_bytes() {
   local cname="$1"
-  local v
-  v="$(docker exec "${cname}" sh -c 'while read k v; do if [ "$k" = "anon" ]; then echo "$v"; exit 0; fi; done < /sys/fs/cgroup/memory.stat; echo 0' 2>/dev/null | tr -d '\r\n' || true)"
+  local cgdir v
+  cgdir="$(resolve_cgroup_dir "${cname}")"
+  if [[ -n "${cgdir}" && -r "${cgdir}/memory.stat" ]]; then
+    v="$(awk '/^anon /{print $2}' "${cgdir}/memory.stat" 2>/dev/null || true)"
+  else
+    v="$(read_docker_stats_field "${cname}" mem_anon)"
+    if [[ -z "${v}" || "${v}" == "0" ]]; then
+      v="$(docker exec "${cname}" sh -c 'while read k v; do if [ "$k" = "anon" ]; then echo "$v"; exit 0; fi; done < /sys/fs/cgroup/memory.stat; echo 0' 2>/dev/null | tr -d '\r\n' || true)"
+    fi
+  fi
   echo "${v:-0}"
 }
 

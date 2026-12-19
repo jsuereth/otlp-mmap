@@ -7,8 +7,8 @@
 #
 # Usage:
 #   docker compose -f demos/docker-compose.yml up --build
-#   # Inspect collected JSON lines:
-#   docker compose -f demos/docker-compose.yml run --rm --entrypoint cat otlp-mmap-collector /otel-output/otlp-output.json
+#   # Inspect collected JSON lines (otlp-mmap-collector is a scratch image with no shell):
+#   docker run --rm --user 10001:10001 -v demos_otel-output:/otel-output:ro alpine:3.24 cat /otel-output/otlp-output.json
 #   # Or run the full automated E2E suite:
 #   ./deploy/e2e/test_docker_e2e.sh
 
@@ -55,7 +55,6 @@ services:
       OTLP_MMAP_METRIC_INTERVAL_MS: "${OTLP_MMAP_METRIC_INTERVAL_MS:-1000}"
     volumes:
       - mmap-shared:/otlp/export
-      - otel-output:/otel-output:ro
     networks:
       - otlp-net
 

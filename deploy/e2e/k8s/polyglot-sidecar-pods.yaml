@@ -57,10 +57,8 @@ spec:
               value: "1000"
             - name: OTLP_MMAP_METRIC_INTERVAL_MS
               value: "1000"
-          lifecycle:
-            preStop:
-              exec:
-                command: ["sh", "-c", "sleep 3"]
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 50m
@@ -173,10 +171,8 @@ spec:
               value: "1000"
             - name: OTLP_MMAP_METRIC_INTERVAL_MS
               value: "1000"
-          lifecycle:
-            preStop:
-              exec:
-                command: ["sh", "-c", "sleep 3"]
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 50m
@@ -289,10 +285,8 @@ spec:
               value: "1000"
             - name: OTLP_MMAP_METRIC_INTERVAL_MS
               value: "1000"
-          lifecycle:
-            preStop:
-              exec:
-                command: ["sh", "-c", "sleep 3"]
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 50m
@@ -405,10 +399,8 @@ spec:
               value: "1000"
             - name: OTLP_MMAP_METRIC_INTERVAL_MS
               value: "1000"
-          lifecycle:
-            preStop:
-              exec:
-                command: ["sh", "-c", "sleep 3"]
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 50m
@@ -521,10 +513,8 @@ spec:
               value: "1000"
             - name: OTLP_MMAP_METRIC_INTERVAL_MS
               value: "1000"
-          lifecycle:
-            preStop:
-              exec:
-                command: ["sh", "-c", "sleep 3"]
+            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
+              value: "3000"
           resources:
             requests:
               cpu: 50m
