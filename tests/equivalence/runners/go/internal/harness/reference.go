@@ -675,7 +675,7 @@ func resolveRule(r *config.LoggerRuleCfg) resolvedLoggerRule {
 	if r.Enabled != nil {
 		out.enabled = *r.Enabled
 	}
-	if sev, ok := config.ParseSeverity(r.MinimumSeverity); ok {
+	if sev, ok := config.ParseSeverity(&r.MinimumSeverity); ok {
 		out.minSeverity = sev
 	}
 	if r.TraceBased != nil {

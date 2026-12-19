@@ -1730,20 +1730,40 @@ fn run_normative_assertions(
             let spans = all_spans(cand);
             assert_norm(
                 diffs,
-                !spans.is_empty(),
+                spans.len() >= 3,
                 "normative.B3.spans",
-                ">= 1 span",
-                "0",
-                "expected at least one span for B3 status precedence",
+                ">= 3 spans",
+                spans.len().to_string(),
+                "expected 3 spans for B3 status precedence matrix",
             );
-            if let Some(sp) = spans.first() {
+            if let Some(sp) = spans.iter().find(|s| s.name == "b3.ok_precedence") {
                 assert_norm(
                     diffs,
                     sp.status_code == "STATUS_CODE_OK" && sp.status_message.is_empty(),
-                    "normative.B3.status",
+                    "normative.B3.ok_precedence",
                     "STATUS_CODE_OK with empty message",
                     format!("{} ({:?})", sp.status_code, sp.status_message),
                     "Ok must take precedence over Error/Unset and clear status message",
+                );
+            }
+            if let Some(sp) = spans.iter().find(|s| s.name == "b3.error_stays") {
+                assert_norm(
+                    diffs,
+                    sp.status_code == "STATUS_CODE_ERROR" && sp.status_message == "retry failed",
+                    "normative.B3.error_stays",
+                    "STATUS_CODE_ERROR (\"retry failed\")",
+                    format!("{} ({:?})", sp.status_code, sp.status_message),
+                    "Unset must not overwrite Error and latest Error description must win",
+                );
+            }
+            if let Some(sp) = spans.iter().find(|s| s.name == "b3.unset_only") {
+                assert_norm(
+                    diffs,
+                    sp.status_code == "STATUS_CODE_UNSET" && sp.status_message.is_empty(),
+                    "normative.B3.unset_only",
+                    "STATUS_CODE_UNSET with empty message",
+                    format!("{} ({:?})", sp.status_code, sp.status_message),
+                    "Unset must ignore status message",
                 );
             }
         }
@@ -2124,14 +2144,14 @@ fn run_normative_assertions(
                     "record_min_max: false must omit min/max and apply custom boundaries",
                 );
             }
-            if let Some(m) = find_metric(cand, "e4.counter.as_gauge") {
+            if let Some(m) = find_metric(cand, "e4.hist.as_sum") {
                 assert_norm(
                     diffs,
-                    matches!(m.data, NormalizedMetricData::Gauge { .. }),
-                    "normative.E4.last_value",
-                    "Gauge",
+                    matches!(m.data, NormalizedMetricData::Sum { .. }),
+                    "normative.E4.hist_as_sum",
+                    "Sum",
                     format!("{:?}", std::mem::discriminant(&m.data)),
-                    "last_value view override must export Gauge",
+                    "sum view override on Histogram must export Sum",
                 );
             }
             if let Some(m) = find_metric(cand, "e4.hist.empty_bounds")

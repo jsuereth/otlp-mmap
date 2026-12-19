@@ -18,10 +18,10 @@ meter_provider:
             boundaries: [1.0, 10.0, 100.0]
             record_min_max: false
     - selector:
-        instrument_name: "e4.counter.as_gauge"
+        instrument_name: "e4.hist.as_sum"
       stream:
         aggregation:
-          last_value: {}
+          sum: {}
     - selector:
         instrument_name: "e4.hist.empty_bounds"
       stream:

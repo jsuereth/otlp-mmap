@@ -202,9 +202,9 @@ type NamedLoggerRule struct {
 }
 
 type LoggerRuleCfg struct {
-	Enabled         *bool      `yaml:"enabled"`
-	MinimumSeverity *yaml.Node `yaml:"minimum_severity"`
-	TraceBased      *bool      `yaml:"trace_based"`
+	Enabled         *bool     `yaml:"enabled"`
+	MinimumSeverity yaml.Node `yaml:"minimum_severity"`
+	TraceBased      *bool     `yaml:"trace_based"`
 }
 
 type DistributionConfig struct {

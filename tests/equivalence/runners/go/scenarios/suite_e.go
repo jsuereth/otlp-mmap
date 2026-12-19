@@ -124,12 +124,12 @@ func scenarioE4(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProv
 		customHist.Record(ctx, v)
 	}
 
-	counterAsGauge, err := meter.Int64Counter("e4.counter.as_gauge")
+	histAsSum, err := meter.Float64Histogram("e4.hist.as_sum")
 	if err != nil {
 		return err
 	}
-	counterAsGauge.Add(ctx, 5, metric.WithAttributes(attribute.String("slot", "a")))
-	counterAsGauge.Add(ctx, 12, metric.WithAttributes(attribute.String("slot", "a")))
+	histAsSum.Record(ctx, 5.0, metric.WithAttributes(attribute.String("slot", "a")))
+	histAsSum.Record(ctx, 12.0, metric.WithAttributes(attribute.String("slot", "a")))
 
 	emptyBoundsHist, err := meter.Float64Histogram("e4.hist.empty_bounds")
 	if err != nil {

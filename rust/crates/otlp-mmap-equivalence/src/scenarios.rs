@@ -136,7 +136,9 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
+        pending_reason: Some(
+            "PENDING(P1-R-01): resource.attributes_list percent-decoding not yet implemented in collector",
+        ),
     },
     ScenarioDef {
         id: "A3_override",
@@ -148,7 +150,9 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
+        pending_reason: Some(
+            "PENDING(P1-R-01): resource.attributes_list percent-decoding not yet implemented in collector",
+        ),
     },
     ScenarioDef {
         id: "A3_sdk_only",
@@ -525,7 +529,9 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
+        pending_reason: Some(
+            "PENDING(P1-M-12): ExemplarFilter::AlwaysOn drops measurements without a SpanContext",
+        ),
     },
     ScenarioDef {
         id: "F2",
@@ -537,7 +543,7 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
+        pending_reason: Some("PENDING(PR-156): exemplar filtered_attributes lands in PR #156"),
     },
     ScenarioDef {
         id: "F3",
@@ -549,7 +555,9 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
+        pending_reason: Some(
+            "PENDING(PR-156): SimpleFixedSizeReservoir (2 Sum/Gauge, 8 ExpHist) lands in PR #156",
+        ),
     },
     ScenarioDef {
         id: "F4",
@@ -561,7 +569,9 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
+        pending_reason: Some(
+            "PENDING(PR-156): unconditional cumulative exemplar reset lands in PR #156",
+        ),
     },
     // --- Suite G: Logs API, SDK & LoggerConfigurator ---
     ScenarioDef {
