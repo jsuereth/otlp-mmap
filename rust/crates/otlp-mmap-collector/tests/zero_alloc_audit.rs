@@ -287,4 +287,114 @@ fn steady_state_metric_aggregation_and_dict_cache_zero_allocs() {
         (0, 0),
         "R-01 atomic snapshot copy ring drain + decode + aggregation must perform 0 heap allocations"
     );
+
+    // 6. Verify 0.00 allocs on warm filtered Sum (allowed_attr_key_refs non-empty) when no exemplar
+    //    is attached, and on warm unfiltered Sum WITH sampled exemplars after initial reservoir box.
+    let filtered_sum_name = d.intern_string("filtered.requests").unwrap();
+    let filtered_sum_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: filtered_sum_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::Sum { is_monotonic: true },
+            allowed_attr_key_refs: vec![k1],
+            metadata_attrs: vec![],
+        })
+        .unwrap();
+    let unfiltered_sum_name = d.intern_string("unfiltered.requests").unwrap();
+    let unfiltered_sum_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: unfiltered_sum_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::Sum { is_monotonic: true },
+            allowed_attr_key_refs: vec![],
+            metadata_attrs: vec![],
+        })
+        .unwrap();
+
+    let mut buf_filtered_inline = [0u8; 256];
+    let len_filtered_inline = encode_measurement(
+        &mut buf_filtered_inline,
+        &MeasurementWrite {
+            metric_ref: filtered_sum_ref,
+            time_unix_nano: 1_700_000_002_000_000_000,
+            value: MetricValue::Int(1),
+            no_recorded_value: false,
+            attr_set_ref: None,
+            span_context: None,
+            attrs: &inline_attrs,
+        },
+    )
+    .unwrap();
+    let mut buf_filtered_aset = [0u8; 256];
+    let len_filtered_aset = encode_measurement(
+        &mut buf_filtered_aset,
+        &MeasurementWrite {
+            metric_ref: filtered_sum_ref,
+            time_unix_nano: 1_700_000_002_000_000_000,
+            value: MetricValue::Int(1),
+            no_recorded_value: false,
+            attr_set_ref: Some(aset_ref),
+            span_context: None,
+            attrs: &[],
+        },
+    )
+    .unwrap();
+    let mut buf_exemplar_unfiltered = [0u8; 256];
+    let len_exemplar_unfiltered = encode_measurement(
+        &mut buf_exemplar_unfiltered,
+        &MeasurementWrite {
+            metric_ref: unfiltered_sum_ref,
+            time_unix_nano: 1_700_000_002_000_000_000,
+            value: MetricValue::Int(1),
+            no_recorded_value: false,
+            attr_set_ref: Some(aset_ref),
+            span_context: Some(otlp_mmap_core::tlv::SpanContext {
+                trace_id: [0x11; 16],
+                span_id: [0x22; 8],
+                flags: 1,
+            }),
+            attrs: &[],
+        },
+    )
+    .unwrap();
+
+    // Warm up dictionary cache, series tables, and initial lazy reservoir box once
+    let _ = dict.get_metric_ref(filtered_sum_ref).unwrap();
+    let _ = dict.get_metric_ref(unfiltered_sum_ref).unwrap();
+    storage.record_measurement_view(
+        &decode_measurement(&buf_filtered_inline[..len_filtered_inline]).unwrap(),
+        dict,
+    );
+    storage.record_measurement_view(
+        &decode_measurement(&buf_filtered_aset[..len_filtered_aset]).unwrap(),
+        dict,
+    );
+    storage.record_measurement_view(
+        &decode_measurement(&buf_exemplar_unfiltered[..len_exemplar_unfiltered]).unwrap(),
+        dict,
+    );
+
+    reset_allocs();
+    for _ in 0..5_000 {
+        let v1 = decode_measurement(&buf_filtered_inline[..len_filtered_inline]).unwrap();
+        storage.record_measurement_view(&v1, dict);
+        let v2 = decode_measurement(&buf_filtered_aset[..len_filtered_aset]).unwrap();
+        storage.record_measurement_view(&v2, dict);
+        let v3 = decode_measurement(&buf_exemplar_unfiltered[..len_exemplar_unfiltered]).unwrap();
+        storage.record_measurement_view(&v3, dict);
+    }
+    let (ex_allocs, ex_bytes) = read_allocs();
+    assert_eq!(
+        (ex_allocs, ex_bytes),
+        (0, 0),
+        "warm filtered non-exemplar and warm unfiltered reservoir paths must perform 0 heap allocations"
+    );
 }
