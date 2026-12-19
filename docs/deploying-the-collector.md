@@ -24,13 +24,13 @@ Configure `otlp-mmap-collector` with command-line flags or environment variables
 | `--max-files-per-subdir` | `OTLP_MMAP_MAX_FILES_PER_SUBDIR` | `4` | Per-subdirectory `.otlp` file cap when `--watch-subdirs` is enabled. |
 | `--export-concurrency` | `OTLP_MMAP_EXPORT_CONCURRENCY` | `1` | Concurrent downstream async export workers (`1..=16`) pulling round-robin from fair per-file queues. |
 | `--export-connections` | `OTLP_MMAP_EXPORT_CONNECTIONS` | `0` | Downstream gRPC/OTAP connection pool size (`0..=16`). `0` automatically matches `--export-concurrency` so each worker gets its own HTTP/2 channel and OTAP stream session; set `1` to share a single connection. |
-| `--export-backpressure` | `OTLP_MMAP_EXPORT_BACKPRESSURE` | `drop` | Per-file export queue overflow policy (`drop` or `block`). `block` pauses only the saturated file's drain thread, propagating backpressure back into that pod's mmap ring without affecting sibling pods (ADR-010). Files with `HAS_FILE_PRIORITY` + `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK` automatically use `block` regardless of this default. |
+| `--export-backpressure` | `OTLP_MMAP_EXPORT_BACKPRESSURE` | `drop` | Per-file export queue overflow policy (`drop` or `block`). `block` pauses only the saturated file's drain loop, propagating backpressure back into that pod's shared-memory ring without affecting sibling pods. Files configured as high-priority blocking by the SDK automatically use `block` regardless of this default. |
 | `--per-file-export-queue-cap` | `OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP` | `64` | Bounded export queue depth per watched `.otlp` file. |
 | `--priority-signals` | `OTLP_MMAP_PRIORITY_SIGNALS` | *(empty)* | Optional comma-separated list of signals (`metrics,traces,logs`) given a dedicated priority slot inside each file's export queue. Empty by default so no fixed signal hierarchy is assumed. |
-| `--file-priority-scope` | `OTLP_MMAP_FILE_PRIORITY_SCOPE` | `pod` | Scope for multi-file `HAS_FILE_PRIORITY` scheduling (`pod` = inter-pod fair round-robin + intra-pod strict priority; `global` = cross-pod strict priority). |
-| `--sigbus-guard` | `OTLP_MMAP_SIGBUS_GUARD` | `true` | Enable the POSIX `SIGBUS` → `MAP_FIXED \| MAP_ANONYMOUS` quarantine guard against concurrent `ftruncate()` attacks. |
+| `--file-priority-scope` | `OTLP_MMAP_FILE_PRIORITY_SCOPE` | `pod` | Scope for multi-file priority scheduling (`pod` = inter-pod fair round-robin + intra-pod strict priority; `global` = cross-pod strict priority). |
+| `--sigbus-guard` | `OTLP_MMAP_SIGBUS_GUARD` | `true` | Enable automatic fault isolation that quarantines a truncated or corrupted `.otlp` file without affecting sibling services. |
 
-> **Multi-File Priority Channels (ADR-010)**: To strictly isolate critical telemetry (such as compliance/audit logs or head-sampled traces) from high-volume regular telemetry without sharing a ring buffer or dictionary budget, open a separate `.otlp` file in the same pod mount (e.g. `audit.otlp` with `FilePriority::Critical` + `OverflowMode::Block` + `REQUEST_COLLECTOR_BACKPRESSURE_BLOCK`, alongside `app.otlp` with `Normal` + `drop`/`shed`). `otlp-mmap-collector` discovers up to `--max-files-per-subdir` files per pod and strictly drains `Critical` files ahead of sibling `Normal` files within each pod's fair turn.
+> **Multi-File Priority Channels**: To strictly isolate critical telemetry (such as compliance/audit logs or head-sampled traces) from high-volume regular telemetry without sharing a ring buffer or dictionary budget, open a separate `.otlp` file in the same pod mount (for example, `audit.otlp` configured as high-priority blocking alongside `app.otlp` configured with `drop` or `shed`). `otlp-mmap-collector` discovers up to `--max-files-per-subdir` files per pod and drains high-priority files ahead of sibling normal-priority files within each pod's fair turn. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for deployment profiles.
 
 > **Kubernetes users**: See the dedicated [Kubernetes Deployment Guide](kubernetes-deployment.md) for a full comparison and Helm/Kustomize setup for both **Native Sidecars** and the **Per-Node DaemonSet + CSI Ephemeral Driver (`mmap-collector.otlp.io`)**.
 
@@ -97,7 +97,7 @@ spec:
         - name: otlp-shm
           emptyDir:
             medium: Memory
-            # Set sizeLimit with room for the SDK buffer preset and dictionary growth
+            # Set sizeLimit to at least 2x your SDK ring buffer preset (caps ring + dictionary growth)
             sizeLimit: 64Mi
 ```
 
@@ -192,4 +192,4 @@ service:
       exporters: [debug]
 ```
 
-For buffer sizing and production security settings, see [Configuration & Tuning](configuration-and-tuning.md).
+For buffer sizing, overflow tuning, and production security settings, see [Configuration & Tuning](configuration-and-tuning.md) and [Tuning & Load-Shedding](tuning-and-load-shedding.md).

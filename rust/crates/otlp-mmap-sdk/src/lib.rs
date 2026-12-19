@@ -20,10 +20,14 @@ use otlp_mmap_core::dict_codec::{
     AggregationConfig, AttributeSetEntry, MetricRefEntry, ResourceEntry, ScopeEntry, Temporality,
 };
 use otlp_mmap_core::error::{CoreError, RingWriteError};
-use otlp_mmap_core::file::{MmapWriter, OverflowConfig, SpscShardLease};
-use otlp_mmap_core::layout::{CodecId, FileConfig, SignalKind, SizingPreset};
+use otlp_mmap_core::file::{MmapWriter, SpscShardLease};
+use otlp_mmap_core::layout::{CodecId, SignalKind};
 use otlp_mmap_core::shm::now_unix_nanos;
-use otlp_mmap_core::tlv::{AnyValueRef, OwnedAnyValue, OwnedTlvAttr, SpanContext, TlvAttrRef};
+use otlp_mmap_core::tlv::{AnyValueRef, OwnedAnyValue, OwnedTlvAttr, TlvAttrRef};
+
+pub use otlp_mmap_core::file::{OverflowConfig, OverflowMode};
+pub use otlp_mmap_core::layout::{FileConfig, FilePriority, SizingPreset};
+pub use otlp_mmap_core::tlv::SpanContext;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::path::Path;

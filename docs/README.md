@@ -24,7 +24,8 @@ Stick with a standard OTLP/gRPC or OTLP/HTTP exporter if you cannot run a local 
 - [Getting Started](getting-started.md) — Run the local demo and wire OTLP-MMAP into a service.
 - [Deploying the Collector](deploying-the-collector.md) — Run `otlp-mmap-collector` in Kubernetes, Docker Compose, or on a Linux host.
 - [Kubernetes Deployment Guide](kubernetes-deployment.md) — Compare and deploy **Native Sidecars** vs. **Per-Node DaemonSet + CSI Ephemeral Shared Memory** (Helm & Kustomize).
-- [Configuration & Tuning](configuration-and-tuning.md) — Choose a buffer preset, size shared memory volumes, and apply production security settings.
+- [Configuration & Tuning](configuration-and-tuning.md) — Choose a buffer preset, size shared memory volumes, configure SDK environment variables, and apply production security settings.
+- [Tuning & Load-Shedding](tuning-and-load-shedding.md) — Recommended production profiles, overflow and load-shedding policies (`drop`, `shed`, `block_timeout`, `block`), and collector backpressure tuning.
 - Language SDKs:
   - [Rust](sdks/rust.md)
   - [Java](sdks/java.md)

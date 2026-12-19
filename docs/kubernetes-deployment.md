@@ -15,14 +15,12 @@
 | **Application Pod PSS** | `restricted` | `restricted` (`csi` inline ephemeral volumes are allowed in Restricted PSS; zero `hostPath` on app Pods) |
 | **Pod-to-Pod Isolation** | Separate Pod, separate `emptyDir`, separate collector process | Separate per-pod bounded `tmpfs` mount (`sizeLimit`), separate mount namespace, `0770`/`0660` permissions, per-subdir file cap (`--max-files-per-subdir`) |
 | **Noisy-Neighbor Protection** | Complete (separate collector cgroup & export queue) | Per-file bounded export queues + fair round-robin dispatch + `--export-concurrency` so a flooding pod only drops its own overflow |
-| **`ftruncate()` → `SIGBUS` Defense** | Blast radius limited to that Pod's own sidecar | In-process `SA_SIGINFO` `SIGBUS` → `MAP_FIXED \| MAP_ANONYMOUS` quarantine guard (`--sigbus-guard=true`) isolates and quarantines only the offending pod's `.otlp` file without crashing the node collector |
+| **Corrupt / Truncated File Isolation** | Blast radius limited to that Pod's own sidecar | Built-in fault isolation (`--sigbus-guard=true`) automatically quarantines an offending pod's `.otlp` file without crashing the node collector or disrupting sibling Pods |
 | **Collector Memory Footprint** | `N × ~8–10 MiB` RAM across `N` pods/node | **1× shared collector** (`~15–40 MiB` total for dozens of pods) + 1 shared OTAP/OTLP downstream connection pool |
 | **Best fit** | Small-to-medium pod density (< ~20–30 pods/node), zero cluster-admin privileges, or strict per-tenant process isolation | Dense Kubernetes nodes (30–100+ pods/node), platform teams installing a shared `observability` stack via Helm/Kustomize |
 
 > **Why CSI Ephemeral instead of `hostPath` + `subPathExpr`?**
 > `CSIDriver` with `volumeLifecycleModes: ["Ephemeral"]` is standard GA Kubernetes (used by SPIRE, Secrets Store CSI, and cert-manager CSI). Unlike `hostPath`, it passes **Restricted PSS** on application namespaces, enforces a **hard per-pod `tmpfs` `sizeLimit`**, sets `0770` non-root directory ownership without requiring a `CAP_CHOWN` `initContainer`, and automatically unmounts & frees RAM on `NodeUnpublishVolume` when Pods exit.
->
-> *Future roadmap (Option D)*: For zero-filesystem multi-tenant DaemonSets, Linux `memfd_create()` + `F_SEAL_SHRINK` over `SCM_RIGHTS` UDS can eliminate regular files entirely; Mode 2's CSI driver + in-process `SIGBUS` quarantine guard delivers Restricted-PSS per-pod isolation today with **zero SDK or wire-protocol changes**.
 
 ---
 
@@ -95,6 +93,7 @@ spec:
         - name: otlp-shm
           emptyDir:
             medium: Memory
+            # At least 2x your SDK ring buffer preset (caps ring + dictionary growth)
             sizeLimit: 64Mi
 ```
 
@@ -113,7 +112,7 @@ One DaemonSet Pod per node runs three containers in the infrastructure namespace
    - `OTLP_MMAP_DIR=/otlp/pods` + `OTLP_MMAP_WATCH_SUBDIRS=true` (depth-1 non-symlink scan)
    - `OTLP_MMAP_MAX_FILES_PER_SUBDIR=4` (prevents one rogue Pod from exhausting `max_active_files`)
    - `OTLP_MMAP_EXPORT_CONCURRENCY=4` + `OTLP_MMAP_EXPORT_CONNECTIONS=0` (auto-matches concurrency to give each worker its own HTTP/2 channel / OTAP stream session) + fair per-file bounded export queues (round-robin dispatch limits noisy-neighbor impact)
-   - `OTLP_MMAP_SIGBUS_GUARD=true` (`SA_SIGINFO` `SIGBUS` → `MAP_FIXED | MAP_ANONYMOUS` quarantine guard protects sibling Pods if a compromised Pod calls `ftruncate(fd, 0)`)
+   - `OTLP_MMAP_SIGBUS_GUARD=true` (automatic fault isolation protects sibling Pods if a misbehaving Pod truncates or corrupts its `.otlp` file)
 
 ### Option 2A: Install with Helm (Recommended)
 
@@ -137,7 +136,7 @@ Useful Helm overrides in [`deploy/helm/otlp-mmap-collector/values.yaml`](../depl
 
 ### Option 2B: Install with Kustomize
 
-The production Kustomize bundle at [`deploy/k8s/`](../deploy/k8s/) installs only the `mmap-collector.otlp.io` `CSIDriver`, the `otlp-mmap-collector` DaemonSet (collector + CSI node plugin + registrar), `Namespace`, `ServiceAccount`, and `NetworkPolicy` (no demo workloads):
+The Kustomize bundle at [`deploy/k8s/`](../deploy/k8s/) installs the `mmap-collector.otlp.io` `CSIDriver`, the `otlp-mmap-collector` DaemonSet (collector, CSI node plugin, and registrar), `Namespace`, `ServiceAccount`, and `NetworkPolicy`:
 
 ```bash
 kubectl apply -k deploy/k8s/
@@ -188,6 +187,8 @@ spec:
               uid: "10011"
 ```
 
+> **Sizing `sizeLimit`**: Set `sizeLimit` to **at least 2× your SDK ring buffer preset size** (for example, `64Mi` for the default `Standard` `8 MiB` preset, which also leaves headroom for up to `32 MiB` of dictionary growth and restart overlap). `sizeLimit` caps how large the ring buffers and string/attribute dictionaries can grow in shared memory. See [Configuration & Tuning](configuration-and-tuning.md) for preset details.
+
 See [`demos/node-daemon/k8s-workloads-example.yaml`](../demos/node-daemon/k8s-workloads-example.yaml) for a full Java, Python, Node.js, and Go Restricted-PSS workload example.
 
 ---
@@ -204,4 +205,4 @@ docker build -f rust/csi-driver.Dockerfile -t ghcr.io/jsuereth/otlp-mmap-csi-dri
 
 ## Local Performance Comparison (Docker Compose)
 
-To benchmark **Pure OTel SDKs** vs. **4× Sidecars** vs. **1× Per-Node Collector** under a simultaneous 4-language flood (plus live isolation and `SIGBUS` `ftruncate(0)` chaos verification), see [`demos/node-daemon/README.md`](../demos/node-daemon/README.md).
+To benchmark **Pure OTel SDKs** vs. **4× Sidecars** vs. **1× Per-Node Collector** under a simultaneous 4-language flood (including pod isolation and truncated-file fault isolation tests), see [`demos/node-daemon/README.md`](../demos/node-daemon/README.md).

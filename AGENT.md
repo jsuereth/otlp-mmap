@@ -7,6 +7,7 @@
 - **Always Green & Zero Warnings**: Every commit must build cleanly with warnings denied (`-D warnings` / `CARGO_BUILD_WARNINGS=deny`), pass formatting checks, and pass 100% of unit, conformance, truncation/fuzz, and integration tests.
 - **Least Visibility**: Default to private / module-scoped (`pub(crate)`, package-private) symbols unless explicitly part of the public SDK or collector API.
 - **Workspace-Relative Paths**: Never embed machine-absolute paths in source code, tests, scripts, or documentation.
+- **Public-Repository Hygiene (No External Skills or Internal Tooling)**: Never reference external/non-repo skills or internal tooling in `AGENT.md` (or any tracked file) unless scrubbed of internal references and committed directly in this repository.
 
 ---
 
@@ -35,9 +36,24 @@ Aligned with Dockerfiles and GitHub Actions CI (`.github/workflows/ci.yml`, `ubu
 
 ---
 
-## Skill Delegation
+## Documentation Guidelines & Audience Boundaries
 
-- **Rust Development (build, clippy, fmt, tests)**: Use `rust-development`.
-- **Rust Benchmarks, Allocation Audits & QA**: Use `rust-performance-and-qa`.
-- **Feature Lifecycle, Planning & Task Reports**: Use `feature-development`.
-- **Unit Testing & Test Design**: Use `unit-test`.
+Every agent and swarm worker authoring or updating documentation MUST follow these rules:
+
+### 1. Strict Audience Separation
+- **`README.md` and `docs/`**: **User-facing guides** for application developers adopting the SDKs and operators deploying `otlp-mmap-collector`.
+- **`design/` (`ADR-*.md`, `THREAT_MODEL.md`, `REQUIREMENTS.md`, `*_PLAN.md`, `*_EXPLORATION.md`) and `spec/`**: **Internal engineering, wire-protocol, and security specifications**.
+- **`CONTRIBUTORS.md`**: **Contributor workflow**, local build/test commands, and pre-PR verification checks.
+
+### 2. Never Leak Agent, Session, or Internal Design Context into User Docs (`README.md` & `docs/`)
+- **No agent-prompt or defensive framing**: Never include instructions or guardrails meant for AI agents or past PRs (for example, `"(no demo workloads)"`, `"(separate from the production manifests)"`, or `"clean-slate v2"`).
+- **Timeless present tense**: Describe what OTLP-MMAP does today. Never write session-history or migration prose (`"unlike v1"`, `"replaces previous..."`, `"no longer uses Scala"`, `"fixed in v2"`).
+- **No internal IDs or ADR sprinkles**: Never cite internal threat-model/audit IDs (`R-04`, `I-07`, `P-04`, `N-01`), sprinkle ADR citations (`ADR-009`, `ADR-010`), or link to internal `design/` exploration/plan docs inside user-facing guides. Only a dedicated **"Architecture & Specifications"** section near the bottom of `README.md` may link to `spec/` and `design/` for engineers and contributors.
+- **Progressive disclosure over internal jargon**: Never drop low-level OS, kernel, or wire internals (`tmpfs / emptyDir`, `MAP_FIXED | MAP_ANONYMOUS`, `FairExportHub`, `HAS_FILE_PRIORITY`, `MetricRef.agg_flags`, or design-only wire flags) into high-level introductions or quickstarts. Introduce technical details progressively, only when the user needs them to configure or operate the system.
+
+### 3. User-First Clarity & Structure
+- **Explain benchmarks before showing data**: Always describe the workload, test setup, and scenario names before presenting benchmark charts or tables so readers can interpret every column.
+- **Give per-language recommendations**: Call out concrete expectations per language (Python, Node.js, Java, Go, Rust) rather than hiding meaningful runtime differences behind aggregate averages.
+- **Lead with the common production setup**: Present the recommended general-purpose production profile first, not extreme edge profiles. Clearly distinguish current code defaults from recommended production tuning.
+- **Use clean SVG diagrams**: Prefer crisp, high-contrast SVG diagrams (under `docs/images/`) over dense ASCII art.
+- **Keep `README.md` scannable**: Put action-oriented adoption steps and high-level summaries in `README.md`; place deep tuning guides, overload tables, and complete flag/env references in `docs/`.
