@@ -4,6 +4,7 @@
 //! OTAP (OpenTelemetry with Apache Arrow) exporters.
 
 pub mod compact;
+pub mod config;
 pub mod convert;
 pub mod exporter;
 pub mod logs;
@@ -14,6 +15,9 @@ pub mod pipeline;
 pub mod traces;
 
 pub use compact::{CompactLogsBatch, CompactTracesBatch};
+pub use config::{
+    DEFAULT_CONFIG_YAML, load_config_from_path, load_default_config, parse_config_str,
+};
 pub use exporter::{ExportProtocol, OtlpCompression, OtlpGrpcExporter, TelemetryExporter};
 pub use logs::EventCollector;
 pub use metrics::MetricStorage;

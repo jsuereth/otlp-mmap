@@ -4,6 +4,10 @@ use crate::compact::{
     CompactAttr, CompactAttrVec, CompactEvent, CompactLink, CompactResource, CompactResourceSpans,
     CompactScope, CompactScopeSpans, CompactSpan, CompactStr, CompactTracesBatch,
 };
+use crate::config::{
+    CompiledLanePolicy, EntityResourceMerger, LaneBackpressureMode, SpanLimits, TraceSamplerPolicy,
+    deterministic_trace_keep,
+};
 use ahash::{AHashMap, AHashSet, RandomState};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use otlp_mmap_core::codec01::{LinkRecordView, SpanEventBodyView, SpanEventKind, SpanEventView};
@@ -14,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Hard per-span caps enforcing O(1) bounded memory per in-flight span (`R-07`).
+/// Default per-span caps enforcing O(1) bounded memory per in-flight span (`R-07`).
 pub const MAX_ATTRS_PER_SPAN: usize = 128;
 pub const MAX_EVENTS_PER_SPAN: usize = 128;
 pub const MAX_LINKS_PER_SPAN: usize = 128;
@@ -22,6 +26,7 @@ pub const MAX_LINKS_PER_SPAN: usize = 128;
 pub const DEFAULT_MAX_COMPLETED_SPANS: usize = 4096;
 /// Default maximum recently-ended span keys tracked for post-`EndSpan` immutability (`R-07`).
 pub const MAX_RECENTLY_ENDED_SPANS: usize = 4096;
+const MAX_MERGED_RESOURCE_CACHE: usize = 256;
 
 type SpanKey = ([u8; 16], [u8; 8]);
 
@@ -122,16 +127,16 @@ impl InFlightSpan {
         }
     }
 
-    /// Merges attributes with last-write-wins semantics, capped at `MAX_ATTRS_PER_SPAN` (`128`),
+    /// Merges attributes with last-write-wins semantics, capped at `max_attrs`,
     /// incrementing `dropped_attributes_count` for dropped keys (`R-07`).
-    fn merge_attributes(&mut self, incoming: CompactAttrVec) {
+    fn merge_attributes(&mut self, incoming: CompactAttrVec, max_attrs: usize) {
         if incoming.is_empty() {
             return;
         }
         // Promote to persistent O(1) index once total attributes exceed 16.
         if self.attr_index.is_none() && self.attributes.len() + incoming.len() > 16 {
             let mut idx_map = HashMap::with_capacity_and_hasher(
-                (self.attributes.len() + incoming.len()).min(MAX_ATTRS_PER_SPAN),
+                (self.attributes.len() + incoming.len()).min(max_attrs),
                 RandomState::new(),
             );
             for (i, kv) in self.attributes.iter().enumerate() {
@@ -144,7 +149,7 @@ impl InFlightSpan {
             for kv in incoming {
                 if let Some(&idx) = idx_map.get(&kv.key) {
                     self.attributes[idx].value = kv.value;
-                } else if self.attributes.len() < MAX_ATTRS_PER_SPAN {
+                } else if self.attributes.len() < max_attrs {
                     let idx = self.attributes.len();
                     idx_map.insert(Arc::clone(&kv.key), idx);
                     self.attributes.push(kv);
@@ -160,7 +165,7 @@ impl InFlightSpan {
                     .find(|a| Arc::ptr_eq(&a.key, &kv.key) || a.key.as_str() == kv.key.as_str())
                 {
                     existing.value = kv.value;
-                } else if self.attributes.len() < MAX_ATTRS_PER_SPAN {
+                } else if self.attributes.len() < max_attrs {
                     self.attributes.push(kv);
                 } else {
                     self.dropped_attributes_count = self.dropped_attributes_count.saturating_add(1);
@@ -170,8 +175,8 @@ impl InFlightSpan {
     }
 
     #[inline]
-    fn push_event(&mut self, event: CompactEvent) {
-        if self.events.len() < MAX_EVENTS_PER_SPAN {
+    fn push_event(&mut self, event: CompactEvent, max_events: usize) {
+        if self.events.len() < max_events {
             self.events.push(event);
         } else {
             self.dropped_events_count = self.dropped_events_count.saturating_add(1);
@@ -179,8 +184,8 @@ impl InFlightSpan {
     }
 
     #[inline]
-    fn push_link(&mut self, link: CompactLink) {
-        if self.links.len() < MAX_LINKS_PER_SPAN {
+    fn push_link(&mut self, link: CompactLink, max_links: usize) {
+        if self.links.len() < max_links {
             self.links.push(link);
         } else {
             self.dropped_links_count = self.dropped_links_count.saturating_add(1);
@@ -260,6 +265,13 @@ pub struct ActiveSpans {
     last_full_gc: Option<Instant>,
     dropped_inflight_spans: u64,
     dropped_completed_spans: u64,
+    shed_spans: u64,
+    limits: SpanLimits,
+    sampler: TraceSamplerPolicy,
+    lane_policy: CompiledLanePolicy,
+    shedding_active: bool,
+    resource_merger: Arc<EntityResourceMerger>,
+    merged_resource_cache: AHashMap<u32, (Option<CompactResource>, CompactStr)>,
 }
 
 impl ActiveSpans {
@@ -268,6 +280,26 @@ impl ActiveSpans {
     }
 
     pub fn with_limits(max_inflight: usize, max_completed: usize, stale_timeout: Duration) -> Self {
+        Self::with_policies(
+            max_inflight,
+            max_completed,
+            stale_timeout,
+            SpanLimits::default(),
+            TraceSamplerPolicy::AlwaysOn,
+            CompiledLanePolicy::default(),
+            Arc::new(EntityResourceMerger::default()),
+        )
+    }
+
+    pub fn with_policies(
+        max_inflight: usize,
+        max_completed: usize,
+        stale_timeout: Duration,
+        limits: SpanLimits,
+        sampler: TraceSamplerPolicy,
+        lane_policy: CompiledLanePolicy,
+        resource_merger: Arc<EntityResourceMerger>,
+    ) -> Self {
         Self {
             inflight: HashMap::with_capacity_and_hasher(256, RandomState::new()),
             recently_ended: RecentlyEndedSpans::new(MAX_RECENTLY_ENDED_SPANS),
@@ -281,7 +313,26 @@ impl ActiveSpans {
             last_full_gc: None,
             dropped_inflight_spans: 0,
             dropped_completed_spans: 0,
+            shed_spans: 0,
+            limits,
+            sampler,
+            lane_policy,
+            shedding_active: false,
+            resource_merger,
+            merged_resource_cache: AHashMap::new(),
         }
+    }
+
+    /// Updates collector-side queue-pressure shedding state based on the file's export queue fill.
+    #[inline]
+    pub fn set_queue_fill_pct(&mut self, fill_pct: u8) {
+        self.shedding_active = self.lane_policy.backpressure == LaneBackpressureMode::Shed
+            && fill_pct >= self.lane_policy.shed_watermark_pct;
+    }
+
+    #[inline]
+    pub fn shed_spans(&self) -> u64 {
+        self.shed_spans
     }
 
     #[inline]
@@ -390,10 +441,14 @@ impl ActiveSpans {
 
     /// Processes a Codec `0x01` `SpanEventView`.
     pub fn apply_event(&mut self, ev: &SpanEventView<'_>, dict: &DictionaryReader, now: Instant) {
+        if !self.sampler.should_keep(&ev.trace_id) {
+            return;
+        }
         let key = (ev.trace_id, ev.span_id);
         if self.recently_ended.contains(&key) {
             return;
         }
+        let lim = self.limits;
         match ev.body {
             SpanEventBodyView::StartSpan {
                 span_kind,
@@ -404,7 +459,8 @@ impl ActiveSpans {
                 trace_state,
                 ..
             } => {
-                let attrs = collect_tlv_attrs(ev.body.attrs(), dict);
+                let attrs =
+                    collect_tlv_attrs(ev.body.attrs(), dict, lim.attribute_value_length_limit);
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
                 };
@@ -420,7 +476,7 @@ impl ActiveSpans {
                 span.dropped_attributes_count = span
                     .dropped_attributes_count
                     .saturating_add(dropped_attributes_count);
-                span.merge_attributes(attrs);
+                span.merge_attributes(attrs, lim.attribute_count_limit);
                 span.last_updated = now;
             }
             SpanEventBodyView::EndSpan {
@@ -438,6 +494,14 @@ impl ActiveSpans {
                 }
                 span.end_time_unix_nano = ev.timestamp_ns;
                 span.apply_status(status_code, status_message);
+                if self.shedding_active
+                    && span.status_code != 2
+                    && !deterministic_trace_keep(&ev.trace_id, self.lane_policy.trace_sample_rate)
+                {
+                    self.recently_ended.record(key);
+                    self.shed_spans = self.shed_spans.saturating_add(1);
+                    return;
+                }
                 span.dropped_attributes_count = span
                     .dropped_attributes_count
                     .saturating_add(dropped_attributes_count);
@@ -460,28 +524,29 @@ impl ActiveSpans {
                 dropped_attributes_count,
                 ..
             } => {
-                let attrs = collect_tlv_attrs(ev.body.attrs(), dict);
+                let attrs =
+                    collect_tlv_attrs(ev.body.attrs(), dict, lim.attribute_value_length_limit);
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
                 };
                 span.dropped_attributes_count = span
                     .dropped_attributes_count
                     .saturating_add(dropped_attributes_count);
-                span.merge_attributes(attrs);
+                span.merge_attributes(attrs, lim.attribute_count_limit);
                 span.last_updated = now;
             }
             SpanEventBodyView::AddLink { .. } => {
                 let mut links = Vec::new();
                 if let Some(iter) = ev.body.links() {
                     for link in iter.flatten() {
-                        links.push(link_view_to_compact(&link, dict));
+                        links.push(link_view_to_compact(&link, dict, lim));
                     }
                 }
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
                 };
                 for link in links {
-                    span.push_link(link);
+                    span.push_link(link, lim.link_count_limit);
                 }
                 span.last_updated = now;
             }
@@ -500,16 +565,25 @@ impl ActiveSpans {
                 name,
                 ..
             } => {
-                let attrs = collect_tlv_attrs(ev.body.attrs(), dict);
+                let (attrs, extra_dropped) = collect_tlv_attrs_capped(
+                    ev.body.attrs(),
+                    dict,
+                    lim.event_attribute_count_limit,
+                    lim.attribute_value_length_limit,
+                );
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
                 };
-                span.push_event(CompactEvent {
-                    time_unix_nano: ev.timestamp_ns,
-                    name: name.to_owned(),
-                    attributes: attrs,
-                    dropped_attributes_count,
-                });
+                span.push_event(
+                    CompactEvent {
+                        time_unix_nano: ev.timestamp_ns,
+                        name: name.to_owned(),
+                        attributes: attrs,
+                        dropped_attributes_count: dropped_attributes_count
+                            .saturating_add(extra_dropped),
+                    },
+                    lim.event_count_limit,
+                );
                 span.last_updated = now;
             }
         }
@@ -528,12 +602,16 @@ impl ActiveSpans {
         } else {
             Vec::new()
         };
+        let lim = self.limits;
 
         for row in 0..batch.row_count() {
             let Ok(kind) = batch.event_kind(row) else {
                 continue;
             };
             let trace_id = batch.trace_id(row);
+            if !self.sampler.should_keep(&trace_id) {
+                continue;
+            }
             let span_id = batch.span_id(row);
             let key = (trace_id, span_id);
             if self.recently_ended.contains(&key) {
@@ -547,7 +625,13 @@ impl ActiveSpans {
                 .csr
                 .row_attrs(row)
                 .flatten()
-                .map(|a| CompactAttr::from_tlv_view(&a, dict))
+                .map(|a| {
+                    CompactAttr::from_tlv_view_with_limit(
+                        &a,
+                        dict,
+                        lim.attribute_value_length_limit,
+                    )
+                })
                 .collect();
 
             let aux_for_row = if batch.has_aux_row(row) {
@@ -583,7 +667,7 @@ impl ActiveSpans {
                             .dropped_attributes_count
                             .saturating_add(*dropped_attributes_count);
                     }
-                    span.merge_attributes(attrs);
+                    span.merge_attributes(attrs, lim.attribute_count_limit);
                     span.last_updated = now;
                 }
                 SpanEventKind::EndSpan => {
@@ -596,6 +680,14 @@ impl ActiveSpans {
                     }
                     span.end_time_unix_nano = ts;
                     span.apply_status(meta, (!name.is_empty()).then_some(name));
+                    if self.shedding_active
+                        && span.status_code != 2
+                        && !deterministic_trace_keep(&trace_id, self.lane_policy.trace_sample_rate)
+                    {
+                        self.recently_ended.record(key);
+                        self.shed_spans = self.shed_spans.saturating_add(1);
+                        continue;
+                    }
                     if let Some(TraceAuxView::EndDroppedAux {
                         dropped_attributes_count,
                         dropped_events_count,
@@ -636,7 +728,7 @@ impl ActiveSpans {
                             .dropped_attributes_count
                             .saturating_add(*dropped_attributes_count);
                     }
-                    span.merge_attributes(attrs);
+                    span.merge_attributes(attrs, lim.attribute_count_limit);
                     span.last_updated = now;
                 }
                 SpanEventKind::AddLink => {
@@ -646,7 +738,10 @@ impl ActiveSpans {
                         };
                         if let Some(iter) = aux.links() {
                             for link in iter.flatten() {
-                                span.push_link(link_view_to_compact(&link, dict));
+                                span.push_link(
+                                    link_view_to_compact(&link, dict, lim),
+                                    lim.link_count_limit,
+                                );
                             }
                         }
                         span.last_updated = now;
@@ -663,6 +758,13 @@ impl ActiveSpans {
                     let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
                         continue;
                     };
+                    let mut event_attrs = attrs;
+                    let mut extra_dropped = 0u32;
+                    if event_attrs.len() > lim.event_attribute_count_limit {
+                        extra_dropped =
+                            (event_attrs.len() - lim.event_attribute_count_limit) as u32;
+                        event_attrs.truncate(lim.event_attribute_count_limit);
+                    }
                     let dropped = match aux_for_row {
                         Some(TraceAuxView::DroppedAttrsAux {
                             dropped_attributes_count,
@@ -670,12 +772,15 @@ impl ActiveSpans {
                         }) => *dropped_attributes_count,
                         _ => 0,
                     };
-                    span.push_event(CompactEvent {
-                        time_unix_nano: ts,
-                        name: name.to_owned(),
-                        attributes: attrs,
-                        dropped_attributes_count: dropped,
-                    });
+                    span.push_event(
+                        CompactEvent {
+                            time_unix_nano: ts,
+                            name: name.to_owned(),
+                            attributes: event_attrs,
+                            dropped_attributes_count: dropped.saturating_add(extra_dropped),
+                        },
+                        lim.event_count_limit,
+                    );
                     span.last_updated = now;
                 }
             }
@@ -763,14 +868,7 @@ impl ActiveSpans {
 
         let mut resource_spans = Vec::with_capacity(by_resource.len());
         for (res_ref, scope_spans) in by_resource {
-            let (resource, schema_url) = if res_ref != 0 {
-                dict.get_resource(res_ref)
-                    .map(|r| CompactResource::from_entry(&r, dict))
-                    .map(|(r, u)| (Some(r), u))
-                    .unwrap_or((None, CompactStr::Empty))
-            } else {
-                (None, CompactStr::Empty)
-            };
+            let (resource, schema_url) = self.resolve_merged_resource(res_ref, dict);
             resource_spans.push(CompactResourceSpans {
                 resource,
                 scope_spans,
@@ -779,6 +877,36 @@ impl ActiveSpans {
         }
 
         Some(CompactTracesBatch { resource_spans })
+    }
+
+    fn resolve_merged_resource(
+        &mut self,
+        res_ref: u32,
+        dict: &DictionaryReader,
+    ) -> (Option<CompactResource>, CompactStr) {
+        if self.resource_merger.is_noop() {
+            return if res_ref != 0 {
+                dict.get_resource(res_ref)
+                    .map(|r| CompactResource::from_entry(&r, dict))
+                    .map(|(r, u)| (Some(r), u))
+                    .unwrap_or((None, CompactStr::Empty))
+            } else {
+                (None, CompactStr::Empty)
+            };
+        }
+        if let Some(cached) = self.merged_resource_cache.get(&res_ref) {
+            return cached.clone();
+        }
+        let sdk_res = if res_ref != 0 {
+            dict.get_resource(res_ref).ok()
+        } else {
+            None
+        };
+        let merged = self.resource_merger.merge_compact(sdk_res.as_deref(), dict);
+        if self.merged_resource_cache.len() < MAX_MERGED_RESOURCE_CACHE {
+            self.merged_resource_cache.insert(res_ref, merged.clone());
+        }
+        merged
     }
 
     /// Drains completed spans into an OTLP `ExportTraceServiceRequest`.
@@ -791,28 +919,64 @@ impl ActiveSpans {
     }
 }
 
-fn collect_tlv_attrs(iter: Option<TlvAttrIter<'_>>, dict: &DictionaryReader) -> CompactAttrVec {
+fn collect_tlv_attrs(
+    iter: Option<TlvAttrIter<'_>>,
+    dict: &DictionaryReader,
+    max_val_len: Option<usize>,
+) -> CompactAttrVec {
     match iter {
         Some(it) => it
             .flatten()
-            .map(|a| CompactAttr::from_tlv_view(&a, dict))
+            .map(|a| CompactAttr::from_tlv_view_with_limit(&a, dict, max_val_len))
             .collect(),
         None => CompactAttrVec::new(),
     }
 }
 
-fn link_view_to_compact(link: &LinkRecordView<'_>, dict: &DictionaryReader) -> CompactLink {
-    let attributes: CompactAttrVec = link
-        .attrs()
-        .flatten()
-        .map(|a| CompactAttr::from_tlv_view(&a, dict))
-        .collect();
+fn collect_tlv_attrs_capped(
+    iter: Option<TlvAttrIter<'_>>,
+    dict: &DictionaryReader,
+    max_count: usize,
+    max_val_len: Option<usize>,
+) -> (CompactAttrVec, u32) {
+    let mut out = CompactAttrVec::new();
+    let mut dropped = 0u32;
+    if let Some(it) = iter {
+        for a in it.flatten() {
+            if out.len() < max_count {
+                out.push(CompactAttr::from_tlv_view_with_limit(&a, dict, max_val_len));
+            } else {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+    }
+    (out, dropped)
+}
+
+fn link_view_to_compact(
+    link: &LinkRecordView<'_>,
+    dict: &DictionaryReader,
+    lim: SpanLimits,
+) -> CompactLink {
+    let mut attributes = CompactAttrVec::new();
+    let mut extra_dropped = 0u32;
+    for a in link.attrs().flatten() {
+        if attributes.len() < lim.link_attribute_count_limit {
+            attributes.push(CompactAttr::from_tlv_view_with_limit(
+                &a,
+                dict,
+                lim.attribute_value_length_limit,
+            ));
+        } else {
+            extra_dropped = extra_dropped.saturating_add(1);
+        }
+    }
     CompactLink {
         trace_id: link.trace_id,
         span_id: link.span_id,
         trace_state: CompactStr::from_str_opt(link.trace_state),
         attributes,
-        dropped_attributes_count: link.dropped_attributes_count,
+        dropped_attributes_count: link.dropped_attributes_count.saturating_add(extra_dropped),
         flags: link.flags,
     }
 }

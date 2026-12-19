@@ -1,11 +1,16 @@
 #![deny(unsafe_code)]
 
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
+use crate::config::{
+    CardinalityLimits, CompiledLoggerConfigurator, CompiledPolicyEngine, CompiledViewSet,
+    DefaultHistogramAggregation, EffectiveFilePolicy, EntityResourceMerger, ExemplarFilter,
+    LogLimits, SignalExporterSpec, SpanLimits, TemporalityPreference, TraceSamplerPolicy,
+};
 use crate::exporter::{ExportProtocol, OtlpCompression, TelemetryExporter};
-use crate::logs::EventCollector;
+use crate::logs::{DEFAULT_MAX_SCOPE_BUCKETS, EventCollector};
 use crate::metrics::MetricStorage;
 use crate::otap::IpcCompression;
-use crate::traces::ActiveSpans;
+use crate::traces::{ActiveSpans, DEFAULT_MAX_COMPLETED_SPANS};
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -21,7 +26,7 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 
@@ -184,14 +189,18 @@ struct FileExportQueue {
     id: u64,
     /// Logical pod group (parent subdirectory name in `--watch-subdirs` mode, else `"default"`).
     pod_group: String,
-    /// Multi-file priority declared via `HAS_FILE_PRIORITY` (`Normal` for v2.0 files).
+    /// Multi-file priority declared via named policy / `HAS_FILE_PRIORITY` (`Normal` default).
     priority: FilePriority,
-    /// Dedicated intra-file priority buffer for signals configured via `--priority-signals`.
+    /// Per-file prioritized signals (overrides or inherits hub default).
+    priority_signals: PrioritySignals,
+    /// Dedicated intra-file priority buffer for signals configured via policy `priority_signals`.
     priority_buf: VecDeque<ExportMessage>,
     priority_cap: usize,
     /// Bounded queue for all other batches from this file.
     buf: VecDeque<ExportMessage>,
     cap: usize,
+    /// Lock-free fill percentage (`0..=100`) observed by `FileProcessor` for per-lane shedding.
+    fill_pct: Arc<AtomicU8>,
     sender_closed: bool,
 }
 
@@ -202,10 +211,19 @@ impl FileExportQueue {
     }
 
     #[inline]
+    fn update_fill_pct(&self) {
+        let pct = ((self.buf.len().saturating_mul(100)) / self.cap.max(1)).min(100) as u8;
+        self.fill_pct.store(pct, Ordering::Relaxed);
+    }
+
+    #[inline]
     fn pop_next(&mut self) -> Option<ExportMessage> {
-        self.priority_buf
+        let out = self
+            .priority_buf
             .pop_front()
-            .or_else(|| self.buf.pop_front())
+            .or_else(|| self.buf.pop_front());
+        self.update_fill_pct();
+        out
     }
 }
 
@@ -257,6 +275,7 @@ impl FairHubState {
 struct FairExportHub {
     next_id: AtomicU64,
     priority_scope: FilePriorityScope,
+    #[cfg_attr(not(test), allow(dead_code))]
     priority_signals: PrioritySignals,
     state: Mutex<FairHubState>,
     notify: Notify,
@@ -281,6 +300,7 @@ impl FairExportHub {
         }
     }
 
+    #[cfg(test)]
     fn register_file(
         self: &Arc<Self>,
         pod_group: String,
@@ -290,24 +310,50 @@ impl FairExportHub {
         stop: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
     ) -> FairExportSender {
+        self.register_file_with_priority_signals(
+            pod_group,
+            priority,
+            cap,
+            backpressure,
+            self.priority_signals,
+            stop,
+            shutdown,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_file_with_priority_signals(
+        self: &Arc<Self>,
+        pod_group: String,
+        priority: FilePriority,
+        cap: usize,
+        backpressure: ExportBackpressure,
+        priority_signals: PrioritySignals,
+        stop: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
+    ) -> FairExportSender {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cap = cap.max(1);
+        let fill_pct = Arc::new(AtomicU8::new(0));
         let mut st = self.state.lock();
         st.ensure_group(&pod_group);
         st.queues.push(FileExportQueue {
             id,
             pod_group,
             priority,
+            priority_signals,
             priority_buf: VecDeque::with_capacity(DEFAULT_PER_FILE_PRIORITY_SIGNAL_CAP),
             priority_cap: DEFAULT_PER_FILE_PRIORITY_SIGNAL_CAP,
             buf: VecDeque::with_capacity(cap.min(64)),
             cap,
+            fill_pct: Arc::clone(&fill_pct),
             sender_closed: false,
         });
         FairExportSender {
             hub: Arc::clone(self),
             id,
             backpressure,
+            fill_pct,
             stop,
             shutdown,
         }
@@ -424,11 +470,18 @@ struct FairExportSender {
     hub: Arc<FairExportHub>,
     id: u64,
     backpressure: ExportBackpressure,
+    fill_pct: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl FairExportSender {
+    /// Lock-free current export queue fill percentage (`0..=100`) for per-lane shedding.
+    #[inline]
+    fn queue_fill_pct(&self) -> u8 {
+        self.fill_pct.load(Ordering::Relaxed)
+    }
+
     /// In `ExportBackpressure::Block` mode, pauses only this file's drain worker while its queue
     /// is full, returning periodically (every `max_wait`) so the worker can refresh
     /// `collector_heartbeat_ns` and check `stop`/`shutdown`.
@@ -468,7 +521,6 @@ impl ExportSink for FairExportSender {
         &self,
         msg: ExportMessage,
     ) -> std::result::Result<(), mpsc::error::TrySendError<ExportMessage>> {
-        let use_priority_slot = self.hub.priority_signals.matches(&msg);
         let mut st = self.hub.state.lock();
         loop {
             if st.hub_closed {
@@ -477,6 +529,7 @@ impl ExportSink for FairExportSender {
             let Some(q) = st.queues.iter_mut().find(|q| q.id == self.id) else {
                 return Err(mpsc::error::TrySendError::Closed(msg));
             };
+            let use_priority_slot = q.priority_signals.matches(&msg);
             if use_priority_slot {
                 if q.priority_buf.len() < q.priority_cap {
                     q.priority_buf.push_back(msg);
@@ -486,6 +539,7 @@ impl ExportSink for FairExportSender {
                 }
             } else if q.buf.len() < q.cap {
                 q.buf.push_back(msg);
+                q.update_fill_pct();
                 drop(st);
                 self.hub.notify.notify_one();
                 return Ok(());
@@ -597,9 +651,18 @@ pub struct CollectorConfig {
     pub otlp_compression: OtlpCompression,
     pub otap_ipc_compression: IpcCompression,
     pub otap_grpc_compression: OtlpCompression,
+    /// Per-signal resolved exporter specs (when `endpoint` is empty, inherits top-level fields).
+    pub metrics_exporter: SignalExporterSpec,
+    pub traces_exporter: SignalExporterSpec,
+    pub logs_exporter: SignalExporterSpec,
     pub flush_interval: Duration,
+    /// Optional per-signal trace flush interval (`Duration::ZERO` inherits `flush_interval`).
+    pub trace_flush_interval: Duration,
+    /// Optional per-signal log flush interval (`Duration::ZERO` inherits `flush_interval`).
+    pub log_flush_interval: Duration,
     pub metric_interval: Duration,
     pub max_log_batch_size: usize,
+    pub max_completed_spans: usize,
     pub max_inflight_spans: usize,
     pub span_stale_timeout: Duration,
     pub max_retries: usize,
@@ -619,6 +682,30 @@ pub struct CollectorConfig {
     /// draining and exporting before final shutdown (`Duration::ZERO` = immediate shutdown).
     /// Exits early as soon as all watched files transition to `CLOSED` and drain cleanly.
     pub shutdown_drain_grace: Duration,
+    /// When `true` (`disabled: true` in OTel declarative config), disables ingest and export.
+    pub disabled: bool,
+    /// Entity-aware collector Resource merger (`fill_missing` default, `override`, `sdk_only`).
+    pub resource_merger: Arc<EntityResourceMerger>,
+    /// Pre-compiled OpenTelemetry Metric Views (evaluated once per `MetricRef`).
+    pub views: Arc<CompiledViewSet>,
+    /// Exemplar filter (`trace_based`, `always_on`, `always_off`).
+    pub exemplar_filter: ExemplarFilter,
+    /// Metric reader temporality preference.
+    pub temporality_preference: TemporalityPreference,
+    /// Default histogram aggregation preference.
+    pub default_histogram_aggregation: DefaultHistogramAggregation,
+    /// Per-instrument-family metric series cardinality limits.
+    pub cardinality_limits: CardinalityLimits,
+    /// Trace span/event/link attribute & count limits.
+    pub trace_limits: SpanLimits,
+    /// Collector trace sampler gate (`AlwaysOn`, `AlwaysOff`, or opt-in post-sampling).
+    pub trace_sampler: TraceSamplerPolicy,
+    /// Log attribute limits.
+    pub log_limits: LogLimits,
+    /// Per-scope cached logger configurator (`enabled`, `minimum_severity`, `trace_based`).
+    pub logger_configurator: Arc<CompiledLoggerConfigurator>,
+    /// Named file & lane policy engine (`distribution.otlp_mmap.{policies, input.policy_rules}`).
+    pub policy_engine: Arc<CompiledPolicyEngine>,
 }
 
 impl CollectorConfig {
@@ -633,10 +720,62 @@ impl CollectorConfig {
             self.export_connections.clamp(1, conc)
         }
     }
+
+    #[must_use]
+    pub fn effective_trace_flush_interval(&self) -> Duration {
+        if self.trace_flush_interval.is_zero() {
+            self.flush_interval
+        } else {
+            self.trace_flush_interval
+        }
+    }
+
+    #[must_use]
+    pub fn effective_log_flush_interval(&self) -> Duration {
+        if self.log_flush_interval.is_zero() {
+            self.flush_interval
+        } else {
+            self.log_flush_interval
+        }
+    }
+
+    fn resolve_signal_spec(&self, spec: &SignalExporterSpec) -> SignalExporterSpec {
+        if !spec.endpoint.is_empty() {
+            return spec.clone();
+        }
+        SignalExporterSpec {
+            protocol: self.export_protocol,
+            endpoint: self.otlp_endpoint.clone(),
+            timeout: Duration::from_secs(10),
+            otlp_compression: self.otlp_compression,
+            otap_ipc_compression: self.otap_ipc_compression,
+            otap_grpc_compression: self.otap_grpc_compression,
+            headers: spec.headers.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn effective_metrics_exporter(&self) -> SignalExporterSpec {
+        self.resolve_signal_spec(&self.metrics_exporter)
+    }
+
+    #[must_use]
+    pub fn effective_traces_exporter(&self) -> SignalExporterSpec {
+        self.resolve_signal_spec(&self.traces_exporter)
+    }
+
+    #[must_use]
+    pub fn effective_logs_exporter(&self) -> SignalExporterSpec {
+        self.resolve_signal_spec(&self.logs_exporter)
+    }
 }
 
 impl Default for CollectorConfig {
     fn default() -> Self {
+        let empty_spec = SignalExporterSpec {
+            endpoint: String::new(),
+            ..SignalExporterSpec::default()
+        };
         Self {
             mmap_file: None,
             mmap_dir: None,
@@ -647,9 +786,15 @@ impl Default for CollectorConfig {
             otlp_compression: OtlpCompression::None,
             otap_ipc_compression: IpcCompression::Zstd,
             otap_grpc_compression: OtlpCompression::None,
+            metrics_exporter: empty_spec.clone(),
+            traces_exporter: empty_spec.clone(),
+            logs_exporter: empty_spec,
             flush_interval: Duration::from_millis(1000),
+            trace_flush_interval: Duration::ZERO,
+            log_flush_interval: Duration::ZERO,
             metric_interval: Duration::from_millis(1000),
             max_log_batch_size: 2048,
+            max_completed_spans: DEFAULT_MAX_COMPLETED_SPANS,
             max_inflight_spans: 16_384,
             span_stale_timeout: Duration::from_secs(60),
             max_retries: 3,
@@ -662,6 +807,18 @@ impl Default for CollectorConfig {
             file_priority_scope: FilePriorityScope::Pod,
             enable_sigbus_guard: true,
             shutdown_drain_grace: Duration::ZERO,
+            disabled: false,
+            resource_merger: Arc::new(EntityResourceMerger::default()),
+            views: Arc::new(CompiledViewSet::default()),
+            exemplar_filter: ExemplarFilter::TraceBased,
+            temporality_preference: TemporalityPreference::SdkDefault,
+            default_histogram_aggregation: DefaultHistogramAggregation::ExplicitBucketHistogram,
+            cardinality_limits: CardinalityLimits::default(),
+            trace_limits: SpanLimits::default(),
+            trace_sampler: TraceSamplerPolicy::AlwaysOn,
+            log_limits: LogLimits::default(),
+            logger_configurator: Arc::new(CompiledLoggerConfigurator::default()),
+            policy_engine: Arc::new(CompiledPolicyEngine::default()),
         }
     }
 }
@@ -683,25 +840,50 @@ pub struct FileProcessor {
     metrics: MetricStorage,
     traces: ActiveSpans,
     logs: EventCollector,
-    export_protocol: ExportProtocol,
-    last_trace_log_flush: Instant,
+    traces_protocol: ExportProtocol,
+    logs_protocol: ExportProtocol,
+    last_trace_flush: Instant,
+    last_log_flush: Instant,
     last_metric_flush: Instant,
     last_gc: Instant,
     last_heartbeat: Instant,
-    flush_interval: Duration,
+    trace_flush_interval: Duration,
+    log_flush_interval: Duration,
     metric_interval: Duration,
     dropped_exports: u64,
 }
 
 impl FileProcessor {
     pub fn open(path: &Path, cfg: &CollectorConfig) -> Result<Self> {
-        let reader = MmapReader::open_with_options(
-            path,
-            Duration::from_secs(2),
-            Some(cfg.flush_interval.as_millis().clamp(20, 250) as u32),
-        )?;
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let subdir = if cfg.watch_subdirs {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("default")
+        } else {
+            "default"
+        };
+        let policy = cfg.policy_engine.resolve(file_name, subdir, None);
+        Self::open_with_policy(path, cfg, &policy)
+    }
+
+    pub fn open_with_policy(
+        path: &Path,
+        cfg: &CollectorConfig,
+        policy: &EffectiveFilePolicy,
+    ) -> Result<Self> {
+        let trace_flush_interval = cfg.effective_trace_flush_interval();
+        let log_flush_interval = cfg.effective_log_flush_interval();
+        let min_flush_ms = trace_flush_interval
+            .min(log_flush_interval)
+            .min(cfg.metric_interval)
+            .as_millis()
+            .clamp(20, 250) as u32;
+        let reader =
+            MmapReader::open_with_options(path, Duration::from_secs(2), Some(min_flush_ms))?;
         let start_ns = reader.header().start_time_unix_nano;
-        let metrics = if reader.is_reattached() {
+        let reattached_epoch = if reader.is_reattached() {
             let floor = start_ns.max(reader.prev_collector_heartbeat_ns());
             let reset_epoch = now_unix_nanos().max(floor.saturating_add(1));
             tracing::info!(
@@ -710,25 +892,62 @@ impl FileProcessor {
                 reset_epoch,
                 "re-attached to existing OTLP-MMAP v2 file; starting fresh Cumulative reset epoch"
             );
-            MetricStorage::new_reattached(start_ns, reset_epoch)
+            Some(reset_epoch)
         } else {
-            MetricStorage::new(start_ns)
+            None
         };
+        let metrics = MetricStorage::with_policies(
+            start_ns,
+            reattached_epoch,
+            Arc::clone(&cfg.views),
+            cfg.exemplar_filter,
+            cfg.temporality_preference,
+            cfg.default_histogram_aggregation,
+            cfg.cardinality_limits,
+            Arc::clone(&cfg.resource_merger),
+        );
+        let traces = ActiveSpans::with_policies(
+            cfg.max_inflight_spans,
+            cfg.max_completed_spans,
+            cfg.span_stale_timeout,
+            cfg.trace_limits,
+            cfg.trace_sampler,
+            policy.traces_lane,
+            Arc::clone(&cfg.resource_merger),
+        );
+        let logs = EventCollector::with_policies(
+            cfg.max_log_batch_size,
+            DEFAULT_MAX_SCOPE_BUCKETS,
+            cfg.log_limits,
+            Arc::clone(&cfg.logger_configurator),
+            policy.logs_lane,
+            Arc::clone(&cfg.resource_merger),
+        );
         let now = Instant::now();
         Ok(Self {
             reader,
             metrics,
-            traces: ActiveSpans::new(cfg.max_inflight_spans, cfg.span_stale_timeout),
-            logs: EventCollector::new(cfg.max_log_batch_size),
-            export_protocol: cfg.export_protocol,
-            last_trace_log_flush: now,
+            traces,
+            logs,
+            traces_protocol: cfg.effective_traces_exporter().protocol,
+            logs_protocol: cfg.effective_logs_exporter().protocol,
+            last_trace_flush: now,
+            last_log_flush: now,
             last_metric_flush: now,
             last_gc: now,
             last_heartbeat: now,
-            flush_interval: cfg.flush_interval,
+            trace_flush_interval,
+            log_flush_interval,
             metric_interval: cfg.metric_interval,
             dropped_exports: 0,
         })
+    }
+
+    /// Updates per-lane collector shedding watermarks from the file's export queue fill percentage.
+    #[inline]
+    pub fn update_queue_fill_pct(&mut self, fill_pct: u8) {
+        self.traces.set_queue_fill_pct(fill_pct);
+        self.logs.set_queue_fill_pct(fill_pct);
     }
 
     pub fn file_generation(&self) -> u64 {
@@ -769,9 +988,11 @@ impl FileProcessor {
         let metrics = &mut self.metrics;
         let traces = &mut self.traces;
         let logs = &mut self.logs;
-        let export_protocol = self.export_protocol;
+        let traces_protocol = self.traces_protocol;
+        let logs_protocol = self.logs_protocol;
         let dropped_exports = &mut self.dropped_exports;
-        let last_trace_log_flush = &mut self.last_trace_log_flush;
+        let last_trace_flush = &mut self.last_trace_flush;
+        let last_log_flush = &mut self.last_log_flush;
 
         self.reader.drain_all_lanes(
             SYNC_DRAIN_BURST,
@@ -783,25 +1004,25 @@ impl FileProcessor {
                     && codec == CodecId::ColumnarSoa
                     && !logs.is_empty()
                     && logs.remaining_capacity() < 256
-                    && let Some(msg) = take_logs_export_msg(logs, &dict, export_protocol)
+                    && let Some(msg) = take_logs_export_msg(logs, &dict, logs_protocol)
                 {
                     send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
-                    *last_trace_log_flush = now;
+                    *last_log_flush = now;
                 }
 
                 dispatch_frame(codec, signal, payload, &dict, metrics, traces, logs, now);
 
                 if logs.is_full()
-                    && let Some(msg) = take_logs_export_msg(logs, &dict, export_protocol)
+                    && let Some(msg) = take_logs_export_msg(logs, &dict, logs_protocol)
                 {
                     send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
-                    *last_trace_log_flush = now;
+                    *last_log_flush = now;
                 }
                 if traces.is_completed_full()
-                    && let Some(msg) = take_traces_export_msg(traces, &dict, export_protocol)
+                    && let Some(msg) = take_traces_export_msg(traces, &dict, traces_protocol)
                 {
                     send_export_bounded_raw(tx, &path, dropped_exports, msg, force);
-                    *last_trace_log_flush = now;
+                    *last_trace_flush = now;
                 }
             },
         )
@@ -865,19 +1086,27 @@ impl FileProcessor {
         let now = Instant::now();
 
         if force
-            || self.logs.is_full()
             || self.traces.is_completed_full()
-            || now.duration_since(self.last_trace_log_flush) >= self.flush_interval
+            || now.duration_since(self.last_trace_flush) >= self.trace_flush_interval
         {
             let dict = Arc::clone(self.reader.dict());
-            let proto = self.export_protocol;
+            let proto = self.traces_protocol;
             if let Some(msg) = take_traces_export_msg(&mut self.traces, &dict, proto) {
                 self.send_export_bounded(tx, msg, force);
             }
+            self.last_trace_flush = now;
+        }
+
+        if force
+            || self.logs.is_full()
+            || now.duration_since(self.last_log_flush) >= self.log_flush_interval
+        {
+            let dict = Arc::clone(self.reader.dict());
+            let proto = self.logs_protocol;
             if let Some(msg) = take_logs_export_msg(&mut self.logs, &dict, proto) {
                 self.send_export_bounded(tx, msg, force);
             }
-            self.last_trace_log_flush = now;
+            self.last_log_flush = now;
         }
 
         if force || now.duration_since(self.last_metric_flush) >= self.metric_interval {
@@ -1053,11 +1282,29 @@ async fn join_worker_async(handle: std::thread::JoinHandle<()>) {
     .await;
 }
 
+fn specs_equal(a: &SignalExporterSpec, b: &SignalExporterSpec) -> bool {
+    a.protocol == b.protocol
+        && a.endpoint == b.endpoint
+        && a.timeout == b.timeout
+        && a.otlp_compression == b.otlp_compression
+        && a.otap_ipc_compression == b.otap_ipc_compression
+        && a.otap_grpc_compression == b.otap_grpc_compression
+        && a.headers == b.headers
+}
+
 /// Runs the full collector daemon until `shutdown` is set to `true`.
 ///
 /// Supports both single-file (`OTLP_MMAP_FILE`) and multi-file directory watching (`OTLP_MMAP_DIR`)
 /// with automatic `file_generation` rotation and concurrent per-file futex-driven worker threads.
 pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> Result<()> {
+    if cfg.disabled {
+        tracing::info!("collector disabled by configuration (`disabled: true`); awaiting shutdown");
+        while !shutdown.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        return Ok(());
+    }
+
     if cfg.enable_sigbus_guard
         && let Err(e) = install_sigbus_guard()
     {
@@ -1071,22 +1318,44 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
     let export_shutdown_notify = Arc::new(Notify::new());
     let export_concurrency = cfg.export_concurrency.clamp(1, 16);
     let export_connections = cfg.effective_export_connections();
-    let mut exporters = Vec::with_capacity(export_connections);
+
+    let metrics_spec = cfg.effective_metrics_exporter();
+    let traces_spec = cfg.effective_traces_exporter();
+    let logs_spec = cfg.effective_logs_exporter();
+    let same_specs =
+        specs_equal(&metrics_spec, &traces_spec) && specs_equal(&metrics_spec, &logs_spec);
+
+    let mut metrics_exporters = Vec::with_capacity(export_connections);
+    let mut traces_exporters = Vec::with_capacity(export_connections);
+    let mut logs_exporters = Vec::with_capacity(export_connections);
     for _ in 0..export_connections {
-        exporters.push(Arc::new(
-            TelemetryExporter::new(
-                cfg.export_protocol,
-                &cfg.otlp_endpoint,
-                cfg.max_retries,
-                cfg.otap_ipc_compression,
-            )?
-            .with_otlp_compression(cfg.otlp_compression)
-            .with_otap_grpc_compression(cfg.otap_grpc_compression)
-            .with_shutdown(
+        let m_exp = Arc::new(
+            TelemetryExporter::from_spec(&metrics_spec, cfg.max_retries)?.with_shutdown(
                 Arc::clone(&worker_shutdown),
                 Arc::clone(&export_shutdown_notify),
             ),
-        ));
+        );
+        if same_specs {
+            traces_exporters.push(Arc::clone(&m_exp));
+            logs_exporters.push(Arc::clone(&m_exp));
+            metrics_exporters.push(m_exp);
+        } else {
+            let t_exp = Arc::new(
+                TelemetryExporter::from_spec(&traces_spec, cfg.max_retries)?.with_shutdown(
+                    Arc::clone(&worker_shutdown),
+                    Arc::clone(&export_shutdown_notify),
+                ),
+            );
+            let l_exp = Arc::new(
+                TelemetryExporter::from_spec(&logs_spec, cfg.max_retries)?.with_shutdown(
+                    Arc::clone(&worker_shutdown),
+                    Arc::clone(&export_shutdown_notify),
+                ),
+            );
+            metrics_exporters.push(m_exp);
+            traces_exporters.push(t_exp);
+            logs_exporters.push(l_exp);
+        }
     }
 
     let export_hub = Arc::new(FairExportHub::new(
@@ -1095,33 +1364,35 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
     ));
     let mut export_handles = Vec::with_capacity(export_concurrency);
     for worker_idx in 0..export_concurrency {
-        let exp = Arc::clone(&exporters[worker_idx % export_connections]);
+        let m_exp = Arc::clone(&metrics_exporters[worker_idx % export_connections]);
+        let t_exp = Arc::clone(&traces_exporters[worker_idx % export_connections]);
+        let l_exp = Arc::clone(&logs_exporters[worker_idx % export_connections]);
         let hub = Arc::clone(&export_hub);
         export_handles.push(tokio::spawn(async move {
             while let Some(msg) = hub.recv().await {
                 match msg {
                     ExportMessage::Metrics(req) => {
-                        if let Err(e) = exp.export_metrics(req).await {
+                        if let Err(e) = m_exp.export_metrics(req).await {
                             tracing::warn!(error = %e, "metrics export error");
                         }
                     }
                     ExportMessage::Traces(req) => {
-                        if let Err(e) = exp.export_traces(req).await {
+                        if let Err(e) = t_exp.export_traces(req).await {
                             tracing::warn!(error = %e, "traces export error");
                         }
                     }
                     ExportMessage::Logs(req) => {
-                        if let Err(e) = exp.export_logs(req).await {
+                        if let Err(e) = l_exp.export_logs(req).await {
                             tracing::warn!(error = %e, "logs export error");
                         }
                     }
                     ExportMessage::OtapTraces(batch) => {
-                        if let Err(e) = exp.export_traces_compact(batch).await {
+                        if let Err(e) = t_exp.export_traces_compact(batch).await {
                             tracing::warn!(error = %e, "compact OTAP traces export error");
                         }
                     }
                     ExportMessage::OtapLogs(batch) => {
-                        if let Err(e) = exp.export_logs_compact(batch).await {
+                        if let Err(e) = l_exp.export_logs_compact(batch).await {
                             tracing::warn!(error = %e, "compact OTAP logs export error");
                         }
                     }
@@ -1255,27 +1526,44 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                         // RAII guard ensures `w_done` is ALWAYS set even on panic (`R-02`).
                         let _done_guard = WorkerDoneGuard(w_done);
 
-                        match FileProcessor::open(&w_path, &w_cfg) {
+                        let file_name = w_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        let mut eff_policy = w_cfg.policy_engine.resolve(file_name, &w_pod_group, None);
+                        // Preserve direct Rust `CollectorConfig` field overrides when no YAML rules exist.
+                        if w_cfg.policy_engine.rules.is_empty()
+                            && w_cfg.policy_engine.policies.len() <= 1
+                        {
+                            eff_policy.queue_cap = per_file_queue_cap;
+                            eff_policy.export_backpressure = w_cfg.export_backpressure;
+                            eff_policy.priority_signals = w_cfg.priority_signals;
+                        }
+
+                        match FileProcessor::open_with_policy(&w_path, &w_cfg, &eff_policy) {
                             Ok(mut proc) => {
-                                let file_prio = proc.file_priority();
-                                let effective_bp = if proc.requests_collector_backpressure_block() {
-                                    ExportBackpressure::Block
-                                } else {
-                                    w_cfg.export_backpressure
-                                };
-                                let w_tx = w_hub.register_file(
+                                eff_policy.apply_header_hints(
+                                    proc.file_priority(),
+                                    proc.requests_collector_backpressure_block(),
+                                );
+                                let file_prio = eff_policy.priority;
+                                let effective_bp = eff_policy.export_backpressure;
+                                let w_tx = w_hub.register_file_with_priority_signals(
                                     w_pod_group,
                                     file_prio,
-                                    per_file_queue_cap,
+                                    eff_policy.queue_cap,
                                     effective_bp,
+                                    eff_policy.priority_signals,
                                     Arc::clone(&w_stop),
                                     Arc::clone(&w_shutdown),
                                 );
                                 tracing::info!(
                                     path = %w_path.display(),
                                     generation = proc.file_generation(),
+                                    policy = %eff_policy.policy_name,
                                     priority = ?file_prio,
                                     export_backpressure = %effective_bp,
+                                    queue_cap = eff_policy.queue_cap,
                                     "attached to OTLP-MMAP v2 file"
                                 );
                                 let mut idle_after_dead = 0u32;
@@ -1290,6 +1578,7 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
                                         proc.update_collector_heartbeat();
                                         continue;
                                     }
+                                    proc.update_queue_fill_pct(w_tx.queue_fill_pct());
                                     let drained = match proc.drain_burst_and_flush(&w_tx, false) {
                                         Ok(n) => n,
                                         Err(ProtocolError::MappingTruncated) => {
@@ -1479,9 +1768,21 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
     for handle in export_handles {
         let _ = handle.await;
     }
-    for exporter in &exporters {
+    for exporter in &metrics_exporters {
         if let Err(e) = exporter.shutdown().await {
-            tracing::warn!(error = %e, "exporter shutdown error");
+            tracing::warn!(error = %e, "metrics exporter shutdown error");
+        }
+    }
+    if !same_specs {
+        for exporter in &traces_exporters {
+            if let Err(e) = exporter.shutdown().await {
+                tracing::warn!(error = %e, "traces exporter shutdown error");
+            }
+        }
+        for exporter in &logs_exporters {
+            if let Err(e) = exporter.shutdown().await {
+                tracing::warn!(error = %e, "logs exporter shutdown error");
+            }
         }
     }
     Ok(())
