@@ -405,6 +405,50 @@ class OpenTelemetryApiTest {
         }
     }
 
+    @Test
+    void spanAndLogBuildersPreserveInsertionOrderAcrossMixedAttributeTypes(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("attr_order.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("order-test").build()) {
+            Span span = otel.getTracer("order.test")
+                    .spanBuilder("b5.order.span")
+                    .setAttribute("a1.long", "0123456789ABCDEF")
+                    .setAttribute(AttributeKey.stringArrayKey("a2.arr"), List.of("abcdefghijkl", "short"))
+                    .setAttribute("a3.keep", 3L)
+                    .setAttribute("a4.drop", "dropped-4")
+                    .setAttribute("a5.drop", "dropped-5")
+                    .setAttribute("a6.drop", "dropped-6")
+                    .startSpan();
+            span.end();
+
+            otel.getLogsBridge().get("order.test")
+                    .logRecordBuilder()
+                    .setSeverity(Severity.INFO)
+                    .setBody("order-log")
+                    .setAttribute("l1.str", "v1")
+                    .setAttribute(AttributeKey.stringArrayKey("l2.arr"), List.of("x", "y"))
+                    .setAttribute("l3.num", 3L)
+                    .setAttribute("l4.str", "v4")
+                    .emit();
+
+            MmapFile mf = otel.mmapFile();
+            Codec01.StartSpan start = drainSpanEvents(mf).stream()
+                    .filter(Codec01.StartSpan.class::isInstance)
+                    .map(Codec01.StartSpan.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            List<String> spanKeys = start.attributes().stream()
+                    .map(a -> ((DictionaryCodec.StringEntry) mf.dictionary().readEntry((int) a.keyRef())).value())
+                    .toList();
+            assertEquals(List.of("a1.long", "a2.arr", "a3.keep", "a4.drop", "a5.drop", "a6.drop"), spanKeys);
+
+            Codec01.LogEvent log = drainLogEvents(mf).get(0);
+            List<String> logKeys = log.attributes().stream()
+                    .map(a -> ((DictionaryCodec.StringEntry) mf.dictionary().readEntry((int) a.keyRef())).value())
+                    .toList();
+            assertEquals(List.of("l1.str", "l2.arr", "l3.num", "l4.str"), logKeys);
+        }
+    }
+
     private static List<Codec01.SpanEvent> drainSpanEvents(MmapFile mf) {
         List<Codec01.SpanEvent> out = new ArrayList<>();
         drainLane(mf, mf.layout().tracesLane(), (c, s, p) -> {

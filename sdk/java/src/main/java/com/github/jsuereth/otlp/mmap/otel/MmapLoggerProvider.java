@@ -325,6 +325,10 @@ public final class MmapLoggerProvider implements LoggerProvider {
         }
 
         private void addInlineAttr(String key, byte type, String strVal, long longVal) {
+            if (extraAttrs != null) {
+                addExtraAttr(key, MmapTracerProvider.inlineToAnyValue(type, strVal, longVal));
+                return;
+            }
             switch (inlineCount) {
                 case 0 -> { ks0 = key; t0 = type; o0 = strVal; v0 = longVal; inlineCount = 1; }
                 case 1 -> { ks1 = key; t1 = type; o1 = strVal; v1 = longVal; inlineCount = 2; }
