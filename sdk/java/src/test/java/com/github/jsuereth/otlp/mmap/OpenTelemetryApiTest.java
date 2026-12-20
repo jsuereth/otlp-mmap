@@ -292,6 +292,32 @@ class OpenTelemetryApiTest {
         }
     }
 
+    @Test
+    void syncCountersUpDownCountersAndHistogramsDefaultToCumulativeTemporality(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("sync_cumulative.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("cum-test").build()) {
+            Meter meter = otel.getMeter("temporality.test");
+            meter.counterBuilder("sync.long.counter").build().add(1L);
+            meter.counterBuilder("sync.double.counter").ofDoubles().build().add(1.5d);
+            meter.upDownCounterBuilder("sync.long.updown").build().add(-2L);
+            meter.upDownCounterBuilder("sync.double.updown").ofDoubles().build().add(-2.5d);
+            meter.histogramBuilder("sync.long.hist").ofLongs().build().record(10L);
+            meter.histogramBuilder("sync.double.hist").build().record(12.5d);
+            otel.flush();
+
+            MmapFile mf = otel.mmapFile();
+            List<Codec02.MetricRow> rows = drainMetricRows(mf);
+            assertEquals(6, rows.size());
+            for (Codec02.MetricRow row : rows) {
+                DictionaryCodec.MetricRefEntry ref =
+                        (DictionaryCodec.MetricRefEntry) mf.dictionary().readEntry(row.metricRef());
+                String name = ((DictionaryCodec.StringEntry) mf.dictionary().readEntry(ref.nameRef())).value();
+                assertEquals(TEMPORALITY_CUMULATIVE, ref.temporality(),
+                        "Expected CUMULATIVE default temporality for " + name);
+            }
+        }
+    }
+
     private static List<Codec01.SpanEvent> drainSpanEvents(MmapFile mf) {
         List<Codec01.SpanEvent> out = new ArrayList<>();
         drainLane(mf, mf.layout().tracesLane(), (c, s, p) -> {
