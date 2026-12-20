@@ -346,7 +346,7 @@ class MmapTracer(Tracer):
             trace_id = None
             parent_span_id = None
             trace_state = TraceState()
-            flags = int(TraceFlags.SAMPLED)
+            flags = int(TraceFlags.SAMPLED) | (1 << 8)
 
         if self._client.is_shutdown or self._scope_ref <= 0:
             tid = trace_id if trace_id is not None else _native.next_trace_id()

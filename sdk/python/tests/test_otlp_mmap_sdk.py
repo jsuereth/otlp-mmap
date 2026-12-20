@@ -895,3 +895,41 @@ def test_metric_array_attributes_interned_and_decoded_as_array(tmp_path: Path) -
     assert inline_rows[0]["codec_id"] == 0x02
     assert inline_rows[0]["attr_set_ref"] is None
     assert inline_rows[0]["attributes"] == {"tags": ["a", "b"], "nums": [1, 2, 3]}
+
+
+def test_span_flags_has_is_remote_for_root_local_and_remote_parent(tmp_path: Path) -> None:
+    """Root and local-child spans emit 0x101 (257); remote-parent spans emit 0x301 (769)."""
+    mmap_file = str(tmp_path / "span_flags.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="flags-svc", preset="standard")
+    tracer = sdk.tracer_provider.get_tracer("flags.tracer", "1.0")
+
+    # 1. Root span (no parent) -> HAS_IS_REMOTE | SAMPLED = 0x101 (257)
+    root = tracer.start_span("root-span")
+    root_ctx = trace.set_span_in_context(root)
+
+    # 2. Local child span -> HAS_IS_REMOTE | SAMPLED = 0x101 (257)
+    local_child = tracer.start_span("local-child", context=root_ctx)
+    local_child.end()
+    root.end()
+
+    # 3. Remote parent span -> HAS_IS_REMOTE | IS_REMOTE | SAMPLED = 0x301 (769)
+    remote_parent = SpanContext(
+        trace_id=0x0102030405060708090A0B0C0D0E0F10,
+        span_id=0x0102030405060708,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+    remote_ctx = trace.set_span_in_context(trace.NonRecordingSpan(remote_parent))
+    remote_child = tracer.start_span("remote-child", context=remote_ctx)
+    remote_child.end()
+
+    sdk.shutdown()
+
+    starts = {
+        ev["name"]: ev
+        for ev in native.TestReader(mmap_file).drain_all()["spans"]
+        if ev["event_kind"] == 1
+    }
+    assert starts["root-span"]["flags"] == 0x101
+    assert starts["local-child"]["flags"] == 0x101
+    assert starts["remote-child"]["flags"] == 0x301
