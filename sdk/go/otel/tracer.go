@@ -102,6 +102,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 	var traceID trace.TraceID
 	var parentSpanID [8]byte
 	var hasParent bool
+	var parentIsRemote bool
 	var traceState trace.TraceState
 
 	if !cfg.NewRoot() {
@@ -111,6 +112,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 			psid := parentSC.SpanID()
 			copy(parentSpanID[:], psid[:])
 			hasParent = true
+			parentIsRemote = parentSC.IsRemote()
 			traceState = parentSC.TraceState()
 		}
 	}
@@ -143,12 +145,16 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 		attrs, dropped := convertKeyValuesWithDrops(dict, cfg.Attributes())
 
 		tsStr := traceState.String()
+		flags := uint32(sc.TraceFlags()) | 0x100 // CONTEXT_HAS_IS_REMOTE_MASK
+		if parentIsRemote {
+			flags |= 0x200 // CONTEXT_IS_REMOTE_MASK
+		}
 		ev := mmap.SpanEvent{
 			EventKind:              mmap.SpanEventStart,
 			ScopeRef:               t.scopeRef,
 			TimestampNs:            safeUnixNano(startTime),
 			SpanKind:               mapSpanKind(cfg.SpanKind()),
-			Flags:                  uint32(sc.TraceFlags()) | 0x100, // HAS_IS_REMOTE=1, IS_REMOTE=0
+			Flags:                  flags,
 			HasParentSpanID:        hasParent,
 			ParentSpanID:           parentSpanID,
 			HasTraceState:          tsStr != "",

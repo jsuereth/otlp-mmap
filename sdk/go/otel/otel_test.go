@@ -325,6 +325,55 @@ func TestLogRecordFlagsAre8BitW3CTraceFlags(t *testing.T) {
 	}
 }
 
+func TestRemoteParentSetsIsRemoteSpanFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "remote-parent-flags.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("test.tracer")
+	remoteParent := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	remoteCtx := trace.ContextWithRemoteSpanContext(context.Background(), remoteParent)
+
+	childCtx, remoteChild := tr.Start(remoteCtx, "from-remote-parent")
+	_, localChild := tr.Start(childCtx, "from-local-parent")
+	_, newRoot := tr.Start(remoteCtx, "new-root-ignores-remote", trace.WithNewRoot())
+	newRoot.End()
+	localChild.End()
+	remoteChild.End()
+
+	flagsByName := map[string]uint32{}
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		if ev.EventKind == mmap.SpanEventStart {
+			flagsByName[ev.Name] = ev.Flags
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	if got := flagsByName["from-remote-parent"]; got != 0x301 {
+		t.Fatalf("from-remote-parent flags = 0x%x, want 0x301 (HAS_IS_REMOTE | IS_REMOTE | SAMPLED)", got)
+	}
+	if got := flagsByName["from-local-parent"]; got != 0x101 {
+		t.Fatalf("from-local-parent flags = 0x%x, want 0x101 (HAS_IS_REMOTE | SAMPLED)", got)
+	}
+	if got := flagsByName["new-root-ignores-remote"]; got != 0x101 {
+		t.Fatalf("new-root-ignores-remote flags = 0x%x, want 0x101 (HAS_IS_REMOTE | SAMPLED)", got)
+	}
+}
+
 func TestOTelProviderConcurrentRace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "otel-race.otlp")
 	p, err := NewProvider(path, WithPreset(mmap.PresetStandard8MiB), WithResourceAttributes(attribute.String("service.name", "race-go")))
