@@ -1,0 +1,13 @@
+# Dependencies for the Python Differential Equivalence Runner (Reference + OTLP-MMAP)
+#
+# Local venv setup (outside or inside this directory, never global pip install):
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements.txt
+#   VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path ../../../../rust/crates/otlp-mmap-pybindings/Cargo.toml
+#
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-grpc==1.46.1
+PyYAML>=6.0,<7.0
+pytest>=8.0
+maturin>=1.7

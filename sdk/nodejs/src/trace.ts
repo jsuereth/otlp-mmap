@@ -105,6 +105,7 @@ export class MmapSpan implements Span {
     let parentIdBuf: Buffer | undefined;
     let traceFlags: number = TraceFlags.SAMPLED;
     let traceState: TraceState | undefined;
+    let parentIsRemote = false;
 
     if (!options?.root && parentSpan !== undefined) {
       if (parentSpan instanceof MmapSpan) {
@@ -117,6 +118,7 @@ export class MmapSpan implements Span {
           parentIdBuf = spanContextHexToIdBuf24(parentSpanCtx.traceId, parentSpanCtx.spanId);
           traceFlags = parentSpanCtx.traceFlags;
           traceState = parentSpanCtx.traceState;
+          parentIsRemote = parentSpanCtx.isRemote === true;
         }
       }
     }
@@ -124,8 +126,9 @@ export class MmapSpan implements Span {
     this._traceFlags = traceFlags;
     this._traceState = traceState;
 
-    // Locally created spans always have isRemote = false => HAS_IS_REMOTE set, IS_REMOTE unset
-    const wireFlags = (traceFlags & 0xff) | SPAN_FLAG_HAS_IS_REMOTE;
+    // OTLP Span.flags bit 8 (0x100) = HAS_IS_REMOTE, bit 9 (0x200) = parent IS_REMOTE
+    const wireFlags =
+      (traceFlags & 0xff) | SPAN_FLAG_HAS_IS_REMOTE | (parentIsRemote ? SPAN_FLAG_IS_REMOTE : 0);
     const startTimeNs =
       options?.startTime !== undefined ? timeInputToUnixNanoOpt(options.startTime) : undefined;
     const traceStateStr = traceState?.serialize();

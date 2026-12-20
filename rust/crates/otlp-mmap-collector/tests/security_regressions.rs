@@ -89,6 +89,7 @@ fn r06_metric_storage_rejects_invalid_attr_set_ref_enforces_caps_and_prunes_delt
                 no_min_max: false,
                 boundaries: vec![1.0, 5.0, 10.0],
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -126,7 +127,8 @@ fn r06_metric_storage_rejects_invalid_attr_set_ref_enforces_caps_and_prunes_delt
         "invalid attr_set_refs must not create phantom series"
     );
 
-    // 2. Record 10 distinct series on m_cum -> capped at 3 regular + 1 overflow = 4 series!
+    // 2. Record 10 distinct series on m_cum -> capped at 2 regular + 1 overflow = 3 total series
+    //    (per OTel spec, total emitted points including overflow NEVER exceed cardinality_limit)!
     for i in 0..10i64 {
         let attrs = [TlvAttrRef::new(k_ref as u64, AnyValueRef::Int(i))];
         let len = encode_measurement(
@@ -144,12 +146,12 @@ fn r06_metric_storage_rejects_invalid_attr_set_ref_enforces_caps_and_prunes_delt
         .unwrap();
         storage.record_measurement_view(&decode_measurement(&buf[..len]).unwrap(), dict);
     }
-    assert_eq!(storage.series_count(), 4);
+    assert_eq!(storage.series_count(), 3);
 
     let exported = storage.export_otlp(dict, 3000).unwrap();
     let m = &exported.resource_metrics[0].scope_metrics[0].metrics[0];
     if let Some(MetricData::Histogram(ref h)) = m.data {
-        assert_eq!(h.data_points.len(), 4);
+        assert_eq!(h.data_points.len(), 3);
         let overflow_dp = h
             .data_points
             .iter()
@@ -159,8 +161,8 @@ fn r06_metric_storage_rejects_invalid_attr_set_ref_enforces_caps_and_prunes_delt
                     .any(|kv| kv.key == "otel.metric.overflow")
             })
             .expect("expected overflow datapoint");
-        // 7 excess series (indices 3..10) aggregated into the single overflow bucket!
-        assert_eq!(overflow_dp.count, 7);
+        // 8 excess series (indices 2..10) aggregated into the single overflow bucket!
+        assert_eq!(overflow_dp.count, 8);
     } else {
         panic!("expected Histogram data");
     }
@@ -191,17 +193,17 @@ fn r06_metric_storage_rejects_invalid_attr_set_ref_enforces_caps_and_prunes_delt
         storage.record_measurement_view(&decode_measurement(&buf[..len]).unwrap(), dict);
     }
     assert_eq!(storage.metric_count(), 2, "3rd metric must be dropped");
-    assert_eq!(storage.series_count(), 5); // 4 cumulative + 1 delta
+    assert_eq!(storage.series_count(), 4); // 3 cumulative + 1 delta
 
     // Export 1: Delta series has data -> exported and reset (kept warm for 1 cycle).
     let _ = storage.export_otlp(dict, 5000).unwrap();
-    assert_eq!(storage.series_count(), 5);
+    assert_eq!(storage.series_count(), 4);
 
     // Export 2 (no new Delta samples): idle Delta series is pruned!
     let _ = storage.export_otlp(dict, 6000);
     assert_eq!(
         storage.series_count(),
-        4,
+        3,
         "idle Delta series must be pruned on export"
     );
 }
@@ -430,6 +432,7 @@ fn r13_exponential_histogram_rejects_non_finite_and_handles_extreme_scale20_rang
                 max_scale: 20,
                 zero_threshold: 0.0,
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -555,6 +558,7 @@ fn r14_r16_r17_seeded_hasher_plaintext_warning_and_u64_dict_ref_no_truncation() 
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Sum { is_monotonic: true },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })

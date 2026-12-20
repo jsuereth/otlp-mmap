@@ -1,0 +1,31 @@
+# Scenario C5: Base2ExponentialBucketHistogram configured via View.
+file_format: "1.0"
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+  views:
+    - selector:
+        instrument_name: "exp.latency*"
+      stream:
+        aggregation:
+          base2_exponential_bucket_histogram:
+            max_size: 20
+            max_scale: 20
+            record_min_max: true
+
+distribution:
+  otlp_mmap:
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

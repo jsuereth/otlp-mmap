@@ -6,6 +6,7 @@ members = [
     "crates/otlp-mmap-csi-driver",
     "crates/otlp-mmap-sdk",
     "crates/otlp-mmap-pybindings",
+    "crates/otlp-mmap-equivalence",
 ]
 
 [workspace.package]
@@ -26,6 +27,10 @@ otel-arrow-dfe-pdata = "0.68.0"
 otel-arrow-dfe-pdata-views = "0.54.1"
 parking_lot = "0.12"
 prost = "0.14"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 smallvec = "1"
 tempfile = "3"
 thiserror = "2"

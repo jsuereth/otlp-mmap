@@ -830,3 +830,152 @@ def test_demo_script_normal_mode(tmp_path: Path) -> None:
     assert all(l["event_name"] == "demo.log" for l in drained["logs"])
     assert all(l["severity_number"] == 9 for l in drained["logs"])
     assert all(l["body"].startswith("hello from python ") for l in drained["logs"])
+
+
+def test_metric_array_attributes_interned_and_decoded_as_array(tmp_path: Path) -> None:
+    """Array-valued metric attributes must intern into AttributeSet and decode as TLV Arrays."""
+    mmap_file = str(tmp_path / "metric_arrays.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="arr-svc", preset="standard")
+    meter = sdk.meter_provider.get_meter("arr.meter", "1.0")
+    ctr = meter.create_counter("arr.counter")
+
+    attrs = {
+        "str_arr": ["one", "two", ""],
+        "bool_arr": [True, False, True],
+        "int_arr": [-1, 0, 42],
+        "float_arr": [-1.5, 0.0, 2.25],
+    }
+    ctr.add(1, attrs)
+    entries_after_first = sdk.client.dict_num_entries()
+    # Equivalent tuple/list sequence must hit the same AttributeSet cache entry
+    ctr.add(
+        2,
+        {
+            "str_arr": ("one", "two", ""),
+            "bool_arr": (True, False, True),
+            "int_arr": (-1, 0, 42),
+            "float_arr": (-1.5, 0.0, 2.25),
+        },
+    )
+    assert sdk.client.dict_num_entries() == entries_after_first
+    sdk.shutdown()
+
+    reader = native.TestReader(mmap_file)
+    drained = reader.drain_all()
+    rows = drained["metrics"]
+    assert len(rows) == 2
+    assert rows[0]["codec_id"] == 0x02
+    assert rows[0]["attr_set_ref"] is not None
+    assert rows[0]["attr_set_ref"] == rows[1]["attr_set_ref"]
+    assert rows[0]["inline_attributes"] == {}
+
+    decoded = rows[0]["attributes"]
+    assert decoded["str_arr"] == ["one", "two", ""]
+    assert decoded["bool_arr"] == [True, False, True]
+    assert all(type(v) is bool for v in decoded["bool_arr"])
+    assert decoded["int_arr"] == [-1, 0, 42]
+    assert all(type(v) is int for v in decoded["int_arr"])
+    assert decoded["float_arr"] == pytest.approx([-1.5, 0.0, 2.25])
+
+    # Also verify Codec 0x02 inline path (cache disabled) still decodes as list, not bytes.
+    inline_file = str(tmp_path / "metric_arrays_inline.otlp")
+    sdk_inline = OtlpMmapSdk(
+        inline_file,
+        service_name="arr-inline-svc",
+        preset="standard",
+        max_cached_attr_sets=0,
+    )
+    sdk_inline.meter_provider.get_meter("arr.meter").create_counter("arr.inline").add(
+        1, {"tags": ["a", "b"], "nums": [1, 2, 3]}
+    )
+    sdk_inline.shutdown()
+
+    inline_rows = native.TestReader(inline_file).drain_all()["metrics"]
+    assert len(inline_rows) == 1
+    assert inline_rows[0]["codec_id"] == 0x02
+    assert inline_rows[0]["attr_set_ref"] is None
+    assert inline_rows[0]["attributes"] == {"tags": ["a", "b"], "nums": [1, 2, 3]}
+
+
+def test_span_flags_has_is_remote_for_root_local_and_remote_parent(tmp_path: Path) -> None:
+    """Root and local-child spans emit 0x101 (257); remote-parent spans emit 0x301 (769)."""
+    mmap_file = str(tmp_path / "span_flags.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="flags-svc", preset="standard")
+    tracer = sdk.tracer_provider.get_tracer("flags.tracer", "1.0")
+
+    # 1. Root span (no parent) -> HAS_IS_REMOTE | SAMPLED = 0x101 (257)
+    root = tracer.start_span("root-span")
+    root_ctx = trace.set_span_in_context(root)
+
+    # 2. Local child span -> HAS_IS_REMOTE | SAMPLED = 0x101 (257)
+    local_child = tracer.start_span("local-child", context=root_ctx)
+    local_child.end()
+    root.end()
+
+    # 3. Remote parent span -> HAS_IS_REMOTE | IS_REMOTE | SAMPLED = 0x301 (769)
+    remote_parent = SpanContext(
+        trace_id=0x0102030405060708090A0B0C0D0E0F10,
+        span_id=0x0102030405060708,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+    remote_ctx = trace.set_span_in_context(trace.NonRecordingSpan(remote_parent))
+    remote_child = tracer.start_span("remote-child", context=remote_ctx)
+    remote_child.end()
+
+    sdk.shutdown()
+
+    starts = {
+        ev["name"]: ev
+        for ev in native.TestReader(mmap_file).drain_all()["spans"]
+        if ev["event_kind"] == 1
+    }
+    assert starts["root-span"]["flags"] == 0x101
+    assert starts["local-child"]["flags"] == 0x101
+    assert starts["remote-child"]["flags"] == 0x301
+
+
+def test_observable_gauge_sets_is_asynchronous_flag(tmp_path: Path) -> None:
+    """ObservableGauge must register MetricRef with is_async=True (agg_flags bit 0x04)."""
+    mmap_file = str(tmp_path / "async_gauge_flag.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="gauge-svc", preset="standard")
+    meter = sdk.meter_provider.get_meter("gauge.meter", "1.0")
+
+    sync_gauge = meter.create_gauge("sync.gauge")
+    sync_counter = meter.create_counter("sync.counter")
+    async_gauge = meter.create_observable_gauge(
+        "async.gauge",
+        callbacks=[lambda _opts: [Observation(10, {"host": "a"})]],
+    )
+    sdk.shutdown()
+
+    reader = native.TestReader(mmap_file)
+    assert reader.dict_get_metric_ref(async_gauge.metric_ref)["is_async"] is True
+    assert reader.dict_get_metric_ref(sync_gauge.metric_ref)["is_async"] is False
+    assert reader.dict_get_metric_ref(sync_counter.metric_ref)["is_async"] is False
+
+
+def test_record_exception_emits_exception_escaped(tmp_path: Path) -> None:
+    """Span.record_exception must emit exception.escaped ('False' / 'True') matching OTel Python SDK."""
+    mmap_file = str(tmp_path / "record_exception_escaped.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="exc-svc", preset="standard")
+    tracer = sdk.tracer_provider.get_tracer("exc.tracer", "1.0")
+
+    span = tracer.start_span("exc-span")
+    span.record_exception(RuntimeError("handled"))
+    span.record_exception(ValueError("escaped-err"), escaped=True)
+    span.end()
+    sdk.shutdown()
+
+    exc_events = [
+        ev
+        for ev in native.TestReader(mmap_file).drain_all()["spans"]
+        if ev["event_kind"] == 7 and ev["name"] == "exception"
+    ]
+    assert len(exc_events) == 2
+    assert exc_events[0]["attributes"]["exception.type"] == "RuntimeError"
+    assert exc_events[0]["attributes"]["exception.message"] == "handled"
+    assert exc_events[0]["attributes"]["exception.escaped"] == "False"
+    assert exc_events[1]["attributes"]["exception.type"] == "ValueError"
+    assert exc_events[1]["attributes"]["exception.message"] == "escaped-err"
+    assert exc_events[1]["attributes"]["exception.escaped"] == "True"

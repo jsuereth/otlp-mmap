@@ -13,9 +13,13 @@ import io.opentelemetry.api.metrics.LongUpDownCounter;
 import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.api.metrics.ObservableLongGauge;
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.TraceFlags;
+import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import com.github.jsuereth.otlp.mmap.otel.MmapLoggerProvider;
 import com.github.jsuereth.otlp.mmap.otel.MmapOpenTelemetry;
@@ -289,6 +293,159 @@ class OpenTelemetryApiTest {
             assertEquals(2, logs.get(0).attributes().size());
             assertTrue(logs.get(0).attributes().stream().anyMatch(a -> a.value() instanceof AnyValue.KvList));
             assertTrue(logs.get(0).attributes().stream().anyMatch(a -> a.value() instanceof AnyValue.Empty));
+        }
+    }
+
+    @Test
+    void syncCountersUpDownCountersAndHistogramsDefaultToCumulativeTemporality(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("sync_cumulative.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("cum-test").build()) {
+            Meter meter = otel.getMeter("temporality.test");
+            meter.counterBuilder("sync.long.counter").build().add(1L);
+            meter.counterBuilder("sync.double.counter").ofDoubles().build().add(1.5d);
+            meter.upDownCounterBuilder("sync.long.updown").build().add(-2L);
+            meter.upDownCounterBuilder("sync.double.updown").ofDoubles().build().add(-2.5d);
+            meter.histogramBuilder("sync.long.hist").ofLongs().build().record(10L);
+            meter.histogramBuilder("sync.double.hist").build().record(12.5d);
+            otel.flush();
+
+            MmapFile mf = otel.mmapFile();
+            List<Codec02.MetricRow> rows = drainMetricRows(mf);
+            assertEquals(6, rows.size());
+            for (Codec02.MetricRow row : rows) {
+                DictionaryCodec.MetricRefEntry ref =
+                        (DictionaryCodec.MetricRefEntry) mf.dictionary().readEntry(row.metricRef());
+                String name = ((DictionaryCodec.StringEntry) mf.dictionary().readEntry(ref.nameRef())).value();
+                assertEquals(TEMPORALITY_CUMULATIVE, ref.temporality(),
+                        "Expected CUMULATIVE default temporality for " + name);
+            }
+        }
+    }
+
+    @Test
+    void remoteParentSetsIsRemoteSpanFlagOnFastAndSlowPaths(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("remote_parent_flags.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("flags-test").build()) {
+            Tracer tracer = otel.getTracer("flags.test");
+
+            SpanContext remoteParent = SpanContext.createFromRemoteParent(
+                    "0102030405060708090a0b0c0d0e0f10",
+                    "0102030405060708",
+                    TraceFlags.getSampled(),
+                    TraceState.builder().put("vendor", "v1").build());
+            Context remoteCtx = Context.root().with(Span.wrap(remoteParent));
+
+            // Fast inline path (<= 4 primitive attrs) with remote parent -> flags = 0x301 (769)
+            Span remoteFast = tracer.spanBuilder("remote.fast")
+                    .setParent(remoteCtx)
+                    .setSpanKind(SpanKind.SERVER)
+                    .startSpan();
+            // Local child of remoteFast -> flags = 0x101 (257)
+            Span localChild = tracer.spanBuilder("local.child")
+                    .setParent(remoteCtx.with(remoteFast))
+                    .startSpan();
+            localChild.end();
+            remoteFast.end();
+
+            // Slow path (extra attrs) with remote parent -> flags = 0x301 (769)
+            Span remoteSlow = tracer.spanBuilder("remote.slow")
+                    .setParent(remoteCtx)
+                    .setAttribute(AttributeKey.stringArrayKey("arr"), List.of("a", "b"))
+                    .startSpan();
+            remoteSlow.end();
+
+            // Root span without parent -> flags = 0x101 (257)
+            Span root = tracer.spanBuilder("root.span").startSpan();
+            root.end();
+
+            List<Codec01.StartSpan> starts = drainSpanEvents(otel.mmapFile()).stream()
+                    .filter(Codec01.StartSpan.class::isInstance)
+                    .map(Codec01.StartSpan.class::cast)
+                    .toList();
+            assertEquals(4, starts.size());
+            assertEquals(0x301, starts.stream().filter(s -> s.name().equals("remote.fast")).findFirst().orElseThrow().flags());
+            assertEquals(0x301, starts.stream().filter(s -> s.name().equals("remote.slow")).findFirst().orElseThrow().flags());
+            assertEquals(0x101, starts.stream().filter(s -> s.name().equals("local.child")).findFirst().orElseThrow().flags());
+            assertEquals(0x101, starts.stream().filter(s -> s.name().equals("root.span")).findFirst().orElseThrow().flags());
+        }
+    }
+
+    @Test
+    void observableGaugeSetsIsAsynchronousAggFlagWhileSyncGaugeDoesNot(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("async_gauge_flag.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file)
+                .serviceName("gauge-flag-test")
+                .asyncMetricIntervalMs(60_000L)
+                .build()) {
+            Meter meter = otel.getMeter("gauge.flag.test");
+            meter.gaugeBuilder("sync.double.gauge").build().set(1.5d);
+            meter.gaugeBuilder("sync.long.gauge").ofLongs().build().set(7L);
+            var asyncDouble = meter.gaugeBuilder("async.double.gauge").buildWithCallback(m -> m.record(2.5d));
+            var asyncLong = meter.gaugeBuilder("async.long.gauge").ofLongs().buildWithCallback(m -> m.record(9L));
+
+            otel.flush();
+            asyncDouble.close();
+            asyncLong.close();
+
+            MmapFile mf = otel.mmapFile();
+            List<Codec02.MetricRow> rows = drainMetricRows(mf);
+            assertEquals(4, rows.size());
+            for (Codec02.MetricRow row : rows) {
+                DictionaryCodec.MetricRefEntry ref =
+                        (DictionaryCodec.MetricRefEntry) mf.dictionary().readEntry(row.metricRef());
+                String name = ((DictionaryCodec.StringEntry) mf.dictionary().readEntry(ref.nameRef())).value();
+                if (name.startsWith("async.")) {
+                    assertEquals(AGG_FLAG_IS_ASYNCHRONOUS, ref.aggFlags(),
+                            "Expected AGG_FLAG_IS_ASYNCHRONOUS for " + name);
+                } else {
+                    assertEquals(0, ref.aggFlags(),
+                            "Expected aggFlags=0 for sync gauge " + name);
+                }
+            }
+        }
+    }
+
+    @Test
+    void spanAndLogBuildersPreserveInsertionOrderAcrossMixedAttributeTypes(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("attr_order.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("order-test").build()) {
+            Span span = otel.getTracer("order.test")
+                    .spanBuilder("b5.order.span")
+                    .setAttribute("a1.long", "0123456789ABCDEF")
+                    .setAttribute(AttributeKey.stringArrayKey("a2.arr"), List.of("abcdefghijkl", "short"))
+                    .setAttribute("a3.keep", 3L)
+                    .setAttribute("a4.drop", "dropped-4")
+                    .setAttribute("a5.drop", "dropped-5")
+                    .setAttribute("a6.drop", "dropped-6")
+                    .startSpan();
+            span.end();
+
+            otel.getLogsBridge().get("order.test")
+                    .logRecordBuilder()
+                    .setSeverity(Severity.INFO)
+                    .setBody("order-log")
+                    .setAttribute("l1.str", "v1")
+                    .setAttribute(AttributeKey.stringArrayKey("l2.arr"), List.of("x", "y"))
+                    .setAttribute("l3.num", 3L)
+                    .setAttribute("l4.str", "v4")
+                    .emit();
+
+            MmapFile mf = otel.mmapFile();
+            Codec01.StartSpan start = drainSpanEvents(mf).stream()
+                    .filter(Codec01.StartSpan.class::isInstance)
+                    .map(Codec01.StartSpan.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            List<String> spanKeys = start.attributes().stream()
+                    .map(a -> ((DictionaryCodec.StringEntry) mf.dictionary().readEntry((int) a.keyRef())).value())
+                    .toList();
+            assertEquals(List.of("a1.long", "a2.arr", "a3.keep", "a4.drop", "a5.drop", "a6.drop"), spanKeys);
+
+            Codec01.LogEvent log = drainLogEvents(mf).get(0);
+            List<String> logKeys = log.attributes().stream()
+                    .map(a -> ((DictionaryCodec.StringEntry) mf.dictionary().readEntry((int) a.keyRef())).value())
+                    .toList();
+            assertEquals(List.of("l1.str", "l2.arr", "l3.num", "l4.str"), logKeys);
         }
     }
 

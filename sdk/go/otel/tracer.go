@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -102,6 +103,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 	var traceID trace.TraceID
 	var parentSpanID [8]byte
 	var hasParent bool
+	var parentIsRemote bool
 	var traceState trace.TraceState
 
 	if !cfg.NewRoot() {
@@ -111,6 +113,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 			psid := parentSC.SpanID()
 			copy(parentSpanID[:], psid[:])
 			hasParent = true
+			parentIsRemote = parentSC.IsRemote()
 			traceState = parentSC.TraceState()
 		}
 	}
@@ -143,12 +146,16 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 		attrs, dropped := convertKeyValuesWithDrops(dict, cfg.Attributes())
 
 		tsStr := traceState.String()
+		flags := uint32(sc.TraceFlags()) | 0x100 // CONTEXT_HAS_IS_REMOTE_MASK
+		if parentIsRemote {
+			flags |= 0x200 // CONTEXT_IS_REMOTE_MASK
+		}
 		ev := mmap.SpanEvent{
 			EventKind:              mmap.SpanEventStart,
 			ScopeRef:               t.scopeRef,
 			TimestampNs:            safeUnixNano(startTime),
 			SpanKind:               mapSpanKind(cfg.SpanKind()),
-			Flags:                  uint32(sc.TraceFlags()) | 0x100, // HAS_IS_REMOTE=1, IS_REMOTE=0
+			Flags:                  flags,
 			HasParentSpanID:        hasParent,
 			ParentSpanID:           parentSpanID,
 			HasTraceState:          tsStr != "",
@@ -172,7 +179,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 
 func mapSpanKind(k trace.SpanKind) uint8 {
 	switch k {
-	case trace.SpanKindInternal:
+	case trace.SpanKindUnspecified, trace.SpanKindInternal:
 		return mmap.SpanKindInternal
 	case trace.SpanKindServer:
 		return mmap.SpanKindServer
@@ -183,7 +190,7 @@ func mapSpanKind(k trace.SpanKind) uint8 {
 	case trace.SpanKindConsumer:
 		return mmap.SpanKindConsumer
 	default:
-		return mmap.SpanKindUnspecified
+		return mmap.SpanKindInternal
 	}
 }
 
@@ -369,6 +376,9 @@ func (s *span) RecordError(err error, options ...trace.EventOption) {
 
 	cfg := trace.NewEventConfig(options...)
 	attrs := make([]attribute.KeyValue, 0, len(cfg.Attributes())+2)
+	if t := reflect.TypeOf(err); t != nil {
+		attrs = append(attrs, attribute.String("exception.type", t.String()))
+	}
 	attrs = append(attrs,
 		attribute.String("exception.message", err.Error()),
 	)

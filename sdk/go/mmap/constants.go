@@ -140,8 +140,9 @@ const (
 
 // MetricRef aggregation flags (Spec §9.3 Kind 4).
 const (
-	AggFlagIsMonotonic uint8 = 0x01
-	AggFlagNoMinMax    uint8 = 0x02
+	AggFlagIsMonotonic    uint8 = 0x01
+	AggFlagNoMinMax       uint8 = 0x02
+	AggFlagIsAsynchronous uint8 = 0x04
 )
 
 // Codec 0x01 Measurement flags (Spec §8.1.A).

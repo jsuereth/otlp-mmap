@@ -1,0 +1,53 @@
+# Scenario H2: Named policies (critical + best_effort) and multi-file policy_rules in directory mode.
+file_format: "1.0"
+
+meter_provider:
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+logger_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    shutdown_drain_grace_ms: 2000
+    input:
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+      default_policy: best_effort
+      policy_rules:
+        - file_starts_with: "audit-"
+          policy: critical
+        - file_glob: "*.otlp"
+          policy: best_effort
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+    policies:
+      critical:
+        priority: high
+        export_backpressure: block
+        queue_cap: 128
+      best_effort:
+        priority: normal
+        export_backpressure: drop
+        queue_cap: 64

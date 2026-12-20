@@ -419,6 +419,7 @@ fn all_7_span_event_kinds_and_all_5_metric_aggregations_round_trip() {
             start_time_unix_nano: 1_700_000_000_000_000_000,
             temporality: Temporality::Delta,
             aggregation: agg,
+            is_async: false,
             allowed_attr_key_refs: vec![64, 88],
             metadata_attrs: vec![OwnedTlvAttr {
                 key_ref: 64,

@@ -11,6 +11,7 @@ from typing import Any, Mapping
 import otlp_mmap_pybindings as _native
 
 _SCALAR_TYPES = (str, bool, int, float, bytes)
+_MAX_CANONICAL_SEQ_LEN = 64
 _CANONICAL_NAN_BYTES = struct.pack(">d", float("nan"))
 
 
@@ -26,32 +27,53 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_bump_python_fork_epoch)
 
 
+def _canonical_scalar_key(v: Any) -> tuple[type, Any] | None:
+    if not isinstance(v, _SCALAR_TYPES):
+        return None
+    if isinstance(v, float):
+        v_key: Any = (
+            _CANONICAL_NAN_BYTES if math.isnan(v) else struct.pack(">d", float(v))
+        )
+    else:
+        v_key = v
+    return (type(v), v_key)
+
+
 def _canonical_attr_key(
     attributes: Mapping[str, Any] | None,
-) -> tuple[tuple[str, type, Any], ...] | None:
-    """Returns a collision-free hashable key for small scalar attribute dicts, else None.
+) -> tuple[tuple[str, Any], ...] | None:
+    """Returns a collision-free hashable key for small scalar/array attribute dicts, else None.
 
     Canonicalizes floats via IEEE-754 big-endian bytes and collapses all NaNs to a
     single canonical bit pattern so ``float('nan')`` cannot poison cache slots.
+    Supports bounded flat scalar sequences (``list`` / ``tuple``) so array-valued
+    metric attributes intern cleanly into Dictionary v2 ``AttributeSet`` entries.
     """
     if not attributes:
         return ()
     try:
         if len(attributes) > 16:
             return None
-        items: list[tuple[str, type, Any]] = []
+        items: list[tuple[str, Any]] = []
         for k, v in attributes.items():
             if v is None:
                 continue
-            if not isinstance(k, str) or not isinstance(v, _SCALAR_TYPES):
+            if not isinstance(k, str):
                 return None
-            if isinstance(v, float):
-                v_key: Any = (
-                    _CANONICAL_NAN_BYTES if math.isnan(v) else struct.pack(">d", float(v))
-                )
-            else:
-                v_key = v
-            items.append((k, type(v), v_key))
+            scalar = _canonical_scalar_key(v)
+            if scalar is not None:
+                items.append((k, scalar))
+                continue
+            if isinstance(v, (list, tuple)) and len(v) <= _MAX_CANONICAL_SEQ_LEN:
+                elems: list[tuple[type, Any]] = []
+                for elem in v:
+                    elem_key = _canonical_scalar_key(elem)
+                    if elem_key is None:
+                        return None
+                    elems.append(elem_key)
+                items.append((k, ("seq", tuple(elems))))
+                continue
+            return None
         if not items:
             return ()
         items.sort(key=lambda item: item[0])
@@ -95,7 +117,7 @@ class OtlpMmapClient:
         self._path = path
         self._creator_fork_epoch = _FORK_EPOCH
         self._max_cached_attr_sets = max(0, max_cached_attr_sets)
-        self._attr_set_cache: dict[tuple[tuple[str, type, Any], ...], int] = {}
+        self._attr_set_cache: dict[tuple[tuple[str, Any], ...], int] = {}
         self._lock = threading.Lock()
         self._shutdown = False
         self._sdk_dropped_count = 0

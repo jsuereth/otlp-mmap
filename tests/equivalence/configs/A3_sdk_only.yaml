@@ -1,0 +1,51 @@
+# Scenario A3_sdk_only: Declarative Config Resource Enrichment with sdk_only merge mode.
+file_format: "1.0"
+
+resource:
+  schema_url: "https://opentelemetry.io/schemas/1.28.0"
+  attributes:
+    - name: service.name
+      value: yaml-svc
+    - name: deployment.environment.name
+      value: staging
+    - name: host.arch
+      value: amd64
+  attributes_list: "deployment.environment.name=from_list,cloud.region=us%20east%2C1,team.owner=observability"
+
+meter_provider:
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+logger_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: sdk_only
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

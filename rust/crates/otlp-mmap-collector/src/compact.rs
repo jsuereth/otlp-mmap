@@ -20,8 +20,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 use opentelemetry_proto::tonic::common::v1::{
-    AnyValue as ProtoAnyValue, ArrayValue, InstrumentationScope as ProtoScope, KeyValue,
-    KeyValueList,
+    AnyValue as ProtoAnyValue, ArrayValue, EntityRef as ProtoEntityRef,
+    InstrumentationScope as ProtoScope, KeyValue, KeyValueList,
 };
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource as ProtoResource;
@@ -177,19 +177,43 @@ pub enum CompactAnyValue {
 impl CompactAnyValue {
     /// Converts a borrowed TLV `AnyValueView` into a `CompactAnyValue`.
     pub fn from_tlv_view(val: &AnyValueView<'_>, dict: &DictionaryReader) -> Self {
+        Self::from_tlv_view_with_limit(val, dict, None)
+    }
+
+    /// Converts a borrowed TLV `AnyValueView` into a `CompactAnyValue`, enforcing an optional
+    /// UTF-8-safe `attribute_value_length_limit` across strings and nested containers.
+    pub fn from_tlv_view_with_limit(
+        val: &AnyValueView<'_>,
+        dict: &DictionaryReader,
+        max_len: Option<usize>,
+    ) -> Self {
         match *val {
             AnyValueView::Empty => Self::Empty,
-            AnyValueView::String(s) => Self::String(s.to_owned()),
+            AnyValueView::String(s) => {
+                let s = match max_len {
+                    Some(lim) if s.len() > lim => crate::config::truncate_utf8(s, lim),
+                    _ => s,
+                };
+                Self::String(s.to_owned())
+            }
             AnyValueView::Bool(b) => Self::Bool(b),
             AnyValueView::Int(i) => Self::Int(i),
             AnyValueView::Double(d) => Self::Double(d),
             AnyValueView::Bytes(b) => Self::Bytes(b.to_vec()),
-            AnyValueView::ValueRef(r) => Self::DictStr(resolve_dict_arc64(dict, r)),
+            AnyValueView::ValueRef(r) => {
+                let arc = resolve_dict_arc64(dict, r);
+                match max_len {
+                    Some(lim) if arc.len() > lim => {
+                        Self::String(crate::config::truncate_utf8(arc.as_str(), lim).to_owned())
+                    }
+                    _ => Self::DictStr(arc),
+                }
+            }
             AnyValueView::Array { .. } => {
                 let mut values = Vec::new();
                 if let Some(iter) = val.array_iter() {
                     for item in iter.flatten() {
-                        values.push(Self::from_tlv_view(&item, dict));
+                        values.push(Self::from_tlv_view_with_limit(&item, dict, max_len));
                     }
                 }
                 Self::Array(values)
@@ -198,7 +222,7 @@ impl CompactAnyValue {
                 let mut values = Vec::new();
                 if let Some(iter) = val.kvlist_iter() {
                     for attr in iter.flatten() {
-                        values.push(CompactAttr::from_tlv_view(&attr, dict));
+                        values.push(CompactAttr::from_tlv_view_with_limit(&attr, dict, max_len));
                     }
                 }
                 Self::KvList(values)
@@ -262,9 +286,18 @@ pub struct CompactAttr {
 impl CompactAttr {
     #[inline]
     pub fn from_tlv_view(attr: &TlvAttrView<'_>, dict: &DictionaryReader) -> Self {
+        Self::from_tlv_view_with_limit(attr, dict, None)
+    }
+
+    #[inline]
+    pub fn from_tlv_view_with_limit(
+        attr: &TlvAttrView<'_>,
+        dict: &DictionaryReader,
+        max_len: Option<usize>,
+    ) -> Self {
         Self {
             key: resolve_dict_arc64(dict, attr.key_ref),
-            value: CompactAnyValue::from_tlv_view(&attr.value, dict),
+            value: CompactAnyValue::from_tlv_view_with_limit(&attr.value, dict, max_len),
         }
     }
 
@@ -289,11 +322,40 @@ impl CompactAttr {
 /// Inline small-vector of attributes: zero heap allocation for spans/logs with <= 4 attributes.
 pub type CompactAttrVec = SmallVec<[CompactAttr; 4]>;
 
+/// Compact OpenTelemetry `EntityRef` resolved from Dictionary v2 `Resource.entity_refs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactEntityRef {
+    pub schema_url: CompactStr,
+    pub entity_type: Arc<String>,
+    pub id_keys: Vec<Arc<String>>,
+    pub description_keys: Vec<Arc<String>>,
+}
+
+impl CompactEntityRef {
+    pub fn into_proto(self) -> ProtoEntityRef {
+        ProtoEntityRef {
+            schema_url: self.schema_url.into_string(),
+            r#type: self.entity_type.as_str().to_owned(),
+            id_keys: self
+                .id_keys
+                .into_iter()
+                .map(|k| k.as_str().to_owned())
+                .collect(),
+            description_keys: self
+                .description_keys
+                .into_iter()
+                .map(|k| k.as_str().to_owned())
+                .collect(),
+        }
+    }
+}
+
 /// Compact resource resolved once per batch from a `ResourceEntry`.
 #[derive(Debug, Clone)]
 pub struct CompactResource {
     pub attributes: Vec<CompactAttr>,
     pub dropped_attributes_count: u32,
+    pub entity_refs: Vec<CompactEntityRef>,
 }
 
 impl CompactResource {
@@ -304,10 +366,29 @@ impl CompactResource {
             .iter()
             .map(|a| CompactAttr::from_owned_tlv(a, dict))
             .collect();
+        let entity_refs = entry
+            .entity_refs
+            .iter()
+            .map(|er| CompactEntityRef {
+                schema_url: CompactStr::from_dict_ref(dict, er.schema_url_ref),
+                entity_type: resolve_dict_arc64(dict, er.type_ref as u64),
+                id_keys: er
+                    .id_key_refs
+                    .iter()
+                    .map(|&r| resolve_dict_arc64(dict, r as u64))
+                    .collect(),
+                description_keys: er
+                    .desc_key_refs
+                    .iter()
+                    .map(|&r| resolve_dict_arc64(dict, r as u64))
+                    .collect(),
+            })
+            .collect();
         (
             Self {
                 attributes,
                 dropped_attributes_count: entry.dropped_attributes_count,
+                entity_refs,
             },
             schema_url,
         )
@@ -321,7 +402,11 @@ impl CompactResource {
                 .map(CompactAttr::into_proto)
                 .collect(),
             dropped_attributes_count: self.dropped_attributes_count,
-            entity_refs: vec![],
+            entity_refs: self
+                .entity_refs
+                .into_iter()
+                .map(CompactEntityRef::into_proto)
+                .collect(),
         }
     }
 }

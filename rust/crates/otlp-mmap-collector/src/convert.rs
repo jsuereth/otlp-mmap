@@ -2,8 +2,8 @@
 
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 use opentelemetry_proto::tonic::common::v1::{
-    AnyValue as ProtoAnyValue, ArrayValue, InstrumentationScope as ProtoScope, KeyValue,
-    KeyValueList,
+    AnyValue as ProtoAnyValue, ArrayValue, EntityRef as ProtoEntityRef,
+    InstrumentationScope as ProtoScope, KeyValue, KeyValueList,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource as ProtoResource;
 use otlp_mmap_core::dict::DictionaryReader;
@@ -113,10 +113,42 @@ pub fn resource_entry_to_proto(
         .iter()
         .map(|a| owned_tlv_attr_to_proto(a, dict))
         .collect();
+    let entity_refs = entry
+        .entity_refs
+        .iter()
+        .map(|er| ProtoEntityRef {
+            schema_url: dict
+                .get_string(er.schema_url_ref)
+                .map(|a| a.as_str().to_owned())
+                .unwrap_or_default(),
+            r#type: dict
+                .get_string(er.type_ref)
+                .map(|a| a.as_str().to_owned())
+                .unwrap_or_default(),
+            id_keys: er
+                .id_key_refs
+                .iter()
+                .map(|&r| {
+                    dict.get_string(r)
+                        .map(|a| a.as_str().to_owned())
+                        .unwrap_or_default()
+                })
+                .collect(),
+            description_keys: er
+                .desc_key_refs
+                .iter()
+                .map(|&r| {
+                    dict.get_string(r)
+                        .map(|a| a.as_str().to_owned())
+                        .unwrap_or_default()
+                })
+                .collect(),
+        })
+        .collect();
     let res = ProtoResource {
         attributes,
         dropped_attributes_count: entry.dropped_attributes_count,
-        entity_refs: vec![],
+        entity_refs,
     };
     (res, schema_url)
 }

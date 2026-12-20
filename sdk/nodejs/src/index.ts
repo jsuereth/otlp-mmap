@@ -1,7 +1,12 @@
 export { OtlpMmapClient, type ObservableCollectorFn } from './client.js';
 export { MmapTracerProvider, MmapTracer, MmapSpan } from './trace.js';
 export { MmapMeterProvider, MmapMeter } from './metrics.js';
-export { MmapLoggerProvider, MmapLogger, type ExtendedLogRecord } from './logs.js';
+export {
+  MmapLoggerProvider,
+  MmapLogger,
+  type ExtendedLogRecord,
+  type ExtendedLoggerOptions,
+} from './logs.js';
 export {
   native,
   FeatureFlags,

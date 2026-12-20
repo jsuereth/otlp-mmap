@@ -123,7 +123,7 @@ func validateMetricRef(m *MetricRefEntry) error {
 	if m.Temporality > TemporalityCumulative {
 		return ErrInvalidDictEntry
 	}
-	if m.AggFlags&^0x03 != 0 {
+	if m.AggFlags&^0x07 != 0 {
 		return ErrInvalidDictEntry
 	}
 	switch m.AggKind {
@@ -429,7 +429,7 @@ func DecodeDictEntry(src []byte) (DictEntry, int, error) {
 			Temporality:       payload[25],
 			AggFlags:          payload[26],
 		}
-		if payload[27] != 0 || m.AggFlags&^0x03 != 0 {
+		if payload[27] != 0 || m.AggFlags&^0x07 != 0 {
 			return e, 0, ErrInvalidDictEntry
 		}
 		allowedCount := int(binary.LittleEndian.Uint16(payload[28:30]))

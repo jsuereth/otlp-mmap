@@ -235,6 +235,194 @@ func TestOTelProviderEndToEndAllSignals(t *testing.T) {
 	}
 }
 
+func TestSpanKindUnspecifiedDefaultsToInternal(t *testing.T) {
+	if got := mapSpanKind(trace.SpanKindUnspecified); got != mmap.SpanKindInternal {
+		t.Fatalf("mapSpanKind(SpanKindUnspecified) = %d, want %d (INTERNAL)", got, mmap.SpanKindInternal)
+	}
+
+	path := filepath.Join(t.TempDir(), "span-kind-default.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("test.tracer")
+	_, sp := tr.Start(context.Background(), "default-kind-op")
+	sp.End()
+
+	var startEv *mmap.SpanEvent
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		if ev.EventKind == mmap.SpanEventStart {
+			copyEv := ev
+			startEv = &copyEv
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	if startEv == nil {
+		t.Fatalf("expected StartSpan event")
+	}
+	if startEv.SpanKind != mmap.SpanKindInternal {
+		t.Fatalf("StartSpan SpanKind = %d, want %d (INTERNAL)", startEv.SpanKind, mmap.SpanKindInternal)
+	}
+}
+
+func TestLogRecordFlagsAre8BitW3CTraceFlags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log-flags.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	lg := p.LoggerProvider().Logger("test.logger")
+	remoteSampledSC := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	localUnsampledSC := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1},
+		SpanID:     trace.SpanID{8, 7, 6, 5, 4, 3, 2, 1},
+		TraceFlags: 0,
+		Remote:     false,
+	})
+
+	var r1, r2 log.Record
+	r1.SetBody(attribute.StringValue("remote-sampled"))
+	r2.SetBody(attribute.StringValue("local-unsampled"))
+	lg.Emit(trace.ContextWithRemoteSpanContext(context.Background(), remoteSampledSC), r1)
+	lg.Emit(trace.ContextWithSpanContext(context.Background(), localUnsampledSC), r2)
+
+	var logs []mmap.LogEvent
+	_, err = p.Writer().DrainAllLogs(func(f mmap.Frame) error {
+		le, err := mmap.DecodeLogEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		logs = append(logs, le)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllLogs: %v", err)
+	}
+	if len(logs) != 2 {
+		t.Fatalf("expected 2 log events, got %d", len(logs))
+	}
+	if logs[0].SpanContext.Flags != 0x01 {
+		t.Fatalf("remote sampled LogRecord.flags = 0x%x, want 0x01 (8-bit W3C flags only)", logs[0].SpanContext.Flags)
+	}
+	if logs[1].SpanContext.Flags != 0x00 {
+		t.Fatalf("local unsampled LogRecord.flags = 0x%x, want 0x00 (8-bit W3C flags only)", logs[1].SpanContext.Flags)
+	}
+}
+
+func TestRemoteParentSetsIsRemoteSpanFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "remote-parent-flags.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("test.tracer")
+	remoteParent := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	remoteCtx := trace.ContextWithRemoteSpanContext(context.Background(), remoteParent)
+
+	childCtx, remoteChild := tr.Start(remoteCtx, "from-remote-parent")
+	_, localChild := tr.Start(childCtx, "from-local-parent")
+	_, newRoot := tr.Start(remoteCtx, "new-root-ignores-remote", trace.WithNewRoot())
+	newRoot.End()
+	localChild.End()
+	remoteChild.End()
+
+	flagsByName := map[string]uint32{}
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		if ev.EventKind == mmap.SpanEventStart {
+			flagsByName[ev.Name] = ev.Flags
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	if got := flagsByName["from-remote-parent"]; got != 0x301 {
+		t.Fatalf("from-remote-parent flags = 0x%x, want 0x301 (HAS_IS_REMOTE | IS_REMOTE | SAMPLED)", got)
+	}
+	if got := flagsByName["from-local-parent"]; got != 0x101 {
+		t.Fatalf("from-local-parent flags = 0x%x, want 0x101 (HAS_IS_REMOTE | SAMPLED)", got)
+	}
+	if got := flagsByName["new-root-ignores-remote"]; got != 0x101 {
+		t.Fatalf("new-root-ignores-remote flags = 0x%x, want 0x101 (HAS_IS_REMOTE | SAMPLED)", got)
+	}
+}
+
+func TestRecordErrorEmitsExceptionTypeAndMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "record-error.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("test.tracer")
+	_, sp := tr.Start(context.Background(), "err-op")
+	sp.RecordError(errors.New("disk full"))
+	sp.End()
+
+	dict := p.Writer().Dict()
+	var excEv *mmap.SpanEvent
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		if ev.EventKind == mmap.SpanEventAddEvent && ev.Name == "exception" {
+			copyEv := ev
+			excEv = &copyEv
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	if excEv == nil {
+		t.Fatalf("expected exception SpanEventAddEvent")
+	}
+
+	gotAttrs := map[string]string{}
+	for _, a := range excEv.Attributes {
+		ke, err := dict.ReadEntry(uint32(a.KeyRef))
+		if err != nil {
+			t.Fatalf("ReadEntry(key %d): %v", a.KeyRef, err)
+		}
+		gotAttrs[ke.String] = a.Value.StringVal
+	}
+	if gotAttrs["exception.type"] != "*errors.errorString" {
+		t.Fatalf("exception.type = %q, want %q", gotAttrs["exception.type"], "*errors.errorString")
+	}
+	if gotAttrs["exception.message"] != "disk full" {
+		t.Fatalf("exception.message = %q, want %q", gotAttrs["exception.message"], "disk full")
+	}
+}
+
 func TestOTelProviderConcurrentRace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "otel-race.otlp")
 	p, err := NewProvider(path, WithPreset(mmap.PresetStandard8MiB), WithResourceAttributes(attribute.String("service.name", "race-go")))
@@ -302,6 +490,61 @@ func TestOTelCounterZeroAllocsHotPath(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("OTel Int64Counter.Add(WithAttributeSet) warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestObservableGaugeSetsAggFlagIsAsynchronous(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "async-gauge.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	m := p.MeterProvider().Meter("async-gauge-test")
+
+	asyncI64, err := m.Int64ObservableGauge("async.i64")
+	if err != nil {
+		t.Fatalf("Int64ObservableGauge: %v", err)
+	}
+	asyncF64, err := m.Float64ObservableGauge("async.f64")
+	if err != nil {
+		t.Fatalf("Float64ObservableGauge: %v", err)
+	}
+	syncI64, err := m.Int64Gauge("sync.i64")
+	if err != nil {
+		t.Fatalf("Int64Gauge: %v", err)
+	}
+	syncF64, err := m.Float64Gauge("sync.f64")
+	if err != nil {
+		t.Fatalf("Float64Gauge: %v", err)
+	}
+
+	dict := p.Writer().Dict()
+	checks := []struct {
+		name      string
+		metricRef uint32
+		wantFlags uint8
+	}{
+		{"async.i64", asyncI64.(*int64ObservableGauge).metricRef, mmap.AggFlagIsAsynchronous},
+		{"async.f64", asyncF64.(*float64ObservableGauge).metricRef, mmap.AggFlagIsAsynchronous},
+		{"sync.i64", syncI64.(*int64Gauge).metricRef, 0},
+		{"sync.f64", syncF64.(*float64Gauge).metricRef, 0},
+	}
+	for _, tc := range checks {
+		entry, err := dict.ReadEntry(tc.metricRef)
+		if err != nil {
+			t.Fatalf("ReadEntry(%s ref=%d): %v", tc.name, tc.metricRef, err)
+		}
+		if entry.Kind != mmap.DictKindMetricRef {
+			t.Fatalf("%s entry kind = %d, want DictKindMetricRef", tc.name, entry.Kind)
+		}
+		if entry.MetricRef.AggKind != mmap.AggKindGauge {
+			t.Fatalf("%s AggKind = %d, want AggKindGauge", tc.name, entry.MetricRef.AggKind)
+		}
+		if entry.MetricRef.AggFlags != tc.wantFlags {
+			t.Fatalf("%s AggFlags = 0x%x, want 0x%x", tc.name, entry.MetricRef.AggFlags, tc.wantFlags)
+		}
 	}
 }
 

@@ -28,6 +28,36 @@ function matchesAttrSnapshot(
   return count === keys.length;
 }
 
+export function canonicalScopeAttrsKey(attrs?: Record<string, unknown>): string {
+  if (!attrs) return '';
+  const keys: string[] = [];
+  for (const k in attrs) {
+    if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    const v = attrs[k];
+    if (v === undefined || v === null) continue;
+    keys.push(k);
+  }
+  if (keys.length === 0) return '';
+  keys.sort();
+  let out = '';
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    const v = attrs[k];
+    let vs: string;
+    try {
+      if (typeof v === 'bigint') {
+        vs = `bigint:${v.toString()}`;
+      } else {
+        vs = `${typeof v}:${JSON.stringify(v)}`;
+      }
+    } catch {
+      vs = `${typeof v}:${String(v)}`;
+    }
+    out += `${k}=${vs}\0`;
+  }
+  return out;
+}
+
 export class OtlpMmapClient {
   readonly writer: NativeMmapWriter;
   readonly resourceRef: number;
@@ -118,8 +148,14 @@ export class OtlpMmapClient {
     }
   }
 
-  getScopeRef(name: string, version = '', schemaUrl = ''): number {
-    const key = `${name}\0${version}\0${schemaUrl}`;
+  getScopeRef(
+    name: string,
+    version = '',
+    schemaUrl = '',
+    attributes?: Record<string, unknown>,
+  ): number {
+    const attrKey = canonicalScopeAttrsKey(attributes);
+    const key = `${name}\0${version}\0${schemaUrl}\0${attrKey}`;
     const cached = this.scopeCache.get(key);
     if (cached !== undefined) {
       return cached;
@@ -129,6 +165,7 @@ export class OtlpMmapClient {
       name,
       version: version || undefined,
       schemaUrl: schemaUrl || undefined,
+      attributes: attrKey.length > 0 ? attributes : undefined,
     });
     this.scopeCache.set(key, ref);
     return ref;

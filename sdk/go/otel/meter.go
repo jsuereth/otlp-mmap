@@ -385,7 +385,7 @@ func (m *meter) Int64ObservableUpDownCounter(name string, options ...metric.Int6
 
 func (m *meter) Int64ObservableGauge(name string, options ...metric.Int64ObservableGaugeOption) (metric.Int64ObservableGauge, error) {
 	cfg := metric.NewInt64ObservableGaugeConfig(options...)
-	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindGauge, mmap.TemporalityCumulative, 0, nil)
+	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindGauge, mmap.TemporalityCumulative, mmap.AggFlagIsAsynchronous, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -439,7 +439,7 @@ func (m *meter) Float64ObservableUpDownCounter(name string, options ...metric.Fl
 
 func (m *meter) Float64ObservableGauge(name string, options ...metric.Float64ObservableGaugeOption) (metric.Float64ObservableGauge, error) {
 	cfg := metric.NewFloat64ObservableGaugeConfig(options...)
-	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindGauge, mmap.TemporalityCumulative, 0, nil)
+	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindGauge, mmap.TemporalityCumulative, mmap.AggFlagIsAsynchronous, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -1013,6 +1013,7 @@ impl Meter {
             start_time_unix_nano: 0,
             temporality,
             aggregation,
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })?)

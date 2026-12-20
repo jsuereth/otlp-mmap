@@ -79,7 +79,8 @@ impl Temporality {
 pub mod agg_flags {
     pub const IS_MONOTONIC: u8 = 0x01;
     pub const NO_MIN_MAX: u8 = 0x02;
-    pub const ALL_KNOWN_MASK: u8 = IS_MONOTONIC | NO_MIN_MAX;
+    pub const IS_ASYNCHRONOUS: u8 = 0x04;
+    pub const ALL_KNOWN_MASK: u8 = IS_MONOTONIC | NO_MIN_MAX | IS_ASYNCHRONOUS;
 }
 
 /// Entity reference attached to a `Resource` dictionary entry.
@@ -176,6 +177,7 @@ pub struct MetricRefEntry {
     pub start_time_unix_nano: u64,
     pub temporality: Temporality,
     pub aggregation: AggregationConfig,
+    pub is_async: bool,
     pub allowed_attr_key_refs: Vec<u32>,
     pub metadata_attrs: Vec<OwnedTlvAttr>,
 }
@@ -282,7 +284,11 @@ pub fn encode_metric_ref_entry(entry: &MetricRefEntry) -> Result<Vec<u8>, Protoc
     payload.extend_from_slice(&entry.start_time_unix_nano.to_le_bytes());
     payload.push(entry.aggregation.kind() as u8);
     payload.push(entry.temporality as u8);
-    payload.push(entry.aggregation.flags());
+    let mut flags = entry.aggregation.flags();
+    if entry.is_async {
+        flags |= agg_flags::IS_ASYNCHRONOUS;
+    }
+    payload.push(flags);
     payload.push(0); // reserved_0
     payload.extend_from_slice(&allowed_count.to_le_bytes());
     payload.extend_from_slice(&meta_count.to_le_bytes());
@@ -479,6 +485,7 @@ pub fn decode_metric_ref_payload(payload: &[u8]) -> Result<MetricRefEntry, Proto
     if agg_flags & !agg_flags::ALL_KNOWN_MASK != 0 {
         return Err(ProtocolError::UnknownFlags(agg_flags as u32));
     }
+    let is_async = (agg_flags & agg_flags::IS_ASYNCHRONOUS) != 0;
     let reserved_0 = r.read_u8()?;
     if reserved_0 != 0 {
         return Err(ProtocolError::NonZeroReserved);
@@ -586,6 +593,7 @@ pub fn decode_metric_ref_payload(payload: &[u8]) -> Result<MetricRefEntry, Proto
         start_time_unix_nano,
         temporality,
         aggregation,
+        is_async,
         allowed_attr_key_refs,
         metadata_attrs,
     })
@@ -610,4 +618,48 @@ pub fn decode_attribute_set_payload(payload: &[u8]) -> Result<AttributeSetEntry,
         return Err(ProtocolError::TrailingBytes(r.remaining()));
     }
     Ok(AttributeSetEntry { attributes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metric_ref_is_asynchronous_flag_round_trip_and_unknown_bit_rejected() {
+        let async_gauge = MetricRefEntry {
+            scope_ref: 256,
+            name_ref: 64,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::Gauge,
+            is_async: true,
+            allowed_attr_key_refs: vec![],
+            metadata_attrs: vec![],
+        };
+        let encoded = encode_metric_ref_entry(&async_gauge).expect("encode async gauge");
+        // Envelope is 8 B; agg_flags sits at payload[26] => byte 34.
+        assert_eq!(encoded[8 + 26], agg_flags::IS_ASYNCHRONOUS);
+
+        let (decoded, _) = decode_dict_entry(&encoded).expect("decode async gauge");
+        assert_eq!(decoded, DictEntry::MetricRef(async_gauge));
+
+        // Unset bit defaults to is_async = false (backward compatibility).
+        let mut sync_bytes = encoded.clone();
+        sync_bytes[8 + 26] = 0x00;
+        let (decoded_sync, _) = decode_dict_entry(&sync_bytes).expect("decode sync gauge");
+        match decoded_sync {
+            DictEntry::MetricRef(m) => assert!(!m.is_async),
+            other => panic!("expected MetricRef, got {other:?}"),
+        }
+
+        // Unknown flag bit 0x08 must still be rejected.
+        let mut bad_bytes = encoded;
+        bad_bytes[8 + 26] = 0x08;
+        assert_eq!(
+            decode_dict_entry(&bad_bytes),
+            Err(ProtocolError::UnknownFlags(0x08))
+        );
+    }
 }

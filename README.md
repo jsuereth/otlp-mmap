@@ -134,7 +134,7 @@ docker run --rm \
   ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
 ```
 
-> **Downstream OTAP receiver**: To export using Apache Arrow streaming (`--export-protocol otap`), enable the `otelarrow` receiver in OpenTelemetry Collector Contrib. Otherwise set `--export-protocol otlp` (with `--otlp-compression gzip`) for any standard OTLP/gRPC backend. See [Deploying the Collector](docs/deploying-the-collector.md) for full Docker Compose, bare-metal, and `otelarrow` configuration.
+> **Downstream OTAP receiver**: To export using Apache Arrow streaming (`OTLP_MMAP_EXPORT_PROTOCOL=otap`), enable the `otelarrow` receiver in OpenTelemetry Collector Contrib. Otherwise set `OTLP_MMAP_EXPORT_PROTOCOL=otlp` (with `OTEL_EXPORTER_OTLP_COMPRESSION=gzip`) for any standard OTLP/gRPC backend. See [Deploying the Collector](docs/deploying-the-collector.md) for declarative YAML configuration, Docker Compose, bare-metal, and `otelarrow` setup.
 
 ### 2. Install a Language SDK Shim
 
@@ -217,7 +217,7 @@ Each topology is tested under three load patterns:
 
 #### Key Observations & Per-Language Recommendations
 
-- **Enable OTAP (`--export-protocol otap`) whenever your downstream collector supports `otelarrow`**: Direct shared-memory-to-Arrow encoding cuts collector CPU by **2.6×** (`195.8% → 75.9%`) and collector RAM by **4.3×** (`192.8 → 45.3 MiB`) under heavy load—using less total node CPU per request than in-process SDKs (`-5.0%` sustained, `-7.9%` flood, `-12.1%` fairness) and roughly half the private memory (`-49.9%` Anon RSS under flood).
+- **Enable OTAP (`OTLP_MMAP_EXPORT_PROTOCOL=otap`) whenever your downstream collector supports `otelarrow`**: Direct shared-memory-to-Arrow encoding cuts collector CPU by **2.6×** (`195.8% → 75.9%`) and collector RAM by **4.3×** (`192.8 → 45.3 MiB`) under heavy load—using less total node CPU per request than in-process SDKs (`-5.0%` sustained, `-7.9%` flood, `-12.1%` fairness) and roughly half the private memory (`-49.9%` Anon RSS under flood).
 - **Prefer the per-node DaemonSet on multi-pod hosts**: Consolidating 4 sidecars into 1 shared collector cuts collector memory by **45% at steady state** (`40.6 → 22.4 MiB`) and **71% under flood** (`154.8 → 45.3 MiB` with OTAP), while keeping quiet pods isolated during noisy-neighbor bursts (Python p99 dropped **82.6%** vs. `pure`, `27.50 → 4.79 ms`, with `0.00%` loss).
 
 What to expect by language (combining multi-pod and single-service measurements):
@@ -256,7 +256,7 @@ For production services, you can tune buffer sizing presets (`Edge` `2 MiB` thro
 
 - **[Tuning & Load-Shedding Guide](docs/tuning-and-load-shedding.md)** — Recommended deployment profiles (starting with Resilient Production Service), measured overload tradeoffs, plain-English explanations of every overflow policy, and collector backpressure tuning.
 - **[Configuration & Tuning](docs/configuration-and-tuning.md)** — Sizing presets, shared memory volume sizing, shutdown/crash behavior, environment variables, and production security checklist.
-- **[Deploying the Collector](docs/deploying-the-collector.md)** — Complete collector CLI flag and environment variable reference.
+- **[Deploying the Collector](docs/deploying-the-collector.md)** — OpenTelemetry Declarative Configuration (`file_format: "1.0"`), environment variable reference, and Kubernetes/Docker deployment examples.
 
 ### Microbenchmarks & Resilience Verification
 
@@ -306,6 +306,8 @@ Engineering specifications, protocol conformance vectors, and architectural deci
 | **[ADR-008: Docker & Kubernetes E2E Architecture](design/decisions/ADR-008-docker-and-kubernetes-e2e-architecture.md)** | Sidecar topology, Docker chaos verification, and Kubernetes native-sidecar E2E suite. |
 | **[ADR-009: Per-Node DaemonSet, CSI Ephemeral & `SIGBUS` Isolation](design/decisions/ADR-009-per-node-daemonset-csi-and-sigbus-isolation.md)** | Multi-pod node DaemonSet design, `mmap-collector.otlp.io` CSI driver, `SIGBUS` quarantine guard, and fair per-file export queuing. |
 | **[ADR-010: Configurable Overflow Backpressure & Load-Shedding](design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md)** | Per-lane `drop`/`shed`/`block_timeout`/`block` policies, backpressure wakeups, multi-file priority channels, and collector backpressure propagation. |
+| **[ADR-011: OpenTelemetry Declarative Configuration](design/decisions/ADR-011-otel-declarative-configuration.md)** | OpenTelemetry Declarative Configuration (`file_format: "1.0"`) for `otlp-mmap-collector`: embedded default YAML, pre-compiled zero-alloc Metric Views, Entity-aware resource merging, limits, logger configurator, and named policies. |
+| **[ADR-012: SDK / Collector Config Boundary & Bridging](design/decisions/ADR-012-sdk-collector-config-boundary-and-bridging.md)** | Responsibility split between zero-YAML producer SDKs and `otlp-mmap-collector`, plus shared-ConfigMap and future bridging tradeoffs. |
 
 ### Repository Map
 

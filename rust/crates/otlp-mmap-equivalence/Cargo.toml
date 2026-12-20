@@ -1,0 +1,22 @@
+[package]
+name = "otlp-mmap-equivalence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Differential SDK equivalence test harness, OTLP/OTAP capture server, semantic comparator, and report generator"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+opentelemetry-proto.workspace = true
+otlp-mmap-collector.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

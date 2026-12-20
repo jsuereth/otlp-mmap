@@ -1,0 +1,47 @@
+# Scenario F3: Exemplar reservoir sizing per aggregation (Sum/Gauge=2, ExpHist=8, ExplicitHist=1/bucket).
+file_format: "1.0"
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+  views:
+    - selector:
+        instrument_name: "f3.explicit_hist"
+      stream:
+        aggregation:
+          explicit_bucket_histogram:
+            boundaries: [10.0, 50.0, 100.0]
+            record_min_max: true
+    - selector:
+        instrument_name: "f3.exp_hist"
+      stream:
+        aggregation:
+          base2_exponential_bucket_histogram:
+            max_size: 20
+            max_scale: 20
+            record_min_max: true
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

@@ -1,0 +1,47 @@
+# Default OTel 1.0 Declarative Config for equivalence scenarios sharing standard OTLP/gRPC export
+# (A1, A2, B1-B4, C1-C4, C6-C8, G1, G2).
+file_format: "1.0"
+
+attribute_limits:
+  attribute_count_limit: 128
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: 150
+        timeout: 5000
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+tracer_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        max_export_batch_size: 512
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+logger_provider:
+  processors:
+    - batch:
+        schedule_delay: 100
+        export_timeout: 5000
+        max_export_batch_size: 512
+        exporter:
+          otlp_grpc:
+            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: fill_missing
+    shutdown_drain_grace_ms: 2000
+    input:
+      file: ${OTLP_MMAP_FILE:-}
+      dir: ${OTLP_MMAP_DIR:-/tmp/otlp-mmap-eq}
+    export:
+      default_protocol: otlp
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}

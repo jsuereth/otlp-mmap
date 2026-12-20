@@ -515,7 +515,7 @@ func TestSecurityG06ProtocolValidationEncodeAndDecode(t *testing.T) {
 		m    MetricRefEntry
 	}{
 		{"bad_temporality", MetricRefEntry{AggKind: AggKindSum, Temporality: 3}},
-		{"bad_agg_flags", MetricRefEntry{AggKind: AggKindSum, Temporality: TemporalityCumulative, AggFlags: 0x04}},
+		{"bad_agg_flags", MetricRefEntry{AggKind: AggKindSum, Temporality: TemporalityCumulative, AggFlags: 0x08}},
 		{"hist_nan_boundary", MetricRefEntry{AggKind: AggKindExplicitHistogram, ExplicitBoundaries: []float64{1.0, math.NaN(), 5.0}}},
 		{"hist_dup_boundary", MetricRefEntry{AggKind: AggKindExplicitHistogram, ExplicitBoundaries: []float64{1.0, 1.0}}},
 		{"hist_desc_boundary", MetricRefEntry{AggKind: AggKindExplicitHistogram, ExplicitBoundaries: []float64{5.0, 1.0}}},
@@ -533,6 +533,26 @@ func TestSecurityG06ProtocolValidationEncodeAndDecode(t *testing.T) {
 				t.Fatalf("EncodeDictMetricRef(%s) = %v, want ErrInvalidDictEntry", tc.name, err)
 			}
 		})
+	}
+
+	// Verify AggFlagIsAsynchronous (0x04) round-trips cleanly while unknown bit 0x08 is rejected on decode.
+	asyncGauge, err := EncodeDictMetricRef(nil, MetricRefEntry{
+		AggKind: AggKindGauge, Temporality: TemporalityCumulative, AggFlags: AggFlagIsAsynchronous,
+	})
+	if err != nil {
+		t.Fatalf("EncodeDictMetricRef async gauge: %v", err)
+	}
+	decAsync, _, err := DecodeDictEntry(asyncGauge)
+	if err != nil {
+		t.Fatalf("DecodeDictEntry async gauge: %v", err)
+	}
+	if decAsync.MetricRef.AggFlags != AggFlagIsAsynchronous {
+		t.Fatalf("DecodeDictEntry async gauge AggFlags = 0x%x, want 0x%x", decAsync.MetricRef.AggFlags, AggFlagIsAsynchronous)
+	}
+	badAggFlags := append([]byte(nil), asyncGauge...)
+	badAggFlags[8+26] = 0x08
+	if _, _, err := DecodeDictEntry(badAggFlags); err != ErrInvalidDictEntry {
+		t.Fatalf("DecodeDictEntry(agg_flags=0x08) = %v, want ErrInvalidDictEntry", err)
 	}
 
 	// Craft valid encoded MetricRefs and mutate bytes to verify DecodeDictEntry also enforces invariants.

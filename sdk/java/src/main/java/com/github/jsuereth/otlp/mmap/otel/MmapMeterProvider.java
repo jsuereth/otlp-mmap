@@ -489,7 +489,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         }
     }
 
-    // ---- Counters (Sum, DELTA, IS_MONOTONIC) ----
+    // ---- Counters (Sum, CUMULATIVE, IS_MONOTONIC) ----
 
     private final class MmapLongCounterBuilder implements LongCounterBuilder {
         private final int scopeRef;
@@ -512,7 +512,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public LongCounter build() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_DELTA, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
             return new LongCounter() {
                 @Override public void add(long value) { if (value >= 0L) recordLong(ref, value, Attributes.empty(), null); }
                 @Override public void add(long value, Attributes attributes) { if (value >= 0L) recordLong(ref, value, attributes, null); }
@@ -555,7 +555,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public DoubleCounter build() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_DELTA, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
             return new DoubleCounter() {
                 @Override public void add(double value) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, Attributes.empty(), null); }
                 @Override public void add(double value, Attributes attributes) { if (value >= 0.0d && !Double.isNaN(value)) recordDouble(ref, value, attributes, null); }
@@ -603,7 +603,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public LongUpDownCounter build() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_DELTA, 0, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0, DictionaryCodec.SumConfig.INSTANCE);
             return new LongUpDownCounter() {
                 @Override public void add(long value) { recordLong(ref, value, Attributes.empty(), null); }
                 @Override public void add(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }
@@ -646,7 +646,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public DoubleUpDownCounter build() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_DELTA, 0, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0, DictionaryCodec.SumConfig.INSTANCE);
             return new DoubleUpDownCounter() {
                 @Override public void add(double value) { recordDouble(ref, value, Attributes.empty(), null); }
                 @Override public void add(double value, Attributes attributes) { recordDouble(ref, value, attributes, null); }
@@ -810,7 +810,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableDoubleMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, 0, DictionaryCodec.GaugeConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.GaugeConfig.INSTANCE);
             return new ObservableDoubleMeasurement() {
                 @Override public void record(double value) { recordDouble(ref, value, Attributes.empty(), null); }
                 @Override public void record(double value, Attributes attributes) { recordDouble(ref, value, attributes, null); }
@@ -856,7 +856,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableLongMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, 0, DictionaryCodec.GaugeConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.GaugeConfig.INSTANCE);
             return new ObservableLongMeasurement() {
                 @Override public void record(long value) { recordLong(ref, value, Attributes.empty(), null); }
                 @Override public void record(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }
