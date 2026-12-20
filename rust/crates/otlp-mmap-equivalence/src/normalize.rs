@@ -41,6 +41,33 @@ const STRIPPED_SDK_RESOURCE_KEYS: &[&str] = &[
     "telemetry.sdk.language",
 ];
 
+/// Returns `true` for upstream OpenTelemetry SDK internal self-telemetry scopes
+/// (e.g. Java OTel SDK's `io.opentelemetry.sdk.metrics`) stripped for apples-to-apples comparison.
+fn is_sdk_self_telemetry_scope(name: &str) -> bool {
+    name.starts_with("io.opentelemetry.sdk")
+}
+
+/// Normalizes a non-empty `exception.stacktrace` attribute value inside a span event to
+/// `<non-empty stacktrace: first_line>` so harness stack frames (`runReference` vs `runMmap`)
+/// do not cause false diffs while still asserting non-empty stacktrace and exception header match.
+fn normalize_span_event_attrs(attrs: &mut [NormalizedAttr]) {
+    for attr in attrs {
+        if attr.key == "exception.stacktrace"
+            && let NormalizedAnyValue::String(ref s) = attr.value
+        {
+            let first_line = s
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("");
+            if !first_line.is_empty() {
+                attr.value =
+                    NormalizedAnyValue::String(format!("<non-empty stacktrace: {first_line}>"));
+            }
+        }
+    }
+}
+
 /// Canonical normalized view of captured OTLP telemetry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NormalizedTelemetry {
@@ -678,12 +705,16 @@ fn normalize_span(sp: &Span, ids: &mut IdRelabeler) -> NormalizedSpan {
     let events: Vec<NormalizedSpanEvent> = sp
         .events
         .iter()
-        .map(|ev: &SpanEvent| NormalizedSpanEvent {
-            name: ev.name.clone(),
-            time: TimestampRepr::from_raw(ev.time_unix_nano),
-            attributes: normalize_attrs(&ev.attributes, false, &mut dummy),
-            dropped_attributes_count: ev.dropped_attributes_count,
-            raw_time_unix_nano: ev.time_unix_nano,
+        .map(|ev: &SpanEvent| {
+            let mut attrs = normalize_attrs(&ev.attributes, false, &mut dummy);
+            normalize_span_event_attrs(&mut attrs);
+            NormalizedSpanEvent {
+                name: ev.name.clone(),
+                time: TimestampRepr::from_raw(ev.time_unix_nano),
+                attributes: attrs,
+                dropped_attributes_count: ev.dropped_attributes_count,
+                raw_time_unix_nano: ev.time_unix_nano,
+            }
         })
         .collect();
     let links: Vec<NormalizedSpanLink> = sp
@@ -964,6 +995,9 @@ fn normalize_metrics_slice(
                 .or_insert_with(|| (nres, BTreeMap::new()));
             for sm in &rm.scope_metrics {
                 let nscope = normalize_scope(sm.scope.as_ref(), &sm.schema_url);
+                if is_sdk_self_telemetry_scope(&nscope.name) {
+                    continue;
+                }
                 let scope_key = nscope.identity_key();
                 let (_, metrics_map) = scopes
                     .entry(scope_key)
@@ -1035,6 +1069,9 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
                 .or_insert_with(|| (nres, BTreeMap::new()));
             for ss in &rs.scope_spans {
                 let nscope = normalize_scope(ss.scope.as_ref(), &ss.schema_url);
+                if is_sdk_self_telemetry_scope(&nscope.name) {
+                    continue;
+                }
                 let scope_key = nscope.identity_key();
                 let (_, spans) = scopes
                     .entry(scope_key)
@@ -1104,6 +1141,9 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
                 .or_insert_with(|| (nres, BTreeMap::new()));
             for sl in &rl.scope_logs {
                 let nscope = normalize_scope(sl.scope.as_ref(), &sl.schema_url);
+                if is_sdk_self_telemetry_scope(&nscope.name) {
+                    continue;
+                }
                 let scope_key = nscope.identity_key();
                 let (_, records) = scopes
                     .entry(scope_key)
@@ -1280,5 +1320,104 @@ mod tests {
         assert_eq!(log.trace_id, "T1");
         assert_eq!(log.span_id, "S1");
         assert_eq!(log.time, TimestampRepr::Explicit(1_700_000_000_000_000_000));
+    }
+
+    #[test]
+    fn normalizer_strips_sdk_self_telemetry_scopes_and_drops_empty_envelopes() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+            metric::Data as MetricData, number_data_point::Value as NumberVal,
+        };
+
+        let captured = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![ExportMetricsServiceRequest {
+                resource_metrics: vec![ResourceMetrics {
+                    resource: Some(Resource {
+                        attributes: vec![kv_str("service.name", "conformance-svc")],
+                        ..Default::default()
+                    }),
+                    scope_metrics: vec![ScopeMetrics {
+                        scope: Some(InstrumentationScope {
+                            name: "io.opentelemetry.sdk.metrics".to_owned(),
+                            ..Default::default()
+                        }),
+                        metrics: vec![Metric {
+                            name: "otel.sdk.metric_reader.collection.duration".to_owned(),
+                            data: Some(MetricData::Gauge(Gauge {
+                                data_points: vec![NumberDataPoint {
+                                    value: Some(NumberVal::AsDouble(0.001)),
+                                    ..Default::default()
+                                }],
+                            })),
+                            ..Default::default()
+                        }],
+                        schema_url: String::new(),
+                    }],
+                    schema_url: String::new(),
+                }],
+            }],
+        };
+
+        let norm = normalize(&captured, false);
+        assert!(
+            norm.metrics.is_empty(),
+            "ResourceMetrics containing only io.opentelemetry.sdk.* self-telemetry must be dropped"
+        );
+    }
+
+    #[test]
+    fn normalizer_normalizes_exception_stacktrace_header_in_span_events() {
+        let make_cap = |frame: &str| CapturedTelemetry {
+            traces: vec![ExportTraceServiceRequest {
+                resource_spans: vec![ResourceSpans {
+                    resource: Some(Resource {
+                        attributes: vec![kv_str("service.name", "conformance-svc")],
+                        ..Default::default()
+                    }),
+                    scope_spans: vec![ScopeSpans {
+                        scope: Some(InstrumentationScope {
+                            name: "conformance.b2".to_owned(),
+                            ..Default::default()
+                        }),
+                        spans: vec![Span {
+                            trace_id: vec![1; 16],
+                            span_id: vec![2; 8],
+                            name: "b2.final.name".to_owned(),
+                            kind: ProtoSpanKind::Internal as i32,
+                            events: vec![SpanEvent {
+                                name: "exception".to_owned(),
+                                time_unix_nano: 1_700_000_000_200_000_000,
+                                attributes: vec![
+                                    kv_str("exception.message", "disk full"),
+                                    kv_str(
+                                        "exception.stacktrace",
+                                        &format!("Error: disk full\n    at {frame} (file.mjs:42)"),
+                                    ),
+                                ],
+                                dropped_attributes_count: 0,
+                            }],
+                            ..Default::default()
+                        }],
+                        schema_url: String::new(),
+                    }],
+                    schema_url: String::new(),
+                }],
+            }],
+            metrics: vec![],
+            logs: vec![],
+        };
+
+        let norm_ref = normalize(&make_cap("runReference"), false);
+        let norm_mmap = normalize(&make_cap("runMmap"), false);
+        let st_ref = &norm_ref.traces[0].scope_spans[0].spans[0].events[0].attributes[1];
+        let st_mmap = &norm_mmap.traces[0].scope_spans[0].spans[0].events[0].attributes[1];
+        assert_eq!(st_ref.key, "exception.stacktrace");
+        assert_eq!(
+            st_ref.value,
+            NormalizedAnyValue::String("<non-empty stacktrace: Error: disk full>".to_owned())
+        );
+        assert_eq!(st_ref, st_mmap);
     }
 }
