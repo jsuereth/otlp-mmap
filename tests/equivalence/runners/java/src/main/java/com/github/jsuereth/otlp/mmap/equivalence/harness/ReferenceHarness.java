@@ -398,20 +398,11 @@ public final class ReferenceHarness {
             Resource res, DeclarativeConfig.Document doc, MetricExporter exp, boolean multiCycle) {
         SdkMeterProviderBuilder builder = SdkMeterProvider.builder().setResource(res);
 
-        // Disable background timer drift in multi-cycle tests so exports happen strictly on flushFn / shutdown.
-        Duration interval = Duration.ofMinutes(10);
-        if (!multiCycle
-                && doc != null
-                && doc.meterProvider() != null
-                && doc.meterProvider().readers() != null
-                && !doc.meterProvider().readers().isEmpty()) {
-            DeclarativeConfig.PeriodicReaderCfg pr = doc.meterProvider().readers().get(0).periodic();
-            if (pr != null && pr.interval() != null && pr.interval() > 0) {
-                interval = Duration.ofMillis(pr.interval());
-            }
-        }
+        // Keep background periodic exports disabled so single-cycle scenarios export once on shutdown()
+        // (preventing a 150ms timer tick from resetting exemplar reservoirs before mp.shutdown()) and
+        // multi-cycle scenarios export strictly on flushFn / shutdown.
         PeriodicMetricReader reader = PeriodicMetricReader.builder(exp)
-                .setInterval(interval)
+                .setInterval(Duration.ofMinutes(10))
                 .build();
 
         DeclarativeConfig.CardinalityLimitCfg cardLimits = null;
