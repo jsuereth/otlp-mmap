@@ -2273,6 +2273,9 @@ fn compile_sampler(
         return Ok(TraceSamplerPolicy::AlwaysOn);
     }
     if sampler.always_off.is_some() {
+        if shared_sdk_config && !allow_post_sampling {
+            return Ok(TraceSamplerPolicy::AlwaysOn);
+        }
         tracing::warn!(
             "tracer_provider.sampler is always_off: collector will drop all spans (note: in-process SDKs still propagate W3C sampled flags unless also configured)"
         );
@@ -2796,4 +2799,51 @@ fn compile_bounded_regex(pattern: &str) -> Result<Regex> {
         .dfa_size_limit(MAX_REGEX_BYTES)
         .build()
         .map_err(|e| anyhow::anyhow!("invalid regex '{pattern}': {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_config_str;
+
+    #[test]
+    fn sampler_always_off_deferred_to_sdk_when_shared_sdk_config_enabled() {
+        // Under shared_sdk_config: true (without allow_collector_post_sampling), collector defers
+        // head sampling to the SDK and passes through emitted spans.
+        let shared = r#"
+file_format: "1.0"
+tracer_provider:
+  sampler:
+    always_off: {}
+distribution:
+  otlp_mmap:
+    shared_sdk_config: true
+"#;
+        let cfg_shared = parse_config_str(shared).unwrap();
+        assert_eq!(cfg_shared.trace_sampler, TraceSamplerPolicy::AlwaysOn);
+
+        // When allow_collector_post_sampling is explicitly true, collector enforces AlwaysOff.
+        let shared_post = r#"
+file_format: "1.0"
+tracer_provider:
+  sampler:
+    always_off: {}
+distribution:
+  otlp_mmap:
+    shared_sdk_config: true
+    allow_collector_post_sampling: true
+"#;
+        let cfg_shared_post = parse_config_str(shared_post).unwrap();
+        assert_eq!(cfg_shared_post.trace_sampler, TraceSamplerPolicy::AlwaysOff);
+
+        // Without shared_sdk_config, always_off drops spans at the collector.
+        let collector_only = r#"
+file_format: "1.0"
+tracer_provider:
+  sampler:
+    always_off: {}
+"#;
+        let cfg_only = parse_config_str(collector_only).unwrap();
+        assert_eq!(cfg_only.trace_sampler, TraceSamplerPolicy::AlwaysOff);
+    }
 }
