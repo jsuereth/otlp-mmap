@@ -933,3 +933,23 @@ def test_span_flags_has_is_remote_for_root_local_and_remote_parent(tmp_path: Pat
     assert starts["root-span"]["flags"] == 0x101
     assert starts["local-child"]["flags"] == 0x101
     assert starts["remote-child"]["flags"] == 0x301
+
+
+def test_observable_gauge_sets_is_asynchronous_flag(tmp_path: Path) -> None:
+    """ObservableGauge must register MetricRef with is_async=True (agg_flags bit 0x04)."""
+    mmap_file = str(tmp_path / "async_gauge_flag.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="gauge-svc", preset="standard")
+    meter = sdk.meter_provider.get_meter("gauge.meter", "1.0")
+
+    sync_gauge = meter.create_gauge("sync.gauge")
+    sync_counter = meter.create_counter("sync.counter")
+    async_gauge = meter.create_observable_gauge(
+        "async.gauge",
+        callbacks=[lambda _opts: [Observation(10, {"host": "a"})]],
+    )
+    sdk.shutdown()
+
+    reader = native.TestReader(mmap_file)
+    assert reader.dict_get_metric_ref(async_gauge.metric_ref)["is_async"] is True
+    assert reader.dict_get_metric_ref(sync_gauge.metric_ref)["is_async"] is False
+    assert reader.dict_get_metric_ref(sync_counter.metric_ref)["is_async"] is False

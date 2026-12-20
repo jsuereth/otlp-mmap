@@ -764,6 +764,7 @@ class MmapMeter(Meter):
                 unit=unit,
                 agg_kind="gauge",
                 temporality="cumulative",
+                is_async=True,
             )
             inst = MmapObservableGauge(
                 self._client,

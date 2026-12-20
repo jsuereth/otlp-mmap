@@ -45,6 +45,7 @@ static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
 
 type ScopeCacheKey = (String, String, String, u32, Vec<(String, CanonicalVal)>);
 type LeaseSlot = Arc<Mutex<Option<WriterLeases>>>;
+type WeakLeaseSlot = Weak<Mutex<Option<WriterLeases>>>;
 
 // ============================================================================
 // Thread-Local SPSC Leases & Fast xorshift64* PRNG (Zero OS Syscalls per Span)
@@ -84,7 +85,7 @@ thread_local! {
     /// Because the strong `Arc` lives in `WriterInner::tl_leases`, closing or dropping
     /// a writer immediately releases all `SpscShardLease`s across every worker thread
     /// without pinning `Arc<ShmMapping>` forever.
-    static TL_STATE: RefCell<Vec<(u64, Weak<Mutex<Option<WriterLeases>>>)>> =
+    static TL_STATE: RefCell<Vec<(u64, WeakLeaseSlot)>> =
         const { RefCell::new(Vec::new()) };
     static TL_STANDALONE_RNG: RefCell<u64> = RefCell::new(mix_seed(0x517C_C1B7_2722_0A95));
 }
@@ -1043,6 +1044,7 @@ impl MmapWriter {
         temporality = "cumulative",
         is_monotonic = true,
         no_min_max = false,
+        is_async = false,
         boundaries = None,
         max_buckets = 160,
         max_scale = 20,
@@ -1064,6 +1066,7 @@ impl MmapWriter {
         temporality: &str,
         is_monotonic: bool,
         no_min_max: bool,
+        is_async: bool,
         boundaries: Option<Vec<f64>>,
         max_buckets: u32,
         max_scale: i32,
@@ -1185,7 +1188,7 @@ impl MmapWriter {
                 start_time_unix_nano: start_ts,
                 temporality: temp,
                 aggregation,
-                is_async: false,
+                is_async,
                 allowed_attr_key_refs,
                 metadata_attrs,
             })

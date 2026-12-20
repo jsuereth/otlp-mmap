@@ -369,6 +369,7 @@ impl TestReader {
         )?;
         d.set_item("start_time_unix_nano", entry.start_time_unix_nano)?;
         d.set_item("temporality", temporality_str(entry.temporality))?;
+        d.set_item("is_async", entry.is_async)?;
         match &entry.aggregation {
             AggregationConfig::Gauge => {
                 d.set_item("agg_kind", "gauge")?;
