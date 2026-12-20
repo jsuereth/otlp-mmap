@@ -520,7 +520,7 @@ public final class DictionaryCodec {
                 int reserved0 = WireBuffer.getU8(seg, cur.pos + 27);
                 int allowedCount = WireBuffer.getU16(seg, cur.pos + 28);
                 int metaCount = WireBuffer.getU16(seg, cur.pos + 30);
-                if (reserved0 != 0 || (aggFlags & ~0x03) != 0) {
+                if (reserved0 != 0 || (aggFlags & ~0x07) != 0) {
                     throw new WireException(WireException.Code.INVALID_FLAGS, "MetricRef reserved/aggFlags invalid");
                 }
                 cur.pos += 32;

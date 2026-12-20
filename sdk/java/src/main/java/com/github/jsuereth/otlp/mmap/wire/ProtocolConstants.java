@@ -143,6 +143,7 @@ public final class ProtocolConstants {
     // Metric agg_flags
     public static final int AGG_FLAG_IS_MONOTONIC = 0x01;
     public static final int AGG_FLAG_NO_MIN_MAX = 0x02;
+    public static final int AGG_FLAG_IS_ASYNCHRONOUS = 0x04;
 
     // TLV AnyValue kinds
     public static final int VAL_EMPTY = 0;

@@ -810,7 +810,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableDoubleMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, 0, DictionaryCodec.GaugeConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.GaugeConfig.INSTANCE);
             return new ObservableDoubleMeasurement() {
                 @Override public void record(double value) { recordDouble(ref, value, Attributes.empty(), null); }
                 @Override public void record(double value, Attributes attributes) { recordDouble(ref, value, attributes, null); }
@@ -856,7 +856,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableLongMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, 0, DictionaryCodec.GaugeConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_UNSPECIFIED, AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.GaugeConfig.INSTANCE);
             return new ObservableLongMeasurement() {
                 @Override public void record(long value) { recordLong(ref, value, Attributes.empty(), null); }
                 @Override public void record(long value, Attributes attributes) { recordLong(ref, value, attributes, null); }

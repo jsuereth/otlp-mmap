@@ -370,6 +370,41 @@ class OpenTelemetryApiTest {
         }
     }
 
+    @Test
+    void observableGaugeSetsIsAsynchronousAggFlagWhileSyncGaugeDoesNot(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("async_gauge_flag.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file)
+                .serviceName("gauge-flag-test")
+                .asyncMetricIntervalMs(60_000L)
+                .build()) {
+            Meter meter = otel.getMeter("gauge.flag.test");
+            meter.gaugeBuilder("sync.double.gauge").build().set(1.5d);
+            meter.gaugeBuilder("sync.long.gauge").ofLongs().build().set(7L);
+            var asyncDouble = meter.gaugeBuilder("async.double.gauge").buildWithCallback(m -> m.record(2.5d));
+            var asyncLong = meter.gaugeBuilder("async.long.gauge").ofLongs().buildWithCallback(m -> m.record(9L));
+
+            otel.flush();
+            asyncDouble.close();
+            asyncLong.close();
+
+            MmapFile mf = otel.mmapFile();
+            List<Codec02.MetricRow> rows = drainMetricRows(mf);
+            assertEquals(4, rows.size());
+            for (Codec02.MetricRow row : rows) {
+                DictionaryCodec.MetricRefEntry ref =
+                        (DictionaryCodec.MetricRefEntry) mf.dictionary().readEntry(row.metricRef());
+                String name = ((DictionaryCodec.StringEntry) mf.dictionary().readEntry(ref.nameRef())).value();
+                if (name.startsWith("async.")) {
+                    assertEquals(AGG_FLAG_IS_ASYNCHRONOUS, ref.aggFlags(),
+                            "Expected AGG_FLAG_IS_ASYNCHRONOUS for " + name);
+                } else {
+                    assertEquals(0, ref.aggFlags(),
+                            "Expected aggFlags=0 for sync gauge " + name);
+                }
+            }
+        }
+    }
+
     private static List<Codec01.SpanEvent> drainSpanEvents(MmapFile mf) {
         List<Codec01.SpanEvent> out = new ArrayList<>();
         drainLane(mf, mf.layout().tracesLane(), (c, s, p) -> {
