@@ -493,6 +493,61 @@ func TestOTelCounterZeroAllocsHotPath(t *testing.T) {
 	}
 }
 
+func TestObservableGaugeSetsAggFlagIsAsynchronous(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "async-gauge.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	m := p.MeterProvider().Meter("async-gauge-test")
+
+	asyncI64, err := m.Int64ObservableGauge("async.i64")
+	if err != nil {
+		t.Fatalf("Int64ObservableGauge: %v", err)
+	}
+	asyncF64, err := m.Float64ObservableGauge("async.f64")
+	if err != nil {
+		t.Fatalf("Float64ObservableGauge: %v", err)
+	}
+	syncI64, err := m.Int64Gauge("sync.i64")
+	if err != nil {
+		t.Fatalf("Int64Gauge: %v", err)
+	}
+	syncF64, err := m.Float64Gauge("sync.f64")
+	if err != nil {
+		t.Fatalf("Float64Gauge: %v", err)
+	}
+
+	dict := p.Writer().Dict()
+	checks := []struct {
+		name      string
+		metricRef uint32
+		wantFlags uint8
+	}{
+		{"async.i64", asyncI64.(*int64ObservableGauge).metricRef, mmap.AggFlagIsAsynchronous},
+		{"async.f64", asyncF64.(*float64ObservableGauge).metricRef, mmap.AggFlagIsAsynchronous},
+		{"sync.i64", syncI64.(*int64Gauge).metricRef, 0},
+		{"sync.f64", syncF64.(*float64Gauge).metricRef, 0},
+	}
+	for _, tc := range checks {
+		entry, err := dict.ReadEntry(tc.metricRef)
+		if err != nil {
+			t.Fatalf("ReadEntry(%s ref=%d): %v", tc.name, tc.metricRef, err)
+		}
+		if entry.Kind != mmap.DictKindMetricRef {
+			t.Fatalf("%s entry kind = %d, want DictKindMetricRef", tc.name, entry.Kind)
+		}
+		if entry.MetricRef.AggKind != mmap.AggKindGauge {
+			t.Fatalf("%s AggKind = %d, want AggKindGauge", tc.name, entry.MetricRef.AggKind)
+		}
+		if entry.MetricRef.AggFlags != tc.wantFlags {
+			t.Fatalf("%s AggFlags = 0x%x, want 0x%x", tc.name, entry.MetricRef.AggFlags, tc.wantFlags)
+		}
+	}
+}
+
 func BenchmarkOTelCounterAdd(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "bench-otel.otlp")
 	cfg := mmap.DefaultConfig(mmap.PresetStandard8MiB)

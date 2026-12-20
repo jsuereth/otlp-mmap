@@ -259,6 +259,7 @@ fn vector_03_all_11_dictionary_entries_and_live_mmap() {
         start_time_unix_nano: 0,
         temporality: Temporality::Cumulative,
         aggregation: AggregationConfig::Sum { is_monotonic: true },
+        is_async: false,
         allowed_attr_key_refs: vec![],
         metadata_attrs: vec![],
     };

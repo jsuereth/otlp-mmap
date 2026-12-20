@@ -576,6 +576,7 @@ meter_provider:
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Sum { is_monotonic: true },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -594,6 +595,7 @@ meter_provider:
                 no_min_max: false,
                 boundaries: vec![1.0, 5.0],
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -1465,6 +1467,7 @@ meter_provider:
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Gauge,
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -1479,6 +1482,7 @@ meter_provider:
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Sum { is_monotonic: true },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -1616,6 +1620,7 @@ meter_provider:
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Sum { is_monotonic: true },
+            is_async: false,
             allowed_attr_key_refs: vec![k_method],
             metadata_attrs: vec![],
         })

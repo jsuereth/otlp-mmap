@@ -1185,6 +1185,7 @@ impl MmapWriter {
                 start_time_unix_nano: start_ts,
                 temporality: temp,
                 aggregation,
+                is_async: false,
                 allowed_attr_key_refs,
                 metadata_attrs,
             })

@@ -155,6 +155,7 @@ async fn collector_exports_all_three_signals_and_rotates_files() {
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Sum { is_monotonic: true },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -171,6 +172,7 @@ async fn collector_exports_all_three_signals_and_rotates_files() {
                 no_min_max: false,
                 boundaries: vec![5.0, 25.0, 100.0],
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -447,6 +449,7 @@ fn metric_storage_all_5_aggregations_and_allowed_key_filtering() {
             start_time_unix_nano: 0,
             temporality: temp,
             aggregation: agg,
+            is_async: false,
             allowed_attr_key_refs: allowed,
             metadata_attrs: vec![],
         })
@@ -622,6 +625,7 @@ async fn collector_restart_resets_cumulative_start_time_epoch() {
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Sum { is_monotonic: true },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -638,6 +642,7 @@ async fn collector_restart_resets_cumulative_start_time_epoch() {
                 no_min_max: false,
                 boundaries: vec![10.0, 50.0],
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -830,6 +835,7 @@ fn metric_storage_cumulative_sum_delta_aggregation_and_gauge_last_value() {
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: agg,
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })

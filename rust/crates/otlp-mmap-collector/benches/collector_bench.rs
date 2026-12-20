@@ -58,6 +58,7 @@ fn bench_collector_metrics(c: &mut Criterion) {
                 no_min_max: false,
                 boundaries: vec![1.0, 5.0, 10.0, 25.0, 50.0, 100.0],
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })

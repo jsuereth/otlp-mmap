@@ -101,6 +101,7 @@ fn steady_state_metric_aggregation_and_dict_cache_zero_allocs() {
                 no_min_max: false,
                 boundaries: vec![1.0, 5.0, 10.0, 25.0, 50.0, 100.0],
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })

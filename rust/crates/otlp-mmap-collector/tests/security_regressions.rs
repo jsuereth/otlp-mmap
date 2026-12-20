@@ -89,6 +89,7 @@ fn r06_metric_storage_rejects_invalid_attr_set_ref_enforces_caps_and_prunes_delt
                 no_min_max: false,
                 boundaries: vec![1.0, 5.0, 10.0],
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -431,6 +432,7 @@ fn r13_exponential_histogram_rejects_non_finite_and_handles_extreme_scale20_rang
                 max_scale: 20,
                 zero_threshold: 0.0,
             },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -556,6 +558,7 @@ fn r14_r16_r17_seeded_hasher_plaintext_warning_and_u64_dict_ref_no_truncation() 
             start_time_unix_nano: 0,
             temporality: Temporality::Cumulative,
             aggregation: AggregationConfig::Sum { is_monotonic: true },
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })

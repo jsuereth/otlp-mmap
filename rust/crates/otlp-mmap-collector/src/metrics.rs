@@ -1777,6 +1777,10 @@ fn harvest_table(
     let mut any_idle_delta = false;
     let data: Option<Data> = match &table.effective_aggregation {
         AggregationConfig::Gauge => {
+            // Asynchronous ObservableGauge callbacks report a fresh snapshot of active series
+            // each collection cycle; unobserved series must not be re-exported and are pruned
+            // even under Cumulative temporality. Synchronous Gauge retains cumulative last-value.
+            let reset_series = is_delta || meta.is_async;
             let mut dps = Vec::new();
             for s in &mut table.series {
                 let had_data = s.state.has_data();
@@ -1801,7 +1805,7 @@ fn harvest_table(
                         value: Some(val),
                     });
                 }
-                if is_delta {
+                if reset_series {
                     if had_data {
                         s.state.reset_delta();
                         s.idle_exports = 0;
@@ -1811,7 +1815,7 @@ fn harvest_table(
                     }
                 }
             }
-            if is_delta && any_idle_delta {
+            if reset_series && any_idle_delta {
                 table.prune_idle_delta();
             }
             (!dps.is_empty()).then_some(Data::Gauge(Gauge { data_points: dps }))
@@ -2160,6 +2164,7 @@ mod tests {
             start_time_unix_nano: 0,
             temporality,
             aggregation,
+            is_async: false,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
         })
@@ -2954,6 +2959,132 @@ mod tests {
                 m.name
             );
             assert_eq!(end_ts, 5000);
+        }
+    }
+
+    #[test]
+    fn async_observable_gauge_prunes_unobserved_series_while_sync_gauge_retains() {
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let d = writer.dict();
+        let k_id = d.intern_string("series").unwrap();
+        let async_name = d.intern_string("async.temp").unwrap();
+        let m_async = d
+            .write_metric_ref(&MetricRefEntry {
+                scope_ref,
+                name_ref: async_name,
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: AggregationConfig::Gauge,
+                is_async: true,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![],
+            })
+            .unwrap();
+        let m_sync = register_metric(
+            &writer,
+            scope_ref,
+            "sync.temp",
+            Temporality::Cumulative,
+            AggregationConfig::Gauge,
+        );
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1_000);
+
+        let record_series =
+            |storage: &mut MetricStorage, metric_ref: u32, ts: u64, label: &str, val: i64| {
+                let mut buf = [0u8; 256];
+                let attrs = [TlvAttrRef::new(k_id as u64, AnyValueRef::String(label))];
+                let n = encode_measurement(
+                    &mut buf,
+                    &MeasurementWrite {
+                        metric_ref,
+                        time_unix_nano: ts,
+                        value: MetricValue::Int(val),
+                        no_recorded_value: false,
+                        attr_set_ref: None,
+                        span_context: None,
+                        attrs: &attrs,
+                    },
+                )
+                .unwrap();
+                let view = decode_measurement(&buf[..n]).unwrap();
+                storage.record_measurement_view(&view, dict);
+            };
+
+        // Cycle 1: both A and B observed on async and sync gauges.
+        record_series(&mut storage, m_async, 1_500, "A", 10);
+        record_series(&mut storage, m_async, 1_500, "B", 20);
+        record_series(&mut storage, m_sync, 1_500, "A", 100);
+        record_series(&mut storage, m_sync, 1_500, "B", 200);
+
+        let exp1 = storage.export_otlp(dict, 2_000).unwrap();
+        let m1 = &exp1.resource_metrics[0].scope_metrics[0].metrics;
+        let async1 = m1.iter().find(|m| m.name == "async.temp").unwrap();
+        let sync1 = m1.iter().find(|m| m.name == "sync.temp").unwrap();
+        let Data::Gauge(g_a1) = async1.data.as_ref().unwrap() else {
+            panic!("expected Gauge");
+        };
+        let Data::Gauge(g_s1) = sync1.data.as_ref().unwrap() else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(g_a1.data_points.len(), 2);
+        assert_eq!(g_s1.data_points.len(), 2);
+
+        // Cycle 2: only A is observed; B vanished.
+        record_series(&mut storage, m_async, 2_500, "A", 11);
+        record_series(&mut storage, m_sync, 2_500, "A", 101);
+
+        let exp2 = storage.export_otlp(dict, 3_000).unwrap();
+        let m2 = &exp2.resource_metrics[0].scope_metrics[0].metrics;
+        let async2 = m2.iter().find(|m| m.name == "async.temp").unwrap();
+        let sync2 = m2.iter().find(|m| m.name == "sync.temp").unwrap();
+        let Data::Gauge(g_a2) = async2.data.as_ref().unwrap() else {
+            panic!("expected Gauge");
+        };
+        let Data::Gauge(g_s2) = sync2.data.as_ref().unwrap() else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(
+            g_a2.data_points.len(),
+            1,
+            "vanished async ObservableGauge series B must not be re-exported"
+        );
+        assert_eq!(
+            g_a2.data_points[0].value,
+            Some(number_data_point::Value::AsInt(11))
+        );
+        assert_eq!(
+            g_s2.data_points.len(),
+            2,
+            "sync Cumulative Gauge must retain series B"
+        );
+        // Verify vanished series B was pruned from async table memory.
+        if let Some(MetricDispatchPlan::Single(t)) = storage.tables.get(&m_async) {
+            assert_eq!(t.series.len(), 1);
+        } else {
+            panic!("expected single table for async.temp");
+        }
+
+        // Cycle 3: neither A nor B observed -> async emits nothing and prunes A; sync still emits 2.
+        let exp3 = storage.export_otlp(dict, 4_000).unwrap();
+        let m3 = &exp3.resource_metrics[0].scope_metrics[0].metrics;
+        assert!(
+            m3.iter().all(|m| m.name != "async.temp"),
+            "async ObservableGauge with zero observations must not emit any points"
+        );
+        let sync3 = m3.iter().find(|m| m.name == "sync.temp").unwrap();
+        let Data::Gauge(g_s3) = sync3.data.as_ref().unwrap() else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(g_s3.data_points.len(), 2);
+        if let Some(MetricDispatchPlan::Single(t)) = storage.tables.get(&m_async) {
+            assert_eq!(t.series.len(), 0);
+        } else {
+            panic!("expected single table for async.temp");
         }
     }
 }
