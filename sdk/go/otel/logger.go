@@ -90,7 +90,14 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 	if ctx != nil {
 		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
 			ev.HasSpanContext = true
-			ev.SpanContext = spanContextToWire(sc)
+			// Per OTLP Logs proto spec, LogRecord.flags carries only the 8-bit W3C trace flags (bits 0..7).
+			var wsc mmap.SpanContext
+			tid := sc.TraceID()
+			sid := sc.SpanID()
+			copy(wsc.TraceID[:], tid[:])
+			copy(wsc.SpanID[:], sid[:])
+			wsc.Flags = uint32(sc.TraceFlags())
+			ev.SpanContext = wsc
 		}
 	}
 

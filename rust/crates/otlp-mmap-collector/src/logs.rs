@@ -264,7 +264,8 @@ impl EventCollector {
             }
         }
         let (flags, trace_id, span_id) = match view.span_context {
-            Some(ctx) => (ctx.flags, Some(ctx.trace_id), Some(ctx.span_id)),
+            // Per OTLP Logs proto spec, LogRecord.flags uses only bits 0..=7 (W3C trace flags).
+            Some(ctx) => (ctx.flags & 0xFF, Some(ctx.trace_id), Some(ctx.span_id)),
             None => (0, None, None),
         };
 
@@ -362,7 +363,8 @@ impl EventCollector {
             ) = match aux {
                 Some(a) => {
                     let (fl, tid, sid) = match a.span_context {
-                        Some(ctx) => (ctx.flags, Some(ctx.trace_id), Some(ctx.span_id)),
+                        // Per OTLP Logs proto spec, LogRecord.flags uses only bits 0..=7 (W3C trace flags).
+                        Some(ctx) => (ctx.flags & 0xFF, Some(ctx.trace_id), Some(ctx.span_id)),
                         None => (0, None, None),
                     };
                     (
@@ -483,5 +485,107 @@ impl EventCollector {
     pub fn take_batch_otlp(&mut self, dict: &DictionaryReader) -> Option<ExportLogsServiceRequest> {
         self.take_batch_compact(dict)
             .map(CompactLogsBatch::into_proto)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otlp_mmap_core::codec01::{LogEventWrite, decode_log_event, encode_log_event};
+    use otlp_mmap_core::codec02::{LogsBatchBuilder, decode_logs_batch};
+    use otlp_mmap_core::dict_codec::{ResourceEntry, ScopeEntry};
+    use otlp_mmap_core::file::{MmapReader, MmapWriter};
+    use otlp_mmap_core::layout::FileConfig;
+    use otlp_mmap_core::tlv::{AnyValueRef, SpanContext};
+    use tempfile::tempdir;
+
+    #[test]
+    fn log_record_flags_masked_to_8bit_w3c_trace_flags_codec01_and_codec02() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("log_flags.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let sname = d.intern_string("test.logger").unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: sname,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let mut collector = EventCollector::new(64);
+
+        // Codec 0x01 with 32-bit SpanFlags (HAS_IS_REMOTE | IS_REMOTE | SAMPLED = 0x301)
+        let mut buf = [0u8; 256];
+        let n = encode_log_event(
+            &mut buf,
+            &LogEventWrite {
+                scope_ref,
+                time_unix_nano: 1_000,
+                observed_time_unix_nano: Some(1_000),
+                severity_number: 9,
+                severity_text: Some("INFO"),
+                event_name_ref: None,
+                dropped_attributes_count: None,
+                span_context: Some(SpanContext {
+                    trace_id: [1u8; 16],
+                    span_id: [2u8; 8],
+                    flags: 0x301,
+                }),
+                body: Some(AnyValueRef::String("c01")),
+                attrs: &[],
+            },
+        )
+        .unwrap();
+        collector.record_log_view(&decode_log_event(&buf[..n]).unwrap(), dict);
+
+        // Codec 0x02 with HAS_IS_REMOTE only (0x100 -> must mask to 0x00)
+        let mut lb = LogsBatchBuilder::new(4096);
+        lb.push_row(
+            2_000,
+            scope_ref,
+            0,
+            9,
+            AnyValueRef::String("c02"),
+            Some(2_000),
+            Some("INFO"),
+            Some(SpanContext {
+                trace_id: [3u8; 16],
+                span_id: [4u8; 8],
+                flags: 0x100,
+            }),
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut soa_buf = [0u8; 4096];
+        let soa_len = lb.finish(&mut soa_buf).unwrap();
+        collector.record_logs_batch(&decode_logs_batch(&soa_buf[..soa_len]).unwrap(), dict);
+
+        let batch = collector.take_batch_otlp(dict).unwrap();
+        let recs = &batch.resource_logs[0].scope_logs[0].log_records;
+        assert_eq!(recs.len(), 2);
+        assert_eq!(
+            recs[0].flags, 0x01,
+            "Codec 0x01 LogRecord.flags must be masked to 8-bit W3C trace flags"
+        );
+        assert_eq!(
+            recs[1].flags, 0x00,
+            "Codec 0x02 LogRecord.flags must be masked to 8-bit W3C trace flags"
+        );
     }
 }

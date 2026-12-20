@@ -274,6 +274,57 @@ func TestSpanKindUnspecifiedDefaultsToInternal(t *testing.T) {
 	}
 }
 
+func TestLogRecordFlagsAre8BitW3CTraceFlags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log-flags.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	lg := p.LoggerProvider().Logger("test.logger")
+	remoteSampledSC := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	localUnsampledSC := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1},
+		SpanID:     trace.SpanID{8, 7, 6, 5, 4, 3, 2, 1},
+		TraceFlags: 0,
+		Remote:     false,
+	})
+
+	var r1, r2 log.Record
+	r1.SetBody(attribute.StringValue("remote-sampled"))
+	r2.SetBody(attribute.StringValue("local-unsampled"))
+	lg.Emit(trace.ContextWithRemoteSpanContext(context.Background(), remoteSampledSC), r1)
+	lg.Emit(trace.ContextWithSpanContext(context.Background(), localUnsampledSC), r2)
+
+	var logs []mmap.LogEvent
+	_, err = p.Writer().DrainAllLogs(func(f mmap.Frame) error {
+		le, err := mmap.DecodeLogEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		logs = append(logs, le)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllLogs: %v", err)
+	}
+	if len(logs) != 2 {
+		t.Fatalf("expected 2 log events, got %d", len(logs))
+	}
+	if logs[0].SpanContext.Flags != 0x01 {
+		t.Fatalf("remote sampled LogRecord.flags = 0x%x, want 0x01 (8-bit W3C flags only)", logs[0].SpanContext.Flags)
+	}
+	if logs[1].SpanContext.Flags != 0x00 {
+		t.Fatalf("local unsampled LogRecord.flags = 0x%x, want 0x00 (8-bit W3C flags only)", logs[1].SpanContext.Flags)
+	}
+}
+
 func TestOTelProviderConcurrentRace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "otel-race.otlp")
 	p, err := NewProvider(path, WithPreset(mmap.PresetStandard8MiB), WithResourceAttributes(attribute.String("service.name", "race-go")))
