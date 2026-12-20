@@ -7,9 +7,11 @@ import { describe, it } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import {
   context as otelContext,
+  ROOT_CONTEXT,
   SpanKind,
   SpanStatusCode,
   trace as otelTrace,
+  TraceFlags,
   ValueType,
 } from '@opentelemetry/api';
 import { SeverityNumber } from '@opentelemetry/api-logs';
@@ -790,6 +792,72 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
       });
       assert.deepEqual(attrsOf(log1.scopeRef), { 'scope.tag': 'v2' });
       assert.deepEqual(attrsOf(log2.scopeRef), { 'scope.legacy': true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sets IS_REMOTE SpanFlags bit (0x200) for remote parent contexts and clears it for local/root spans', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'otlp-mmap-remote-flags-'));
+    const file = join(dir, 'remote-flags.otlp');
+    try {
+      const sdk = initOtlpMmap({
+        path: file,
+        preset: 'light',
+        resource: { serviceName: 'remote-flags-svc' },
+        observableIntervalMs: 0,
+      });
+
+      const tracer = sdk.tracerProvider.getTracer('remote.flags.tracer');
+      const remoteParentCtx = otelTrace.setSpanContext(ROOT_CONTEXT, {
+        traceId: '0102030405060708090a0b0c0d0e0f10',
+        spanId: '0102030405060708',
+        traceFlags: TraceFlags.SAMPLED,
+        isRemote: true,
+      });
+      const unsampledRemoteParentCtx = otelTrace.setSpanContext(ROOT_CONTEXT, {
+        traceId: '1112131415161718191a1b1c1d1e1f20',
+        spanId: '1112131415161718',
+        traceFlags: TraceFlags.NONE,
+        isRemote: true,
+      });
+
+      const fromRemote = tracer.startSpan('from-remote-parent', { kind: SpanKind.SERVER }, remoteParentCtx);
+      const fromLocal = tracer.startSpan(
+        'from-local-parent',
+        { kind: SpanKind.CLIENT },
+        otelTrace.setSpan(remoteParentCtx, fromRemote),
+      );
+      const fromUnsampledRemote = tracer.startSpan(
+        'from-unsampled-remote',
+        { kind: SpanKind.SERVER },
+        unsampledRemoteParentCtx,
+      );
+      const newRoot = tracer.startSpan(
+        'new-root-ignores-remote',
+        { kind: SpanKind.INTERNAL, root: true },
+        remoteParentCtx,
+      );
+
+      newRoot.end();
+      fromUnsampledRemote.end();
+      fromLocal.end();
+      fromRemote.end();
+      await sdk.shutdown();
+
+      const snap = native.drainMmapFile(file, true);
+      const flagsByName = new Map();
+      for (const f of snap.tracesFrames) {
+        const ev = native.decodeSpanEventFrame(f.rawFrame);
+        if (ev.eventKind === SpanEventKind.START_SPAN) {
+          flagsByName.set(ev.name, ev.flags);
+        }
+      }
+
+      assert.equal(flagsByName.get('from-remote-parent'), 0x301); // HAS_IS_REMOTE | IS_REMOTE | SAMPLED (769)
+      assert.equal(flagsByName.get('from-local-parent'), 0x101); // HAS_IS_REMOTE | SAMPLED (257)
+      assert.equal(flagsByName.get('from-unsampled-remote'), 0x300); // HAS_IS_REMOTE | IS_REMOTE (768)
+      assert.equal(flagsByName.get('new-root-ignores-remote'), 0x101); // HAS_IS_REMOTE | SAMPLED (257)
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
