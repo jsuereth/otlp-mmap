@@ -171,14 +171,15 @@ pub async fn run_suite(opts: &RunOptions) -> Result<EquivalenceReport> {
     let mut results = Vec::with_capacity(selected.len());
 
     for sc in selected {
-        if sc.pending_reason.is_some() && !opts.include_pending {
+        let pending_reason = sc.pending_reason();
+        if pending_reason.is_some() && !opts.include_pending {
             results.push(ScenarioReport {
                 id: sc.id.to_owned(),
                 suite: sc.suite,
                 title: sc.title.to_owned(),
                 config_file: sc.config_file.to_owned(),
                 status: ScenarioStatus::Skipped,
-                pending_reason: sc.pending_reason.map(str::to_owned),
+                pending_reason: pending_reason.map(str::to_owned),
                 duration_ms: 0,
                 diffs: Vec::new(),
                 matched_quirks: Vec::new(),
@@ -259,8 +260,9 @@ async fn run_one_scenario(opts: &RunOptions, sc: &ScenarioDef) -> ScenarioReport
         .and_then(|b| serde_json::to_string_pretty(b).ok());
     let candidate_json = serde_json::to_string_pretty(&cmp.normalized_candidate).ok();
 
+    let pending_reason = sc.pending_reason();
     let status = classify_status(
-        sc.pending_reason.is_some(),
+        pending_reason.is_some(),
         remaining_diffs.is_empty(),
         !matched_quirks.is_empty(),
     );
@@ -271,7 +273,7 @@ async fn run_one_scenario(opts: &RunOptions, sc: &ScenarioDef) -> ScenarioReport
         title: sc.title.to_owned(),
         config_file: sc.config_file.to_owned(),
         status,
-        pending_reason: sc.pending_reason.map(str::to_owned),
+        pending_reason: pending_reason.map(str::to_owned),
         duration_ms: start.elapsed().as_millis() as u64,
         diffs: remaining_diffs,
         matched_quirks,
@@ -296,7 +298,8 @@ pub(crate) fn classify_status(
 }
 
 fn runtime_error_report(sc: &ScenarioDef, start: Instant, msg: String) -> ScenarioReport {
-    let status = if sc.pending_reason.is_some() {
+    let pending_reason = sc.pending_reason();
+    let status = if pending_reason.is_some() {
         ScenarioStatus::PendingFail
     } else {
         ScenarioStatus::Fail
@@ -307,7 +310,7 @@ fn runtime_error_report(sc: &ScenarioDef, start: Instant, msg: String) -> Scenar
         title: sc.title.to_owned(),
         config_file: sc.config_file.to_owned(),
         status,
-        pending_reason: sc.pending_reason.map(str::to_owned),
+        pending_reason: pending_reason.map(str::to_owned),
         duration_ms: start.elapsed().as_millis() as u64,
         diffs: vec![DiffItem {
             path: format!("runtime.{}", sc.id),

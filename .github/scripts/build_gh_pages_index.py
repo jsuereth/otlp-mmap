@@ -2,13 +2,15 @@
 """Builds the static GitHub Pages package index for OTLP-MMAP.
 
 Generates a 100% GitHub-hosted, zero-auth static site containing:
-  - /index.html                   Landing page with copy-pasteable install snippets
+  - /index.html                   Landing page with copy-pasteable install snippets & conformance link
   - /pypi/simple/...              PEP 503 Simple Repository for pip (--extra-index-url)
   - /maven/com/github/jsuereth/   Static Maven repository (POM, JAR, sources, javadoc, metadata)
+  - /conformance/...              Interactive OpenTelemetry SDK equivalence diff reports
 
 Durable release binaries live on GitHub Releases; this script merges the current
 release staging directory with any previously published GitHub Releases so older
-versions remain installable across releases.
+versions remain installable across releases, while preserving /conformance/ reports
+between release and conformance workflow deploys.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import os
 import pathlib
 import re
 import shutil
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any
@@ -28,6 +31,17 @@ from typing import Any
 GROUP_PATH = pathlib.Path("com/github/jsuereth/otlp-mmap-sdk")
 ARTIFACT_ID = "otlp-mmap-sdk"
 GROUP_ID = "com.github.jsuereth"
+
+CONFORMANCE_STATIC_FILES = (
+    "index.html",
+    "sdk-conformance-matrix.svg",
+    "summary.json",
+    "go.html",
+    "java.html",
+    "python.html",
+    "nodejs.html",
+    "rust.html",
+)
 
 PYPI_PACKAGES = {
     "otlp-mmap-sdk": re.compile(r"^otlp_mmap_sdk-.*\.(whl|tar\.gz)$"),
@@ -159,16 +173,59 @@ def write_pep503_index(
     (pypi_simple_dir / "index.html").write_text(root_html, encoding="utf-8")
 
 
-def write_landing_page(out_dir: pathlib.Path, repo: str, latest_version: str) -> None:
+def preserve_live_conformance(out_dir: pathlib.Path, repo: str) -> list[str]:
+    """Best-effort download of existing /conformance/ HTML reports from live GitHub Pages."""
+    owner, name = repo.split("/", 1)
+    base_url = f"https://{owner}.github.io/{name}/conformance"
+    conf_dir = out_dir / "conformance"
+    copied: list[str] = []
+    for filename in CONFORMANCE_STATIC_FILES:
+        url = f"{base_url}/{filename}"
+        try:
+            data = download_bytes(url, token=None)
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                continue
+            print(f"Warning: could not fetch {url} (HTTP {err.code}); skipping")
+            continue
+        except Exception as err:
+            print(f"Warning: could not fetch {url} ({err}); skipping")
+            continue
+        conf_dir.mkdir(parents=True, exist_ok=True)
+        (conf_dir / filename).write_bytes(data)
+        copied.append(filename)
+    return copied
+
+
+def write_landing_page(
+    out_dir: pathlib.Path,
+    repo: str,
+    latest_version: str,
+    has_conformance: bool = False,
+) -> None:
     owner, name = repo.split("/", 1)
     pages_base = f"https://{owner}.github.io/{name}"
     ver_clean = latest_version.lstrip("v")
     tag = latest_version if latest_version.startswith("v") else f"v{latest_version}"
+    conformance_nav = (
+        ' &middot;\n     <a href="./conformance/">SDK Conformance Reports</a>'
+        if has_conformance
+        else ""
+    )
+    conformance_section = (
+        f"""
+  <h2>OpenTelemetry SDK Conformance Reports</h2>
+  <p>Inspect live cross-language differential equivalence results and side-by-side normalized OTLP JSON diffs across Go, Java, Python, Node.js, and Rust:</p>
+  <p><a href="./conformance/"><strong>Open Interactive Conformance Dashboard &rarr;</strong></a></p>
+"""
+        if has_conformance
+        else ""
+    )
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>OTLP-MMAP Packages</title>
+  <title>OTLP-MMAP Packages &amp; Conformance</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }}
     pre {{ background: #f4f6f8; padding: 0.9rem 1rem; border-radius: 6px; overflow-x: auto; }}
@@ -179,8 +236,8 @@ def write_landing_page(out_dir: pathlib.Path, repo: str, latest_version: str) ->
   <h1>OTLP-MMAP GitHub Package Index</h1>
   <p>Latest release: <strong>{html.escape(tag)}</strong> &middot;
      <a href="https://github.com/{html.escape(repo)}">Source Repository</a> &middot;
-     <a href="https://github.com/{html.escape(repo)}/releases">Releases</a></p>
-
+     <a href="https://github.com/{html.escape(repo)}/releases">Releases</a>{conformance_nav}</p>
+{conformance_section}
   <h2>Collector (Docker / GHCR)</h2>
   <pre><code>docker pull ghcr.io/{html.escape(owner)}/otlp-mmap-collector:{html.escape(tag)}</code></pre>
 
@@ -217,10 +274,33 @@ def write_landing_page(out_dir: pathlib.Path, repo: str, latest_version: str) ->
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build GitHub Pages Maven + PEP 503 index")
+    parser = argparse.ArgumentParser(description="Build GitHub Pages Maven + PEP 503 + Conformance site")
     parser.add_argument("--repo", required=True, help="GitHub owner/repo, e.g. jsuereth/otlp-mmap")
-    parser.add_argument("--version", required=True, help="Current release tag, e.g. v0.2.0")
-    parser.add_argument("--maven-stage", required=True, type=pathlib.Path, help="Staged Maven repo dir")
+    parser.add_argument(
+        "--version",
+        required=False,
+        default=None,
+        help="Current release tag, e.g. v0.2.0 (auto-detected from latest GitHub Release if omitted)",
+    )
+    parser.add_argument(
+        "--maven-stage",
+        required=False,
+        default=None,
+        type=pathlib.Path,
+        help="Optional staged Maven repo dir from a release build",
+    )
+    parser.add_argument(
+        "--conformance-dir",
+        required=False,
+        default=None,
+        type=pathlib.Path,
+        help="Optional directory containing interactive HTML conformance reports to publish under /conformance/",
+    )
+    parser.add_argument(
+        "--preserve-live-conformance",
+        action="store_true",
+        help="When --conformance-dir is not provided, fetch existing /conformance/ files from live Pages to avoid clobbering",
+    )
     parser.add_argument("--out-dir", required=True, type=pathlib.Path, help="Output Pages directory")
     parser.add_argument("--offline", action="store_true", help="Skip GitHub Releases API query (local test)")
     args = parser.parse_args()
@@ -231,7 +311,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     maven_out = out_dir / "maven"
-    if args.maven_stage.exists():
+    if args.maven_stage is not None and args.maven_stage.exists():
         shutil.copytree(args.maven_stage, maven_out, dirs_exist_ok=True)
     else:
         maven_out.mkdir(parents=True, exist_ok=True)
@@ -246,6 +326,7 @@ def main() -> None:
 
     pkg_links: dict[str, list[tuple[str, str, str | None]]] = {k: [] for k in PYPI_PACKAGES}
     token = os.environ.get("GITHUB_TOKEN")
+    detected_tags: list[str] = []
 
     if not args.offline:
         releases = fetch_json(
@@ -256,6 +337,8 @@ def main() -> None:
             if rel.get("draft"):
                 continue
             tag_name = rel.get("tag_name", "")
+            if tag_name:
+                detected_tags.append(tag_name)
             ver_clean = tag_name.lstrip("v")
             assets = rel.get("assets", [])
 
@@ -293,13 +376,37 @@ def main() -> None:
                         write_checksums(target)
                     maven_versions.append(ver_clean)
 
+    conformance_files: list[str] = []
+    if args.conformance_dir is not None and args.conformance_dir.exists():
+        conf_out = out_dir / "conformance"
+        shutil.copytree(args.conformance_dir, conf_out, dirs_exist_ok=True)
+        conformance_files = sorted(p.name for p in conf_out.iterdir() if p.is_file())
+    elif args.preserve_live_conformance and not args.offline:
+        conformance_files = preserve_live_conformance(out_dir, args.repo)
+
+    resolved_version = args.version
+    if not resolved_version:
+        if detected_tags:
+            resolved_version = sorted(set(detected_tags), key=semver_sort_key)[-1]
+        elif maven_versions:
+            resolved_version = f"v{sorted(set(maven_versions), key=semver_sort_key)[-1]}"
+        else:
+            resolved_version = "v0.2.0"
+
     write_maven_metadata(artifact_dir, maven_versions)
     write_pep503_index(out_dir / "pypi" / "simple", pkg_links)
-    write_landing_page(out_dir, args.repo, args.version)
+    write_landing_page(
+        out_dir,
+        args.repo,
+        resolved_version,
+        has_conformance=bool(conformance_files),
+    )
     print(
         f"Built GitHub Pages index in {out_dir}: "
+        f"version={resolved_version}, "
         f"maven_versions={sorted(set(maven_versions))}, "
-        f"pypi_assets={ {k: len(v) for k, v in pkg_links.items()} }"
+        f"pypi_assets={ {k: len(v) for k, v in pkg_links.items()} }, "
+        f"conformance_files={conformance_files}"
     )
 
 
