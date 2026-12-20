@@ -374,6 +374,55 @@ func TestRemoteParentSetsIsRemoteSpanFlag(t *testing.T) {
 	}
 }
 
+func TestRecordErrorEmitsExceptionTypeAndMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "record-error.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("test.tracer")
+	_, sp := tr.Start(context.Background(), "err-op")
+	sp.RecordError(errors.New("disk full"))
+	sp.End()
+
+	dict := p.Writer().Dict()
+	var excEv *mmap.SpanEvent
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		if ev.EventKind == mmap.SpanEventAddEvent && ev.Name == "exception" {
+			copyEv := ev
+			excEv = &copyEv
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	if excEv == nil {
+		t.Fatalf("expected exception SpanEventAddEvent")
+	}
+
+	gotAttrs := map[string]string{}
+	for _, a := range excEv.Attributes {
+		ke, err := dict.ReadEntry(uint32(a.KeyRef))
+		if err != nil {
+			t.Fatalf("ReadEntry(key %d): %v", a.KeyRef, err)
+		}
+		gotAttrs[ke.String] = a.Value.StringVal
+	}
+	if gotAttrs["exception.type"] != "*errors.errorString" {
+		t.Fatalf("exception.type = %q, want %q", gotAttrs["exception.type"], "*errors.errorString")
+	}
+	if gotAttrs["exception.message"] != "disk full" {
+		t.Fatalf("exception.message = %q, want %q", gotAttrs["exception.message"], "disk full")
+	}
+}
+
 func TestOTelProviderConcurrentRace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "otel-race.otlp")
 	p, err := NewProvider(path, WithPreset(mmap.PresetStandard8MiB), WithResourceAttributes(attribute.String("service.name", "race-go")))

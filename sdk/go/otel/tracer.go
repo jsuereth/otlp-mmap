@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -375,6 +376,9 @@ func (s *span) RecordError(err error, options ...trace.EventOption) {
 
 	cfg := trace.NewEventConfig(options...)
 	attrs := make([]attribute.KeyValue, 0, len(cfg.Attributes())+2)
+	if t := reflect.TypeOf(err); t != nil {
+		attrs = append(attrs, attribute.String("exception.type", t.String()))
+	}
 	attrs = append(attrs,
 		attribute.String("exception.message", err.Error()),
 	)
