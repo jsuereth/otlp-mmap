@@ -896,6 +896,9 @@ struct MetricTable {
     key_decision_cache: AHashMap<u32, bool>,
     /// O(1) direct index from `attr_set_ref` -> `series` slot index (no hashing/sorting!).
     attr_set_index: AHashMap<u32, usize>,
+    /// 1-entry inline L0 cache for consecutive measurements with the same `attr_set_ref`.
+    last_attr_set_ref: u32,
+    last_attr_set_slot: usize,
     /// Open-addressed hash table storing slot indices (`u32::MAX` = empty).
     buckets: Vec<u32>,
     series: Vec<SeriesEntry>,
@@ -940,6 +943,8 @@ impl MetricTable {
             key_filter: resolved.key_filter,
             key_decision_cache: AHashMap::new(),
             attr_set_index: AHashMap::new(),
+            last_attr_set_ref: u32::MAX,
+            last_attr_set_slot: 0,
             buckets: vec![EMPTY_BUCKET; 16],
             series: Vec::new(),
             max_series: resolved.max_series.max(1),
@@ -1037,7 +1042,15 @@ impl MetricTable {
         exemplar: Option<SpanContext>,
         dict: &DictionaryReader,
     ) {
+        if attr_set_ref == self.last_attr_set_ref {
+            self.series[self.last_attr_set_slot]
+                .state
+                .record(value, time_unix_nano, exemplar);
+            return;
+        }
         if let Some(&slot) = self.attr_set_index.get(&attr_set_ref) {
+            self.last_attr_set_ref = attr_set_ref;
+            self.last_attr_set_slot = slot;
             self.series[slot]
                 .state
                 .record(value, time_unix_nano, exemplar);
@@ -1083,6 +1096,8 @@ impl MetricTable {
                     entry.state.record(value, time_unix_nano, exemplar);
                     if self.attr_set_index.len() < self.max_series.saturating_mul(4) {
                         self.attr_set_index.insert(attr_set_ref, slot as usize);
+                        self.last_attr_set_ref = attr_set_ref;
+                        self.last_attr_set_slot = slot as usize;
                     }
                     return;
                 }
@@ -1107,6 +1122,8 @@ impl MetricTable {
         });
         if self.attr_set_index.len() < self.max_series.saturating_mul(4) {
             self.attr_set_index.insert(attr_set_ref, slot);
+            self.last_attr_set_ref = attr_set_ref;
+            self.last_attr_set_slot = slot;
         }
         self.insert_bucket(slot, hash);
     }
@@ -1212,6 +1229,8 @@ impl MetricTable {
     fn prune_idle_delta(&mut self) {
         self.series.retain(|s| s.idle_exports == 0);
         self.attr_set_index.clear();
+        self.last_attr_set_ref = u32::MAX;
+        self.last_attr_set_slot = 0;
         self.overflow_slot = self.series.iter().position(|s| s.is_overflow);
         let desired_buckets = (self.series.len().saturating_mul(2)).max(16);
         self.rehash(desired_buckets);
@@ -1365,31 +1384,107 @@ impl MetricStorage {
     }
 
     /// Ingests an entire Codec `0x02` `MetricsBatchView` with **0.00 steady-state heap allocations**.
+    ///
+    /// Groups contiguous rows sharing the same `metric_ref` so `self.tables` is probed once per
+    /// run rather than once per row (eliminating 31/32 table hash lookups on typical SDK micro-batches).
     pub fn record_metrics_batch(&mut self, batch: &MetricsBatchView<'_>, dict: &DictionaryReader) {
         let rows = batch.row_count();
-        for row in 0..rows {
+        let mut row = 0;
+        while row < rows {
             if (batch.row_flags(row) & otlp_mmap_core::codec02::metric_row_flags::NO_RECORDED_VALUE)
                 != 0
             {
+                row += 1;
                 continue;
             }
             let metric_ref = batch.metric_ref(row);
-            let ts = batch.timestamp_ns(row);
-            let val = batch.value(row);
-            let attr_set_ref = batch.attr_set_ref(row);
-            let exemplar = batch.exemplar_for_row(row);
-            let (start, end) = batch.csr.row_attr_range(row);
-            let inline_len = end.saturating_sub(start);
-            self.record_raw(
-                metric_ref,
-                ts,
-                val,
-                attr_set_ref,
-                exemplar,
-                inline_len,
-                batch.csr.row_attrs(row),
-                dict,
-            );
+            let exemplar_filter = self.exemplar_filter;
+            let Some(plan) = self.get_or_insert_plan(metric_ref, dict) else {
+                // Skip all contiguous rows for this invalid/capped metric_ref.
+                row += 1;
+                while row < rows && batch.metric_ref(row) == metric_ref {
+                    row += 1;
+                }
+                continue;
+            };
+            // Process the entire contiguous run of rows with the same `metric_ref` under one lookup.
+            loop {
+                if (batch.row_flags(row)
+                    & otlp_mmap_core::codec02::metric_row_flags::NO_RECORDED_VALUE)
+                    == 0
+                {
+                    let ts = batch.timestamp_ns(row);
+                    let val = batch.value(row);
+                    let attr_set_ref = batch.attr_set_ref(row);
+                    let exemplar = exemplar_filter.filter(batch.exemplar_for_row(row));
+                    let (start, end) = batch.csr.row_attr_range(row);
+                    let inline_len = end.saturating_sub(start);
+                    match plan {
+                        MetricDispatchPlan::Drop => {}
+                        MetricDispatchPlan::Single(table) => {
+                            record_into_single_table(
+                                table,
+                                ts,
+                                val,
+                                attr_set_ref,
+                                exemplar,
+                                inline_len,
+                                batch.csr.row_attrs(row),
+                                dict,
+                            );
+                        }
+                        MetricDispatchPlan::Multi(tables) => {
+                            record_into_multi_tables(
+                                tables,
+                                ts,
+                                val,
+                                attr_set_ref,
+                                exemplar,
+                                inline_len,
+                                batch.csr.row_attrs(row),
+                                dict,
+                            );
+                        }
+                    }
+                }
+                row += 1;
+                if row >= rows || batch.metric_ref(row) != metric_ref {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Resolves `metric_ref` with a single warm HashMap probe; delegates cold View compilation
+    /// to `build_metric_plan` (`#[cold] #[inline(never)]`) to keep hot callers compact in I-cache.
+    #[inline]
+    fn get_or_insert_plan(
+        &mut self,
+        metric_ref: u32,
+        dict: &DictionaryReader,
+    ) -> Option<&mut MetricDispatchPlan> {
+        use std::collections::hash_map::Entry;
+        let current_len = self.tables.len();
+        let max_metrics = self.max_metrics;
+        match self.tables.entry(metric_ref) {
+            Entry::Occupied(occ) => Some(occ.into_mut()),
+            Entry::Vacant(vac) => {
+                if current_len >= max_metrics {
+                    return None;
+                }
+                let plan = build_metric_plan(
+                    metric_ref,
+                    dict,
+                    self.file_start_time_ns,
+                    self.reattached_start_time_ns,
+                    &self.views,
+                    self.temporality_preference,
+                    self.default_histogram_aggregation,
+                    &self.cardinality_limits,
+                    &self.hasher,
+                )?;
+                Some(vac.insert(plan))
+            }
         }
     }
 
@@ -1408,62 +1503,10 @@ impl MetricStorage {
     ) where
         I: Iterator<Item = Result<TlvAttrView<'a>, otlp_mmap_core::error::ProtocolError>>,
     {
-        if !self.tables.contains_key(&metric_ref) {
-            if self.tables.len() >= self.max_metrics {
-                return;
-            }
-            let Ok(meta) = dict.get_metric_ref(metric_ref) else {
-                return;
-            };
-            let scope = dict.get_scope(meta.scope_ref).ok();
-            let base_start = if meta.start_time_unix_nano != 0 {
-                meta.start_time_unix_nano
-            } else {
-                self.file_start_time_ns
-            };
-            let start = match self.reattached_start_time_ns {
-                Some(epoch) => epoch.max(base_start.saturating_add(1)),
-                None => base_start,
-            };
-            let resolved_streams = self.views.resolve(
-                &meta,
-                scope.as_deref(),
-                dict,
-                self.temporality_preference,
-                self.default_histogram_aggregation,
-                &self.cardinality_limits,
-            );
-            let plan = match resolved_streams.len() {
-                0 => MetricDispatchPlan::Drop,
-                1 => {
-                    let stream = resolved_streams.into_iter().next().expect("len == 1");
-                    MetricDispatchPlan::Single(Box::new(MetricTable::from_resolved(
-                        meta,
-                        stream,
-                        start,
-                        self.hasher.clone(),
-                    )))
-                }
-                _ => {
-                    let tables = resolved_streams
-                        .into_iter()
-                        .map(|stream| {
-                            MetricTable::from_resolved(
-                                Arc::clone(&meta),
-                                stream,
-                                start,
-                                self.hasher.clone(),
-                            )
-                        })
-                        .collect();
-                    MetricDispatchPlan::Multi(tables)
-                }
-            };
-            self.tables.insert(metric_ref, plan);
-        }
-
-        let plan = self.tables.get_mut(&metric_ref).expect("just inserted");
         let exemplar = self.exemplar_filter.filter(exemplar);
+        let Some(plan) = self.get_or_insert_plan(metric_ref, dict) else {
+            return;
+        };
 
         match plan {
             MetricDispatchPlan::Drop => {}
@@ -1604,6 +1647,63 @@ impl MetricStorage {
                 .any(|t| t.series.iter().any(|s| s.state.has_data())),
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn build_metric_plan(
+    metric_ref: u32,
+    dict: &DictionaryReader,
+    file_start_time_ns: u64,
+    reattached_start_time_ns: Option<u64>,
+    views: &CompiledViewSet,
+    temporality_preference: TemporalityPreference,
+    default_histogram_aggregation: DefaultHistogramAggregation,
+    cardinality_limits: &CardinalityLimits,
+    hasher: &RandomState,
+) -> Option<MetricDispatchPlan> {
+    let meta = dict.get_metric_ref(metric_ref).ok()?;
+    let scope = dict.get_scope(meta.scope_ref).ok();
+    let base_start = if meta.start_time_unix_nano != 0 {
+        meta.start_time_unix_nano
+    } else {
+        file_start_time_ns
+    };
+    let start = match reattached_start_time_ns {
+        Some(epoch) => epoch.max(base_start.saturating_add(1)),
+        None => base_start,
+    };
+    let resolved_streams = views.resolve(
+        &meta,
+        scope.as_deref(),
+        dict,
+        temporality_preference,
+        default_histogram_aggregation,
+        cardinality_limits,
+    );
+    let plan = match resolved_streams.len() {
+        0 => MetricDispatchPlan::Drop,
+        1 => {
+            let stream = resolved_streams.into_iter().next().expect("len == 1");
+            MetricDispatchPlan::Single(Box::new(MetricTable::from_resolved(
+                meta,
+                stream,
+                start,
+                hasher.clone(),
+            )))
+        }
+        _ => {
+            let tables = resolved_streams
+                .into_iter()
+                .map(|stream| {
+                    MetricTable::from_resolved(Arc::clone(&meta), stream, start, hasher.clone())
+                })
+                .collect();
+            MetricDispatchPlan::Multi(tables)
+        }
+    };
+    Some(plan)
 }
 
 #[allow(clippy::too_many_arguments)]

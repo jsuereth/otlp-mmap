@@ -559,4 +559,37 @@ logger_provider:
         (0, 0),
         "Scope-cached LoggerConfig filtered log path must perform 0 heap allocations"
     );
+
+    // 7. Verify 0.00 allocs on warm inline TLV Array metric attribute (`ProbeVal::ArrayView`)!
+    let k_tags = d.intern_string("tags").unwrap();
+    let arr_elems = [AnyValueRef::String("edge"), AnyValueRef::String("prod")];
+    let arr_attrs = [TlvAttrRef::new(
+        k_tags as u64,
+        AnyValueRef::Array(&arr_elems),
+    )];
+    let mut buf_arr = [0u8; 256];
+    let len_arr = encode_measurement(
+        &mut buf_arr,
+        &MeasurementWrite {
+            metric_ref,
+            time_unix_nano: 1_700_000_001_000_000_000,
+            value: MetricValue::Double(7.5),
+            no_recorded_value: false,
+            attr_set_ref: None,
+            span_context: None,
+            attrs: &arr_attrs,
+        },
+    )
+    .unwrap();
+    let mut st_arr = MetricStorage::new(1_700_000_000_000_000_000);
+    st_arr.record_measurement_view(&decode_measurement(&buf_arr[..len_arr]).unwrap(), dict);
+    reset_allocs();
+    for _ in 0..10_000 {
+        st_arr.record_measurement_view(&decode_measurement(&buf_arr[..len_arr]).unwrap(), dict);
+    }
+    assert_eq!(
+        read_allocs(),
+        (0, 0),
+        "Warm inline TLV Array metric attribute stack probe must perform 0 heap allocations"
+    );
 }

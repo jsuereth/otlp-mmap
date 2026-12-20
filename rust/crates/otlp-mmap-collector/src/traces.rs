@@ -51,7 +51,7 @@ impl RecentlyEndedSpans {
 
     #[inline]
     fn contains(&self, key: &SpanKey) -> bool {
-        self.set.contains(key)
+        !self.set.is_empty() && self.set.contains(key)
     }
 
     #[inline]
@@ -61,7 +61,7 @@ impl RecentlyEndedSpans {
 
     #[inline]
     fn record(&mut self, key: SpanKey) {
-        if self.cap == 0 || self.set.contains(&key) {
+        if self.cap == 0 || !self.set.insert(key) {
             return;
         }
         if self.order.len() >= self.cap
@@ -69,7 +69,6 @@ impl RecentlyEndedSpans {
         {
             self.set.remove(&oldest);
         }
-        self.set.insert(key);
         self.order.push_back(key);
     }
 }
@@ -374,7 +373,27 @@ impl ActiveSpans {
     /// Looks up or inserts an in-flight span while strictly enforcing `max_inflight` (`R-07`).
     /// When full, attempts bounded stale-span GC (throttled to avoid O(N^2) churn under flood);
     /// if still full, drops the new span and returns `None`.
+    #[inline]
     fn get_or_insert_inflight(
+        &mut self,
+        key: SpanKey,
+        scope_ref: u32,
+        now: Instant,
+    ) -> Option<&mut InFlightSpan> {
+        if self.inflight.len() < self.max_inflight {
+            let (trace_id, span_id) = key;
+            return Some(
+                self.inflight
+                    .entry(key)
+                    .or_insert_with(|| InFlightSpan::new(scope_ref, trace_id, span_id, now)),
+            );
+        }
+        self.get_or_insert_inflight_full(key, scope_ref, now)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_or_insert_inflight_full(
         &mut self,
         key: SpanKey,
         scope_ref: u32,
@@ -383,19 +402,17 @@ impl ActiveSpans {
         if self.inflight.contains_key(&key) {
             return self.inflight.get_mut(&key);
         }
+        let min_gc_gap = self.stale_timeout.min(Duration::from_millis(100));
+        let should_gc = self
+            .last_full_gc
+            .is_none_or(|prev| now.duration_since(prev) >= min_gc_gap);
+        if should_gc {
+            self.last_full_gc = Some(now);
+            self.gc_stale_spans(now);
+        }
         if self.inflight.len() >= self.max_inflight {
-            let min_gc_gap = self.stale_timeout.min(Duration::from_millis(100));
-            let should_gc = self
-                .last_full_gc
-                .is_none_or(|prev| now.duration_since(prev) >= min_gc_gap);
-            if should_gc {
-                self.last_full_gc = Some(now);
-                self.gc_stale_spans(now);
-            }
-            if self.inflight.len() >= self.max_inflight {
-                self.dropped_inflight_spans = self.dropped_inflight_spans.saturating_add(1);
-                return None;
-            }
+            self.dropped_inflight_spans = self.dropped_inflight_spans.saturating_add(1);
+            return None;
         }
         let (trace_id, span_id) = key;
         Some(

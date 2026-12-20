@@ -43,6 +43,9 @@ pub struct EventCollector {
     limits: LogLimits,
     logger_configurator: Arc<CompiledLoggerConfigurator>,
     scope_config_cache: AHashMap<u32, ResolvedLoggerConfig>,
+    /// 1-entry inline L0 cache for consecutive logs from the same `scope_ref`.
+    last_cfg_scope_ref: u32,
+    last_cfg_resolved: ResolvedLoggerConfig,
     lane_policy: CompiledLanePolicy,
     shedding_active: bool,
     resource_merger: Arc<EntityResourceMerger>,
@@ -87,6 +90,8 @@ impl EventCollector {
             limits,
             logger_configurator,
             scope_config_cache: AHashMap::new(),
+            last_cfg_scope_ref: u32::MAX,
+            last_cfg_resolved: ResolvedLoggerConfig::default(),
             lane_policy,
             shedding_active: false,
             resource_merger,
@@ -127,9 +132,24 @@ impl EventCollector {
         if self.logger_configurator.is_passthrough() {
             return ResolvedLoggerConfig::default();
         }
+        if scope_ref == self.last_cfg_scope_ref {
+            return self.last_cfg_resolved;
+        }
         if let Some(&cfg) = self.scope_config_cache.get(&scope_ref) {
+            self.last_cfg_scope_ref = scope_ref;
+            self.last_cfg_resolved = cfg;
             return cfg;
         }
+        self.resolve_scope_config_cold(scope_ref, dict)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_scope_config_cold(
+        &mut self,
+        scope_ref: u32,
+        dict: &DictionaryReader,
+    ) -> ResolvedLoggerConfig {
         let cfg = dict
             .get_scope(scope_ref)
             .ok()
@@ -139,6 +159,8 @@ impl EventCollector {
         if self.scope_config_cache.len() < MAX_SCOPE_CONFIG_CACHE {
             self.scope_config_cache.insert(scope_ref, cfg);
         }
+        self.last_cfg_scope_ref = scope_ref;
+        self.last_cfg_resolved = cfg;
         cfg
     }
 

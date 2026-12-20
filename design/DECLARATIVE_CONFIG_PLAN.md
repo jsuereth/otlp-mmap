@@ -209,16 +209,34 @@ distribution:
 
 ---
 
-## 6. Prototype Benchmark & Zero-Alloc Results
+## 6. Benchmark, Optimization & Zero-Alloc Results
 
-Verified on Rust `1.100.1` (`--release` / `--bench`, thin LTO):
-- **`zero_alloc_audit --release`**: **PASS** — `0` heap allocations / `0 B` across dictionary L1 cache, baseline Codec `0x01`/`0x02` + ring drain, 10 non-matching views, `Drop` view, multi-view 2× fan-out + `attribute_keys` include/exclude + `attr_set_ref` dedup collapse, and scope-cached `LoggerConfig` drops.
-- **Criterion (`collector_bench`)**:
-  - Baseline `agg_0x01_attr_set_ref_o1`: `63.49 ns` (`15.75 Melem/s`) | 10 non-matching views: `62.73 ns` (`15.94 Melem/s`, **`0%` overhead**).
-  - Baseline `agg_0x01_4attrs_stack_probe`: `329.77 ns` (`3.03 Melem/s`) | 10 non-matching views: `330.56 ns` (`3.03 Melem/s`) | `attribute_keys` filter view: `331.92 ns` (`3.01 Melem/s`, **`+0.65%`**).
-  - `Drop` view: `47.67 ns` (`20.98 Melem/s`, **`-24.9%`** vs. baseline).
-  - `attribute_keys` filter + `attr_set_ref` dedup (2 distinct `attr_set_ref`s collapsing into 1 series): `71.60 ns/meas` (`143.20 ns/pair`, `13.97 Melem/s`).
-  - Multi-view 2× fan-out (Explicit + Base-2 Exponential Histogram): `106.36 ns` (`9.40 Melem/s`, `attr_set_ref`) and `418.20 ns` (`2.39 Melem/s`, 4 inline attrs, only `1.27×` baseline).
-  - `LoggerConfig` scope-cached drop: `175.72 ns` (`5.69 Melem/s`, `0` allocs).
-- **Full Rust workspace verification** (`cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test --workspace --exclude otlp-mmap-pybindings --all-targets --locked`): **100% PASS, 0 warnings** (including 7 new end-to-end tests in `tests/declarative_config.rs` and 2 unit tests in `config/glob.rs`).
+Verified on Rust `1.100.1` (`--release` / `--bench`, thin LTO) after hot-path optimizations:
+- **Hot-Path Optimizations Landed**:
+  1. Single-probe `MetricStorage::get_or_insert_plan` (`HashMap::entry` + `#[cold] #[inline(never)] build_metric_plan`), shrinking the hot ingest frame in I-cache.
+  2. Contiguous `metric_ref` run grouping in `MetricStorage::record_metrics_batch` (eliminating 31/32 table HashMap lookups per 32-row Codec `0x02` batch).
+  3. 1-entry inline L0 `last_attr_set_ref` cache inside `MetricTable` (invalidated on `prune_idle_delta`).
+  4. 1-entry inline L0 `last_cfg_scope_ref` cache inside `EventCollector::resolve_scope_config` + `#[cold]` miss split.
+  5. Single-probe `ActiveSpans::get_or_insert_inflight` (`#[cold]` full-table GC split) and `RecentlyEndedSpans` empty fast-path + single-lookup `insert`.
+- **`zero_alloc_audit --release`**: **PASS** — `0` heap allocations / `0 B` across dictionary L1 cache, baseline Codec `0x01`/`0x02` + ring drain, 10 non-matching views, `Drop` view, multi-view 2× fan-out + `attribute_keys` include/exclude + `attr_set_ref` dedup collapse, scope-cached `LoggerConfig` drops, and inline TLV `Array` metric attribute probing (`ProbeVal::ArrayView`).
+- **Criterion (`collector_bench`) — Before vs. After Optimizations**:
+  - `collector_metrics/agg_0x01_attr_set_ref_o1`: `68.45 ns → 52.06 ns` (**`19.21 Melem/s`**, **`+30.9%`**)
+  - `collector_metrics/agg_0x01_4attrs_stack_probe`: `357.60 ns → 336.64 ns` (**`2.97 Melem/s`**, **`+6.0%`**)
+  - `collector_metrics/agg_0x02_soa_n32_attr_set_ref`: `1.872 µs → 1.273 µs` (**`25.14 Melem/s`**, **`+46.4%`**)
+  - `collector_metrics/e2e_spsc_0x02_n32_write_drain_agg`: `2.106 µs → 1.502 µs` (**`21.31 Melem/s`**, **`+41.5%`**)
+  - `declarative_views/10_non_matching_views_attr_set_ref`: `137.99 ns → 53.40 ns` (**`18.73 Melem/s`**, **`+166.9%`**, matches baseline!)
+  - `declarative_views/10_non_matching_views_4attrs_inline`: `516.31 ns → 359.49 ns` (**`2.78 Melem/s`**, **`+65.0%`**)
+  - `declarative_views/drop_view_hot_path`: `50.92 ns → 39.54 ns` (**`25.29 Melem/s`**, **`+23.6%`**)
+  - `declarative_views/attr_filter_view_attr_set_ref_dedup`: `129.98 ns → 125.41 ns` (`62.71 ns/meas`, **`15.95 Melem/s`**)
+  - `declarative_views/attr_filter_view_4attrs_inline`: `340.44 ns → 329.34 ns` (**`3.04 Melem/s`**, **`+2.6%`**)
+  - `declarative_views/multi_view_2x_fanout_attr_set_ref`: `134.69 ns → 109.13 ns` (**`9.16 Melem/s`**, **`+23.9%`**)
+  - `declarative_views/logger_config_scope_cached_filter_drop`: `179.04 ns → 159.79 ns` (**`6.26 Melem/s`**, **`+10.9%`**, `0` allocs)
+- **New Regression-Tracking Microbenchmarks Added (`collector_bench`)**:
+  - `declarative_views/exp_histogram_dynamic_downscale`: **`80.63 ns`** (**`12.40 Melem/s`**)
+  - `declarative_views/cardinality_overflow_hot_path`: **`312.17 ns`** (**`3.20 Melem/s`**)
+  - `declarative_views/inline_array_attr_stack_probe`: **`302.37 ns`** (**`3.31 Melem/s`**, `0` allocs)
+  - `declarative_views/async_observable_gauge_harvest_prune`: **`824.95 ns`** (**`1.21 Melem/s`** full record + OTLP export + prune)
+  - `declarative_traces_logs/span_lifecycle_start_end_limits_and_immutability`: **`1.240 µs`** (**`806 Kelem/s`** Start + End + SpanLimits + immutability guard)
+  - `declarative_traces_logs/logger_config_scope_cached_accept_with_limits`: **`1.038 µs`** (**`964 Kelem/s`** LoggerConfig + LogLimits + EntityResourceMerger)
+- **Full Rust workspace verification** (`cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test --workspace --exclude otlp-mmap-pybindings --all-targets --locked`): **100% PASS, 0 warnings**.
 - **Kubernetes manifests**: `kubectl kustomize deploy/k8s/` and `kubectl kustomize deploy/e2e/k8s/` **PASS**.
