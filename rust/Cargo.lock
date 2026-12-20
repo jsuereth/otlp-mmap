@@ -2856,6 +2856,7 @@ version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
+ "opentelemetry",
  "opentelemetry-proto",
  "otlp-mmap-collector",
  "otlp-mmap-core",

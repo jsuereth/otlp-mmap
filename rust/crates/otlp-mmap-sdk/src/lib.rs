@@ -28,6 +28,8 @@ use otlp_mmap_core::tlv::{AnyValueRef, OwnedAnyValue, OwnedTlvAttr, TlvAttrRef};
 pub use otlp_mmap_core::file::{OverflowConfig, OverflowMode};
 pub use otlp_mmap_core::layout::{FileConfig, FilePriority, SizingPreset};
 pub use otlp_mmap_core::tlv::SpanContext;
+
+pub mod otel;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::path::Path;
@@ -141,11 +143,11 @@ impl Default for SdkConfig {
 
 /// Thread-local SPSC shard leases keyed by `file_generation` so multiple SDK instances
 /// or rotations never alias shards and threads release leases automatically on exit.
-struct ThreadLocalLeases {
+pub(crate) struct ThreadLocalLeases {
     generation: u64,
-    metrics: Option<SpscShardLease>,
-    traces: Option<SpscShardLease>,
-    logs: Option<SpscShardLease>,
+    pub(crate) metrics: Option<SpscShardLease>,
+    pub(crate) traces: Option<SpscShardLease>,
+    pub(crate) logs: Option<SpscShardLease>,
     rng_state: u64,
 }
 
@@ -180,7 +182,7 @@ impl ThreadLocalLeases {
     }
 
     #[inline]
-    fn next_trace_id(&mut self) -> [u8; 16] {
+    pub(crate) fn next_trace_id(&mut self) -> [u8; 16] {
         let mut out = [0u8; 16];
         let a = self.next_u64();
         let b = self.next_u64();
@@ -193,7 +195,7 @@ impl ThreadLocalLeases {
     }
 
     #[inline]
-    fn next_span_id(&mut self) -> [u8; 8] {
+    pub(crate) fn next_span_id(&mut self) -> [u8; 8] {
         let mut a = self.next_u64();
         if a == 0 {
             a = 1;
@@ -206,7 +208,10 @@ thread_local! {
     static TL_LEASES: RefCell<Option<ThreadLocalLeases>> = const { RefCell::new(None) };
 }
 
-fn with_tl_leases<R>(writer: &MmapWriter, f: impl FnOnce(&mut ThreadLocalLeases) -> R) -> R {
+pub(crate) fn with_tl_leases<R>(
+    writer: &MmapWriter,
+    f: impl FnOnce(&mut ThreadLocalLeases) -> R,
+) -> R {
     let generation = writer.header().file_generation;
     TL_LEASES.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -221,14 +226,14 @@ fn with_tl_leases<R>(writer: &MmapWriter, f: impl FnOnce(&mut ThreadLocalLeases)
     })
 }
 
-struct MetricsBatchState {
-    builder: MetricsBatchBuilder,
+pub(crate) struct MetricsBatchState {
+    pub(crate) builder: MetricsBatchBuilder,
     scratch: Vec<u8>,
-    batch_rows: usize,
+    pub(crate) batch_rows: usize,
 }
 
 impl MetricsBatchState {
-    fn new(max_frame_size: usize, batch_rows: usize) -> Self {
+    pub(crate) fn new(max_frame_size: usize, batch_rows: usize) -> Self {
         Self {
             builder: MetricsBatchBuilder::new(max_frame_size),
             scratch: vec![0u8; max_frame_size],
@@ -236,7 +241,7 @@ impl MetricsBatchState {
         }
     }
 
-    fn flush(&mut self, writer: &MmapWriter) -> Result<(), RingWriteError> {
+    pub(crate) fn flush(&mut self, writer: &MmapWriter) -> Result<(), RingWriteError> {
         if self.builder.is_empty() {
             return Ok(());
         }
