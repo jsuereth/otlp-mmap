@@ -543,7 +543,7 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: Some("PENDING(PR-156): exemplar filtered_attributes lands in PR #156"),
+        pending_reason: None,
     },
     ScenarioDef {
         id: "F3",
@@ -555,9 +555,7 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: Some(
-            "PENDING(PR-156): SimpleFixedSizeReservoir (2 Sum/Gauge, 8 ExpHist) lands in PR #156",
-        ),
+        pending_reason: None,
     },
     ScenarioDef {
         id: "F4",
@@ -569,9 +567,7 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: Some(
-            "PENDING(PR-156): unconditional cumulative exemplar reset lands in PR #156",
-        ),
+        pending_reason: None,
     },
     // --- Suite G: Logs API, SDK & LoggerConfigurator ---
     ScenarioDef {

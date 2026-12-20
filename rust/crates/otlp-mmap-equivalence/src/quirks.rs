@@ -328,6 +328,70 @@ const BASELINE_QUIRKS: &[BaselineQuirk] = &[
         spec_ref: "OTel Trace SDK — Span Limits (Link eviction order)",
         explanation: "OTel Trace SDK leaves link eviction order implementation-defined when link_count_limit is exceeded; Go OTel SDK v1.48.0 retains the newest links (FIFO drop), whereas otlp-mmap-collector retains the earliest links (drop excess).",
     },
+    BaselineQuirk {
+        language: "go",
+        scenario_id: "F3",
+        path_contains: "metric[f3.counter].dp[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("2"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: true,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)",
+        explanation: "OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity implementation-defined; Go OTel SDK v1.48.0 sizes Sum reservoirs to runtime.NumCPU(), whereas otlp-mmap-collector uses bounded capacity 2.",
+    },
+    BaselineQuirk {
+        language: "go",
+        scenario_id: "F3",
+        path_contains: "metric[f3.gauge].dp[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("2"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: true,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)",
+        explanation: "OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity implementation-defined; Go OTel SDK v1.48.0 sizes Gauge reservoirs to runtime.NumCPU(), whereas otlp-mmap-collector uses bounded capacity 2.",
+    },
+    BaselineQuirk {
+        language: "go",
+        scenario_id: "F3",
+        path_contains: "metric[f3.exp_hist].exp_hist[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("8"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: true,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (ExponentialHistogram reservoir size)",
+        explanation: "OTel Metrics SDK leaves Base2ExponentialBucketHistogram reservoir default capacity implementation-defined; Go OTel SDK v1.48.0 sizes ExponentialHistogram reservoirs to min(max_size, 20), whereas otlp-mmap-collector uses bounded capacity 8.",
+    },
+    BaselineQuirk {
+        language: "go",
+        scenario_id: "F4",
+        path_contains: "metric[f4.counter].dp[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("0"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Metrics SDK — ExemplarReservoir.Collect (Unconditional reset on export)",
+        explanation: "OTel Metrics SDK specifies ExemplarReservoir.Collect resets stored exemplars on every export (including Cumulative); Go OTel SDK v1.48.0 FixedSizeReservoir.Collect preserves previously stored exemplars across Cumulative cycles when no new observations arrive, whereas otlp-mmap-collector resets exemplars to 0.",
+    },
     // =========================================================================
     // Node.js @opentelemetry/sdk-*
     // =========================================================================
@@ -1055,5 +1119,40 @@ mod tests {
         let (rem, matched) = apply_baseline_quirks("go", "C1", vec![rt_err.clone()]);
         assert!(matched.is_empty());
         assert_eq!(rem, vec![rt_err]);
+    }
+
+    #[test]
+    fn go_f3_and_f4_exemplar_quirks_enforce_exact_candidate_counts() {
+        let f3_ok = DiffItem {
+            path: "metrics[0].scope[conformance.f3@].metric[f3.counter].dp[[]].exemplars.len"
+                .to_owned(),
+            category: DiffCategory::ExemplarMismatch,
+            baseline: "16".to_owned(),
+            candidate: "2".to_owned(),
+            note: "reservoir size".to_owned(),
+        };
+        let f3_bad = DiffItem {
+            candidate: "1".to_owned(),
+            ..f3_ok.clone()
+        };
+        let (rem, matched) = apply_baseline_quirks("go", "F3", vec![f3_ok, f3_bad.clone()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(rem, vec![f3_bad]);
+
+        let f4_ok = DiffItem {
+            path: "metrics[0].scope[conformance.f4@].metric[f4.counter].dp[[]].exemplars.len"
+                .to_owned(),
+            category: DiffCategory::ExemplarMismatch,
+            baseline: "5".to_owned(),
+            candidate: "0".to_owned(),
+            note: "exemplar reset".to_owned(),
+        };
+        let f4_stale = DiffItem {
+            candidate: "2".to_owned(),
+            ..f4_ok.clone()
+        };
+        let (rem, matched) = apply_baseline_quirks("go", "F4", vec![f4_ok, f4_stale.clone()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(rem, vec![f4_stale]);
     }
 }
