@@ -235,6 +235,45 @@ func TestOTelProviderEndToEndAllSignals(t *testing.T) {
 	}
 }
 
+func TestSpanKindUnspecifiedDefaultsToInternal(t *testing.T) {
+	if got := mapSpanKind(trace.SpanKindUnspecified); got != mmap.SpanKindInternal {
+		t.Fatalf("mapSpanKind(SpanKindUnspecified) = %d, want %d (INTERNAL)", got, mmap.SpanKindInternal)
+	}
+
+	path := filepath.Join(t.TempDir(), "span-kind-default.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("test.tracer")
+	_, sp := tr.Start(context.Background(), "default-kind-op")
+	sp.End()
+
+	var startEv *mmap.SpanEvent
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		if ev.EventKind == mmap.SpanEventStart {
+			copyEv := ev
+			startEv = &copyEv
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	if startEv == nil {
+		t.Fatalf("expected StartSpan event")
+	}
+	if startEv.SpanKind != mmap.SpanKindInternal {
+		t.Fatalf("StartSpan SpanKind = %d, want %d (INTERNAL)", startEv.SpanKind, mmap.SpanKindInternal)
+	}
+}
+
 func TestOTelProviderConcurrentRace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "otel-race.otlp")
 	p, err := NewProvider(path, WithPreset(mmap.PresetStandard8MiB), WithResourceAttributes(attribute.String("service.name", "race-go")))

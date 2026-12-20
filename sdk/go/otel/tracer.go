@@ -172,7 +172,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 
 func mapSpanKind(k trace.SpanKind) uint8 {
 	switch k {
-	case trace.SpanKindInternal:
+	case trace.SpanKindUnspecified, trace.SpanKindInternal:
 		return mmap.SpanKindInternal
 	case trace.SpanKindServer:
 		return mmap.SpanKindServer
@@ -183,7 +183,7 @@ func mapSpanKind(k trace.SpanKind) uint8 {
 	case trace.SpanKindConsumer:
 		return mmap.SpanKindConsumer
 	default:
-		return mmap.SpanKindUnspecified
+		return mmap.SpanKindInternal
 	}
 }
 
