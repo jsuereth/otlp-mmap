@@ -205,10 +205,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
 
             println!(
-                "Equivalence summary ({}): total={}, pass={}, fail={}, pending_fail={}, pending_pass={}, skipped={}",
+                "Equivalence summary ({}): total={}, pass={}, pass_with_quirk={}, fail={}, pending_fail={}, pending_pass={}, skipped={}",
                 report.language,
                 report.total(),
                 report.passed(),
+                report.passed_with_quirk(),
                 report.failed(),
                 report.pending_failed(),
                 report.pending_passed(),

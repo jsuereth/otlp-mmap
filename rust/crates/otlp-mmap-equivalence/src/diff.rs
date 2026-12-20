@@ -1886,10 +1886,78 @@ fn run_normative_assertions(
                 "all 50 spans must be delivered during clean shutdown drain",
             );
         }
+        "C1" | "C2" => {
+            let expected_monotonic = scenario.id == "C1";
+            let metrics = all_metrics(cand);
+            assert_norm(
+                diffs,
+                !metrics.is_empty(),
+                &format!("normative.{}.metrics", scenario.id),
+                ">= 1 metric",
+                "0",
+                "expected metrics to be exported",
+            );
+            for m in metrics {
+                if let NormalizedMetricData::Sum {
+                    is_monotonic,
+                    data_points,
+                    ..
+                } = &m.data
+                {
+                    assert_norm(
+                        diffs,
+                        *is_monotonic == expected_monotonic,
+                        &format!("normative.{}.{}.is_monotonic", scenario.id, m.name),
+                        expected_monotonic.to_string(),
+                        is_monotonic.to_string(),
+                        "Sum monotonicity must match instrument kind",
+                    );
+                    for dp in data_points {
+                        let finite = dp.value.as_f64().is_some_and(f64::is_finite);
+                        assert_norm(
+                            diffs,
+                            finite,
+                            &format!("normative.{}.{}.finite", scenario.id, m.name),
+                            "finite number (NaN ignored)",
+                            format!("{:?}", dp.value),
+                            "NaN measurements MUST be ignored and never poison Sum values",
+                        );
+                    }
+                }
+            }
+        }
+        "C3" => {
+            for m in all_metrics(cand) {
+                if let NormalizedMetricData::Gauge { data_points } = &m.data {
+                    for dp in data_points {
+                        let finite = dp.value.as_f64().is_some_and(f64::is_finite);
+                        assert_norm(
+                            diffs,
+                            finite,
+                            &format!("normative.C3.{}.finite", m.name),
+                            "finite number (NaN ignored)",
+                            format!("{:?}", dp.value),
+                            "NaN measurements MUST be ignored by Gauge",
+                        );
+                    }
+                }
+            }
+        }
         "C4" => {
             for m in all_metrics(cand) {
                 if let NormalizedMetricData::Histogram { data_points, .. } = &m.data {
                     for dp in data_points {
+                        let finite_ok = dp.sum.is_none_or(f64::is_finite)
+                            && dp.min.is_none_or(f64::is_finite)
+                            && dp.max.is_none_or(f64::is_finite);
+                        assert_norm(
+                            diffs,
+                            finite_ok,
+                            &format!("normative.C4.{}.finite", m.name),
+                            "finite sum/min/max (NaN/±Inf ignored)",
+                            format!("sum={:?}, min={:?}, max={:?}", dp.sum, dp.min, dp.max),
+                            "non-finite histogram measurements MUST be ignored",
+                        );
                         if let Some(min_v) = dp.min
                             && min_v < 0.0
                         {
@@ -1912,6 +1980,17 @@ fn run_normative_assertions(
                 if let NormalizedMetricData::ExponentialHistogram { data_points, .. } = &m.data {
                     found_exp = true;
                     for dp in data_points {
+                        let finite_ok = dp.sum.is_none_or(f64::is_finite)
+                            && dp.min.is_none_or(f64::is_finite)
+                            && dp.max.is_none_or(f64::is_finite);
+                        assert_norm(
+                            diffs,
+                            finite_ok,
+                            &format!("normative.C5.{}.finite", m.name),
+                            "finite sum/min/max (NaN/±Inf ignored)",
+                            format!("sum={:?}, min={:?}, max={:?}", dp.sum, dp.min, dp.max),
+                            "non-finite exponential histogram measurements MUST be ignored",
+                        );
                         assert_norm(
                             diffs,
                             dp.positive.bucket_counts.len() <= 20,

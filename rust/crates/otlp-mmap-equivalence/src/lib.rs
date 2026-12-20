@@ -6,6 +6,7 @@
 pub mod capture;
 pub mod diff;
 pub mod normalize;
+pub mod quirks;
 pub mod report;
 pub mod runner;
 pub mod scenarios;

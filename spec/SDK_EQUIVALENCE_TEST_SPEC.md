@@ -94,7 +94,7 @@ The Rust harness (`otlp-mmap-equivalence`) orchestrates any language runner thro
    - Harness spawns `<runner-binary> --mode mmap --scenario <ID> --mmap-file <file> --mmap-dir <dir> --config <yaml>` with scenario `extra_env`.
    - After the runner exits cleanly, the harness allows one short periodic flush window, sends `SIGTERM` to `otlp-mmap-collector`, waits for graceful drain exit, and drains `Capture B`.
 3. **Comparison & Reporting**:
-   - Harness normalizes `Capture A` and `Capture B`, runs structural diffing + normative assertions, classifies status (`PASS`, `FAIL`, `PENDING_FAIL`, `PENDING_PASS`, `SKIPPED`), and writes Markdown + HTML reports.
+   - Harness normalizes `Capture A` and `Capture B`, runs structural diffing + normative assertions + per-SDK baseline quirk classification, classifies status (`PASS`, `PASS_WITH_BASELINE_QUIRK`, `FAIL`, `PENDING_FAIL`, `PENDING_PASS`, `SKIPPED`), and writes Markdown + HTML reports.
 
 ### Deterministic Multi-Cycle Flushing
 
@@ -122,7 +122,23 @@ Before diffing `ExportTraceServiceRequest`, `ExportMetricsServiceRequest`, and `
 
 ---
 
-## 4. Pending / Known-Gap Tracking Policy
+## 4. Pending Gaps & Per-SDK Baseline Quirks Policy
+
+### 4.1 Per-SDK Baseline Quirks (`PASS_WITH_BASELINE_QUIRK`)
+
+Because each language's official Reference OpenTelemetry SDK may violate a normative OTel `MUST` requirement or choose a different implementation-defined / `SHOULD` behavior than `otlp-mmap`, the comparator maintains a strict, versioned per-language quirk registry (`rust/crates/otlp-mmap-equivalence/src/quirks.rs`) with two classifications:
+
+| `QuirkKind` | Meaning |
+| :--- | :--- |
+| **`UpstreamSdkSpecViolation`** | The upstream reference SDK violates a normative OTel `MUST` requirement (for example, allowing `NaN` to poison `Sum` values or emitting `Histogram.sum` when negative values are recorded) while `otlp-mmap` satisfies the specification. |
+| **`SpecOptionalOrShould`** | The OTel specification leaves a choice implementation-defined (such as event/link limit eviction order) or specifies a `SHOULD` behavior that `otlp-mmap` enforces and the reference SDK does not. |
+
+**Safety Invariant**:
+- A registered `BaselineQuirk` may **ONLY** reclassify a baseline-vs-candidate differential `DiffItem`. It **NEVER** masks a `NormativeViolation`, `RuntimeError`, or any unmatched differential discrepancy.
+- A scenario is classified as `PASS_WITH_BASELINE_QUIRK` (rendered as `PASS (SDK Quirk)` and counted as passing in CI) **if and only if** Candidate B passes 100% of normative specification assertions AND every baseline-vs-candidate discrepancy matches a registered quirk for that `(language, scenario_id)`.
+- Every matched quirk stays prominently visible in both Markdown and HTML reports with exact `Baseline A` vs. `Candidate B` values, `QuirkKind`, `spec_ref`, and explanation.
+
+### 4.2 Pending / Known-Gap Tracking Policy
 
 Remaining P1 specification nuances are tracked explicitly as **pending** scenarios rather than silently ignored:
 
@@ -243,12 +259,13 @@ otlp-mmap-equivalence run \
 ```
 
 1. **Markdown Report (`--report-md`)**:
-   - Executive scorecard table (Total, Pass, Fail, Pending Fail, Pending Pass, Skipped, Pass Rate, Total Duration).
-   - Suite-by-suite summary table (`ID | Suite | Scenario | Status | Diffs | Duration | Pending Note`).
+   - Executive scorecard table (Total, Pass, Pass (SDK Quirk), Fail, Pending Fail, Pending Pass, Skipped, Active Pass Rate, Total Duration).
+   - Suite-by-suite summary table (`ID | Suite | Scenario | Status | Diffs | Duration | Pending / Quirk Note`).
+   - Dedicated **Baseline SDK Quirks & OTel Spec Divergences** table (`Scenario | Kind | OTel Spec Ref | Baseline A | Candidate B | Explanation`) documenting every `PASS_WITH_BASELINE_QUIRK` match.
    - Detailed per-discrepancy sections for every `FAIL` and `PENDING_FAIL` scenario listing exact structural diff items (`path`, `category`, `baseline`, `candidate`, `note`) plus truncated normalized OTLP JSON snapshots.
 2. **Self-Contained HTML Report (`--report-html`)**:
    - Single standalone `.html` file with zero external asset dependencies (inline CSS + JS).
-   - Interactive filter pills (**All** / **Fail** / **Pending** / **Pass**), suite summary cards, and expandable `<details>` diff panels showing color-coded `- Baseline` vs. `+ Candidate` lines alongside side-by-side normalized OTLP JSON.
+   - Interactive filter pills (**All** / **Fail** / **SDK Quirk** / **Pending** / **Pass** / **Skipped**), suite summary cards, and expandable `<details>` panels showing both color-coded `- Baseline` vs. `+ Candidate` diff lines, distinct `Upstream SDK Spec Violation` vs. `Spec SHOULD / Optional` quirk callouts, and side-by-side normalized OTLP JSON.
 
 ---
 

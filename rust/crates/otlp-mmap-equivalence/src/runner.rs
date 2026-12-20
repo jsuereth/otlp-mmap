@@ -7,6 +7,7 @@
 
 use crate::capture::{CaptureProtocol, CaptureServer, CapturedTelemetry};
 use crate::diff::{DiffCategory, DiffItem, compare_scenario};
+use crate::quirks::{QuirkMatch, apply_baseline_quirks};
 use crate::scenarios::{ScenarioDef, Suite, all_scenarios, find_scenario};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,9 @@ use tokio::process::Command;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ScenarioStatus {
     Pass,
+    /// Candidate B satisfied all normative OTel spec assertions, and every differential
+    /// discrepancy against Baseline A is a verified upstream reference SDK quirk.
+    PassWithBaselineQuirk,
     Fail,
     PendingFail,
     PendingPass,
@@ -31,6 +35,19 @@ impl ScenarioStatus {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pass => "PASS",
+            Self::PassWithBaselineQuirk => "PASS_WITH_BASELINE_QUIRK",
+            Self::Fail => "FAIL",
+            Self::PendingFail => "PENDING_FAIL",
+            Self::PendingPass => "PENDING_PASS",
+            Self::Skipped => "SKIPPED",
+        }
+    }
+
+    /// Human-readable status text for Markdown / HTML tables.
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::PassWithBaselineQuirk => "PASS (SDK Quirk)",
             Self::Fail => "FAIL",
             Self::PendingFail => "PENDING_FAIL",
             Self::PendingPass => "PENDING_PASS",
@@ -50,6 +67,8 @@ pub struct ScenarioReport {
     pub pending_reason: Option<String>,
     pub duration_ms: u64,
     pub diffs: Vec<DiffItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_quirks: Vec<QuirkMatch>,
     pub baseline_json: Option<String>,
     pub candidate_json: Option<String>,
     pub error: Option<String>,
@@ -77,6 +96,10 @@ impl EquivalenceReport {
 
     pub fn passed(&self) -> usize {
         self.count(ScenarioStatus::Pass)
+    }
+
+    pub fn passed_with_quirk(&self) -> usize {
+        self.count(ScenarioStatus::PassWithBaselineQuirk)
     }
 
     pub fn failed(&self) -> usize {
@@ -158,6 +181,7 @@ pub async fn run_suite(opts: &RunOptions) -> Result<EquivalenceReport> {
                 pending_reason: sc.pending_reason.map(str::to_owned),
                 duration_ms: 0,
                 diffs: Vec::new(),
+                matched_quirks: Vec::new(),
                 baseline_json: None,
                 candidate_json: None,
                 error: None,
@@ -226,15 +250,20 @@ async fn run_one_scenario(opts: &RunOptions, sc: &ScenarioDef) -> ScenarioReport
             }
         };
 
-    // 3. Semantic diff + normative assertions.
+    // 3. Semantic diff + normative assertions + per-SDK baseline quirk classification.
     let cmp = compare_scenario(sc, baseline.as_ref(), &candidate);
+    let (remaining_diffs, matched_quirks) = apply_baseline_quirks(&opts.language, sc.id, cmp.diffs);
     let baseline_json = cmp
         .normalized_baseline
         .as_ref()
         .and_then(|b| serde_json::to_string_pretty(b).ok());
     let candidate_json = serde_json::to_string_pretty(&cmp.normalized_candidate).ok();
 
-    let status = classify_status(sc.pending_reason.is_some(), cmp.diffs.is_empty());
+    let status = classify_status(
+        sc.pending_reason.is_some(),
+        remaining_diffs.is_empty(),
+        !matched_quirks.is_empty(),
+    );
 
     ScenarioReport {
         id: sc.id.to_owned(),
@@ -244,19 +273,25 @@ async fn run_one_scenario(opts: &RunOptions, sc: &ScenarioDef) -> ScenarioReport
         status,
         pending_reason: sc.pending_reason.map(str::to_owned),
         duration_ms: start.elapsed().as_millis() as u64,
-        diffs: cmp.diffs,
+        diffs: remaining_diffs,
+        matched_quirks,
         baseline_json,
         candidate_json,
         error: None,
     }
 }
 
-pub(crate) fn classify_status(is_pending: bool, passed: bool) -> ScenarioStatus {
-    match (is_pending, passed) {
-        (false, true) => ScenarioStatus::Pass,
-        (false, false) => ScenarioStatus::Fail,
-        (true, true) => ScenarioStatus::PendingPass,
-        (true, false) => ScenarioStatus::PendingFail,
+pub(crate) fn classify_status(
+    is_pending: bool,
+    remaining_diffs_empty: bool,
+    has_matched_quirks: bool,
+) -> ScenarioStatus {
+    match (is_pending, remaining_diffs_empty, has_matched_quirks) {
+        (false, true, false) => ScenarioStatus::Pass,
+        (false, true, true) => ScenarioStatus::PassWithBaselineQuirk,
+        (false, false, _) => ScenarioStatus::Fail,
+        (true, true, _) => ScenarioStatus::PendingPass,
+        (true, false, _) => ScenarioStatus::PendingFail,
     }
 }
 
@@ -281,6 +316,7 @@ fn runtime_error_report(sc: &ScenarioDef, start: Instant, msg: String) -> Scenar
             candidate: "execution error".to_owned(),
             note: msg.clone(),
         }],
+        matched_quirks: Vec::new(),
         baseline_json: None,
         candidate_json: None,
         error: Some(msg),
@@ -467,10 +503,22 @@ mod tests {
 
     #[test]
     fn status_classification_and_exit_gating() {
-        assert_eq!(classify_status(false, true), ScenarioStatus::Pass);
-        assert_eq!(classify_status(false, false), ScenarioStatus::Fail);
-        assert_eq!(classify_status(true, true), ScenarioStatus::PendingPass);
-        assert_eq!(classify_status(true, false), ScenarioStatus::PendingFail);
+        assert_eq!(classify_status(false, true, false), ScenarioStatus::Pass);
+        assert_eq!(
+            classify_status(false, true, true),
+            ScenarioStatus::PassWithBaselineQuirk
+        );
+        assert_eq!(classify_status(false, false, false), ScenarioStatus::Fail);
+        // Any remaining diff (or normative violation) MUST keep status Fail even when quirks matched.
+        assert_eq!(classify_status(false, false, true), ScenarioStatus::Fail);
+        assert_eq!(
+            classify_status(true, true, false),
+            ScenarioStatus::PendingPass
+        );
+        assert_eq!(
+            classify_status(true, false, false),
+            ScenarioStatus::PendingFail
+        );
 
         let report = EquivalenceReport {
             language: "go".to_owned(),
@@ -488,6 +536,21 @@ mod tests {
                     pending_reason: None,
                     duration_ms: 10,
                     diffs: vec![],
+                    matched_quirks: vec![],
+                    baseline_json: None,
+                    candidate_json: None,
+                    error: None,
+                },
+                ScenarioReport {
+                    id: "C1".to_owned(),
+                    suite: Suite::C,
+                    title: "C1".to_owned(),
+                    config_file: "default_otlp.yaml".to_owned(),
+                    status: ScenarioStatus::PassWithBaselineQuirk,
+                    pending_reason: None,
+                    duration_ms: 15,
+                    diffs: vec![],
+                    matched_quirks: vec![],
                     baseline_json: None,
                     candidate_json: None,
                     error: None,
@@ -501,12 +564,15 @@ mod tests {
                     pending_reason: Some("P1-utf8".to_owned()),
                     duration_ms: 20,
                     diffs: vec![],
+                    matched_quirks: vec![],
                     baseline_json: None,
                     candidate_json: None,
                     error: None,
                 },
             ],
         };
+        assert_eq!(report.passed(), 1);
+        assert_eq!(report.passed_with_quirk(), 1);
         assert!(report.is_success(false));
         assert!(!report.is_success(true));
     }
