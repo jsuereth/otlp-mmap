@@ -5,13 +5,18 @@ import type {
   LoggerProvider,
   LogRecord,
 } from '@opentelemetry/api-logs';
-import type { OtlpMmapClient } from './client.js';
+import { canonicalScopeAttrsKey, type OtlpMmapClient } from './client.js';
 import { MmapSpan } from './trace.js';
 import { spanContextHexToIdBuf24, timeInputToUnixNanoOpt } from './types.js';
 
 export interface ExtendedLogRecord extends LogRecord {
   /** Optional OTel LogRecord eventName (also supported in @opentelemetry/api >= 1.10). */
   eventName?: string;
+}
+
+export interface ExtendedLoggerOptions extends LoggerOptions {
+  /** Instrumentation scope attributes (@opentelemetry/api-logs >= 0.205 uses `attributes`). */
+  attributes?: Record<string, unknown>;
 }
 
 export class MmapLogger implements Logger {
@@ -151,12 +156,21 @@ export class MmapLoggerProvider implements LoggerProvider {
     this.client = client;
   }
 
-  getLogger(name: string, version?: string, options?: LoggerOptions): Logger {
+  getLogger(name: string, version?: string, options?: ExtendedLoggerOptions): Logger {
     const schemaUrl = options?.schemaUrl ?? '';
-    const key = `${name}\0${version ?? ''}\0${schemaUrl}`;
+    const scopeAttrs = (options?.attributes ?? options?.scopeAttributes) as
+      | Record<string, unknown>
+      | undefined;
+    const attrKey = canonicalScopeAttrsKey(scopeAttrs);
+    const key = `${name}\0${version ?? ''}\0${schemaUrl}\0${attrKey}`;
     let logger = this.loggers.get(key);
     if (!logger) {
-      const scopeRef = this.client.getScopeRef(name, version ?? '', schemaUrl);
+      const scopeRef = this.client.getScopeRef(
+        name,
+        version ?? '',
+        schemaUrl,
+        attrKey.length > 0 ? scopeAttrs : undefined,
+      );
       logger = new MmapLogger(this.client, scopeRef);
       this.loggers.set(key, logger);
     }

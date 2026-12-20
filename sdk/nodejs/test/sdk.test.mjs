@@ -709,4 +709,89 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
         { timeout: 3000 },
       );
     }));
+
+  it('preserves InstrumentationScope attributes in LoggerProvider.getLogger without scope cache collisions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'otlp-mmap-scope-attrs-'));
+    const file = join(dir, 'scope-attrs.otlp');
+    try {
+      const sdk = initOtlpMmap({
+        path: file,
+        preset: 'light',
+        resource: { serviceName: 'scope-svc' },
+        observableIntervalMs: 0,
+      });
+
+      // Same name+version on Tracer (no attrs) vs Logger (with attributes & scopeAttributes)
+      const tracer = sdk.tracerProvider.getTracer('conformance.a1', '1.0.0');
+      tracer.startSpan('plain-span').end();
+
+      const loggerAttrs = sdk.loggerProvider.getLogger('conformance.a1', '1.0.0', {
+        attributes: {
+          'scope.str': 'hello',
+          'scope.int': 42,
+          'scope.arr': ['a', 'b'],
+        },
+      });
+      // Re-fetching with reordered keys must return the same cached Logger instance
+      const loggerAttrsReordered = sdk.loggerProvider.getLogger('conformance.a1', '1.0.0', {
+        attributes: {
+          'scope.arr': ['a', 'b'],
+          'scope.int': 42,
+          'scope.str': 'hello',
+        },
+      });
+      assert.strictEqual(loggerAttrs, loggerAttrsReordered);
+
+      // Different attribute values must produce a distinct Logger & Scope entry
+      const loggerOther = sdk.loggerProvider.getLogger('conformance.a1', '1.0.0', {
+        attributes: { 'scope.tag': 'v2' },
+      });
+      assert.notStrictEqual(loggerAttrs, loggerOther);
+
+      // Legacy @opentelemetry/api-logs scopeAttributes option must also be preserved
+      const loggerLegacy = sdk.loggerProvider.getLogger('conformance.legacy', '1.0.0', {
+        scopeAttributes: { 'scope.legacy': true },
+      });
+
+      loggerAttrs.emit({ severityNumber: SeverityNumber.INFO, body: 'with-attrs' });
+      loggerOther.emit({ severityNumber: SeverityNumber.INFO, body: 'with-other' });
+      loggerLegacy.emit({ severityNumber: SeverityNumber.INFO, body: 'with-legacy' });
+
+      await sdk.shutdown();
+
+      const snap = native.drainMmapFile(file, true);
+      const strings = new Map(
+        snap.dictEntries.filter((e) => e.kind === DictKind.STRING).map((e) => [e.ref, e.value]),
+      );
+      const scopes = new Map(
+        snap.dictEntries.filter((e) => e.kind === DictKind.SCOPE).map((e) => [e.ref, e]),
+      );
+
+      assert.equal(snap.logsFrames.length, 3);
+      const log0 = native.decodeLogEventFrame(snap.logsFrames[0].rawFrame);
+      const log1 = native.decodeLogEventFrame(snap.logsFrames[1].rawFrame);
+      const log2 = native.decodeLogEventFrame(snap.logsFrames[2].rawFrame);
+      const span0 = native.decodeSpanEventFrame(snap.tracesFrames[0].rawFrame);
+
+      assert.notEqual(log0.scopeRef, span0.scopeRef, 'logger with attrs must not reuse plain tracer scopeRef');
+      assert.notEqual(log0.scopeRef, log1.scopeRef, 'distinct logger scope attributes must get distinct scopeRefs');
+
+      const attrsOf = (scopeRef) => {
+        const entry = scopes.get(scopeRef);
+        assert.ok(entry, `missing scope entry for ref ${scopeRef}`);
+        return Object.fromEntries(entry.attributes.map((a) => [strings.get(a.keyRef), a.value]));
+      };
+
+      assert.deepEqual(attrsOf(span0.scopeRef), {});
+      assert.deepEqual(attrsOf(log0.scopeRef), {
+        'scope.str': 'hello',
+        'scope.int': 42,
+        'scope.arr': ['a', 'b'],
+      });
+      assert.deepEqual(attrsOf(log1.scopeRef), { 'scope.tag': 'v2' });
+      assert.deepEqual(attrsOf(log2.scopeRef), { 'scope.legacy': true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
