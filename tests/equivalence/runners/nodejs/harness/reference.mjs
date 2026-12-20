@@ -421,6 +421,10 @@ export function buildReferenceMeterProvider(resource, doc, metricExporter, multi
     if (typeof r.timeout === 'number' && r.timeout > 0) {
       exportTimeoutMillis = r.timeout;
     }
+    // @opentelemetry/sdk-metrics throws if exportIntervalMillis < exportTimeoutMillis.
+    if (exportTimeoutMillis !== undefined && exportIntervalMillis < exportTimeoutMillis) {
+      exportIntervalMillis = exportTimeoutMillis;
+    }
     cardinalityLimits = mapCardinalityLimits(r.cardinality_limits);
   }
 
