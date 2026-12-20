@@ -830,3 +830,68 @@ def test_demo_script_normal_mode(tmp_path: Path) -> None:
     assert all(l["event_name"] == "demo.log" for l in drained["logs"])
     assert all(l["severity_number"] == 9 for l in drained["logs"])
     assert all(l["body"].startswith("hello from python ") for l in drained["logs"])
+
+
+def test_metric_array_attributes_interned_and_decoded_as_array(tmp_path: Path) -> None:
+    """Array-valued metric attributes must intern into AttributeSet and decode as TLV Arrays."""
+    mmap_file = str(tmp_path / "metric_arrays.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="arr-svc", preset="standard")
+    meter = sdk.meter_provider.get_meter("arr.meter", "1.0")
+    ctr = meter.create_counter("arr.counter")
+
+    attrs = {
+        "str_arr": ["one", "two", ""],
+        "bool_arr": [True, False, True],
+        "int_arr": [-1, 0, 42],
+        "float_arr": [-1.5, 0.0, 2.25],
+    }
+    ctr.add(1, attrs)
+    entries_after_first = sdk.client.dict_num_entries()
+    # Equivalent tuple/list sequence must hit the same AttributeSet cache entry
+    ctr.add(
+        2,
+        {
+            "str_arr": ("one", "two", ""),
+            "bool_arr": (True, False, True),
+            "int_arr": (-1, 0, 42),
+            "float_arr": (-1.5, 0.0, 2.25),
+        },
+    )
+    assert sdk.client.dict_num_entries() == entries_after_first
+    sdk.shutdown()
+
+    reader = native.TestReader(mmap_file)
+    drained = reader.drain_all()
+    rows = drained["metrics"]
+    assert len(rows) == 2
+    assert rows[0]["codec_id"] == 0x02
+    assert rows[0]["attr_set_ref"] is not None
+    assert rows[0]["attr_set_ref"] == rows[1]["attr_set_ref"]
+    assert rows[0]["inline_attributes"] == {}
+
+    decoded = rows[0]["attributes"]
+    assert decoded["str_arr"] == ["one", "two", ""]
+    assert decoded["bool_arr"] == [True, False, True]
+    assert all(type(v) is bool for v in decoded["bool_arr"])
+    assert decoded["int_arr"] == [-1, 0, 42]
+    assert all(type(v) is int for v in decoded["int_arr"])
+    assert decoded["float_arr"] == pytest.approx([-1.5, 0.0, 2.25])
+
+    # Also verify Codec 0x02 inline path (cache disabled) still decodes as list, not bytes.
+    inline_file = str(tmp_path / "metric_arrays_inline.otlp")
+    sdk_inline = OtlpMmapSdk(
+        inline_file,
+        service_name="arr-inline-svc",
+        preset="standard",
+        max_cached_attr_sets=0,
+    )
+    sdk_inline.meter_provider.get_meter("arr.meter").create_counter("arr.inline").add(
+        1, {"tags": ["a", "b"], "nums": [1, 2, 3]}
+    )
+    sdk_inline.shutdown()
+
+    inline_rows = native.TestReader(inline_file).drain_all()["metrics"]
+    assert len(inline_rows) == 1
+    assert inline_rows[0]["codec_id"] == 0x02
+    assert inline_rows[0]["attr_set_ref"] is None
+    assert inline_rows[0]["attributes"] == {"tags": ["a", "b"], "nums": [1, 2, 3]}
