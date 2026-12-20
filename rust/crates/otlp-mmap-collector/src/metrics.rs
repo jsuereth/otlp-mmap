@@ -661,6 +661,10 @@ enum ProbeVal<'a> {
     DoubleBits(u64),
     Bytes(&'a [u8]),
     ValueRef(u64),
+    ArrayView { count: u16, raw: &'a [u8] },
+    KvListView { count: u16, raw: &'a [u8] },
+    OwnedArray(&'a [OwnedAnyValue]),
+    OwnedKvList(&'a [OwnedTlvAttr]),
 }
 
 impl<'a> ProbeVal<'a> {
@@ -674,7 +678,8 @@ impl<'a> ProbeVal<'a> {
             AnyValueView::Double(d) => Self::DoubleBits(d.to_bits()),
             AnyValueView::Bytes(b) => Self::Bytes(b),
             AnyValueView::ValueRef(r) => Self::ValueRef(r),
-            AnyValueView::Array { raw, .. } | AnyValueView::KvList { raw, .. } => Self::Bytes(raw),
+            AnyValueView::Array { count, raw } => Self::ArrayView { count, raw },
+            AnyValueView::KvList { count, raw } => Self::KvListView { count, raw },
         }
     }
 
@@ -688,12 +693,21 @@ impl<'a> ProbeVal<'a> {
             OwnedAnyValue::Double(d) => Self::DoubleBits(d.to_bits()),
             OwnedAnyValue::Bytes(b) => Self::Bytes(b.as_slice()),
             OwnedAnyValue::ValueRef(r) => Self::ValueRef(*r),
-            OwnedAnyValue::Array(_) | OwnedAnyValue::KvList(_) => Self::Empty,
+            OwnedAnyValue::Array(items) => Self::OwnedArray(items.as_slice()),
+            OwnedAnyValue::KvList(items) => Self::OwnedKvList(items.as_slice()),
         }
     }
 
     #[inline]
     fn hash_into(&self, h: &mut AHasher) {
+        self.hash_into_depth(h, 0);
+    }
+
+    fn hash_into_depth(&self, h: &mut AHasher, depth: usize) {
+        if depth > 16 {
+            0xFFu8.hash(h);
+            return;
+        }
         match *self {
             Self::Empty => 0u8.hash(h),
             Self::Str(s) => {
@@ -720,11 +734,52 @@ impl<'a> ProbeVal<'a> {
                 6u8.hash(h);
                 r.hash(h);
             }
+            Self::ArrayView { count, raw } => {
+                7u8.hash(h);
+                (count as usize).hash(h);
+                if let Some(iter) = (AnyValueView::Array { count, raw }).array_iter() {
+                    for elem in iter.flatten() {
+                        Self::from_view(&elem).hash_into_depth(h, depth + 1);
+                    }
+                }
+            }
+            Self::OwnedArray(items) => {
+                7u8.hash(h);
+                items.len().hash(h);
+                for elem in items {
+                    Self::from_owned(elem).hash_into_depth(h, depth + 1);
+                }
+            }
+            Self::KvListView { count, raw } => {
+                8u8.hash(h);
+                (count as usize).hash(h);
+                if let Some(iter) = (AnyValueView::KvList { count, raw }).kvlist_iter() {
+                    for attr in iter.flatten() {
+                        attr.key_ref.hash(h);
+                        Self::from_view(&attr.value).hash_into_depth(h, depth + 1);
+                    }
+                }
+            }
+            Self::OwnedKvList(items) => {
+                8u8.hash(h);
+                items.len().hash(h);
+                for attr in items {
+                    attr.key_ref.hash(h);
+                    Self::from_owned(&attr.value).hash_into_depth(h, depth + 1);
+                }
+            }
         }
     }
 
     #[inline]
     fn eq_owned(&self, other: &OwnedAnyValue) -> bool {
+        self.eq_owned_depth(other, 0)
+    }
+
+    fn eq_owned_depth(&self, other: &OwnedAnyValue, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
         match (*self, other) {
             (Self::Empty, OwnedAnyValue::Empty) => true,
             (Self::Str(a), OwnedAnyValue::String(b)) => a == b.as_str(),
@@ -733,6 +788,49 @@ impl<'a> ProbeVal<'a> {
             (Self::DoubleBits(a), OwnedAnyValue::Double(b)) => a == b.to_bits(),
             (Self::Bytes(a), OwnedAnyValue::Bytes(b)) => a == b.as_slice(),
             (Self::ValueRef(a), OwnedAnyValue::ValueRef(b)) => a == *b,
+            (Self::OwnedArray(a), OwnedAnyValue::Array(b)) => a == b.as_slice(),
+            (Self::OwnedKvList(a), OwnedAnyValue::KvList(b)) => a == b.as_slice(),
+            (Self::ArrayView { count, raw }, OwnedAnyValue::Array(b)) => {
+                if count as usize != b.len() {
+                    return false;
+                }
+                let Some(mut iter) = (AnyValueView::Array { count, raw }).array_iter() else {
+                    return false;
+                };
+                for expected in b {
+                    match iter.next() {
+                        Some(Ok(actual)) => {
+                            if !Self::from_view(&actual).eq_owned_depth(expected, depth + 1) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                iter.next().is_none()
+            }
+            (Self::KvListView { count, raw }, OwnedAnyValue::KvList(b)) => {
+                if count as usize != b.len() {
+                    return false;
+                }
+                let Some(mut iter) = (AnyValueView::KvList { count, raw }).kvlist_iter() else {
+                    return false;
+                };
+                for expected in b {
+                    match iter.next() {
+                        Some(Ok(actual)) => {
+                            if actual.key_ref != expected.key_ref
+                                || !Self::from_view(&actual.value)
+                                    .eq_owned_depth(&expected.value, depth + 1)
+                            {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                iter.next().is_none()
+            }
             _ => false,
         }
     }
@@ -746,6 +844,14 @@ impl<'a> ProbeVal<'a> {
             Self::DoubleBits(bits) => OwnedAnyValue::Double(f64::from_bits(bits)),
             Self::Bytes(b) => OwnedAnyValue::Bytes(b.to_vec()),
             Self::ValueRef(r) => OwnedAnyValue::ValueRef(r),
+            Self::ArrayView { count, raw } => (AnyValueView::Array { count, raw })
+                .to_owned_value()
+                .unwrap_or(OwnedAnyValue::Empty),
+            Self::KvListView { count, raw } => (AnyValueView::KvList { count, raw })
+                .to_owned_value()
+                .unwrap_or(OwnedAnyValue::Empty),
+            Self::OwnedArray(items) => OwnedAnyValue::Array(items.to_vec()),
+            Self::OwnedKvList(items) => OwnedAnyValue::KvList(items.to_vec()),
         }
     }
 }
@@ -3086,5 +3192,144 @@ mod tests {
         } else {
             panic!("expected single table for async.temp");
         }
+    }
+
+    #[test]
+    fn inline_array_metric_attrs_decode_as_array_and_dedup_with_attribute_set() {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
+        use otlp_mmap_core::dict_codec::AttributeSetEntry;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("inline_array_attrs.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+
+        let k_tags = d.intern_string("tags").unwrap();
+        let scope_name = d.intern_string("array.scope").unwrap();
+        let res = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let scope = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res,
+                name_ref: scope_name,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+        let m_ref = d
+            .write_metric_ref(&MetricRefEntry {
+                scope_ref: scope,
+                name_ref: d.intern_string("array.counter").unwrap(),
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 1_000,
+                temporality: Temporality::Cumulative,
+                aggregation: AggregationConfig::Sum { is_monotonic: true },
+                is_async: false,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![],
+            })
+            .unwrap();
+        let aset_ref = d
+            .write_attribute_set(&AttributeSetEntry {
+                attributes: vec![OwnedTlvAttr {
+                    key_ref: k_tags as u64,
+                    value: OwnedAnyValue::Array(vec![
+                        OwnedAnyValue::String("a".into()),
+                        OwnedAnyValue::String("b".into()),
+                    ]),
+                }],
+            })
+            .unwrap();
+
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1_000);
+
+        // 1. Record inline Array attribute (uncached path) -> +3
+        let mut buf = [0u8; 256];
+        let arr_elems = [AnyValueRef::String("a"), AnyValueRef::String("b")];
+        let inline_attrs = [TlvAttrRef::new(
+            k_tags as u64,
+            AnyValueRef::Array(&arr_elems),
+        )];
+        let n1 = encode_measurement(
+            &mut buf,
+            &MeasurementWrite {
+                metric_ref: m_ref,
+                time_unix_nano: 1_500,
+                value: MetricValue::Int(3),
+                no_recorded_value: false,
+                attr_set_ref: None,
+                span_context: None,
+                attrs: &inline_attrs,
+            },
+        )
+        .unwrap();
+        storage.record_measurement_view(&decode_measurement(&buf[..n1]).unwrap(), dict);
+
+        // 2. Record matching AttributeSet entry -> +4 (must merge into the exact same series = 7!)
+        let n2 = encode_measurement(
+            &mut buf,
+            &MeasurementWrite {
+                metric_ref: m_ref,
+                time_unix_nano: 1_600,
+                value: MetricValue::Int(4),
+                no_recorded_value: false,
+                attr_set_ref: Some(aset_ref),
+                span_context: None,
+                attrs: &[],
+            },
+        )
+        .unwrap();
+        storage.record_measurement_view(&decode_measurement(&buf[..n2]).unwrap(), dict);
+
+        let exported = storage.export_otlp(dict, 2_000).unwrap();
+        let Data::Sum(sum) = exported.resource_metrics[0].scope_metrics[0].metrics[0]
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Sum");
+        };
+        assert_eq!(
+            sum.data_points.len(),
+            1,
+            "inline Array and dictionary AttributeSet Array must hash & merge into 1 series"
+        );
+        assert_eq!(
+            sum.data_points[0].value,
+            Some(number_data_point::Value::AsInt(7))
+        );
+        assert_eq!(sum.data_points[0].attributes.len(), 1);
+        assert_eq!(sum.data_points[0].attributes[0].key, "tags");
+        let Some(ProtoValue::ArrayValue(arr)) = sum.data_points[0].attributes[0]
+            .value
+            .as_ref()
+            .and_then(|v| v.value.as_ref())
+        else {
+            panic!(
+                "expected ArrayValue (not BytesValue), got {:?}",
+                sum.data_points[0].attributes[0].value
+            );
+        };
+        assert_eq!(arr.values.len(), 2);
+        assert_eq!(
+            arr.values[0].value,
+            Some(ProtoValue::StringValue("a".into()))
+        );
+        assert_eq!(
+            arr.values[1].value,
+            Some(ProtoValue::StringValue("b".into()))
+        );
     }
 }
