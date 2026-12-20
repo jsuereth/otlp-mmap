@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "otlp-mmap-rust-equivalence-runner"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+description = "Differential SDK equivalence runner comparing opentelemetry_sdk + opentelemetry-otlp against otlp-mmap-sdk"
+
+[[bin]]
+name = "rust-equivalence-runner"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "rt-tokio", "spec_unstable_metrics_views"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "trace", "metrics", "logs"] }
+otlp-mmap-sdk = { path = "../../../../rust/crates/otlp-mmap-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
