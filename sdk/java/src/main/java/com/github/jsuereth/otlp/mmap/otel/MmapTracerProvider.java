@@ -435,6 +435,7 @@ public final class MmapTracerProvider implements TracerProvider {
             long traceIdLo = 0L;
             long parentSpanId = 0L;
             boolean hasParent = false;
+            boolean parentIsRemote = false;
             TraceState traceState = TraceState.getDefault();
 
             if (!noParent) {
@@ -456,6 +457,7 @@ public final class MmapTracerProvider implements TracerProvider {
                             traceIdLo = OtelConverters.getBigEndianLong(pt, 8);
                             parentSpanId = OtelConverters.getBigEndianLong(ps, 0);
                             hasParent = true;
+                            parentIsRemote = psc.isRemote();
                             traceState = psc.getTraceState();
                         }
                     }
@@ -474,6 +476,8 @@ public final class MmapTracerProvider implements TracerProvider {
             String traceStateStr = OtelConverters.formatTraceState(traceState);
             long startNs = startTimeNanos != 0L ? startTimeNanos : MmapConfig.currentEpochNanos();
             int wireKind = OtelConverters.toWireSpanKind(spanKind);
+            int spanFlags = OtelConverters.SPAN_FLAG_SAMPLED_LOCAL
+                    | (parentIsRemote ? OtelConverters.SPAN_FLAG_IS_REMOTE : 0);
 
             int maxPayload = p.mmapFile.tracesLane().maxPayloadSize();
             int nameBytes = WireBuffer.utf8Length(name);
@@ -507,7 +511,7 @@ public final class MmapTracerProvider implements TracerProvider {
                     int k3 = inlineCount > 3 ? dict.internString(ks3) : 0;
                     p.mmapFile.tracesLane().writeStartSpanInlineFast(
                             scopeRef, traceIdHi, traceIdLo, spanId, startNs,
-                            wireKind, OtelConverters.SPAN_FLAG_SAMPLED_LOCAL,
+                            wireKind, spanFlags,
                             hasParent, parentSpanId, name, traceStateStr,
                             inlineCount,
                             k0, t0, o0, v0,
@@ -519,13 +523,13 @@ public final class MmapTracerProvider implements TracerProvider {
             }
 
             return startSpanSlow(p, traceIdHi, traceIdLo, spanId, hasParent, parentSpanId,
-                    traceState, traceStateStr, startNs, wireKind, baseSize, maxPayload);
+                    traceState, traceStateStr, startNs, wireKind, spanFlags, baseSize, maxPayload);
         }
 
         private Span startSpanSlow(
                 MmapTracerProvider p,
                 long traceIdHi, long traceIdLo, long spanId, boolean hasParent, long parentSpanId,
-                TraceState traceState, String traceStateStr, long startNs, int wireKind, int baseSize, int maxPayload) {
+                TraceState traceState, String traceStateStr, long startNs, int wireKind, int spanFlags, int baseSize, int maxPayload) {
             byte[] traceIdBytes = new byte[16];
             OtelConverters.putBigEndianLong(traceIdBytes, 0, traceIdHi);
             OtelConverters.putBigEndianLong(traceIdBytes, 8, traceIdLo);
@@ -559,7 +563,7 @@ public final class MmapTracerProvider implements TracerProvider {
 
             p.mmapFile.writeSpanEvent(new Codec01.StartSpan(
                     scopeRef, traceIdBytes, spanIdBytes, startNs,
-                    wireKind, OtelConverters.SPAN_FLAG_SAMPLED_LOCAL,
+                    wireKind, spanFlags,
                     parentBytes, 0, name, traceStateStr, firstBatch));
 
             if (idx < pendingAttrs.size()) {

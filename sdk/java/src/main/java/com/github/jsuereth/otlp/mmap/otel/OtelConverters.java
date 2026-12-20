@@ -27,7 +27,7 @@ final class OtelConverters {
 
     private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
     private static final int SPAN_FLAG_HAS_IS_REMOTE = 0x100;
-    private static final int SPAN_FLAG_IS_REMOTE = 0x200;
+    static final int SPAN_FLAG_IS_REMOTE = 0x200;
     static final int SPAN_FLAG_SAMPLED_LOCAL = 0x01 | SPAN_FLAG_HAS_IS_REMOTE;
 
     private OtelConverters() {}

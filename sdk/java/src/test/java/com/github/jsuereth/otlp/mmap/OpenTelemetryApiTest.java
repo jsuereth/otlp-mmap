@@ -13,9 +13,13 @@ import io.opentelemetry.api.metrics.LongUpDownCounter;
 import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.api.metrics.ObservableLongGauge;
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.TraceFlags;
+import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import com.github.jsuereth.otlp.mmap.otel.MmapLoggerProvider;
 import com.github.jsuereth.otlp.mmap.otel.MmapOpenTelemetry;
@@ -315,6 +319,54 @@ class OpenTelemetryApiTest {
                 assertEquals(TEMPORALITY_CUMULATIVE, ref.temporality(),
                         "Expected CUMULATIVE default temporality for " + name);
             }
+        }
+    }
+
+    @Test
+    void remoteParentSetsIsRemoteSpanFlagOnFastAndSlowPaths(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("remote_parent_flags.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("flags-test").build()) {
+            Tracer tracer = otel.getTracer("flags.test");
+
+            SpanContext remoteParent = SpanContext.createFromRemoteParent(
+                    "0102030405060708090a0b0c0d0e0f10",
+                    "0102030405060708",
+                    TraceFlags.getSampled(),
+                    TraceState.builder().put("vendor", "v1").build());
+            Context remoteCtx = Context.root().with(Span.wrap(remoteParent));
+
+            // Fast inline path (<= 4 primitive attrs) with remote parent -> flags = 0x301 (769)
+            Span remoteFast = tracer.spanBuilder("remote.fast")
+                    .setParent(remoteCtx)
+                    .setSpanKind(SpanKind.SERVER)
+                    .startSpan();
+            // Local child of remoteFast -> flags = 0x101 (257)
+            Span localChild = tracer.spanBuilder("local.child")
+                    .setParent(remoteCtx.with(remoteFast))
+                    .startSpan();
+            localChild.end();
+            remoteFast.end();
+
+            // Slow path (extra attrs) with remote parent -> flags = 0x301 (769)
+            Span remoteSlow = tracer.spanBuilder("remote.slow")
+                    .setParent(remoteCtx)
+                    .setAttribute(AttributeKey.stringArrayKey("arr"), List.of("a", "b"))
+                    .startSpan();
+            remoteSlow.end();
+
+            // Root span without parent -> flags = 0x101 (257)
+            Span root = tracer.spanBuilder("root.span").startSpan();
+            root.end();
+
+            List<Codec01.StartSpan> starts = drainSpanEvents(otel.mmapFile()).stream()
+                    .filter(Codec01.StartSpan.class::isInstance)
+                    .map(Codec01.StartSpan.class::cast)
+                    .toList();
+            assertEquals(4, starts.size());
+            assertEquals(0x301, starts.stream().filter(s -> s.name().equals("remote.fast")).findFirst().orElseThrow().flags());
+            assertEquals(0x301, starts.stream().filter(s -> s.name().equals("remote.slow")).findFirst().orElseThrow().flags());
+            assertEquals(0x101, starts.stream().filter(s -> s.name().equals("local.child")).findFirst().orElseThrow().flags());
+            assertEquals(0x101, starts.stream().filter(s -> s.name().equals("root.span")).findFirst().orElseThrow().flags());
         }
     }
 
