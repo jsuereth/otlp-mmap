@@ -37,10 +37,12 @@ jobs:
       - name: Validate shell scripts & Python verifier
         run: |
           bash -n demos/bench-compare.sh
+          bash -n demos/run_all_benchmarks.sh
           bash -n demos/vs-pure-sdk/run_comparison.sh
           bash -n demos/node-daemon/run_flood_comparison.sh
           bash -n deploy/e2e/test_docker_e2e.sh
           bash -n deploy/e2e/test_k8s_e2e.sh
+          python3 -m py_compile demos/vs-pure-sdk/generate_charts.py
           python3 -m py_compile demos/node-daemon/generate_charts.py
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
           python3 -m py_compile .github/scripts/build_gh_pages_index.py

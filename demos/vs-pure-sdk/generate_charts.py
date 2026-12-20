@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Generate publication-grade, GitHub Light/Dark-friendly SVG benchmark charts.
 
-Reads `demos/vs-pure-sdk/results.json` and emits four spacious SVGs into
+Reads `demos/vs-pure-sdk/results.json` and emits five spacious SVGs into
 `demos/vs-pure-sdk/charts/`:
   1. throughput-comparison.svg (4-lang Max-RPS Saturation + 2x2 4-lang scaling curves)
-  2. cpu-comparison.svg        (4-lang Fixed-Rate stacked CPU% + 2x2 4-lang stacked CPU ms/1k req)
-  3. memory-comparison.svg     (4-lang Fixed-Rate stacked RAM + 2x2 4-lang stacked RAM)
-  4. network-comparison.svg    (Compressor-matched OTLP vs OTAP isolation + 4-lang wire B/req)
+  2. delivery-comparison.svg   (3-signal Traces/Logs/Metrics delivery & lossiness bars)
+  3. cpu-comparison.svg        (4-lang Fixed-Rate stacked CPU% + 2x2 4-lang stacked CPU ms/1k req)
+  4. memory-comparison.svg     (4-lang Fixed-Rate stacked RAM + 2x2 4-lang stacked RAM)
+  5. network-comparison.svg    (Compressor-matched OTLP vs OTAP isolation + 4-lang wire B/req)
 
 Supports 3 modes:
   - pure      : Traditional OTel SDK (OTLP + gzip)
@@ -975,14 +976,52 @@ def generate_throughput_chart(data: dict[str, Any]) -> str:
         fill=C_TEXT_DARK,
         weight="500",
     )
-    svg.text(
-        26,
-        589,
-        "⚠ Telemetry drop note: Node.js @opentelemetry/sdk-logs timer-only flush dropped ~88% of logs at saturation (skipping their export CPU); OTLP-MMAP delivered 100.0% in both OTLP and OTAP modes.",
-        size=9.6,
-        fill=C_DROP_TEXT,
-        weight="500",
-    )
+    drop_notes: list[str] = []
+    for lang in LANG_ORDER:
+        for mode_lbl, mode_key in (("Pure", "pure"), ("MMAP-OTLP", "mmap"), ("OTAP", "mmap-otap")):
+            rec = trials.get(("saturation", lang, mode_key))
+            if not rec:
+                continue
+            s_d = float(rec.get("span_drop_pct", 0.0))
+            l_d = float(rec.get("log_drop_pct", 0.0))
+            m_d = float(rec.get("metric_drop_pct", 0.0))
+            parts = []
+            if s_d > DROP_THRESHOLD_PCT:
+                parts.append(f"{s_d:.1f}% spans")
+            if l_d > DROP_THRESHOLD_PCT:
+                parts.append(f"{l_d:.1f}% logs")
+            if m_d > DROP_THRESHOLD_PCT:
+                parts.append(f"{m_d:.1f}% metrics")
+            if parts:
+                drop_notes.append(f"{langs_meta[lang]['display_name']} {mode_lbl} dropped {'/'.join(parts)}")
+    if drop_notes:
+        otap_clean = all(
+            max(
+                float(trials[("saturation", l, "mmap-otap")].get("span_drop_pct", 0.0)),
+                float(trials[("saturation", l, "mmap-otap")].get("log_drop_pct", 0.0)),
+                float(trials[("saturation", l, "mmap-otap")].get("metric_drop_pct", 0.0)),
+            ) <= DROP_THRESHOLD_PCT
+            for l in LANG_ORDER
+            if ("saturation", l, "mmap-otap") in trials
+        )
+        suffix = "; OTLP-MMAP (OTAP) delivered 100.0% across all 4 languages." if otap_clean else "."
+        svg.text(
+            26,
+            589,
+            "⚠ Telemetry drop note (saturation): " + "; ".join(drop_notes) + suffix,
+            size=9.5,
+            fill=C_DROP_TEXT,
+            weight="500",
+        )
+    else:
+        svg.text(
+            26,
+            589,
+            "All 4 languages delivered 100% of spans, logs, and metrics (0% drops) across OTel SDK, OTLP-MMAP (OTLP), and OTLP-MMAP (OTAP).",
+            size=9.6,
+            fill=C_WIN_TEXT,
+            weight="500",
+        )
     return svg.render()
 
 
@@ -1141,6 +1180,8 @@ def generate_memory_chart(data: dict[str, Any]) -> str:
             }
         )
 
+    otap_col_rams = [g["otap_col"] for g in left_groups]
+    col_ram_lo, col_ram_hi = min(otap_col_rams), max(otap_col_rams)
     draw_3way_stacked_bar_panel(
         svg,
         panel_x=24,
@@ -1148,7 +1189,7 @@ def generate_memory_chart(data: dict[str, Any]) -> str:
         panel_w=548,
         panel_h=470,
         title="Fixed-Rate Sustained Load (4 Languages)",
-        subtitle="Avg Working-Set RAM (MiB) · OTAP sidecar adds only ~4–9 MiB",
+        subtitle=f"Avg Working-Set RAM (MiB) · OTAP sidecar adds ~{col_ram_lo:.0f}–{col_ram_hi:.0f} MiB",
         y_label="Avg Memory (MiB)",
         groups=left_groups,
         unit_suffix="",
@@ -1194,17 +1235,28 @@ def generate_memory_chart(data: dict[str, Any]) -> str:
 def generate_network_chart(data: dict[str, Any]) -> str:
     """Generate apples-to-apples network bandwidth comparison (OTLP vs OTAP)."""
     otlp_lbl, otap_lbl = compression_labels(data)
+    trials = index_trials(data)
+    langs_meta = data["languages"]
+    any_net_drops = any(
+        max(float(rec.get("span_drop_pct", 0.0)), float(rec.get("log_drop_pct", 0.0))) > DROP_THRESHOLD_PCT
+        for case_name in ("fixed-rate", "saturation")
+        for lang in LANG_ORDER
+        for mode_key in ("pure", "mmap", "mmap-otap")
+        if (rec := trials.get((case_name, lang, mode_key))) is not None
+    )
+    legend_items = [
+        ("box", C_PURE, f"OTel SDK ({otlp_lbl})"),
+        ("box", C_APP, f"OTLP-MMAP ({otlp_lbl})"),
+        ("box", C_OTAP, f"OTLP-MMAP ({otap_lbl})"),
+    ]
+    if any_net_drops:
+        legend_items.append(("drop-pill", C_DROP_TEXT, "*Bar dropped >1% spans/logs (fewer wire bytes)"))
     svg = SvgBuilder(1280, 600)
     draw_card_header(
         svg,
         title="Network Bandwidth Comparison: OTLP vs. OTAP (Wire Bytes per Request)",
         subtitle="Exact downstream collector NIC rx_bytes per request (1 Span + 1 Counter + 1 Histogram + 1 Log/req) · Lower B/req is better",
-        legend_items=[
-            ("box", C_PURE, f"OTel SDK ({otlp_lbl})"),
-            ("box", C_APP, f"OTLP-MMAP ({otlp_lbl})"),
-            ("box", C_OTAP, f"OTLP-MMAP ({otap_lbl})"),
-            ("drop-pill", C_DROP_TEXT, "Node.js pure drops 57–88% logs (fewer bytes sent)"),
-        ],
+        legend_items=legend_items,
     )
 
     # Left panel: Compressor-Matched Protocol Isolation on Go (8,000 req/s)
@@ -1309,8 +1361,6 @@ def generate_network_chart(data: dict[str, Any]) -> str:
         "Compressed bytes per request (B/req) in Fixed-Rate & Max-RPS Saturation · Lower is better",
     )
 
-    trials = index_trials(data)
-    langs_meta = data["languages"]
     pad_x = 12.0
     gap = 10.0
     top_offset = 48.0
@@ -1400,31 +1450,60 @@ def generate_network_chart(data: dict[str, Any]) -> str:
 
             svg.text(cx, pb + 14.0, c_lbl, size=9.2, fill=C_TEXT_DARK, weight="600", anchor="middle")
 
-    # Compute 4-lang saturation wire reduction across full-delivery comparisons (use Pure for Go where MMAP-OTLP dropped 8%)
+    # Compute 4-lang saturation wire reduction across full-delivery comparisons
     fair_deltas = []
+    otap_sat_bpr = []
     for lang in LANG_ORDER:
         sp = trials[("saturation", lang, "pure")]
         sm = trials[("saturation", lang, "mmap")]
         so = trials.get(("saturation", lang, "mmap-otap"), sm)
+        otap_sat_bpr.append(so["network"]["rx_bytes_per_req"])
         ref = sp if max(float(sm.get("span_drop_pct", 0.0)), float(sm.get("log_drop_pct", 0.0))) > DROP_THRESHOLD_PCT else sm
         fair_deltas.append(pct_delta(so["network"]["rx_bytes_per_req"], ref["network"]["rx_bytes_per_req"]))
     fair_avg = sum(fair_deltas) / len(fair_deltas)
+    otap_lo, otap_hi = min(otap_sat_bpr), max(otap_sat_bpr)
     svg.text(
         26,
         573,
-        f"4-lang Saturation avg (100%-delivery baselines): OTLP-MMAP ({otap_lbl}) cuts wire bytes/req by {fmt_pct(fair_avg)} vs {otlp_lbl} — down to 72–80 B/req across all 4 languages.",
+        f"4-lang Saturation avg (100%-delivery baselines): OTLP-MMAP ({otap_lbl}) cuts wire bytes/req by {fmt_pct(fair_avg)} vs {otlp_lbl} — down to {otap_lo:.0f}–{otap_hi:.0f} B/req across all 4 languages.",
         size=9.9,
         fill=C_TEXT_DARK,
         weight="500",
     )
-    svg.text(
-        26,
-        589,
-        "*Bars marked with * dropped telemetry (Node.js pure dropped 57–88% logs; Go MMAP-OTLP dropped 8.4% spans/6.0% logs at 29.4k req/s), lowering raw wire B/req; OTAP had 0.0% drops everywhere.",
-        size=9.4,
-        fill=C_DROP_TEXT,
-        weight="500",
-    )
+    net_drop_notes: list[str] = []
+    for case_lbl, case_name in (("Fixed-Rate", "fixed-rate"), ("Saturation", "saturation")):
+        for lang in LANG_ORDER:
+            for mode_lbl, mode_key in (("Pure", "pure"), ("MMAP-OTLP", "mmap"), ("OTAP", "mmap-otap")):
+                rec = trials.get((case_name, lang, mode_key))
+                if not rec:
+                    continue
+                sd = float(rec.get("span_drop_pct", 0.0))
+                ld = float(rec.get("log_drop_pct", 0.0))
+                if max(sd, ld) > DROP_THRESHOLD_PCT:
+                    sig_bits = []
+                    if sd > DROP_THRESHOLD_PCT:
+                        sig_bits.append(f"{sd:.1f}% spans")
+                    if ld > DROP_THRESHOLD_PCT:
+                        sig_bits.append(f"{ld:.1f}% logs")
+                    net_drop_notes.append(f"{langs_meta[lang]['display_name']} {mode_lbl} ({case_lbl}) dropped {'/'.join(sig_bits)}")
+    if net_drop_notes:
+        svg.text(
+            26,
+            589,
+            "*Bars marked with * dropped telemetry (" + "; ".join(net_drop_notes[:3]) + "), lowering raw wire B/req.",
+            size=9.4,
+            fill=C_DROP_TEXT,
+            weight="500",
+        )
+    else:
+        svg.text(
+            26,
+            589,
+            "All trials delivered 100.0% of spans and logs (0% drops), giving exact apples-to-apples wire byte comparisons.",
+            size=9.4,
+            fill=C_WIN_TEXT,
+            weight="500",
+        )
     return svg.render()
 
 

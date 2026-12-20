@@ -17,7 +17,7 @@ See **[RESULTS.md](./RESULTS.md)** for measured throughput, latency, CPU, memory
 | Path | Purpose |
 |---|---|
 | `run_comparison.sh` | Sequential, CPU-isolated Docker benchmark runner (Fixed-Rate, Saturation, Concurrency Sweep, cgroup v2 CPU/RAM, Docker NIC network bytes, delivery verification, and `--merge-into` partial re-runs) |
-| `generate_charts.py` | Generates `charts/{throughput,cpu,memory,network}-comparison.svg` from `results.json` |
+| `generate_charts.py` | Generates `charts/{throughput,delivery,cpu,memory,network}-comparison.svg` from `results.json` |
 | `RESULTS.md` | Measured 3-way benchmark results, compression isolation matrix, and analysis |
 | `results.json` | Machine-readable dataset for all 72 benchmark trials + 10-trial compression isolation matrix |
 | `otel-collector-config.yaml` | Downstream OTel Collector config for OTLP/gRPC (`otlp -> batch -> nop` + `:8888/metrics`) |
@@ -31,14 +31,17 @@ See **[RESULTS.md](./RESULTS.md)** for measured throughput, latency, CPU, memory
 ## Running the Benchmark
 
 ```bash
+# One-command full refresh (fixed-rate + saturation + concurrency sweep + compression matrix + all 5 SVGs):
+./demos/run_all_benchmarks.sh --suite vs-pure-sdk
+
 # Fixed-rate + saturation across all 4 languages and all 3 modes (24 trials):
 ./demos/vs-pure-sdk/run_comparison.sh
 
-# Full suite + 4-language concurrency scaling sweep (c = 1, 4, 16, 32 — 72 trials) + results.json:
-JSON_OUT=demos/vs-pure-sdk/results.json ./demos/vs-pure-sdk/run_comparison.sh --sweep
+# Full suite + 4-language concurrency scaling sweep (c = 1, 4, 16, 32 — 72 trials) + 10-trial compression matrix + results.json:
+JSON_OUT=demos/vs-pure-sdk/results.json ./demos/vs-pure-sdk/run_comparison.sh --sweep --compression-isolation
 
-# Regenerate all 4 SVG charts from results.json:
-python3 demos/vs-pure-sdk/generate_charts.py
+# Regenerate all 5 SVG charts from results.json without re-running Docker load tests:
+./demos/run_all_benchmarks.sh --suite vs-pure-sdk --charts-only
 ```
 
 ### Targeted Re-Runs & Compression Overrides
