@@ -286,9 +286,8 @@ class MmapSpan(Span):
                 "exception.type": type_name,
                 "exception.message": _truncate_message(str(exception)),
                 "exception.stacktrace": stacktrace,
+                "exception.escaped": str(escaped),
             }
-            if escaped:
-                merged["exception.escaped"] = True
             if attributes:
                 merged.update(attributes)
             self.add_event("exception", attributes=merged, timestamp=timestamp)

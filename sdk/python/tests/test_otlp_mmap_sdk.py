@@ -953,3 +953,29 @@ def test_observable_gauge_sets_is_asynchronous_flag(tmp_path: Path) -> None:
     assert reader.dict_get_metric_ref(async_gauge.metric_ref)["is_async"] is True
     assert reader.dict_get_metric_ref(sync_gauge.metric_ref)["is_async"] is False
     assert reader.dict_get_metric_ref(sync_counter.metric_ref)["is_async"] is False
+
+
+def test_record_exception_emits_exception_escaped(tmp_path: Path) -> None:
+    """Span.record_exception must emit exception.escaped ('False' / 'True') matching OTel Python SDK."""
+    mmap_file = str(tmp_path / "record_exception_escaped.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="exc-svc", preset="standard")
+    tracer = sdk.tracer_provider.get_tracer("exc.tracer", "1.0")
+
+    span = tracer.start_span("exc-span")
+    span.record_exception(RuntimeError("handled"))
+    span.record_exception(ValueError("escaped-err"), escaped=True)
+    span.end()
+    sdk.shutdown()
+
+    exc_events = [
+        ev
+        for ev in native.TestReader(mmap_file).drain_all()["spans"]
+        if ev["event_kind"] == 7 and ev["name"] == "exception"
+    ]
+    assert len(exc_events) == 2
+    assert exc_events[0]["attributes"]["exception.type"] == "RuntimeError"
+    assert exc_events[0]["attributes"]["exception.message"] == "handled"
+    assert exc_events[0]["attributes"]["exception.escaped"] == "False"
+    assert exc_events[1]["attributes"]["exception.type"] == "ValueError"
+    assert exc_events[1]["attributes"]["exception.message"] == "escaped-err"
+    assert exc_events[1]["attributes"]["exception.escaped"] == "True"
