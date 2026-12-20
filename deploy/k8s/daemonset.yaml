@@ -35,47 +35,14 @@ spec:
         - name: otlp-mmap-collector
           image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
           imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           env:
-            - name: RUST_LOG
-              value: info
-            - name: OTLP_MMAP_DIR
-              value: /otlp/pods
-            - name: OTLP_MMAP_WATCH_SUBDIRS
-              value: "true"
-            - name: OTLP_MMAP_MAX_FILES_PER_SUBDIR
-              value: "4"
-            - name: OTLP_MMAP_EXPORT_CONCURRENCY
-              value: "4"
-            - name: OTLP_MMAP_EXPORT_CONNECTIONS
-              value: "0"
-            - name: OTLP_MMAP_EXPORT_BACKPRESSURE
-              value: "drop"
-            - name: OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP
-              value: "64"
-            - name: OTLP_MMAP_PRIORITY_SIGNALS
-              value: ""
-            - name: OTLP_MMAP_FILE_PRIORITY_SCOPE
-              value: "pod"
-            - name: OTLP_MMAP_SIGBUS_GUARD
-              value: "true"
+            # Interpolated by `otlp-mmap-collector-config.yaml` (`${OTEL_EXPORTER_OTLP_ENDPOINT:-...}`);
+            # explicitly set here so it overrides the image default and can be patched by overlays.
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://otel-collector.observability.svc.cluster.local:4317
-            - name: OTLP_MMAP_EXPORT_PROTOCOL
-              value: otap
-            - name: OTEL_EXPORTER_OTLP_COMPRESSION
-              value: gzip
-            - name: OTLP_MMAP_OTAP_IPC_COMPRESSION
-              value: none
-            - name: OTLP_MMAP_OTAP_GRPC_COMPRESSION
-              value: zstd
-            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_METRIC_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_MAX_RETRIES
-              value: "3"
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
           resources:
             requests:
               cpu: 100m
@@ -96,6 +63,11 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
+            # Mount via subPath so Kubernetes projects a regular read-only file (required by O_NOFOLLOW).
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: pods-shm-root
               mountPath: /otlp/pods
               mountPropagation: HostToContainer
@@ -185,6 +157,9 @@ spec:
               mountPath: /registration
 
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: pods-shm-root
           hostPath:
             path: /run/otlp-mmap/pods

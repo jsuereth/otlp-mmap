@@ -1,0 +1,82 @@
+# OpenTelemetry Declarative Configuration (`file_format: "1.0"`) for the per-node
+# `otlp-mmap-collector` DaemonSet.
+#
+# Customize via a Kustomize overlay (`configMapGenerator` with `behavior: replace`)
+# to add Metric Views, `logger_configurator/development`, per-signal exporters/TLS,
+# Entity-aware resource enrichment, or custom file/lane policies.
+#
+# Validate locally before rollout:
+#   otlp-mmap-collector --validate-config --config deploy/k8s/otlp-mmap-collector-config.yaml
+file_format: "1.0"
+log_level: info
+
+attribute_limits:
+  attribute_count_limit: 128
+
+meter_provider:
+  exemplar_filter: trace_based
+  readers:
+    - periodic:
+        interval: 1000
+        timeout: 10000
+        cardinality_limits:
+          default: 2000
+
+tracer_provider:
+  limits:
+    attribute_count_limit: 128
+    event_count_limit: 128
+    link_count_limit: 128
+    event_attribute_count_limit: 128
+    link_attribute_count_limit: 128
+  processors:
+    - batch:
+        schedule_delay: 1000
+        export_timeout: 10000
+        max_export_batch_size: 4096
+
+logger_provider:
+  limits:
+    attribute_count_limit: 128
+  processors:
+    - batch:
+        schedule_delay: 1000
+        export_timeout: 10000
+        max_export_batch_size: 2048
+
+distribution:
+  otlp_mmap:
+    resource_merge_mode: fill_missing
+    shutdown_drain_grace_ms: 3000
+    input:
+      dir: /otlp/pods
+      watch_subdirs: true
+      max_files_per_subdir: 4
+      max_active_files: 128
+      sigbus_guard: true
+      max_inflight_spans: 16384
+      span_stale_timeout_ms: 60000
+      default_policy: default
+      policy_rules:
+        - file_starts_with: "audit-"
+          policy: audit_lossless
+    export:
+      default_protocol: otap
+      default_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector.observability.svc.cluster.local:4317}
+      default_compression: gzip
+      otap_ipc_compression: none
+      otap_grpc_compression: zstd
+      concurrency: 4
+      connections: 0
+      file_priority_scope: pod
+      max_retries: 3
+    policies:
+      default:
+        priority: normal
+        export_backpressure: drop
+        queue_cap: 64
+      audit_lossless:
+        priority: critical
+        export_backpressure: block
+        queue_cap: 128
+        priority_signals: [logs, traces]

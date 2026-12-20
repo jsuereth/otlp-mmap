@@ -1,8 +1,9 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# Production per-node deployment: installs ONLY the shared-memory CSI ephemeral driver
-# (`mmap-collector.otlp.io`) and the `otlp-mmap-collector` DaemonSet (no demo workloads).
+# Production per-node deployment: installs the shared-memory CSI ephemeral driver
+# (`mmap-collector.otlp.io`), the declarative collector ConfigMap, and the
+# `otlp-mmap-collector` DaemonSet.
 # Override this namespace via an overlay (`namespace: my-obs-ns`) if desired.
 namespace: observability
 
@@ -11,6 +12,11 @@ resources:
   - csidriver.yaml
   - daemonset.yaml
   - network-policy.yaml
+
+configMapGenerator:
+  - name: otlp-mmap-collector-config
+    files:
+      - config.yaml=otlp-mmap-collector-config.yaml
 
 labels:
   - pairs:

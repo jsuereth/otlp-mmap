@@ -26,9 +26,63 @@
 
 ## Mode 1: Native Sidecar (1 Collector per Pod)
 
-In Kubernetes 1.29+, run `otlp-mmap-collector` as a native sidecar (`initContainers` with `restartPolicy: Always`). Native sidecars start before the application container and terminate **after** the application container exits, ensuring crash-critical telemetry is drained and exported even on `SIGKILL` or OOMKill.
+In Kubernetes 1.29+, run `otlp-mmap-collector` as a native sidecar (`initContainers` with `restartPolicy: Always`) configured via a read-only `ConfigMap` mounted at `/etc/otlp-mmap/config.yaml`. Native sidecars start before the application container and terminate **after** the application container exits, ensuring crash-critical telemetry is drained and exported even on `SIGKILL` or OOMKill.
 
 ```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otlp-mmap-collector-config
+  namespace: apps
+data:
+  config.yaml: |
+    file_format: "1.0"
+    log_level: info
+
+    meter_provider:
+      exemplar_filter: trace_based
+      readers:
+        - periodic:
+            interval: 1000
+            timeout: 10000
+            cardinality_limits:
+              default: 2000
+
+    tracer_provider:
+      processors:
+        - batch:
+            schedule_delay: 1000
+            export_timeout: 10000
+            max_export_batch_size: 4096
+
+    logger_provider:
+      processors:
+        - batch:
+            schedule_delay: 1000
+            export_timeout: 10000
+            max_export_batch_size: 2048
+
+    distribution:
+      otlp_mmap:
+        resource_merge_mode: fill_missing
+        shutdown_drain_grace_ms: 3000
+        input:
+          dir: /otlp/export
+          watch_subdirs: false
+          sigbus_guard: true
+          default_policy: default
+        export:
+          default_protocol: otap
+          default_endpoint: http://otel-collector.observability.svc.cluster.local:4317
+          otap_ipc_compression: none
+          otap_grpc_compression: zstd
+          max_retries: 3
+        policies:
+          default:
+            priority: normal
+            export_backpressure: drop
+            queue_cap: 64
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,19 +103,9 @@ spec:
         - name: otlp-mmap-collector
           image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
           restartPolicy: Always
-          env:
-            - name: OTLP_MMAP_DIR
-              value: /otlp/export
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otel-collector.observability.svc.cluster.local:4317
-            - name: OTLP_MMAP_EXPORT_PROTOCOL
-              value: otap
-            - name: OTLP_MMAP_OTAP_IPC_COMPRESSION
-              value: none
-            - name: OTLP_MMAP_OTAP_GRPC_COMPRESSION
-              value: zstd
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           resources:
             requests:
               cpu: 50m
@@ -75,6 +119,11 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            # Mount with subPath so Kubernetes projects a regular read-only file
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: otlp-shm
               mountPath: /otlp/export
       containers:
@@ -92,6 +141,9 @@ spec:
             - name: otlp-shm
               mountPath: /otlp/export
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: otlp-shm
           emptyDir:
             medium: Memory
@@ -99,7 +151,9 @@ spec:
             sizeLimit: 64Mi
 ```
 
-Full 5-language native sidecar E2E manifests are available in [`deploy/e2e/k8s/polyglot-sidecar-pods.yaml`](../deploy/e2e/k8s/polyglot-sidecar-pods.yaml).
+> **Why `subPath: config.yaml`?** `otlp-mmap-collector` opens `--config` without following symlinks, so mounting a `ConfigMap` with `subPath: config.yaml` ensures Kubernetes projects a regular read-only file. Pair `subPath` with a content-hashed `ConfigMap` (Kustomize `configMapGenerator`) or a `checksum/config` pod annotation (Helm) so configuration edits trigger clean rolling updates.
+
+Full 5-language native sidecar E2E manifests are available in [`deploy/e2e/k8s/`](../deploy/e2e/k8s/).
 
 ---
 
@@ -110,14 +164,15 @@ Full 5-language native sidecar E2E manifests are available in [`deploy/e2e/k8s/p
 One DaemonSet Pod per node runs three containers in the infrastructure namespace (default: `observability`):
 1. **`otlp-mmap-csi-driver`** (`ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0`) — Lightweight static CSI v1 Ephemeral node plugin packaged in a minimal zero-shell container image. When a Pod starts, it mounts a **dedicated, bounded `tmpfs`** (`size=<sizeLimit>,mode=0770,noexec,nosuid,nodev`) at `/run/otlp-mmap/pods/<volume-id>` and bind-mounts it into the Pod. When the Pod is deleted, it gives the collector a brief drain window and unmounts/removes the `tmpfs`.
 2. **`csi-node-driver-registrar`** — Standard Kubernetes SIG-Storage registrar sidecar that registers `mmap-collector.otlp.io` with Kubelet.
-3. **`otlp-mmap-collector`** (`ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0`) — Runs **unprivileged** in a minimal zero-shell container image (`UID/GID 10001:10001`, `readOnlyRootFilesystem: true`, `cap_drop: [ALL]`, CA certificates bundled) with:
-   - `OTLP_MMAP_DIR=/otlp/pods` + `OTLP_MMAP_WATCH_SUBDIRS=true` (depth-1 non-symlink scan)
-   - `OTLP_MMAP_MAX_FILES_PER_SUBDIR=4` (prevents one rogue Pod from exhausting `max_active_files`)
-   - `OTLP_MMAP_EXPORT_CONCURRENCY=4` + `OTLP_MMAP_EXPORT_CONNECTIONS=0` (auto-matches concurrency to give each worker its own HTTP/2 channel / OTAP stream session) + fair per-file bounded export queues (round-robin dispatch limits noisy-neighbor impact)
-   - `OTLP_MMAP_SIGBUS_GUARD=true` (automatic fault isolation protects sibling Pods if a misbehaving Pod truncates or corrupts its `.otlp` file)
-   - `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS=3000` (grace window on `SIGTERM` to finish draining active files, exiting early once all watched files close cleanly)
+3. **`otlp-mmap-collector`** (`ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0`) — Runs **unprivileged** in a minimal zero-shell container image (`UID/GID 10001:10001`, `readOnlyRootFilesystem: true`, `cap_drop: [ALL]`, CA certificates bundled) launched with `--config /etc/otlp-mmap/config.yaml` from a read-only `ConfigMap` containing an OpenTelemetry Declarative Configuration (`file_format: "1.0"`):
+   - `distribution.otlp_mmap.input`: `dir: /otlp/pods`, `watch_subdirs: true` (depth-1 non-symlink scan), `max_files_per_subdir: 4` (prevents one Pod from exhausting `max_active_files`), `sigbus_guard: true` (quarantines truncated or corrupted `.otlp` files without affecting sibling Pods)
+   - `distribution.otlp_mmap.export`: `default_protocol: otap`, `concurrency: 4`, `connections: 0` (auto-matches concurrency so each worker gets its own HTTP/2 channel and OTAP stream session), and `file_priority_scope: pod` (fair round-robin dispatch limits noisy-neighbor impact)
+   - `distribution.otlp_mmap.shutdown_drain_grace_ms: 3000`: grace window on `SIGTERM` to finish draining active files, exiting early once all watched files close cleanly
+   - `distribution.otlp_mmap.policies` and `input.policy_rules`: default non-blocking `drop` policy plus a built-in `audit_lossless` critical blocking channel for `audit-*.otlp` files
 
 ### Option 2A: Install with Helm (Recommended)
+
+The Helm chart renders an OpenTelemetry `1.0` Declarative Configuration `ConfigMap` (`<release>-otlp-mmap-collector-config`), mounts it read-only at `/etc/otlp-mmap/config.yaml`, and attaches a `checksum/config` pod annotation so `helm upgrade` rolls the DaemonSet cleanly whenever configuration changes.
 
 Install into `observability` (or any custom namespace via `-n <namespace>`):
 
@@ -129,24 +184,107 @@ helm install otlp-mmap deploy/helm/otlp-mmap-collector \
   --set collector.exportProtocol=otap
 ```
 
-Useful Helm overrides in [`deploy/helm/otlp-mmap-collector/values.yaml`](../deploy/helm/otlp-mmap-collector/values.yaml):
-- `collector.exportProtocol`: `otap` (Apache Arrow + zstd, recommended) or `otlp` (OTLP/gRPC + gzip)
-- `collector.exportConcurrency`: concurrent async downstream export tasks (default `4`)
-- `collector.exportConnections`: downstream gRPC/OTAP connection pool size (`0` = auto-match `exportConcurrency`, `1` = single shared connection; default `0`)
-- `collector.maxFilesPerSubdir`: per-pod `.otlp` file quota (default `4`)
-- `collector.shutdownDrainGraceMs`: grace window in milliseconds after `SIGTERM` to keep draining active files (default `3000`; exits early once all watched files close)
-- `csiDriver.defaultSizeBytes` / `csiDriver.maxSizeBytes`: default (`64Mi`) and hard ceiling (`256Mi`) for per-pod `tmpfs` mounts
-- `csiDriver.kubeletDir`: override if your cluster uses a non-default kubelet root (e.g., `/var/lib/k0s/kubelet` or MicroK8s)
+Key Helm values in [`deploy/helm/otlp-mmap-collector/values.yaml`](../deploy/helm/otlp-mmap-collector/values.yaml):
+- `collector.endpoint` / `collector.exportProtocol`: downstream endpoint and wire protocol (`otap` or `otlp`)
+- `collector.exportConcurrency` / `collector.exportConnections`: concurrent async downstream export workers (default `4`) and connection pool size (`0` = auto-match concurrency)
+- `collector.maxFilesPerSubdir` / `collector.shutdownDrainGraceMs`: per-pod `.otlp` file quota (default `4`) and `SIGTERM` drain grace window in milliseconds (default `3000`)
+- `collector.views`, `collector.loggerConfigurator`, `collector.resource`, `collector.policyRules`, `collector.extraPolicies`: structured overrides rendered directly into the generated `config.yaml`
+- `collector.config` (YAML map) or `collector.configYaml` (raw YAML string): full OpenTelemetry `1.0` Declarative Configuration override for per-signal exporters, custom TLS/headers, or arbitrary Views and policies
+- `collector.extraEnv`: optional extra environment variables (for example, `secretKeyRef` tokens interpolated with `${ENV_VAR}` inside `collector.configYaml`)
+- `csiDriver.defaultSizeBytes` / `csiDriver.maxSizeBytes` / `csiDriver.kubeletDir`: per-pod `tmpfs` sizing (`64Mi` default, `256Mi` ceiling) and kubelet root directory override
+
+Example custom `values.yaml` adding Metric Views, per-scope log filtering, and a custom policy:
+
+```yaml
+collector:
+  endpoint: http://otel-collector.observability.svc.cluster.local:4317
+  exportProtocol: otap
+  views:
+    - selector:
+        instrument_name: "http.server.request.duration"
+        instrument_type: histogram
+      stream:
+        aggregation:
+          base2_exponential_bucket_histogram:
+            max_size: 160
+            max_scale: 20
+        attribute_keys:
+          included: [http.request.method, http.route, http.response.status_code]
+    - selector:
+        instrument_name: "debug.*"
+      stream:
+        aggregation:
+          drop: {}
+  loggerConfigurator:
+    default_config:
+      enabled: true
+      minimum_severity: info
+    loggers:
+      - name: "noisy.library.*"
+        config:
+          enabled: true
+          minimum_severity: warn
+          trace_based: true
+  policyRules:
+    - file_starts_with: "audit-"
+      policy: audit_lossless
+    - subdir_regex: "^payments-"
+      policy: payments_shed
+  extraPolicies:
+    audit_lossless:
+      priority: critical
+      export_backpressure: block
+      queue_cap: 128
+      priority_signals: [logs, traces]
+    payments_shed:
+      priority: high
+      export_backpressure: drop
+      queue_cap: 64
+      priority_signals: [metrics]
+      lanes:
+        logs:
+          backpressure: shed
+          shed_watermark_pct: 75
+          min_severity: warn
+```
+
+Apply with `helm upgrade --install otlp-mmap deploy/helm/otlp-mmap-collector -n observability --create-namespace -f values.yaml`.
 
 ### Option 2B: Install with Kustomize
 
-The Kustomize bundle at [`deploy/k8s/`](../deploy/k8s/) installs the `mmap-collector.otlp.io` `CSIDriver`, the `otlp-mmap-collector` DaemonSet (collector, CSI node plugin, and registrar), `Namespace`, `ServiceAccount`, and `NetworkPolicy`:
+The Kustomize bundle at [`deploy/k8s/`](../deploy/k8s/) installs the `mmap-collector.otlp.io` `CSIDriver`, a content-hashed `ConfigMap` generated from [`deploy/k8s/otlp-mmap-collector-config.yaml`](../deploy/k8s/otlp-mmap-collector-config.yaml), the `otlp-mmap-collector` DaemonSet (collector, CSI node plugin, and registrar), `Namespace`, `ServiceAccount`, and `NetworkPolicy`:
 
 ```bash
 kubectl apply -k deploy/k8s/
 ```
 
-To deploy into a custom namespace, create a 4-line Kustomize overlay overriding `namespace: my-observability`.
+Because `deploy/k8s/kustomization.yaml` generates the `otlp-mmap-collector-config` ConfigMap via `configMapGenerator`, any change to `otlp-mmap-collector-config.yaml` produces a new hashed ConfigMap name and triggers a rolling update of the DaemonSet.
+
+To customize `otlp-mmap-collector-config.yaml` (for example, to add Metric Views, `logger_configurator/development`, per-signal exporters, or custom policies) and deploy into a custom namespace, create a Kustomize overlay:
+
+```yaml
+# overlays/prod/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: my-observability
+
+resources:
+  - ../../deploy/k8s
+
+configMapGenerator:
+  - name: otlp-mmap-collector-config
+    behavior: replace
+    files:
+      - config.yaml=otlp-mmap-collector-config.yaml
+```
+
+Validate your custom configuration file locally before applying:
+
+```bash
+otlp-mmap-collector --validate-config --config overlays/prod/otlp-mmap-collector-config.yaml
+kubectl apply -k overlays/prod/
+```
 
 ### Wiring Any Application Pod to the Per-Node Collector
 
