@@ -114,6 +114,7 @@
     {
       "description": "Ignore local monorepo packages and locally built or self-released container images",
       "matchPackageNames": [
+        "otlp-config-gen",
         "otlp-mmap-core",
         "otlp-mmap-collector",
         "otlp-mmap-csi-driver",
@@ -149,11 +150,12 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Track pinned CLI tools in CI workflows and container image tags in E2E/benchmark shell scripts",
+      "description": "Track pinned CLI tools in CI workflows, container image tags in E2E/benchmark scripts, and vendored upstream OTel config schema tag",
       "managerFilePatterns": [
         "/^\\.github/workflows/.*\\.ya?ml$/",
         "/^deploy/e2e/.*\\.sh$/",
-        "/^demos/.*\\.sh$/"
+        "/^demos/.*\\.sh$/",
+        "/^spec/upstream/opentelemetry-configuration/UPSTREAM_VERSION$/"
       ],
       "matchStrings": [
         "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)(?:\\s+versioning=(?<versioning>\\S+))?\\s*\\n.*?(?:==|=|@|--version\\s+)(?:\"(?:\\$\\{[^:}]+:-)?[^\":]+:)?(?<currentValue>v?[0-9][^\"\\s}]*)"

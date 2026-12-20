@@ -1995,3 +1995,89 @@ distribution:
         Some("payments-checkout")
     );
 }
+
+#[test]
+fn all_equivalence_configs_parse_with_generated_otel_schema() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("collector crate resides at <repo>/rust/crates/otlp-mmap-collector");
+    let configs_dir = repo_root.join("tests/equivalence/configs");
+    let mut entries: Vec<_> = std::fs::read_dir(&configs_dir)
+        .expect("read tests/equivalence/configs")
+        .map(|e| e.expect("dir entry").path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "yaml"))
+        .collect();
+    entries.sort();
+    assert!(
+        entries.len() >= 31,
+        "expected at least 31 equivalence YAML configs, found {}",
+        entries.len()
+    );
+
+    let env = env_map(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
+        ("OTLP_EQ_ENV_SVC", "env-test-svc"),
+        ("_OTLP_EQ_LEAD", "leading-underscore-ok"),
+        ("OTLP_EQ_INT", "42"),
+        ("OTLP_EQ_BOOL", "true"),
+        ("OTLP_EQ_DOUBLE", "3.5"),
+    ]);
+
+    for path in &entries {
+        let raw = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        parse_config_str_with_env(&raw, &env)
+            .unwrap_or_else(|e| panic!("failed to parse {}: {e:#}", path.display()));
+    }
+}
+
+#[test]
+fn generated_schema_supports_null_valued_unions_and_strict_root_keys() {
+    // OTel 1.0 YAML allows null-valued union keys (`always_off:`, `drop:`) as well as `{}`.
+    let null_unions = r#"
+file_format: "1.0"
+meter_provider:
+  views:
+    - selector:
+        instrument_name: "noisy.*"
+      stream:
+        aggregation:
+          drop:
+tracer_provider:
+  sampler:
+    always_off:
+"#;
+    let cfg = parse_config_str(null_unions).unwrap();
+    assert_eq!(
+        cfg.trace_sampler,
+        otlp_mmap_collector::config::TraceSamplerPolicy::AlwaysOff
+    );
+    assert_eq!(cfg.views.views.len(), 1);
+
+    // Unknown top-level keys are rejected by default, allowed when `shared_sdk_config: true`,
+    // and dot-prefixed YAML anchor blocks (`.anchors:`) are always permitted.
+    let unknown_root = r#"
+file_format: "1.0"
+unknown_typo_section:
+  foo: bar
+"#;
+    assert!(parse_config_str(unknown_root).is_err());
+
+    let shared_root = r#"
+file_format: "1.0"
+future_sdk_extension:
+  foo: bar
+distribution:
+  otlp_mmap:
+    shared_sdk_config: true
+"#;
+    assert!(parse_config_str(shared_root).is_ok());
+
+    let anchor_root = r#"
+file_format: "1.0"
+.shared_defaults:
+  timeout: 5000
+"#;
+    assert!(parse_config_str(anchor_root).is_ok());
+}

@@ -9,7 +9,7 @@
 
 use super::glob::GlobPattern;
 use super::loader::YamlNode;
-use super::schema::*;
+use super::schema;
 use crate::compact::{CompactAnyValue, CompactAttr, CompactEntityRef, CompactResource, CompactStr};
 use crate::exporter::{ExportProtocol, OtlpCompression};
 use crate::otap::IpcCompression;
@@ -1245,9 +1245,9 @@ impl CompiledPolicyEngine {
 // ---------------------------------------------------------------------------
 
 /// Validates and compiles an `OtelConfigSchema` into a ready-to-run `CollectorConfig`.
-pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
+pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfig> {
     validate_file_format(&schema.file_format)?;
-    let log_level = parse_log_level(schema.log_level.as_deref())?;
+    let log_level = parse_log_level_node(schema.log_level.as_ref())?;
 
     let dist = schema
         .distribution
@@ -1256,6 +1256,26 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     let shared_sdk_config = dist.shared_sdk_config.unwrap_or(false);
     let allow_post_sampling = dist.allow_collector_post_sampling.unwrap_or(false);
     let shutdown_drain_grace = Duration::from_millis(dist.shutdown_drain_grace_ms.unwrap_or(0));
+
+    let unknown_root_keys: Vec<&str> = schema
+        .additional_properties
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !k.starts_with('.'))
+        .collect();
+    if !unknown_root_keys.is_empty() {
+        if shared_sdk_config {
+            tracing::warn!(
+                keys = %unknown_root_keys.join(", "),
+                "ignoring unknown top-level configuration key(s) under shared_sdk_config: true"
+            );
+        } else {
+            bail!(
+                "unknown top-level configuration key(s): {} (set distribution.otlp_mmap.shared_sdk_config: true when sharing SDK extensions)",
+                unknown_root_keys.join(", ")
+            );
+        }
+    }
 
     if schema.disabled == Some(true) {
         tracing::warn!("config sets disabled: true; collector will not ingest or export telemetry");
@@ -1323,9 +1343,21 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
         headers: RedactedHeaders::default(),
         tls: default_tls,
     };
-    let export_concurrency = exp_dist.concurrency.unwrap_or(1).clamp(1, 16);
-    let export_connections = exp_dist.connections.unwrap_or(0).min(16);
-    let max_retries = exp_dist.max_retries.unwrap_or(3).min(32);
+    let export_concurrency = exp_dist
+        .concurrency
+        .map(u64_to_usize_clamped)
+        .unwrap_or(1)
+        .clamp(1, 16);
+    let export_connections = exp_dist
+        .connections
+        .map(u64_to_usize_clamped)
+        .unwrap_or(0)
+        .min(16);
+    let max_retries = exp_dist
+        .max_retries
+        .map(u64_to_usize_clamped)
+        .unwrap_or(3)
+        .min(32);
     let file_priority_scope = match exp_dist
         .file_priority_scope
         .as_deref()
@@ -1343,12 +1375,17 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     let global_attr_limits = schema.attribute_limits.unwrap_or_default();
     let global_val_len = clamp_opt_limit(
         "attribute_limits.attribute_value_length_limit",
-        global_attr_limits.attribute_value_length_limit,
+        global_attr_limits
+            .attribute_value_length_limit
+            .map(u64_to_usize_clamped),
         MAX_SAFE_ATTR_VALUE_BYTES,
     );
     let global_attr_count = clamp_limit(
         "attribute_limits.attribute_count_limit",
-        global_attr_limits.attribute_count_limit.unwrap_or(128),
+        global_attr_limits
+            .attribute_count_limit
+            .map(u64_to_usize_clamped)
+            .unwrap_or(128),
         0,
         MAX_SAFE_ATTR_COUNT,
     );
@@ -1386,11 +1423,9 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             );
         }
         if let Some(reader_union) = mp.readers.into_iter().next() {
-            if !reader_union.unknown.is_empty() {
-                let keys: Vec<&str> = reader_union.unknown.keys().map(String::as_str).collect();
+            if reader_union.pull.is_some() {
                 bail!(
-                    "unsupported meter_provider reader type(s): {} (only `periodic` with `otlp_grpc` or `otap_grpc` exporter is supported)",
-                    keys.join(", ")
+                    "unsupported meter_provider reader type(s): pull (only `periodic` with `otlp_grpc` or `otap_grpc` exporter is supported)"
                 );
             }
             let periodic = reader_union.periodic.ok_or_else(|| {
@@ -1406,7 +1441,7 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
                 cardinality_limits = compile_cardinality_limits(cl);
             }
             if let Some(exporter_union) = periodic.exporter {
-                let (spec, temp_pref, hist_pref) = compile_exporter_union(
+                let (spec, temp_pref, hist_pref) = compile_push_metric_exporter(
                     "meter_provider.readers[0].periodic.exporter",
                     exporter_union,
                     default_otap_ipc,
@@ -1429,14 +1464,11 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             }
         }
 
-        if let Some(ef) = mp.exemplar_filter.as_deref() {
-            exemplar_filter = match ef.trim() {
-                "trace_based" => ExemplarFilter::TraceBased,
-                "always_on" => ExemplarFilter::AlwaysOn,
-                "always_off" => ExemplarFilter::AlwaysOff,
-                other => bail!(
-                    "invalid meter_provider.exemplar_filter '{other}' (expected 'trace_based', 'always_on', or 'always_off')"
-                ),
+        if let Some(ef) = mp.exemplar_filter {
+            exemplar_filter = match ef {
+                schema::ExemplarFilter::TraceBased => ExemplarFilter::TraceBased,
+                schema::ExemplarFilter::AlwaysOn => ExemplarFilter::AlwaysOn,
+                schema::ExemplarFilter::AlwaysOff => ExemplarFilter::AlwaysOff,
             };
         }
 
@@ -1460,36 +1492,48 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             trace_limits = SpanLimits {
                 attribute_value_length_limit: clamp_opt_limit(
                     "tracer_provider.limits.attribute_value_length_limit",
-                    lim.attribute_value_length_limit.or(global_val_len),
+                    lim.attribute_value_length_limit
+                        .map(u64_to_usize_clamped)
+                        .or(global_val_len),
                     MAX_SAFE_ATTR_VALUE_BYTES,
                 ),
                 attribute_count_limit: clamp_limit(
                     "tracer_provider.limits.attribute_count_limit",
-                    lim.attribute_count_limit.unwrap_or(global_attr_count),
+                    lim.attribute_count_limit
+                        .map(u64_to_usize_clamped)
+                        .unwrap_or(global_attr_count),
                     0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
                 event_count_limit: clamp_limit(
                     "tracer_provider.limits.event_count_limit",
-                    lim.event_count_limit.unwrap_or(128),
+                    lim.event_count_limit
+                        .map(u64_to_usize_clamped)
+                        .unwrap_or(128),
                     0,
                     MAX_SAFE_EVENTS_PER_SPAN,
                 ),
                 link_count_limit: clamp_limit(
                     "tracer_provider.limits.link_count_limit",
-                    lim.link_count_limit.unwrap_or(128),
+                    lim.link_count_limit
+                        .map(u64_to_usize_clamped)
+                        .unwrap_or(128),
                     0,
                     MAX_SAFE_LINKS_PER_SPAN,
                 ),
                 event_attribute_count_limit: clamp_limit(
                     "tracer_provider.limits.event_attribute_count_limit",
-                    lim.event_attribute_count_limit.unwrap_or(128),
+                    lim.event_attribute_count_limit
+                        .map(u64_to_usize_clamped)
+                        .unwrap_or(128),
                     0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
                 link_attribute_count_limit: clamp_limit(
                     "tracer_provider.limits.link_attribute_count_limit",
-                    lim.link_attribute_count_limit.unwrap_or(128),
+                    lim.link_attribute_count_limit
+                        .map(u64_to_usize_clamped)
+                        .unwrap_or(128),
                     0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
@@ -1505,7 +1549,7 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             );
         }
         if let Some(proc_union) = tp.processors.into_iter().next() {
-            let (flush_iv, batch_sz, queue_sz, exp) = compile_processor_union(
+            let (flush_iv, batch_sz, queue_sz, exp) = compile_span_processor(
                 "tracer_provider.processors[0]",
                 proc_union,
                 Duration::from_millis(5000),
@@ -1537,21 +1581,22 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             log_limits = LogLimits {
                 attribute_value_length_limit: clamp_opt_limit(
                     "logger_provider.limits.attribute_value_length_limit",
-                    lim.attribute_value_length_limit.or(global_val_len),
+                    lim.attribute_value_length_limit
+                        .map(u64_to_usize_clamped)
+                        .or(global_val_len),
                     MAX_SAFE_ATTR_VALUE_BYTES,
                 ),
                 attribute_count_limit: clamp_limit(
                     "logger_provider.limits.attribute_count_limit",
-                    lim.attribute_count_limit.unwrap_or(global_attr_count),
+                    lim.attribute_count_limit
+                        .map(u64_to_usize_clamped)
+                        .unwrap_or(global_attr_count),
                     0,
                     MAX_SAFE_ATTR_COUNT,
                 ),
             };
         }
-        if let Some(lc) = lp
-            .logger_configurator
-            .or(lp.logger_configurator_development)
-        {
+        if let Some(lc) = lp.logger_configurator_development {
             logger_configurator = compile_logger_configurator(lc)?;
         }
         if lp.processors.len() > 1 {
@@ -1561,7 +1606,7 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
             );
         }
         if let Some(proc_union) = lp.processors.into_iter().next() {
-            let (flush_iv, batch_sz, queue_sz, exp) = compile_processor_union(
+            let (flush_iv, batch_sz, queue_sz, exp) = compile_log_processor(
                 "logger_provider.processors[0]",
                 proc_union,
                 Duration::from_millis(1000),
@@ -1599,17 +1644,22 @@ pub fn compile_config(schema: OtelConfigSchema) -> Result<CollectorConfig> {
     let watch_subdirs = input.watch_subdirs.unwrap_or(false);
     let max_files_per_subdir = input
         .max_files_per_subdir
+        .map(u64_to_usize_clamped)
         .unwrap_or(DEFAULT_MAX_FILES_PER_SUBDIR)
         .clamp(1, 64);
     let max_active_files = clamp_limit(
         "distribution.otlp_mmap.input.max_active_files",
-        input.max_active_files.unwrap_or(DEFAULT_MAX_ACTIVE_FILES),
+        input
+            .max_active_files
+            .map(u64_to_usize_clamped)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_FILES),
         1,
         MAX_SAFE_ACTIVE_FILES,
     );
     let enable_sigbus_guard = input.sigbus_guard.unwrap_or(true);
     let max_inflight_spans = input
         .max_inflight_spans
+        .map(u64_to_usize_clamped)
         .unwrap_or(16_384)
         .clamp(64, 262_144);
     let span_stale_timeout =
@@ -1726,6 +1776,23 @@ fn clamp_limit(name: &str, val: usize, min: usize, max: usize) -> usize {
     }
 }
 
+#[inline]
+fn u64_to_usize_clamped(v: u64) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+fn parse_log_level_node(raw: Option<&YamlNode>) -> Result<Option<String>> {
+    match raw {
+        None | Some(YamlNode::Null) => Ok(None),
+        // YAML 1.1 parsers decode unquoted `off` / `OFF` as boolean `false`.
+        Some(YamlNode::Bool(false)) => Ok(Some("off".to_owned())),
+        Some(YamlNode::Str(s)) => parse_log_level(Some(s.as_str())),
+        Some(other) => bail!(
+            "invalid root `log_level` '{other:?}' (expected 'trace', 'debug', 'info', 'warn', 'error', or 'off')"
+        ),
+    }
+}
+
 fn parse_log_level(raw: Option<&str>) -> Result<Option<String>> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -1768,35 +1835,31 @@ fn parse_ipc_compression(raw: Option<&str>, default: IpcCompression) -> Result<I
     }
 }
 
-fn parse_temporality_preference(raw: Option<&str>) -> Result<Option<TemporalityPreference>> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(None),
-        Some("cumulative") => Ok(Some(TemporalityPreference::Cumulative)),
-        Some("delta") => Ok(Some(TemporalityPreference::Delta)),
-        Some("low_memory") => Ok(Some(TemporalityPreference::LowMemory)),
-        Some(other) => bail!(
-            "invalid temporality_preference '{other}' (expected 'cumulative', 'delta', or 'low_memory')"
-        ),
-    }
+fn compile_temporality_preference(
+    pref: Option<schema::ExporterTemporalityPreference>,
+) -> Option<TemporalityPreference> {
+    pref.map(|p| match p {
+        schema::ExporterTemporalityPreference::Cumulative => TemporalityPreference::Cumulative,
+        schema::ExporterTemporalityPreference::Delta => TemporalityPreference::Delta,
+        schema::ExporterTemporalityPreference::LowMemory => TemporalityPreference::LowMemory,
+    })
 }
 
-fn parse_default_histogram_agg(raw: Option<&str>) -> Result<Option<DefaultHistogramAggregation>> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(None),
-        Some("explicit_bucket_histogram") => {
-            Ok(Some(DefaultHistogramAggregation::ExplicitBucketHistogram))
+fn compile_default_histogram_agg(
+    pref: Option<schema::ExporterDefaultHistogramAggregation>,
+) -> Option<DefaultHistogramAggregation> {
+    pref.map(|p| match p {
+        schema::ExporterDefaultHistogramAggregation::ExplicitBucketHistogram => {
+            DefaultHistogramAggregation::ExplicitBucketHistogram
         }
-        Some("base2_exponential_bucket_histogram") => Ok(Some(
-            DefaultHistogramAggregation::Base2ExponentialBucketHistogram,
-        )),
-        Some(other) => bail!(
-            "invalid default_histogram_aggregation '{other}' (expected 'explicit_bucket_histogram' or 'base2_exponential_bucket_histogram')"
-        ),
-    }
+        schema::ExporterDefaultHistogramAggregation::Base2ExponentialBucketHistogram => {
+            DefaultHistogramAggregation::Base2ExponentialBucketHistogram
+        }
+    })
 }
 
 fn compile_headers(
-    entries: Vec<HeaderEntrySchema>,
+    entries: Vec<schema::NameStringValuePair>,
     headers_list: Option<String>,
 ) -> RedactedHeaders {
     let mut map: Vec<(String, String)> = Vec::new();
@@ -1831,7 +1894,7 @@ fn compile_grpc_tls(
     path: &str,
     endpoint: &str,
     top_level_insecure: Option<bool>,
-    tls: Option<GrpcTlsSchema>,
+    tls: Option<schema::GrpcTls>,
 ) -> Result<GrpcTlsConfig> {
     let tls = tls.unwrap_or_default();
     if let (Some(top), Some(nested)) = (top_level_insecure, tls.insecure)
@@ -1888,9 +1951,127 @@ fn compile_grpc_tls(
     })
 }
 
-fn compile_exporter_union(
+struct OtlpGrpcCommon {
+    endpoint: Option<String>,
+    insecure: Option<bool>,
+    tls: Option<schema::GrpcTls>,
+    timeout: Option<u64>,
+    compression: Option<String>,
+    headers: Vec<schema::NameStringValuePair>,
+    headers_list: Option<String>,
+}
+
+fn compile_otlp_grpc_parts(
     path: &str,
-    union: ExporterUnionSchema,
+    otlp: OtlpGrpcCommon,
+    default_otap_ipc: IpcCompression,
+    default_otap_grpc: OtlpCompression,
+    fallback_timeout: Option<Duration>,
+) -> Result<SignalExporterSpec> {
+    let endpoint = otlp
+        .endpoint
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
+    let tls = compile_grpc_tls(
+        &format!("{path}.otlp_grpc"),
+        &endpoint,
+        otlp.insecure,
+        otlp.tls,
+    )?;
+    let timeout = otlp
+        .timeout
+        .map(|ms| Duration::from_millis(ms.max(100)))
+        .or(fallback_timeout)
+        .unwrap_or_else(|| Duration::from_secs(10));
+    let compression = parse_otlp_compression(otlp.compression.as_deref(), OtlpCompression::None)?;
+    let headers = compile_headers(otlp.headers, otlp.headers_list);
+    Ok(SignalExporterSpec {
+        protocol: ExportProtocol::Otlp,
+        endpoint,
+        timeout,
+        otlp_compression: compression,
+        otap_ipc_compression: default_otap_ipc,
+        otap_grpc_compression: default_otap_grpc,
+        headers,
+        tls,
+    })
+}
+
+struct OtapGrpcCommon {
+    endpoint: Option<String>,
+    ipc_compression: Option<String>,
+    grpc_compression: Option<String>,
+    timeout: Option<u64>,
+    headers: Vec<schema::NameStringValuePair>,
+    headers_list: Option<String>,
+    tls: Option<schema::GrpcTls>,
+}
+
+fn compile_otap_grpc_parts(
+    path: &str,
+    otap: OtapGrpcCommon,
+    default_otap_ipc: IpcCompression,
+    default_otap_grpc: OtlpCompression,
+    fallback_timeout: Option<Duration>,
+) -> Result<SignalExporterSpec> {
+    let endpoint = otap
+        .endpoint
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
+    let tls = compile_grpc_tls(&format!("{path}.otap_grpc"), &endpoint, None, otap.tls)?;
+    let timeout = otap
+        .timeout
+        .map(|ms| Duration::from_millis(ms.max(100)))
+        .or(fallback_timeout)
+        .unwrap_or_else(|| Duration::from_secs(10));
+    let ipc_compression = parse_ipc_compression(otap.ipc_compression.as_deref(), default_otap_ipc)?;
+    let grpc_compression =
+        parse_otlp_compression(otap.grpc_compression.as_deref(), default_otap_grpc)?;
+    let headers = compile_headers(otap.headers, otap.headers_list);
+    Ok(SignalExporterSpec {
+        protocol: ExportProtocol::Otap,
+        endpoint,
+        timeout,
+        otlp_compression: OtlpCompression::None,
+        otap_ipc_compression: ipc_compression,
+        otap_grpc_compression: grpc_compression,
+        headers,
+        tls,
+    })
+}
+
+fn reject_unsupported_exporters(
+    path: &str,
+    has_otlp_http: bool,
+    has_console: bool,
+    has_otlp_file: bool,
+    remaining: &BTreeMap<String, YamlNode>,
+) -> Result<()> {
+    let mut unsupported: Vec<&str> = Vec::new();
+    if has_otlp_http {
+        unsupported.push("otlp_http");
+    }
+    if has_console {
+        unsupported.push("console");
+    }
+    if has_otlp_file {
+        unsupported.push("otlp_file/development");
+    }
+    for k in remaining.keys() {
+        unsupported.push(k.as_str());
+    }
+    if !unsupported.is_empty() {
+        bail!(
+            "{path}: unsupported exporter type(s): {} (only `otlp_grpc` and `otap_grpc` are supported)",
+            unsupported.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn compile_push_metric_exporter(
+    path: &str,
+    union: schema::PushMetricExporter,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -1899,103 +2080,133 @@ fn compile_exporter_union(
     Option<TemporalityPreference>,
     Option<DefaultHistogramAggregation>,
 )> {
-    if !union.unknown.is_empty() {
-        let keys: Vec<&str> = union.unknown.keys().map(String::as_str).collect();
-        bail!(
-            "{path}: unsupported exporter type(s): {} (only `otlp_grpc` and `otap_grpc` are supported)",
-            keys.join(", ")
-        );
-    }
+    reject_unsupported_exporters(
+        path,
+        union.otlp_http.is_some(),
+        union.console.is_some(),
+        union.otlp_file_development.is_some(),
+        &union.additional_properties,
+    )?;
     match (union.otlp_grpc, union.otap_grpc) {
-        (Some(_), Some(_)) => {
-            bail!("{path}: specify either `otlp_grpc` or `otap_grpc`, not both");
-        }
-        (None, None) => {
-            bail!("{path}: must specify either `otlp_grpc` or `otap_grpc`");
-        }
+        (Some(_), Some(_)) => bail!("{path}: specify either `otlp_grpc` or `otap_grpc`, not both"),
+        (None, None) => bail!("{path}: must specify either `otlp_grpc` or `otap_grpc`"),
         (Some(otlp), None) => {
-            let endpoint = otlp
-                .endpoint
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
-            let tls = compile_grpc_tls(
-                &format!("{path}.otlp_grpc"),
-                &endpoint,
-                otlp.insecure,
-                otlp.tls,
-            )?;
-            let timeout = otlp
-                .timeout
-                .map(|ms| Duration::from_millis(ms.max(100)))
-                .or(fallback_timeout)
-                .unwrap_or_else(|| Duration::from_secs(10));
-            let compression =
-                parse_otlp_compression(otlp.compression.as_deref(), OtlpCompression::None)?;
-            let temp = parse_temporality_preference(otlp.temporality_preference.as_deref())?;
-            let hist = parse_default_histogram_agg(otlp.default_histogram_aggregation.as_deref())?;
-            let headers = compile_headers(otlp.headers, otlp.headers_list);
-            Ok((
-                SignalExporterSpec {
-                    protocol: ExportProtocol::Otlp,
-                    endpoint,
-                    timeout,
-                    otlp_compression: compression,
-                    otap_ipc_compression: default_otap_ipc,
-                    otap_grpc_compression: default_otap_grpc,
-                    headers,
-                    tls,
+            let temp = compile_temporality_preference(otlp.temporality_preference);
+            let hist = compile_default_histogram_agg(otlp.default_histogram_aggregation);
+            let spec = compile_otlp_grpc_parts(
+                path,
+                OtlpGrpcCommon {
+                    endpoint: otlp.endpoint,
+                    insecure: otlp.insecure,
+                    tls: otlp.tls,
+                    timeout: otlp.timeout,
+                    compression: otlp.compression,
+                    headers: otlp.headers,
+                    headers_list: otlp.headers_list,
                 },
-                temp,
-                hist,
-            ))
+                default_otap_ipc,
+                default_otap_grpc,
+                fallback_timeout,
+            )?;
+            Ok((spec, temp, hist))
         }
         (None, Some(otap)) => {
-            let endpoint = otap
-                .endpoint
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
-            let tls = compile_grpc_tls(&format!("{path}.otap_grpc"), &endpoint, None, otap.tls)?;
-            let timeout = otap
-                .timeout
-                .map(|ms| Duration::from_millis(ms.max(100)))
-                .or(fallback_timeout)
-                .unwrap_or_else(|| Duration::from_secs(10));
-            let ipc_compression =
-                parse_ipc_compression(otap.ipc_compression.as_deref(), default_otap_ipc)?;
-            let grpc_compression =
-                parse_otlp_compression(otap.grpc_compression.as_deref(), default_otap_grpc)?;
-            let temp = parse_temporality_preference(otap.temporality_preference.as_deref())?;
-            let hist = parse_default_histogram_agg(otap.default_histogram_aggregation.as_deref())?;
-            let headers = compile_headers(otap.headers, otap.headers_list);
-            Ok((
-                SignalExporterSpec {
-                    protocol: ExportProtocol::Otap,
-                    endpoint,
-                    timeout,
-                    otlp_compression: OtlpCompression::None,
-                    otap_ipc_compression: ipc_compression,
-                    otap_grpc_compression: grpc_compression,
-                    headers,
-                    tls,
+            let temp = compile_temporality_preference(otap.temporality_preference);
+            let hist = compile_default_histogram_agg(otap.default_histogram_aggregation);
+            let spec = compile_otap_grpc_parts(
+                path,
+                OtapGrpcCommon {
+                    endpoint: otap.endpoint,
+                    ipc_compression: otap.ipc_compression,
+                    grpc_compression: otap.grpc_compression,
+                    timeout: otap.timeout,
+                    headers: otap.headers,
+                    headers_list: otap.headers_list,
+                    tls: otap.tls,
                 },
-                temp,
-                hist,
-            ))
+                default_otap_ipc,
+                default_otap_grpc,
+                fallback_timeout,
+            )?;
+            Ok((spec, temp, hist))
         }
     }
 }
 
-fn compile_processor_union(
+struct SignalExporterParts {
+    otlp_grpc: Option<schema::OtlpGrpcExporter>,
+    otap_grpc: Option<schema::OtapGrpcExporter>,
+    has_otlp_http: bool,
+    has_console: bool,
+    has_otlp_file: bool,
+    additional_properties: BTreeMap<String, YamlNode>,
+}
+
+fn compile_signal_exporter(
     path: &str,
-    union: ProcessorUnionSchema,
+    parts: SignalExporterParts,
+    default_otap_ipc: IpcCompression,
+    default_otap_grpc: OtlpCompression,
+    fallback_timeout: Option<Duration>,
+) -> Result<SignalExporterSpec> {
+    reject_unsupported_exporters(
+        path,
+        parts.has_otlp_http,
+        parts.has_console,
+        parts.has_otlp_file,
+        &parts.additional_properties,
+    )?;
+    match (parts.otlp_grpc, parts.otap_grpc) {
+        (Some(_), Some(_)) => bail!("{path}: specify either `otlp_grpc` or `otap_grpc`, not both"),
+        (None, None) => bail!("{path}: must specify either `otlp_grpc` or `otap_grpc`"),
+        (Some(otlp), None) => compile_otlp_grpc_parts(
+            path,
+            OtlpGrpcCommon {
+                endpoint: otlp.endpoint,
+                insecure: otlp.insecure,
+                tls: otlp.tls,
+                timeout: otlp.timeout,
+                compression: otlp.compression,
+                headers: otlp.headers,
+                headers_list: otlp.headers_list,
+            },
+            default_otap_ipc,
+            default_otap_grpc,
+            fallback_timeout,
+        ),
+        (None, Some(otap)) => compile_otap_grpc_parts(
+            path,
+            OtapGrpcCommon {
+                endpoint: otap.endpoint,
+                ipc_compression: otap.ipc_compression,
+                grpc_compression: otap.grpc_compression,
+                timeout: otap.timeout,
+                headers: otap.headers,
+                headers_list: otap.headers_list,
+                tls: otap.tls,
+            },
+            default_otap_ipc,
+            default_otap_grpc,
+            fallback_timeout,
+        ),
+    }
+}
+
+fn compile_span_processor(
+    path: &str,
+    union: schema::SpanProcessor,
     default_flush: Duration,
     default_batch: usize,
     default_exporter_spec: &SignalExporterSpec,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
 ) -> Result<(Duration, usize, Option<usize>, SignalExporterSpec)> {
-    if !union.unknown.is_empty() {
-        let keys: Vec<&str> = union.unknown.keys().map(String::as_str).collect();
+    if !union.additional_properties.is_empty() {
+        let keys: Vec<&str> = union
+            .additional_properties
+            .keys()
+            .map(String::as_str)
+            .collect();
         bail!(
             "{path}: unsupported processor type(s): {} (only `batch` and `simple` are supported)",
             keys.join(", ")
@@ -2011,14 +2222,17 @@ fn compile_processor_union(
                 .unwrap_or(default_flush);
             let batch_sz = clamp_limit(
                 &format!("{path}.batch.max_export_batch_size"),
-                batch.max_export_batch_size.unwrap_or(default_batch),
+                batch
+                    .max_export_batch_size
+                    .map(u64_to_usize_clamped)
+                    .unwrap_or(default_batch),
                 1,
                 MAX_SAFE_BATCH_SIZE,
             );
             let queue_sz = batch.max_queue_size.map(|q| {
                 clamp_limit(
                     &format!("{path}.batch.max_queue_size"),
-                    q,
+                    u64_to_usize_clamped(q),
                     1,
                     MAX_SAFE_QUEUE_CAP,
                 )
@@ -2027,14 +2241,20 @@ fn compile_processor_union(
                 .export_timeout
                 .map(|ms| Duration::from_millis(ms.max(100)));
             let spec = if let Some(exp_union) = batch.exporter {
-                let (spec, _, _) = compile_exporter_union(
+                compile_signal_exporter(
                     &format!("{path}.batch.exporter"),
-                    exp_union,
+                    SignalExporterParts {
+                        otlp_grpc: exp_union.otlp_grpc,
+                        otap_grpc: exp_union.otap_grpc,
+                        has_otlp_http: exp_union.otlp_http.is_some(),
+                        has_console: exp_union.console.is_some(),
+                        has_otlp_file: exp_union.otlp_file_development.is_some(),
+                        additional_properties: exp_union.additional_properties,
+                    },
                     default_otap_ipc,
                     default_otap_grpc,
                     timeout,
-                )?;
-                spec
+                )?
             } else {
                 let mut spec = default_exporter_spec.clone();
                 if let Some(to) = timeout {
@@ -2046,14 +2266,20 @@ fn compile_processor_union(
         }
         (None, Some(simple)) => {
             let spec = if let Some(exp_union) = simple.exporter {
-                let (spec, _, _) = compile_exporter_union(
+                compile_signal_exporter(
                     &format!("{path}.simple.exporter"),
-                    exp_union,
+                    SignalExporterParts {
+                        otlp_grpc: exp_union.otlp_grpc,
+                        otap_grpc: exp_union.otap_grpc,
+                        has_otlp_http: exp_union.otlp_http.is_some(),
+                        has_console: exp_union.console.is_some(),
+                        has_otlp_file: exp_union.otlp_file_development.is_some(),
+                        additional_properties: exp_union.additional_properties,
+                    },
                     default_otap_ipc,
                     default_otap_grpc,
                     None,
-                )?;
-                spec
+                )?
             } else {
                 default_exporter_spec.clone()
             };
@@ -2062,16 +2288,113 @@ fn compile_processor_union(
     }
 }
 
-fn compile_cardinality_limits(cl: CardinalityLimitsSchema) -> CardinalityLimits {
+fn compile_log_processor(
+    path: &str,
+    union: schema::LogRecordProcessor,
+    default_flush: Duration,
+    default_batch: usize,
+    default_exporter_spec: &SignalExporterSpec,
+    default_otap_ipc: IpcCompression,
+    default_otap_grpc: OtlpCompression,
+) -> Result<(Duration, usize, Option<usize>, SignalExporterSpec)> {
+    if !union.additional_properties.is_empty() {
+        let keys: Vec<&str> = union
+            .additional_properties
+            .keys()
+            .map(String::as_str)
+            .collect();
+        bail!(
+            "{path}: unsupported processor type(s): {} (only `batch` and `simple` are supported)",
+            keys.join(", ")
+        );
+    }
+    match (union.batch, union.simple) {
+        (Some(_), Some(_)) => bail!("{path}: specify either `batch` or `simple`, not both"),
+        (None, None) => bail!("{path}: must specify either `batch` or `simple`"),
+        (Some(batch), None) => {
+            let flush_iv = batch
+                .schedule_delay
+                .map(|ms| Duration::from_millis(ms.max(10)))
+                .unwrap_or(default_flush);
+            let batch_sz = clamp_limit(
+                &format!("{path}.batch.max_export_batch_size"),
+                batch
+                    .max_export_batch_size
+                    .map(u64_to_usize_clamped)
+                    .unwrap_or(default_batch),
+                1,
+                MAX_SAFE_BATCH_SIZE,
+            );
+            let queue_sz = batch.max_queue_size.map(|q| {
+                clamp_limit(
+                    &format!("{path}.batch.max_queue_size"),
+                    u64_to_usize_clamped(q),
+                    1,
+                    MAX_SAFE_QUEUE_CAP,
+                )
+            });
+            let timeout = batch
+                .export_timeout
+                .map(|ms| Duration::from_millis(ms.max(100)));
+            let spec = if let Some(exp_union) = batch.exporter {
+                compile_signal_exporter(
+                    &format!("{path}.batch.exporter"),
+                    SignalExporterParts {
+                        otlp_grpc: exp_union.otlp_grpc,
+                        otap_grpc: exp_union.otap_grpc,
+                        has_otlp_http: exp_union.otlp_http.is_some(),
+                        has_console: exp_union.console.is_some(),
+                        has_otlp_file: exp_union.otlp_file_development.is_some(),
+                        additional_properties: exp_union.additional_properties,
+                    },
+                    default_otap_ipc,
+                    default_otap_grpc,
+                    timeout,
+                )?
+            } else {
+                let mut spec = default_exporter_spec.clone();
+                if let Some(to) = timeout {
+                    spec.timeout = to;
+                }
+                spec
+            };
+            Ok((flush_iv, batch_sz, queue_sz, spec))
+        }
+        (None, Some(simple)) => {
+            let spec = if let Some(exp_union) = simple.exporter {
+                compile_signal_exporter(
+                    &format!("{path}.simple.exporter"),
+                    SignalExporterParts {
+                        otlp_grpc: exp_union.otlp_grpc,
+                        otap_grpc: exp_union.otap_grpc,
+                        has_otlp_http: exp_union.otlp_http.is_some(),
+                        has_console: exp_union.console.is_some(),
+                        has_otlp_file: exp_union.otlp_file_development.is_some(),
+                        additional_properties: exp_union.additional_properties,
+                    },
+                    default_otap_ipc,
+                    default_otap_grpc,
+                    None,
+                )?
+            } else {
+                default_exporter_spec.clone()
+            };
+            Ok((Duration::from_millis(10), 1, None, spec))
+        }
+    }
+}
+
+fn compile_cardinality_limits(cl: schema::CardinalityLimits) -> CardinalityLimits {
     let default = clamp_limit(
         "meter_provider.readers[0].periodic.cardinality_limits.default",
         cl.default
+            .map(u64_to_usize_clamped)
             .unwrap_or(crate::metrics::DEFAULT_MAX_SERIES_PER_METRIC),
         1,
         MAX_SAFE_SERIES_PER_METRIC,
     );
-    let clamp_one = |name: &str, v: Option<usize>| {
-        v.map(|n| clamp_limit(name, n, 1, MAX_SAFE_SERIES_PER_METRIC))
+    let clamp_one = |name: &str, v: Option<u64>| {
+        v.map(|n| clamp_limit(name, u64_to_usize_clamped(n), 1, MAX_SAFE_SERIES_PER_METRIC))
     };
     CardinalityLimits {
         default,
@@ -2088,7 +2411,7 @@ fn compile_cardinality_limits(cl: CardinalityLimitsSchema) -> CardinalityLimits 
     }
 }
 
-fn compile_views(views: Vec<ViewSchema>) -> Result<CompiledViewSet> {
+fn compile_views(views: Vec<schema::View>) -> Result<CompiledViewSet> {
     if views.len() > MAX_SAFE_VIEWS {
         bail!(
             "meter_provider.views has {} entries, exceeding safety ceiling of {MAX_SAFE_VIEWS}",
@@ -2097,6 +2420,7 @@ fn compile_views(views: Vec<ViewSchema>) -> Result<CompiledViewSet> {
     }
     let mut compiled = Vec::with_capacity(views.len());
     for (idx, v) in views.into_iter().enumerate() {
+        let stream = v.stream.unwrap_or_default();
         let inst_name = match v.selector.instrument_name {
             Some(ref s) if !s.is_empty() => Some(
                 GlobPattern::compile_ascii_case_insensitive(s).with_context(|| {
@@ -2105,18 +2429,17 @@ fn compile_views(views: Vec<ViewSchema>) -> Result<CompiledViewSet> {
             ),
             _ => None,
         };
-        let inst_family = match v.selector.instrument_type.as_deref() {
-            None => None,
-            Some("counter") | Some("observable_counter") => Some(InstrumentFamily::Counter),
-            Some("up_down_counter") | Some("observable_up_down_counter") => {
-                Some(InstrumentFamily::UpDownCounter)
+        let inst_family = v.selector.instrument_type.map(|it| match it {
+            schema::InstrumentType::Counter | schema::InstrumentType::ObservableCounter => {
+                InstrumentFamily::Counter
             }
-            Some("histogram") => Some(InstrumentFamily::Histogram),
-            Some("gauge") | Some("observable_gauge") => Some(InstrumentFamily::Gauge),
-            Some(other) => bail!(
-                "meter_provider.views[{idx}].selector.instrument_type: unknown instrument type '{other}'"
-            ),
-        };
+            schema::InstrumentType::UpDownCounter
+            | schema::InstrumentType::ObservableUpDownCounter => InstrumentFamily::UpDownCounter,
+            schema::InstrumentType::Histogram => InstrumentFamily::Histogram,
+            schema::InstrumentType::Gauge | schema::InstrumentType::ObservableGauge => {
+                InstrumentFamily::Gauge
+            }
+        });
         if inst_name.is_none()
             && inst_family.is_none()
             && v.selector.unit.is_none()
@@ -2129,19 +2452,19 @@ fn compile_views(views: Vec<ViewSchema>) -> Result<CompiledViewSet> {
             );
         }
 
-        if v.stream.name.is_some() && inst_name.as_ref().is_some_and(GlobPattern::has_wildcard) {
+        if stream.name.is_some() && inst_name.as_ref().is_some_and(GlobPattern::has_wildcard) {
             tracing::warn!(
                 view_index = idx,
                 "view renames stream while selecting instruments via wildcard; multiple instruments may merge into one stream name"
             );
         }
 
-        let aggregation = match v.stream.aggregation {
+        let aggregation = match stream.aggregation {
             None => ViewAggregationOverride::Default,
             Some(agg) => compile_view_aggregation(idx, agg)?,
         };
 
-        let attribute_keys = match v.stream.attribute_keys {
+        let attribute_keys = match stream.attribute_keys {
             None => None,
             Some(ak) => {
                 if ak.included.len() > MAX_SAFE_PATTERNS_PER_VIEW
@@ -2165,10 +2488,10 @@ fn compile_views(views: Vec<ViewSchema>) -> Result<CompiledViewSet> {
             }
         };
 
-        let cardinality_limit = v.stream.aggregation_cardinality_limit.map(|n| {
+        let cardinality_limit = stream.aggregation_cardinality_limit.map(|n| {
             clamp_limit(
                 &format!("meter_provider.views[{idx}].stream.aggregation_cardinality_limit"),
-                n,
+                u64_to_usize_clamped(n),
                 1,
                 MAX_SAFE_SERIES_PER_METRIC,
             )
@@ -2183,8 +2506,8 @@ fn compile_views(views: Vec<ViewSchema>) -> Result<CompiledViewSet> {
                 meter_version: v.selector.meter_version,
                 meter_schema_url: v.selector.meter_schema_url,
             },
-            stream_name: v.stream.name.map(Arc::<str>::from),
-            stream_description: v.stream.description.map(Arc::<str>::from),
+            stream_name: stream.name.map(Arc::<str>::from),
+            stream_description: stream.description.map(Arc::<str>::from),
             aggregation,
             cardinality_limit,
             attribute_keys,
@@ -2195,7 +2518,7 @@ fn compile_views(views: Vec<ViewSchema>) -> Result<CompiledViewSet> {
 
 fn compile_view_aggregation(
     idx: usize,
-    agg: ViewAggregationUnionSchema,
+    agg: schema::Aggregation,
 ) -> Result<ViewAggregationOverride> {
     let set_count = usize::from(agg.default.is_some())
         + usize::from(agg.drop.is_some())
@@ -2242,8 +2565,16 @@ fn compile_view_aggregation(
             record_min_max: eh.record_min_max.unwrap_or(true),
         })
     } else if let Some(exp) = agg.base2_exponential_bucket_histogram {
-        let max_size = exp.max_size.unwrap_or(160).clamp(2, 1024);
-        let max_scale = exp.max_scale.unwrap_or(20).clamp(-10, 20);
+        let max_size = exp
+            .max_size
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+            .unwrap_or(160)
+            .clamp(2, 1024);
+        let max_scale = exp
+            .max_scale
+            .map(|v| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX }))
+            .unwrap_or(20)
+            .clamp(-10, 20);
         Ok(ViewAggregationOverride::Base2ExponentialBucketHistogram {
             max_size,
             max_scale,
@@ -2255,18 +2586,31 @@ fn compile_view_aggregation(
 }
 
 fn compile_sampler(
-    sampler: SamplerUnionSchema,
+    sampler: schema::Sampler,
     shared_sdk_config: bool,
     allow_post_sampling: bool,
 ) -> Result<TraceSamplerPolicy> {
-    if !sampler.unknown.is_empty() {
-        let keys: Vec<&str> = sampler.unknown.keys().map(String::as_str).collect();
+    let mut unsupported: Vec<&str> = sampler
+        .additional_properties
+        .keys()
+        .map(String::as_str)
+        .collect();
+    if sampler.composite_development.is_some() {
+        unsupported.push("composite/development");
+    }
+    if sampler.jaeger_remote_development.is_some() {
+        unsupported.push("jaeger_remote/development");
+    }
+    if sampler.probability_development.is_some() {
+        unsupported.push("probability/development");
+    }
+    if !unsupported.is_empty() {
         if shared_sdk_config {
             return Ok(TraceSamplerPolicy::AlwaysOn);
         }
         bail!(
             "tracer_provider.sampler: unsupported custom sampler(s): {} (head sampling requires SDK cooperation; set distribution.otlp_mmap.shared_sdk_config: true when shared with SDKs)",
-            keys.join(", ")
+            unsupported.join(", ")
         );
     }
     if sampler.always_on.is_some() {
@@ -2317,7 +2661,9 @@ fn compile_sampler(
     Ok(TraceSamplerPolicy::AlwaysOn)
 }
 
-fn compile_logger_configurator(lc: LoggerConfiguratorSchema) -> Result<CompiledLoggerConfigurator> {
+fn compile_logger_configurator(
+    lc: schema::ExperimentalLoggerConfigurator,
+) -> Result<CompiledLoggerConfigurator> {
     if lc.loggers.len() > MAX_SAFE_LOGGER_RULES {
         bail!(
             "logger_configurator.loggers has {} entries (max {MAX_SAFE_LOGGER_RULES})",
@@ -2342,7 +2688,7 @@ fn compile_logger_configurator(lc: LoggerConfiguratorSchema) -> Result<CompiledL
 }
 
 fn compile_logger_rule_cfg(
-    r: LoggerConfigRuleSchema,
+    r: schema::ExperimentalLoggerConfig,
     fallback: ResolvedLoggerConfig,
 ) -> Result<ResolvedLoggerConfig> {
     let min_severity = match r.minimum_severity {
@@ -2408,7 +2754,7 @@ pub fn parse_severity_str(s: &str) -> Result<u8> {
 }
 
 fn compile_resource_merger(
-    resource: Option<ResourceSchema>,
+    resource: Option<schema::Resource>,
     mode: ResourceMergeMode,
 ) -> Result<EntityResourceMerger> {
     let Some(res) = resource else {
@@ -2448,7 +2794,7 @@ fn compile_resource_merger(
 
     let mut entities = Vec::with_capacity(res.entities.len());
     for (idx, ent) in res.entities.into_iter().enumerate() {
-        let etype = ent.entity_type.trim();
+        let etype = ent.r#type.trim();
         if etype.is_empty() {
             bail!("resource.entities[{idx}].type must not be empty");
         }
@@ -2493,11 +2839,13 @@ fn compile_resource_merger(
     })
 }
 
-fn compile_attr_entry(entry: AttributeEntrySchema) -> Result<CompactAttr> {
+fn compile_attr_entry(entry: schema::AttributeNameValue) -> Result<CompactAttr> {
     let key = Arc::new(entry.name);
-    let value = match entry.value_type.as_deref() {
-        Some("string") => CompactAnyValue::String(yaml_node_to_string(&entry.value)),
-        Some("bool") => {
+    let value = match entry.r#type {
+        Some(schema::AttributeType::String) => {
+            CompactAnyValue::String(yaml_node_to_string(&entry.value))
+        }
+        Some(schema::AttributeType::Bool) => {
             let b = match &entry.value {
                 YamlNode::Bool(b) => *b,
                 YamlNode::Str(s) => s.trim().eq_ignore_ascii_case("true"),
@@ -2505,7 +2853,7 @@ fn compile_attr_entry(entry: AttributeEntrySchema) -> Result<CompactAttr> {
             };
             CompactAnyValue::Bool(b)
         }
-        Some("int") => {
+        Some(schema::AttributeType::Int) => {
             let i = match &entry.value {
                 YamlNode::Int(i) => *i,
                 YamlNode::UInt(u) => i64::try_from(*u)?,
@@ -2514,7 +2862,7 @@ fn compile_attr_entry(entry: AttributeEntrySchema) -> Result<CompactAttr> {
             };
             CompactAnyValue::Int(i)
         }
-        Some("double") => {
+        Some(schema::AttributeType::Double) => {
             let d = match &entry.value {
                 YamlNode::Float(f) => *f,
                 YamlNode::Int(i) => *i as f64,
@@ -2527,7 +2875,13 @@ fn compile_attr_entry(entry: AttributeEntrySchema) -> Result<CompactAttr> {
             }
             CompactAnyValue::Double(d)
         }
-        _ => yaml_node_to_compact_value(&entry.value),
+        Some(
+            schema::AttributeType::StringArray
+            | schema::AttributeType::BoolArray
+            | schema::AttributeType::IntArray
+            | schema::AttributeType::DoubleArray,
+        )
+        | None => yaml_node_to_compact_value(&entry.value),
     };
     Ok(CompactAttr { key, value })
 }
@@ -2570,9 +2924,9 @@ fn yaml_node_to_compact_value(node: &YamlNode) -> CompactAnyValue {
 }
 
 fn compile_policy_engine(
-    raw_policies: BTreeMap<String, NamedPolicySchema>,
+    raw_policies: BTreeMap<String, schema::OtlpMmapPolicy>,
     default_policy: Option<String>,
-    raw_rules: Vec<PolicyRuleSchema>,
+    raw_rules: Vec<schema::OtlpMmapPolicyRule>,
     default_queue_cap: usize,
 ) -> Result<CompiledPolicyEngine> {
     if raw_rules.len() > MAX_SAFE_POLICY_RULES {
@@ -2612,14 +2966,18 @@ fn compile_policy_engine(
         };
         let queue_cap = clamp_limit(
             &format!("distribution.otlp_mmap.policies.{name}.queue_cap"),
-            p.queue_cap.unwrap_or(default_queue_cap),
+            p.queue_cap
+                .map(u64_to_usize_clamped)
+                .unwrap_or(default_queue_cap),
             1,
             MAX_SAFE_QUEUE_CAP,
         );
         let priority_signals = match p.priority_signals {
             None => PrioritySignals::default(),
-            Some(StringOrList::Csv(csv)) => PrioritySignals::parse_csv(&csv),
-            Some(StringOrList::List(items)) => PrioritySignals::parse_csv(&items.join(",")),
+            Some(schema::StringOrStringList::Str(csv)) => PrioritySignals::parse_csv(&csv),
+            Some(schema::StringOrStringList::List(items)) => {
+                PrioritySignals::parse_csv(&items.join(","))
+            }
         };
         let lanes = p.lanes.unwrap_or_default();
         let metrics_lane = compile_lane_policy(&name, "metrics", lanes.metrics)?;
@@ -2751,7 +3109,7 @@ fn compile_policy_engine(
 fn compile_lane_policy(
     policy_name: &str,
     lane_name: &str,
-    raw: Option<LanePolicySchema>,
+    raw: Option<schema::OtlpMmapLanePolicy>,
 ) -> Result<CompiledLanePolicy> {
     let Some(lane) = raw else {
         return Ok(CompiledLanePolicy::default());
@@ -2769,12 +3127,13 @@ fn compile_lane_policy(
             "distribution.otlp_mmap.policies.{policy_name}.lanes.{lane_name}.backpressure: invalid value '{other}' (expected 'drop', 'shed', or 'block')"
         ),
     };
-    let shed_watermark_pct = lane.shed_watermark_pct.unwrap_or(75);
-    if !(50..=95).contains(&shed_watermark_pct) {
+    let shed_watermark_pct_raw = lane.shed_watermark_pct.unwrap_or(75);
+    if !(50..=95).contains(&shed_watermark_pct_raw) {
         bail!(
             "distribution.otlp_mmap.policies.{policy_name}.lanes.{lane_name}.shed_watermark_pct must be in 50..=95"
         );
     }
+    let shed_watermark_pct = shed_watermark_pct_raw as u8;
     let min_severity = match lane.min_severity {
         Some(node) => parse_severity_node(&node)?,
         None => 13,

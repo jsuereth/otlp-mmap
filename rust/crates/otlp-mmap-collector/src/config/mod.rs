@@ -4,6 +4,7 @@
 //! and pre-compiled policy engine for `otlp-mmap-collector`.
 
 pub mod compiled;
+pub mod generated_schema;
 pub mod glob;
 pub mod loader;
 pub mod schema;

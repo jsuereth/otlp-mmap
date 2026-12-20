@@ -2762,6 +2762,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f72ca099fdfa6a55842e3f7d6bb053806ba1ec1280324cfebe1166dbadffea16"
 
 [[package]]
+name = "otlp-config-gen"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "otlp-mmap-collector"
 version = "0.2.0"
 dependencies = [

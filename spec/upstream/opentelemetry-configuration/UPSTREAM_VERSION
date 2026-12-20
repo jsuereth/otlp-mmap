@@ -1,0 +1,6 @@
+# Pinned upstream OpenTelemetry Declarative Configuration JSON Schema.
+# Sync with: ./scripts/sync_otel_config_schema.sh --tag <tag>
+# renovate: datasource=github-tags depName=open-telemetry/opentelemetry-configuration
+TAG=v1.0.0
+COMMIT=4351ebd2805746d047a23588f8d3abe89f40f79f
+REPO=https://github.com/open-telemetry/opentelemetry-configuration

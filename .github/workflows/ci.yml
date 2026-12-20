@@ -42,6 +42,7 @@ jobs:
           bash -n demos/node-daemon/run_flood_comparison.sh
           bash -n deploy/e2e/test_docker_e2e.sh
           bash -n deploy/e2e/test_k8s_e2e.sh
+          bash -n scripts/sync_otel_config_schema.sh
           python3 -m py_compile demos/vs-pure-sdk/generate_charts.py
           python3 -m py_compile demos/node-daemon/generate_charts.py
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
@@ -77,6 +78,8 @@ jobs:
               ".github/renovate.json",
               "sdk/nodejs/package-lock.json",
               "demos/vs-pure-sdk/nodejs-server/package-lock.json",
+              "spec/otlp-mmap-configuration.json",
+              "spec/upstream/opentelemetry-configuration/opentelemetry_configuration.json",
           ]:
               with open(json_path, "r", encoding="utf-8") as fh:
                   json.load(fh)
@@ -118,6 +121,9 @@ jobs:
         uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
         with:
           workspaces: rust -> target
+
+      - name: Verify vendored OTel config schema checksums & codegen drift
+        run: ./scripts/sync_otel_config_schema.sh --check
 
       - name: Format, Clippy & Test
         working-directory: rust
