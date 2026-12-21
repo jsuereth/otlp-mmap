@@ -1,7 +1,12 @@
 `otlp-mmap-collector` (Per-Node DaemonSet + CSI Ephemeral tmpfs) has been installed in namespace `{{ .Release.Namespace }}`.
 
 CSI Driver Name: {{ .Values.csiDriver.name }}
+ConfigMap: {{ include "otlp-mmap-collector.fullname" . }}-config (mounted at /etc/otlp-mmap/config.yaml)
+{{- if or .Values.collector.configYaml .Values.collector.config }}
+Collector Configuration: custom OpenTelemetry Declarative Configuration override
+{{- else }}
 Downstream Endpoint: {{ .Values.collector.endpoint }} (protocol: {{ .Values.collector.exportProtocol }})
+{{- end }}
 
 To wire any Restricted-PSS application Pod to this node collector, add:
 

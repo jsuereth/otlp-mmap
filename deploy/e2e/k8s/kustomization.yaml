@@ -7,6 +7,12 @@ resources:
   - otel-collector.yaml
   - polyglot-sidecar-pods.yaml
 
+configMapGenerator:
+  - name: otlp-mmap-collector-config
+    namespace: otlp-mmap-e2e
+    files:
+      - config.yaml=otlp-mmap-collector-config.yaml
+
 labels:
   - pairs:
       app.kubernetes.io/part-of: otlp-mmap

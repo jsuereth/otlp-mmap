@@ -62,7 +62,7 @@ Adopting OTLP-MMAP takes two steps: **(1) deploy `otlp-mmap-collector`** (plus t
 
 #### Option A: Kubernetes Per-Node DaemonSet + Shared-Memory CSI (Recommended for Dense Clusters)
 
-Deploys the shared-memory CSI Ephemeral driver (`mmap-collector.otlp.io`), the unprivileged `otlp-mmap-collector` DaemonSet, `ServiceAccount`, and least-privilege `NetworkPolicy`:
+Deploys the shared-memory CSI Ephemeral driver (`mmap-collector.otlp.io`), an OpenTelemetry `1.0` Declarative Configuration `ConfigMap` mounted read-only at `/etc/otlp-mmap/config.yaml`, the unprivileged `otlp-mmap-collector` DaemonSet, `ServiceAccount`, and least-privilege `NetworkPolicy`:
 
 **With Helm** ([`deploy/helm/otlp-mmap-collector/`](deploy/helm/otlp-mmap-collector/)):
 
@@ -74,11 +74,15 @@ helm install otlp-mmap deploy/helm/otlp-mmap-collector \
   --set collector.exportProtocol=otap
 ```
 
+Customize Metric Views, per-scope log filtering, policies, or pass a full OpenTelemetry `1.0` YAML configuration via [`deploy/helm/otlp-mmap-collector/values.yaml`](deploy/helm/otlp-mmap-collector/values.yaml) (`collector.views`, `collector.loggerConfigurator`, `collector.config`, or `collector.configYaml`); `helm upgrade` rolls the DaemonSet automatically when the rendered `ConfigMap` changes.
+
 **With Kustomize** ([`deploy/k8s/`](deploy/k8s/)):
 
 ```bash
 kubectl apply -k deploy/k8s/
 ```
+
+Customize [`deploy/k8s/otlp-mmap-collector-config.yaml`](deploy/k8s/otlp-mmap-collector-config.yaml) via a Kustomize overlay (`configMapGenerator` with `behavior: replace`); Kustomize content-hashes the generated `ConfigMap` to trigger rolling restarts on config updates.
 
 Then mount an ephemeral shared-memory volume in any Restricted-PSS application Pod (no sidecar container, no `hostPath`, no root privileges):
 
@@ -111,7 +115,7 @@ spec:
 
 #### Option B: Kubernetes Native Sidecar (1 Collector per Pod, Zero Cluster-Scoped Resources)
 
-Run `ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0` as a Kubernetes 1.29+ native sidecar (`initContainers` with `restartPolicy: Always`) sharing an `emptyDir: { medium: Memory, sizeLimit: 64Mi }` volume with your app container.
+Run `ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0` as a Kubernetes 1.29+ native sidecar (`initContainers` with `restartPolicy: Always`) configured via a read-only `ConfigMap` (`--config /etc/otlp-mmap/config.yaml`) and sharing an `emptyDir: { medium: Memory, sizeLimit: 64Mi }` volume with your app container.
 
 See the [Kubernetes Deployment Guide](docs/kubernetes-deployment.md) for a side-by-side comparison of Mode 1 (Native Sidecar) vs. Mode 2 (Per-Node DaemonSet + CSI) and complete production manifests.
 

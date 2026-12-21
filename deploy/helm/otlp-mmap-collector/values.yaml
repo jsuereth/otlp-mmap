@@ -77,6 +77,41 @@ collector:
   filePriorityScope: pod
   sigbusGuard: true
   logLevel: info
+  resourceMergeMode: fill_missing
+  attributeCountLimit: 128
+  maxActiveFiles: 128
+  maxInflightSpans: 16384
+  spanStaleTimeoutMs: 60000
+  cardinalityLimits:
+    default: 2000
+  # Optional OpenTelemetry resource attributes / entities merged per `resourceMergeMode`
+  resource: {}
+  # Optional OpenTelemetry Metric Views (`meter_provider.views`)
+  views: []
+  # Optional OpenTelemetry Logger Configurator (`logger_provider.logger_configurator/development`)
+  loggerConfigurator: {}
+  # Optional named file/lane policy matching rules (`distribution.otlp_mmap.input.policy_rules`)
+  policyRules:
+    - file_starts_with: "audit-"
+      policy: audit_lossless
+  # Additional named policies merged alongside `default` (`distribution.otlp_mmap.policies`)
+  extraPolicies:
+    audit_lossless:
+      priority: critical
+      export_backpressure: block
+      queue_cap: 128
+      priority_signals:
+        - logs
+        - traces
+  # Optional full OpenTelemetry `1.0` Declarative Configuration override as a structured YAML map.
+  # When non-empty (and `configYaml` is empty), replaces the generated `config.yaml` in full.
+  config: {}
+  # Optional raw OpenTelemetry `1.0` Declarative Configuration YAML string override.
+  # Takes precedence over `config` and the individual structured fields above.
+  configYaml: ""
+  # Optional extra environment variables for the collector container (e.g., secretKeyRef tokens
+  # referenced via `${MY_TOKEN}` inside `configYaml`).
+  extraEnv: []
   resources:
     requests:
       cpu: 100m
@@ -87,6 +122,7 @@ collector:
       memory: 512Mi
       ephemeral-storage: 64Mi
 
+podAnnotations: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}

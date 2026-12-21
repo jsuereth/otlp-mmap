@@ -272,9 +272,62 @@ otlp-mmap-collector --config /etc/otel/otel-config.yaml --validate-config
 
 ## Option 1: Kubernetes Sidecar (Recommended)
 
-In Kubernetes (1.29+), run `otlp-mmap-collector` as a native sidecar (`initContainers` with `restartPolicy: Always`) in the same Pod as your application, sharing a memory-backed `emptyDir` volume. Each service stays isolated to its own Pod, and because native sidecars terminate after the application container exits, `otlp-mmap-collector` drains and exports remaining telemetry even after an abrupt app crash.
+In Kubernetes (1.29+), run `otlp-mmap-collector` as a native sidecar (`initContainers` with `restartPolicy: Always`) in the same Pod as your application, configured via a read-only `ConfigMap` mounted at `/etc/otlp-mmap/config.yaml` and sharing a memory-backed `emptyDir` volume. Each service stays isolated to its own Pod, and because native sidecars terminate after the application container exits, `otlp-mmap-collector` drains and exports remaining telemetry even after an abrupt app crash.
 
 ```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otlp-mmap-collector-config
+data:
+  config.yaml: |
+    file_format: "1.0"
+    log_level: info
+
+    meter_provider:
+      exemplar_filter: trace_based
+      readers:
+        - periodic:
+            interval: 1000
+            timeout: 10000
+            cardinality_limits:
+              default: 2000
+
+    tracer_provider:
+      processors:
+        - batch:
+            schedule_delay: 1000
+            export_timeout: 10000
+            max_export_batch_size: 4096
+
+    logger_provider:
+      processors:
+        - batch:
+            schedule_delay: 1000
+            export_timeout: 10000
+            max_export_batch_size: 2048
+
+    distribution:
+      otlp_mmap:
+        resource_merge_mode: fill_missing
+        shutdown_drain_grace_ms: 3000
+        input:
+          dir: /otlp/export
+          watch_subdirs: false
+          sigbus_guard: true
+          default_policy: default
+        export:
+          default_protocol: otap
+          default_endpoint: http://otel-collector.observability.svc.cluster.local:4317
+          otap_ipc_compression: none
+          otap_grpc_compression: zstd
+          max_retries: 3
+        policies:
+          default:
+            priority: normal
+            export_backpressure: drop
+            queue_cap: 64
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -295,13 +348,9 @@ spec:
         - name: otlp-mmap-collector
           image: ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
           restartPolicy: Always
-          env:
-            - name: OTLP_MMAP_DIR
-              value: /otlp/export
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otel-collector.observability.svc.cluster.local:4317
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           resources:
             requests:
               cpu: 50m
@@ -315,6 +364,11 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            # Mount via subPath so Kubernetes projects a regular read-only file
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: otlp-shm
               mountPath: /otlp/export
       containers:
@@ -332,6 +386,9 @@ spec:
             - name: otlp-shm
               mountPath: /otlp/export
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: otlp-shm
           emptyDir:
             medium: Memory
@@ -339,9 +396,7 @@ spec:
             sizeLimit: 64Mi
 ```
 
-To use a custom YAML configuration in Kubernetes, mount a read-only `ConfigMap` at `/etc/otel/otel-config.yaml` and set `OTEL_CONFIG_FILE=/etc/otel/otel-config.yaml`.
-
-See [`deploy/e2e/k8s/polyglot-sidecar-pods.yaml`](../deploy/e2e/k8s/polyglot-sidecar-pods.yaml) for a full working manifest.
+See [`deploy/e2e/k8s/`](../deploy/e2e/k8s/) for a full working Kustomize manifest with a generated `ConfigMap`, and the [Kubernetes Deployment Guide](kubernetes-deployment.md) for Helm and Kustomize per-node DaemonSet configurations.
 
 ## Option 2: Docker Compose
 

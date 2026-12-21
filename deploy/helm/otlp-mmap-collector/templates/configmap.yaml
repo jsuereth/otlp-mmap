@@ -1,0 +1,103 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "otlp-mmap-collector.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otlp-mmap-collector.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+{{- if .Values.collector.configYaml }}
+{{- .Values.collector.configYaml | nindent 4 }}
+{{- else if .Values.collector.config }}
+{{- toYaml .Values.collector.config | nindent 4 }}
+{{- else }}
+    file_format: "1.0"
+    log_level: {{ .Values.collector.logLevel | quote }}
+{{- with .Values.collector.resource }}
+
+    resource:
+      {{- toYaml . | nindent 6 }}
+{{- end }}
+
+    attribute_limits:
+      attribute_count_limit: {{ printf "%.0f" (float64 .Values.collector.attributeCountLimit) }}
+
+    meter_provider:
+      exemplar_filter: trace_based
+      readers:
+        - periodic:
+            interval: {{ printf "%.0f" (float64 .Values.collector.metricIntervalMs) }}
+            timeout: 10000
+            cardinality_limits:
+              {{- toYaml .Values.collector.cardinalityLimits | nindent 14 }}
+{{- with .Values.collector.views }}
+      views:
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+
+    tracer_provider:
+      limits:
+        attribute_count_limit: {{ printf "%.0f" (float64 .Values.collector.attributeCountLimit) }}
+        event_count_limit: 128
+        link_count_limit: 128
+        event_attribute_count_limit: 128
+        link_attribute_count_limit: 128
+      processors:
+        - batch:
+            schedule_delay: {{ printf "%.0f" (float64 .Values.collector.flushIntervalMs) }}
+            export_timeout: 10000
+            max_export_batch_size: 4096
+
+    logger_provider:
+      limits:
+        attribute_count_limit: {{ printf "%.0f" (float64 .Values.collector.attributeCountLimit) }}
+{{- with .Values.collector.loggerConfigurator }}
+      logger_configurator/development:
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+      processors:
+        - batch:
+            schedule_delay: {{ printf "%.0f" (float64 .Values.collector.flushIntervalMs) }}
+            export_timeout: 10000
+            max_export_batch_size: 2048
+
+    distribution:
+      otlp_mmap:
+        resource_merge_mode: {{ .Values.collector.resourceMergeMode | quote }}
+        shutdown_drain_grace_ms: {{ printf "%.0f" (float64 .Values.collector.shutdownDrainGraceMs) }}
+        input:
+          dir: /otlp/pods
+          watch_subdirs: true
+          max_files_per_subdir: {{ printf "%.0f" (float64 .Values.collector.maxFilesPerSubdir) }}
+          max_active_files: {{ printf "%.0f" (float64 .Values.collector.maxActiveFiles) }}
+          sigbus_guard: {{ .Values.collector.sigbusGuard }}
+          max_inflight_spans: {{ printf "%.0f" (float64 .Values.collector.maxInflightSpans) }}
+          span_stale_timeout_ms: {{ printf "%.0f" (float64 .Values.collector.spanStaleTimeoutMs) }}
+          default_policy: default
+{{- with .Values.collector.policyRules }}
+          policy_rules:
+            {{- toYaml . | nindent 12 }}
+{{- end }}
+        export:
+          default_protocol: {{ .Values.collector.exportProtocol | quote }}
+          default_endpoint: {{ .Values.collector.endpoint | quote }}
+          default_compression: {{ .Values.collector.otlpCompression | quote }}
+          otap_ipc_compression: {{ .Values.collector.otapIpcCompression | quote }}
+          otap_grpc_compression: {{ .Values.collector.otapGrpcCompression | quote }}
+          concurrency: {{ printf "%.0f" (float64 .Values.collector.exportConcurrency) }}
+          connections: {{ printf "%.0f" (float64 .Values.collector.exportConnections) }}
+          file_priority_scope: {{ .Values.collector.filePriorityScope | quote }}
+          max_retries: {{ printf "%.0f" (float64 .Values.collector.maxRetries) }}
+        policies:
+          default:
+            priority: normal
+            export_backpressure: {{ .Values.collector.exportBackpressure | quote }}
+            queue_cap: {{ printf "%.0f" (float64 .Values.collector.perFileExportQueueCap) }}
+{{- if .Values.collector.prioritySignals }}
+            priority_signals: {{ .Values.collector.prioritySignals | quote }}
+{{- end }}
+{{- with .Values.collector.extraPolicies }}
+          {{- toYaml . | nindent 10 }}
+{{- end }}
+{{- end }}

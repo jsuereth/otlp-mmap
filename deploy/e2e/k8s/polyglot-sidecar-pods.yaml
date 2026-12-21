@@ -48,17 +48,9 @@ spec:
           image: otlp-mmap-collector:v2
           imagePullPolicy: IfNotPresent
           restartPolicy: Always
-          env:
-            - name: OTLP_MMAP_DIR
-              value: /otlp/export
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
-            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_METRIC_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           resources:
             requests:
               cpu: 50m
@@ -77,6 +69,10 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: mmap-shared
               mountPath: /otlp/export
       containers:
@@ -119,6 +115,9 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: mmap-shared
           emptyDir:
             medium: Memory
@@ -162,17 +161,9 @@ spec:
           image: otlp-mmap-collector:v2
           imagePullPolicy: IfNotPresent
           restartPolicy: Always
-          env:
-            - name: OTLP_MMAP_DIR
-              value: /otlp/export
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
-            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_METRIC_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           resources:
             requests:
               cpu: 50m
@@ -191,6 +182,10 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: mmap-shared
               mountPath: /otlp/export
       containers:
@@ -233,6 +228,9 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: mmap-shared
           emptyDir:
             medium: Memory
@@ -276,17 +274,9 @@ spec:
           image: otlp-mmap-collector:v2
           imagePullPolicy: IfNotPresent
           restartPolicy: Always
-          env:
-            - name: OTLP_MMAP_DIR
-              value: /otlp/export
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
-            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_METRIC_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           resources:
             requests:
               cpu: 50m
@@ -305,6 +295,10 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: mmap-shared
               mountPath: /otlp/export
       containers:
@@ -347,6 +341,9 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: mmap-shared
           emptyDir:
             medium: Memory
@@ -390,17 +387,9 @@ spec:
           image: otlp-mmap-collector:v2
           imagePullPolicy: IfNotPresent
           restartPolicy: Always
-          env:
-            - name: OTLP_MMAP_DIR
-              value: /otlp/export
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
-            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_METRIC_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           resources:
             requests:
               cpu: 50m
@@ -419,6 +408,10 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: mmap-shared
               mountPath: /otlp/export
       containers:
@@ -461,6 +454,9 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: mmap-shared
           emptyDir:
             medium: Memory
@@ -504,17 +500,9 @@ spec:
           image: otlp-mmap-collector:v2
           imagePullPolicy: IfNotPresent
           restartPolicy: Always
-          env:
-            - name: OTLP_MMAP_DIR
-              value: /otlp/export
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otel-collector.otlp-mmap-e2e.svc.cluster.local:4317
-            - name: OTLP_MMAP_FLUSH_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_METRIC_INTERVAL_MS
-              value: "1000"
-            - name: OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS
-              value: "3000"
+          args:
+            - "--config"
+            - "/etc/otlp-mmap/config.yaml"
           resources:
             requests:
               cpu: 50m
@@ -533,6 +521,10 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: collector-config
+              mountPath: /etc/otlp-mmap/config.yaml
+              subPath: config.yaml
+              readOnly: true
             - name: mmap-shared
               mountPath: /otlp/export
       containers:
@@ -575,6 +567,9 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: collector-config
+          configMap:
+            name: otlp-mmap-collector-config
         - name: mmap-shared
           emptyDir:
             medium: Memory
