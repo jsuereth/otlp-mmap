@@ -5,23 +5,87 @@ use crate::config::{RedactedHeaders, SignalExporterSpec};
 use crate::otap::{IpcCompression, OtapGrpcExporter};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::{
-    ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
+    ExportLogsPartialSuccess, ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
 };
 use opentelemetry_proto::tonic::collector::metrics::v1::{
-    ExportMetricsServiceRequest, metrics_service_client::MetricsServiceClient,
+    ExportMetricsPartialSuccess, ExportMetricsServiceRequest,
+    metrics_service_client::MetricsServiceClient,
 };
 use opentelemetry_proto::tonic::collector::trace::v1::{
-    ExportTraceServiceRequest, trace_service_client::TraceServiceClient,
+    ExportTracePartialSuccess, ExportTraceServiceRequest, trace_service_client::TraceServiceClient,
 };
+use prost::Message;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tonic::Request;
 use tonic::codec::CompressionEncoding;
 use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
+
+/// Canonical protobuf `Any.type_url` for `google.rpc.RetryInfo`.
+const RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
+
+/// Upper bound on exponential retry backoff when no server `RetryInfo` is present.
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Maximum accepted server-supplied `google.rpc.RetryInfo.retry_delay` (`R-12` DoS bound).
+pub(crate) const MAX_RETRY_INFO_DELAY: Duration = Duration::from_secs(30);
+
+/// Maximum size of `grpc-status-details-bin` decoded for `google.rpc.Status` (DoS bound).
+const MAX_STATUS_DETAILS_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, PartialEq, Message)]
+struct GoogleRpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<GoogleProtobufAny>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GoogleProtobufAny {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GoogleRpcRetryInfo {
+    #[prost(message, optional, tag = "1")]
+    retry_delay: Option<GoogleProtobufDuration>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GoogleProtobufDuration {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedRetryInfo {
+    /// Valid `google.rpc.RetryInfo` with a non-negative `retry_delay` (clamped to `<= 30s`).
+    Delay(Duration),
+    /// Valid `google.rpc.RetryInfo` present without an explicit `retry_delay` field.
+    UnspecifiedDelay,
+}
+
+/// Classification of a gRPC status error for OTLP/OTAP retry policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryDecision {
+    /// Permanent error — MUST NOT retry.
+    DoNotRetry,
+    /// Transient error — retry after `retry_delay` (from `google.rpc.RetryInfo`) or jittered
+    /// exponential backoff when `retry_delay` is `None`.
+    Retry { retry_delay: Option<Duration> },
+}
 
 /// Wire-level gRPC compression applied to OTLP/gRPC exports (`--otlp-compression` /
 /// `OTEL_EXPORTER_OTLP_COMPRESSION`).
@@ -328,29 +392,34 @@ impl OtlpGrpcExporter {
         }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
-            let is_last = attempt == self.max_retries;
-            if is_last {
+            if attempt == self.max_retries {
                 // Zero-clone move on final attempt (or when max_retries == 0)!
-                return client
+                let resp = client
                     .export(self.build_request(req))
                     .await
-                    .map(|_| ())
-                    .map_err(|e| anyhow::anyhow!("OTLP metrics export failed: {e}"));
+                    .map_err(|e| anyhow::anyhow!("OTLP metrics export failed: {e}"))?;
+                log_metrics_partial_success(&self.endpoint, resp.into_inner().partial_success);
+                return Ok(());
             }
-            let payload = req.clone();
-            match client.export(self.build_request(payload)).await {
-                Ok(_) => return Ok(()),
-                Err(status) if is_status_retryable(&status) => {
-                    if self.sleep_or_cancelled(backoff).await {
-                        return Err(anyhow::anyhow!(
-                            "OTLP metrics export cancelled during shutdown: {status}"
-                        ));
+            match client.export(self.build_request(req.clone())).await {
+                Ok(resp) => {
+                    log_metrics_partial_success(&self.endpoint, resp.into_inner().partial_success);
+                    return Ok(());
+                }
+                Err(status) => match classify_grpc_status(&status) {
+                    RetryDecision::Retry { retry_delay } => {
+                        let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                        if self.sleep_or_cancelled(delay).await {
+                            return Err(anyhow::anyhow!(
+                                "OTLP metrics export cancelled during shutdown: {status}"
+                            ));
+                        }
+                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(2));
-                }
-                Err(status) => {
-                    return Err(anyhow::anyhow!("OTLP metrics export failed: {status}"));
-                }
+                    RetryDecision::DoNotRetry => {
+                        return Err(anyhow::anyhow!("OTLP metrics export failed: {status}"));
+                    }
+                },
             }
         }
         Ok(())
@@ -363,28 +432,34 @@ impl OtlpGrpcExporter {
         }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
-            let is_last = attempt == self.max_retries;
-            if is_last {
-                return client
+            if attempt == self.max_retries {
+                // Zero-clone move on final attempt (or when max_retries == 0)!
+                let resp = client
                     .export(self.build_request(req))
                     .await
-                    .map(|_| ())
-                    .map_err(|e| anyhow::anyhow!("OTLP traces export failed: {e}"));
+                    .map_err(|e| anyhow::anyhow!("OTLP traces export failed: {e}"))?;
+                log_traces_partial_success(&self.endpoint, resp.into_inner().partial_success);
+                return Ok(());
             }
-            let payload = req.clone();
-            match client.export(self.build_request(payload)).await {
-                Ok(_) => return Ok(()),
-                Err(status) if is_status_retryable(&status) => {
-                    if self.sleep_or_cancelled(backoff).await {
-                        return Err(anyhow::anyhow!(
-                            "OTLP traces export cancelled during shutdown: {status}"
-                        ));
+            match client.export(self.build_request(req.clone())).await {
+                Ok(resp) => {
+                    log_traces_partial_success(&self.endpoint, resp.into_inner().partial_success);
+                    return Ok(());
+                }
+                Err(status) => match classify_grpc_status(&status) {
+                    RetryDecision::Retry { retry_delay } => {
+                        let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                        if self.sleep_or_cancelled(delay).await {
+                            return Err(anyhow::anyhow!(
+                                "OTLP traces export cancelled during shutdown: {status}"
+                            ));
+                        }
+                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(2));
-                }
-                Err(status) => {
-                    return Err(anyhow::anyhow!("OTLP traces export failed: {status}"));
-                }
+                    RetryDecision::DoNotRetry => {
+                        return Err(anyhow::anyhow!("OTLP traces export failed: {status}"));
+                    }
+                },
             }
         }
         Ok(())
@@ -397,28 +472,34 @@ impl OtlpGrpcExporter {
         }
         let mut backoff = self.initial_backoff;
         for attempt in 0..=self.max_retries {
-            let is_last = attempt == self.max_retries;
-            if is_last {
-                return client
+            if attempt == self.max_retries {
+                // Zero-clone move on final attempt (or when max_retries == 0)!
+                let resp = client
                     .export(self.build_request(req))
                     .await
-                    .map(|_| ())
-                    .map_err(|e| anyhow::anyhow!("OTLP logs export failed: {e}"));
+                    .map_err(|e| anyhow::anyhow!("OTLP logs export failed: {e}"))?;
+                log_logs_partial_success(&self.endpoint, resp.into_inner().partial_success);
+                return Ok(());
             }
-            let payload = req.clone();
-            match client.export(self.build_request(payload)).await {
-                Ok(_) => return Ok(()),
-                Err(status) if is_status_retryable(&status) => {
-                    if self.sleep_or_cancelled(backoff).await {
-                        return Err(anyhow::anyhow!(
-                            "OTLP logs export cancelled during shutdown: {status}"
-                        ));
+            match client.export(self.build_request(req.clone())).await {
+                Ok(resp) => {
+                    log_logs_partial_success(&self.endpoint, resp.into_inner().partial_success);
+                    return Ok(());
+                }
+                Err(status) => match classify_grpc_status(&status) {
+                    RetryDecision::Retry { retry_delay } => {
+                        let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                        if self.sleep_or_cancelled(delay).await {
+                            return Err(anyhow::anyhow!(
+                                "OTLP logs export cancelled during shutdown: {status}"
+                            ));
+                        }
+                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(2));
-                }
-                Err(status) => {
-                    return Err(anyhow::anyhow!("OTLP logs export failed: {status}"));
-                }
+                    RetryDecision::DoNotRetry => {
+                        return Err(anyhow::anyhow!("OTLP logs export failed: {status}"));
+                    }
+                },
             }
         }
         Ok(())
@@ -449,8 +530,8 @@ pub(crate) fn normalize_endpoint(ep: String) -> String {
     }
 }
 
-/// Returns `true` if a `ResourceExhausted` message indicates an oversized payload
-/// that should not be retried (`R-12`).
+/// Returns `true` if an OTAP in-stream `BatchStatus::ResourceExhausted` message indicates an
+/// oversized payload that should not be retried (`R-12`).
 pub(crate) fn is_oversized_resource_exhausted_msg(msg: &str) -> bool {
     let msg = msg.to_ascii_lowercase();
     msg.contains("length")
@@ -476,15 +557,599 @@ pub fn is_plaintext_non_loopback(endpoint: &str) -> bool {
     !matches!(host_lc.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
-/// Returns `true` if a gRPC status represents a transient error safe to retry (`R-12`).
-/// Oversized `ResourceExhausted` payloads are NOT retried.
-pub fn is_status_retryable(status: &tonic::Status) -> bool {
+fn decode_proto_duration(d: &GoogleProtobufDuration) -> Option<Duration> {
+    if d.seconds < 0 || d.nanos < 0 || d.nanos >= 1_000_000_000 {
+        return None;
+    }
+    let secs = u64::try_from(d.seconds).ok()?;
+    let nanos = u32::try_from(d.nanos).ok()?;
+    if secs >= MAX_RETRY_INFO_DELAY.as_secs() {
+        return Some(MAX_RETRY_INFO_DELAY);
+    }
+    Some(Duration::new(secs, nanos).min(MAX_RETRY_INFO_DELAY))
+}
+
+/// Decodes a `google.rpc.Status` payload from `tonic::Status::details()` and extracts the first
+/// valid `google.rpc.RetryInfo` entry, clamping `retry_delay` to [`MAX_RETRY_INFO_DELAY`] and
+/// rejecting negative or malformed durations.
+fn parse_retry_info(details: &[u8]) -> Option<ParsedRetryInfo> {
+    if details.is_empty() || details.len() > MAX_STATUS_DETAILS_BYTES {
+        return None;
+    }
+    let rpc_status = GoogleRpcStatus::decode(details).ok()?;
+    for any in &rpc_status.details {
+        if any.type_url != RETRY_INFO_TYPE_URL {
+            continue;
+        }
+        let Ok(info) = GoogleRpcRetryInfo::decode(any.value.as_slice()) else {
+            continue;
+        };
+        match info.retry_delay {
+            Some(ref dur) => {
+                if let Some(clamped) = decode_proto_duration(dur) {
+                    return Some(ParsedRetryInfo::Delay(clamped));
+                }
+            }
+            None => return Some(ParsedRetryInfo::UnspecifiedDelay),
+        }
+    }
+    None
+}
+
+/// Classifies a gRPC [`tonic::Status`] according to the OpenTelemetry OTLP/gRPC Exporter
+/// Specification:
+///
+/// - Retryable: `Cancelled`, `DeadlineExceeded`, `Aborted`, `OutOfRange`, `Unavailable`,
+///   `DataLoss`.
+/// - `ResourceExhausted`: retryable **only** when a valid `google.rpc.RetryInfo` detail is
+///   present in `status.details()`.
+/// - All other codes (including `Internal`, `InvalidArgument`, `PermissionDenied`,
+///   `Unimplemented`, `Unauthenticated`, etc.): NOT retryable.
+pub(crate) fn classify_grpc_status(status: &tonic::Status) -> RetryDecision {
     match status.code() {
-        tonic::Code::Unavailable
+        tonic::Code::Cancelled
         | tonic::Code::DeadlineExceeded
         | tonic::Code::Aborted
-        | tonic::Code::Internal => true,
-        tonic::Code::ResourceExhausted => !is_oversized_resource_exhausted_msg(status.message()),
-        _ => false,
+        | tonic::Code::OutOfRange
+        | tonic::Code::Unavailable
+        | tonic::Code::DataLoss => {
+            let retry_delay = match parse_retry_info(status.details()) {
+                Some(ParsedRetryInfo::Delay(d)) => Some(d),
+                Some(ParsedRetryInfo::UnspecifiedDelay) | None => None,
+            };
+            RetryDecision::Retry { retry_delay }
+        }
+        tonic::Code::ResourceExhausted => match parse_retry_info(status.details()) {
+            Some(ParsedRetryInfo::Delay(d)) => RetryDecision::Retry {
+                retry_delay: Some(d),
+            },
+            Some(ParsedRetryInfo::UnspecifiedDelay) => RetryDecision::Retry { retry_delay: None },
+            None => RetryDecision::DoNotRetry,
+        },
+        tonic::Code::Ok
+        | tonic::Code::Unknown
+        | tonic::Code::InvalidArgument
+        | tonic::Code::NotFound
+        | tonic::Code::AlreadyExists
+        | tonic::Code::PermissionDenied
+        | tonic::Code::FailedPrecondition
+        | tonic::Code::Unimplemented
+        | tonic::Code::Internal
+        | tonic::Code::Unauthenticated => RetryDecision::DoNotRetry,
+    }
+}
+
+/// Returns `true` if a gRPC status represents a transient error safe to retry per the
+/// OpenTelemetry OTLP/gRPC Exporter Specification (`R-12`).
+///
+/// `ResourceExhausted` is retryable **only** when `google.rpc.RetryInfo` is present in
+/// `status.details()`. `Internal` is NOT retryable.
+pub fn is_status_retryable(status: &tonic::Status) -> bool {
+    matches!(classify_grpc_status(status), RetryDecision::Retry { .. })
+}
+
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
+static JITTER_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn next_jitter_u64() -> u64 {
+    let epoch = JITTER_EPOCH.get_or_init(Instant::now);
+    let elapsed_ns = epoch.elapsed().as_nanos() as u64;
+    let wall_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // SplitMix64 mixing of monotonic clock, wall clock, and atomic counter.
+    let mut z = seq
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(elapsed_ns ^ wall_ns.rotate_left(17))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn jittered_backoff_with_rand(base: Duration, rand: u64) -> Duration {
+    let capped = base.min(MAX_BACKOFF);
+    let total_nanos = capped.as_nanos() as u64;
+    if total_nanos <= 1 {
+        return capped;
+    }
+    let half = total_nanos / 2;
+    let span = total_nanos - half;
+    let jittered = half + (rand % (span + 1));
+    Duration::from_nanos(jittered)
+}
+
+/// Applies randomized equal jitter in `[min(base, MAX_BACKOFF) / 2, min(base, MAX_BACKOFF)]`.
+pub(crate) fn jittered_backoff(base: Duration) -> Duration {
+    jittered_backoff_with_rand(base, next_jitter_u64())
+}
+
+#[inline]
+pub(crate) fn has_partial_success_warning(rejected_count: i64, error_message: &str) -> bool {
+    rejected_count > 0 || !error_message.is_empty()
+}
+
+fn log_metrics_partial_success(endpoint: &str, partial: Option<ExportMetricsPartialSuccess>) {
+    if let Some(ps) = partial
+        && has_partial_success_warning(ps.rejected_data_points, &ps.error_message)
+    {
+        tracing::warn!(
+            signal = "metrics",
+            endpoint = %endpoint,
+            rejected_data_points = ps.rejected_data_points,
+            error_message = %ps.error_message,
+            "OTLP metrics export completed with partial_success; not retrying per OTLP spec"
+        );
+    }
+}
+
+fn log_traces_partial_success(endpoint: &str, partial: Option<ExportTracePartialSuccess>) {
+    if let Some(ps) = partial
+        && has_partial_success_warning(ps.rejected_spans, &ps.error_message)
+    {
+        tracing::warn!(
+            signal = "traces",
+            endpoint = %endpoint,
+            rejected_spans = ps.rejected_spans,
+            error_message = %ps.error_message,
+            "OTLP traces export completed with partial_success; not retrying per OTLP spec"
+        );
+    }
+}
+
+fn log_logs_partial_success(endpoint: &str, partial: Option<ExportLogsPartialSuccess>) {
+    if let Some(ps) = partial
+        && has_partial_success_warning(ps.rejected_log_records, &ps.error_message)
+    {
+        tracing::warn!(
+            signal = "logs",
+            endpoint = %endpoint,
+            rejected_log_records = ps.rejected_log_records,
+            error_message = %ps.error_message,
+            "OTLP logs export completed with partial_success; not retrying per OTLP spec"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::io;
+    use std::sync::Mutex;
+
+    fn encode_retry_info_status(
+        code: tonic::Code,
+        message: &str,
+        retry_delay: Option<GoogleProtobufDuration>,
+    ) -> tonic::Status {
+        let info = GoogleRpcRetryInfo { retry_delay };
+        let status_proto = GoogleRpcStatus {
+            code: code as i32,
+            message: message.to_owned(),
+            details: vec![GoogleProtobufAny {
+                type_url: RETRY_INFO_TYPE_URL.to_owned(),
+                value: info.encode_to_vec(),
+            }],
+        };
+        tonic::Status::with_details(code, message, status_proto.encode_to_vec().into())
+    }
+
+    #[test]
+    fn grpc_status_retry_matrix_matches_otel_spec() {
+        // Exact OTel OTLP/gRPC retryable status codes (without RetryInfo).
+        for code in [
+            tonic::Code::Cancelled,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Aborted,
+            tonic::Code::OutOfRange,
+            tonic::Code::Unavailable,
+            tonic::Code::DataLoss,
+        ] {
+            let status = tonic::Status::new(code, "transient");
+            assert!(
+                is_status_retryable(&status),
+                "{code:?} MUST be retryable per OTLP/gRPC spec"
+            );
+            assert_eq!(
+                classify_grpc_status(&status),
+                RetryDecision::Retry { retry_delay: None },
+                "{code:?} without RetryInfo should have retry_delay = None"
+            );
+        }
+
+        // Non-retryable status codes MUST NOT be retried, even if RetryInfo is attached.
+        for code in [
+            tonic::Code::Ok,
+            tonic::Code::Unknown,
+            tonic::Code::InvalidArgument,
+            tonic::Code::NotFound,
+            tonic::Code::AlreadyExists,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::Unimplemented,
+            tonic::Code::Internal,
+            tonic::Code::Unauthenticated,
+        ] {
+            let plain = tonic::Status::new(code, "permanent");
+            assert!(
+                !is_status_retryable(&plain),
+                "{code:?} MUST NOT be retryable per OTLP/gRPC spec"
+            );
+            assert_eq!(classify_grpc_status(&plain), RetryDecision::DoNotRetry);
+
+            let with_info = encode_retry_info_status(
+                code,
+                "permanent with retry info",
+                Some(GoogleProtobufDuration {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+            );
+            assert!(
+                !is_status_retryable(&with_info),
+                "{code:?} MUST NOT be retryable even with RetryInfo"
+            );
+            assert_eq!(classify_grpc_status(&with_info), RetryDecision::DoNotRetry);
+        }
+
+        // ResourceExhausted without RetryInfo MUST NOT be retried (regardless of message text).
+        let re_plain = tonic::Status::resource_exhausted("rate limited without retry info");
+        assert!(!is_status_retryable(&re_plain));
+        assert_eq!(classify_grpc_status(&re_plain), RetryDecision::DoNotRetry);
+
+        // ResourceExhausted WITH valid RetryInfo MUST be retried with parsed delay.
+        let re_with_delay = encode_retry_info_status(
+            tonic::Code::ResourceExhausted,
+            "throttled",
+            Some(GoogleProtobufDuration {
+                seconds: 1,
+                nanos: 250_000_000,
+            }),
+        );
+        assert!(is_status_retryable(&re_with_delay));
+        assert_eq!(
+            classify_grpc_status(&re_with_delay),
+            RetryDecision::Retry {
+                retry_delay: Some(Duration::from_millis(1250)),
+            }
+        );
+
+        // ResourceExhausted with empty RetryInfo (retry_delay = None) is retryable with backoff.
+        let re_unspecified =
+            encode_retry_info_status(tonic::Code::ResourceExhausted, "throttled", None);
+        assert!(is_status_retryable(&re_unspecified));
+        assert_eq!(
+            classify_grpc_status(&re_unspecified),
+            RetryDecision::Retry { retry_delay: None }
+        );
+
+        // Retryable code with multiple Any details (DebugInfo + RetryInfo) extracts RetryInfo.
+        let multi_details = GoogleRpcStatus {
+            code: tonic::Code::Unavailable as i32,
+            message: "overloaded".to_owned(),
+            details: vec![
+                GoogleProtobufAny {
+                    type_url: "type.googleapis.com/google.rpc.DebugInfo".to_owned(),
+                    value: vec![1, 2, 3],
+                },
+                GoogleProtobufAny {
+                    type_url: RETRY_INFO_TYPE_URL.to_owned(),
+                    value: GoogleRpcRetryInfo {
+                        retry_delay: Some(GoogleProtobufDuration {
+                            seconds: 0,
+                            nanos: 150_000_000,
+                        }),
+                    }
+                    .encode_to_vec(),
+                },
+            ],
+        };
+        let status = tonic::Status::with_details(
+            tonic::Code::Unavailable,
+            "overloaded",
+            multi_details.encode_to_vec().into(),
+        );
+        assert_eq!(
+            classify_grpc_status(&status),
+            RetryDecision::Retry {
+                retry_delay: Some(Duration::from_millis(150)),
+            }
+        );
+    }
+
+    #[test]
+    fn retry_info_safety_bounds_and_malformed_inputs() {
+        // Oversized delay (> 30s and i64::MAX) is clamped to MAX_RETRY_INFO_DELAY (30s).
+        let huge = encode_retry_info_status(
+            tonic::Code::ResourceExhausted,
+            "huge backoff",
+            Some(GoogleProtobufDuration {
+                seconds: 3600,
+                nanos: 500_000_000,
+            }),
+        );
+        assert_eq!(
+            classify_grpc_status(&huge),
+            RetryDecision::Retry {
+                retry_delay: Some(MAX_RETRY_INFO_DELAY),
+            }
+        );
+
+        let max_i64 = encode_retry_info_status(
+            tonic::Code::Unavailable,
+            "max i64 backoff",
+            Some(GoogleProtobufDuration {
+                seconds: i64::MAX,
+                nanos: 999_999_999,
+            }),
+        );
+        assert_eq!(
+            classify_grpc_status(&max_i64),
+            RetryDecision::Retry {
+                retry_delay: Some(MAX_RETRY_INFO_DELAY),
+            }
+        );
+
+        let just_over_cap = encode_retry_info_status(
+            tonic::Code::Unavailable,
+            "30s + 1ns",
+            Some(GoogleProtobufDuration {
+                seconds: 30,
+                nanos: 1,
+            }),
+        );
+        assert_eq!(
+            classify_grpc_status(&just_over_cap),
+            RetryDecision::Retry {
+                retry_delay: Some(MAX_RETRY_INFO_DELAY),
+            }
+        );
+
+        // Negative seconds, negative nanos, or nanos >= 1_000_000_000 MUST be rejected.
+        for bad_dur in [
+            GoogleProtobufDuration {
+                seconds: -1,
+                nanos: 0,
+            },
+            GoogleProtobufDuration {
+                seconds: 0,
+                nanos: -500,
+            },
+            GoogleProtobufDuration {
+                seconds: i64::MIN,
+                nanos: i32::MIN,
+            },
+            GoogleProtobufDuration {
+                seconds: 1,
+                nanos: 1_000_000_000,
+            },
+        ] {
+            let re_bad = encode_retry_info_status(
+                tonic::Code::ResourceExhausted,
+                "bad duration",
+                Some(bad_dur.clone()),
+            );
+            assert_eq!(
+                classify_grpc_status(&re_bad),
+                RetryDecision::DoNotRetry,
+                "invalid duration {bad_dur:?} must not satisfy ResourceExhausted RetryInfo"
+            );
+
+            let unavail_bad =
+                encode_retry_info_status(tonic::Code::Unavailable, "bad duration", Some(bad_dur));
+            assert_eq!(
+                classify_grpc_status(&unavail_bad),
+                RetryDecision::Retry { retry_delay: None },
+                "Unavailable with invalid RetryInfo must ignore delay and fall back to backoff"
+            );
+        }
+
+        // Malformed outer google.rpc.Status protobuf bytes.
+        let malformed_outer = tonic::Status::with_details(
+            tonic::Code::ResourceExhausted,
+            "corrupt outer",
+            vec![0xff, 0xff, 0xff, 0xff, 0xff].into(),
+        );
+        assert_eq!(
+            classify_grpc_status(&malformed_outer),
+            RetryDecision::DoNotRetry
+        );
+
+        // Malformed inner RetryInfo bytes inside valid google.rpc.Status + Any.
+        let malformed_inner = GoogleRpcStatus {
+            code: tonic::Code::ResourceExhausted as i32,
+            message: "corrupt inner".to_owned(),
+            details: vec![GoogleProtobufAny {
+                type_url: RETRY_INFO_TYPE_URL.to_owned(),
+                value: vec![0x0a, 0xff, 0xff],
+            }],
+        };
+        let status_inner = tonic::Status::with_details(
+            tonic::Code::ResourceExhausted,
+            "corrupt inner",
+            malformed_inner.encode_to_vec().into(),
+        );
+        assert_eq!(
+            classify_grpc_status(&status_inner),
+            RetryDecision::DoNotRetry
+        );
+
+        // Wrong type_url is ignored.
+        let wrong_type = GoogleRpcStatus {
+            code: tonic::Code::ResourceExhausted as i32,
+            message: "quota".to_owned(),
+            details: vec![GoogleProtobufAny {
+                type_url: "type.googleapis.com/google.rpc.QuotaFailure".to_owned(),
+                value: GoogleRpcRetryInfo {
+                    retry_delay: Some(GoogleProtobufDuration {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }
+                .encode_to_vec(),
+            }],
+        };
+        let status_wrong_type = tonic::Status::with_details(
+            tonic::Code::ResourceExhausted,
+            "quota",
+            wrong_type.encode_to_vec().into(),
+        );
+        assert_eq!(
+            classify_grpc_status(&status_wrong_type),
+            RetryDecision::DoNotRetry
+        );
+
+        // Oversized status.details() (> MAX_STATUS_DETAILS_BYTES) is rejected safely.
+        let oversized = tonic::Status::with_details(
+            tonic::Code::ResourceExhausted,
+            "oversized details",
+            vec![0u8; MAX_STATUS_DETAILS_BYTES + 1].into(),
+        );
+        assert_eq!(classify_grpc_status(&oversized), RetryDecision::DoNotRetry);
+    }
+
+    #[test]
+    fn backoff_jitter_stays_within_bounds_and_varies() {
+        let base = Duration::from_millis(200);
+        assert_eq!(
+            jittered_backoff_with_rand(base, 0),
+            Duration::from_millis(100)
+        );
+        // span = 100_000_000 ns; rand = span yields exactly base.
+        assert_eq!(
+            jittered_backoff_with_rand(base, 100_000_000),
+            Duration::from_millis(200)
+        );
+        // Base exceeding MAX_BACKOFF is clamped before jittering.
+        let huge_base = Duration::from_secs(60);
+        assert_eq!(jittered_backoff_with_rand(huge_base, 0), MAX_BACKOFF / 2);
+        assert_eq!(
+            jittered_backoff_with_rand(huge_base, (MAX_BACKOFF / 2).as_nanos() as u64),
+            MAX_BACKOFF
+        );
+        assert_eq!(
+            jittered_backoff_with_rand(Duration::ZERO, 42),
+            Duration::ZERO
+        );
+        assert_eq!(
+            jittered_backoff_with_rand(Duration::from_nanos(1), 42),
+            Duration::from_nanos(1)
+        );
+
+        let mut distinct = HashSet::new();
+        for _ in 0..64 {
+            let d = jittered_backoff(base);
+            assert!(
+                d >= Duration::from_millis(100) && d <= Duration::from_millis(200),
+                "jittered delay {d:?} out of expected [100ms, 200ms] bounds"
+            );
+            distinct.insert(d.as_nanos());
+        }
+        assert!(
+            distinct.len() > 1,
+            "expected randomized jitter to vary across samples, got {distinct:?}"
+        );
+    }
+
+    #[test]
+    fn partial_success_warning_logs_only_when_rejected_or_message_present() {
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert!(!has_partial_success_warning(0, ""));
+        assert!(!has_partial_success_warning(-1, ""));
+        assert!(has_partial_success_warning(1, ""));
+        assert!(has_partial_success_warning(0, "warning text"));
+        assert!(has_partial_success_warning(5, "dropped 5"));
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || CaptureWriter(Arc::clone(&writer_buf)))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Full success (None or zero rejected + empty message): must NOT warn.
+            log_metrics_partial_success("http://127.0.0.1:4317", None);
+            log_metrics_partial_success(
+                "http://127.0.0.1:4317",
+                Some(ExportMetricsPartialSuccess {
+                    rejected_data_points: 0,
+                    error_message: String::new(),
+                }),
+            );
+            assert!(buf.lock().unwrap().is_empty());
+
+            // Non-zero rejected_data_points: must warn.
+            log_metrics_partial_success(
+                "http://127.0.0.1:4317",
+                Some(ExportMetricsPartialSuccess {
+                    rejected_data_points: 3,
+                    error_message: "bad dp".to_owned(),
+                }),
+            );
+            // Zero rejected_spans with non-empty error_message: must warn.
+            log_traces_partial_success(
+                "http://127.0.0.1:4317",
+                Some(ExportTracePartialSuccess {
+                    rejected_spans: 0,
+                    error_message: "deprecated attr".to_owned(),
+                }),
+            );
+            // Non-zero rejected_log_records with empty error_message: must warn.
+            log_logs_partial_success(
+                "http://127.0.0.1:4317",
+                Some(ExportLogsPartialSuccess {
+                    rejected_log_records: 7,
+                    error_message: String::new(),
+                }),
+            );
+        });
+
+        let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("rejected_data_points=3"),
+            "output: {output}"
+        );
+        assert!(output.contains("bad dp"), "output: {output}");
+        assert!(output.contains("deprecated attr"), "output: {output}");
+        assert!(
+            output.contains("rejected_log_records=7"),
+            "output: {output}"
+        );
     }
 }
