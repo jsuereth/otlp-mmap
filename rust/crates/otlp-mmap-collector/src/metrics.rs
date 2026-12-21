@@ -28,6 +28,12 @@ use std::sync::Arc;
 const STACK_PROBE_CAP: usize = 16;
 const MAX_KEY_DECISION_CACHE: usize = 4096;
 const MAX_MERGED_RESOURCE_CACHE: usize = 256;
+/// Maximum number of filtered-out attributes captured per sampled exemplar (`P1-1`).
+const MAX_EXEMPLAR_FILTERED_ATTRS: usize = 32;
+/// Default fixed slot count for OTel `SimpleFixedSizeExemplarReservoir` on Sum and Gauge series (`P1-1`).
+const SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE: usize = 2;
+/// Default fixed slot count for OTel `SimpleFixedSizeExemplarReservoir` on ExponentialHistogram series (`P1-1`).
+const EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE: usize = 8;
 /// Default maximum distinct `MetricRef` tables retained per file (`R-06`).
 pub const DEFAULT_MAX_METRICS: usize = 4096;
 /// Default maximum distinct series per metric before routing to overflow bucket (`R-06`).
@@ -198,27 +204,157 @@ impl ExpBuckets {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RecordedExemplar {
     time_unix_nano: u64,
     value: MetricValue,
     span_context: SpanContext,
+    /// Attributes dropped by View `attribute_keys` / SDK `allowed_keys`, bounded to
+    /// `MAX_EXEMPLAR_FILTERED_ATTRS`. Uses `Arc<[OwnedTlvAttr]>` so warm `attr_set_ref`
+    /// hits reuse cached filtered attributes with 0 steady-state heap allocations.
+    filtered_attributes: Option<Arc<[OwnedTlvAttr]>>,
 }
 
 impl RecordedExemplar {
-    fn to_proto(self) -> Exemplar {
+    fn into_proto(self, dict: &DictionaryReader) -> Exemplar {
         let value = match self.value {
             MetricValue::Int(i) => Some(exemplar::Value::AsInt(i)),
             MetricValue::Double(d) => Some(exemplar::Value::AsDouble(d)),
         };
+        let filtered_attributes = match self.filtered_attributes {
+            Some(attrs) => attrs
+                .iter()
+                .map(|a| owned_tlv_attr_to_proto(a, dict))
+                .collect(),
+            None => Vec::new(),
+        };
         Exemplar {
-            filtered_attributes: vec![],
+            filtered_attributes,
             time_unix_nano: self.time_unix_nano,
             span_id: self.span_context.span_id.to_vec(),
             trace_id: self.span_context.trace_id.to_vec(),
             value,
         }
     }
+}
+
+/// Deterministic splitmix64 seed mixer for per-series exemplar reservoirs.
+#[inline]
+fn reservoir_seed(time_unix_nano: u64, span_context: &SpanContext) -> u64 {
+    let span_bits = u64::from_le_bytes(span_context.span_id);
+    let mut s = (time_unix_nano ^ span_bits).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    s = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    s = (s ^ (s >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    s ^= s >> 31;
+    if s == 0 { 0x9E37_79B9_7F4A_7C15 } else { s }
+}
+
+/// Bounded OTel `SimpleFixedSizeExemplarReservoir` using count-based Algorithm R
+/// (`K`-of-`N` uniform replacement).
+///
+/// Allocated lazily behind `Option<Box<Self>>` so series without exemplars incur
+/// zero heap allocation and minimal inline footprint. On non-replaced hits, `offer`
+/// returns before invoking `build_filtered` (zero heap allocation).
+#[derive(Debug, Clone)]
+struct SimpleFixedSizeReservoir<const N: usize> {
+    slots: [Option<RecordedExemplar>; N],
+    seen: u64,
+    rng_state: u64,
+}
+
+impl<const N: usize> SimpleFixedSizeReservoir<N> {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self {
+            slots: [const { None }; N],
+            seen: 0,
+            rng_state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[inline]
+    fn select_slot(&mut self) -> Option<usize> {
+        let idx = self.seen;
+        self.seen = self.seen.saturating_add(1);
+        if idx < N as u64 {
+            return Some(idx as usize);
+        }
+        let bound = idx.saturating_add(1);
+        let r = self.next_u64() % bound;
+        if r < N as u64 { Some(r as usize) } else { None }
+    }
+
+    #[inline]
+    fn offer<F>(
+        &mut self,
+        time_unix_nano: u64,
+        value: MetricValue,
+        span_context: SpanContext,
+        build_filtered: F,
+    ) where
+        F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
+    {
+        if let Some(slot) = self.select_slot() {
+            self.slots[slot] = Some(RecordedExemplar {
+                time_unix_nano,
+                value,
+                span_context,
+                filtered_attributes: build_filtered(),
+            });
+        }
+    }
+
+    /// Drains all retained exemplars and resets `seen` to `0`.
+    /// Called unconditionally on every export cycle (including `Cumulative`).
+    fn collect(&mut self, dict: &DictionaryReader) -> Vec<Exemplar> {
+        self.seen = 0;
+        let mut out = Vec::new();
+        for slot in &mut self.slots {
+            if let Some(ex) = slot.take() {
+                out.push(ex.into_proto(dict));
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.seen = 0;
+        self.slots.fill(None);
+    }
+}
+
+#[inline]
+fn record_simple_exemplar<const N: usize, F>(
+    reservoir: &mut Option<Box<SimpleFixedSizeReservoir<N>>>,
+    time_unix_nano: u64,
+    value: MetricValue,
+    span_context: SpanContext,
+    build_filtered: F,
+) where
+    F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
+{
+    let res = reservoir.get_or_insert_with(|| {
+        Box::new(SimpleFixedSizeReservoir::<N>::new(reservoir_seed(
+            time_unix_nano,
+            &span_context,
+        )))
+    });
+    res.offer(time_unix_nano, value, span_context, build_filtered);
 }
 
 /// Statically dispatched inline aggregation state (zero trait objects, zero per-sample allocs).
@@ -228,7 +364,8 @@ enum AggregationState {
         has_value: bool,
         last_value: MetricValue,
         time_unix_nano: u64,
-        exemplar: Option<RecordedExemplar>,
+        exemplar_reservoir:
+            Option<Box<SimpleFixedSizeReservoir<SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE>>>,
     },
     Sum {
         has_value: bool,
@@ -236,7 +373,8 @@ enum AggregationState {
         int_sum: i64,
         double_sum: f64,
         last_time_unix_nano: u64,
-        exemplar: Option<RecordedExemplar>,
+        exemplar_reservoir:
+            Option<Box<SimpleFixedSizeReservoir<SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE>>>,
     },
     ExplicitHistogram {
         no_min_max: bool,
@@ -265,7 +403,8 @@ enum AggregationState {
         pos_buckets: ExpBuckets,
         neg_buckets: ExpBuckets,
         last_time_unix_nano: u64,
-        exemplar: Option<RecordedExemplar>,
+        exemplar_reservoir:
+            Option<Box<SimpleFixedSizeReservoir<EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE>>>,
     },
     Summary {
         quantiles: Arc<[f64]>,
@@ -287,7 +426,7 @@ impl AggregationState {
                 has_value: false,
                 last_value: MetricValue::Int(0),
                 time_unix_nano: 0,
-                exemplar: None,
+                exemplar_reservoir: None,
             },
             AggregationConfig::Sum { .. } => Self::Sum {
                 has_value: false,
@@ -295,7 +434,7 @@ impl AggregationState {
                 int_sum: 0,
                 double_sum: 0.0,
                 last_time_unix_nano: 0,
-                exemplar: None,
+                exemplar_reservoir: None,
             },
             AggregationConfig::ExplicitHistogram { no_min_max, .. } => Self::ExplicitHistogram {
                 no_min_max: *no_min_max,
@@ -337,7 +476,7 @@ impl AggregationState {
                     pos_buckets: ExpBuckets::default(),
                     neg_buckets: ExpBuckets::default(),
                     last_time_unix_nano: 0,
-                    exemplar: None,
+                    exemplar_reservoir: None,
                 }
             }
             AggregationConfig::Summary { .. } => Self::Summary {
@@ -361,18 +500,21 @@ impl AggregationState {
     }
 
     #[inline]
-    fn record(
+    fn record<F>(
         &mut self,
         value: MetricValue,
         time_unix_nano: u64,
         exemplar_ctx: Option<SpanContext>,
-    ) {
+        build_filtered: F,
+    ) where
+        F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
+    {
         match self {
             Self::Gauge {
                 has_value,
                 last_value,
                 time_unix_nano: ts,
-                exemplar,
+                exemplar_reservoir,
             } => {
                 if let MetricValue::Double(d) = value
                     && d.is_nan()
@@ -383,11 +525,13 @@ impl AggregationState {
                 *last_value = value;
                 *ts = time_unix_nano;
                 if let Some(span_context) = exemplar_ctx {
-                    *exemplar = Some(RecordedExemplar {
+                    record_simple_exemplar(
+                        exemplar_reservoir,
                         time_unix_nano,
                         value,
                         span_context,
-                    });
+                        build_filtered,
+                    );
                 }
             }
             Self::Sum {
@@ -396,7 +540,7 @@ impl AggregationState {
                 int_sum,
                 double_sum,
                 last_time_unix_nano,
-                exemplar,
+                exemplar_reservoir,
                 ..
             } => {
                 if let MetricValue::Double(d) = value
@@ -423,11 +567,13 @@ impl AggregationState {
                     }
                 }
                 if let Some(span_context) = exemplar_ctx {
-                    *exemplar = Some(RecordedExemplar {
+                    record_simple_exemplar(
+                        exemplar_reservoir,
                         time_unix_nano,
                         value,
                         span_context,
-                    });
+                        build_filtered,
+                    );
                 }
             }
             Self::ExplicitHistogram {
@@ -479,6 +625,7 @@ impl AggregationState {
                             time_unix_nano,
                             value,
                             span_context,
+                            filtered_attributes: build_filtered(),
                         });
                     }
                 }
@@ -497,7 +644,7 @@ impl AggregationState {
                 pos_buckets,
                 neg_buckets,
                 last_time_unix_nano,
-                exemplar,
+                exemplar_reservoir,
                 ..
             } => {
                 let v = value.as_f64();
@@ -542,11 +689,13 @@ impl AggregationState {
                     }
                 }
                 if let Some(span_context) = exemplar_ctx {
-                    *exemplar = Some(RecordedExemplar {
+                    record_simple_exemplar(
+                        exemplar_reservoir,
                         time_unix_nano,
                         value,
                         span_context,
-                    });
+                        build_filtered,
+                    );
                 }
             }
             Self::Summary {
@@ -574,23 +723,27 @@ impl AggregationState {
         match self {
             Self::Gauge {
                 has_value,
-                exemplar,
+                exemplar_reservoir,
                 ..
             } => {
                 *has_value = false;
-                *exemplar = None;
+                if let Some(res) = exemplar_reservoir {
+                    res.reset();
+                }
             }
             Self::Sum {
                 has_value,
                 int_sum,
                 double_sum,
-                exemplar,
+                exemplar_reservoir,
                 ..
             } => {
                 *has_value = false;
                 *int_sum = 0;
                 *double_sum = 0.0;
-                *exemplar = None;
+                if let Some(res) = exemplar_reservoir {
+                    res.reset();
+                }
             }
             Self::ExplicitHistogram {
                 counts,
@@ -623,7 +776,7 @@ impl AggregationState {
                 has_negative,
                 pos_buckets,
                 neg_buckets,
-                exemplar,
+                exemplar_reservoir,
                 ..
             } => {
                 *scale = *max_scale;
@@ -635,7 +788,9 @@ impl AggregationState {
                 *has_negative = false;
                 pos_buckets.clear();
                 neg_buckets.clear();
-                *exemplar = None;
+                if let Some(res) = exemplar_reservoir {
+                    res.reset();
+                }
             }
             Self::Summary {
                 count,
@@ -862,6 +1017,44 @@ struct ProbeAttr<'a> {
     value: ProbeVal<'a>,
 }
 
+/// Pushes a filtered-out attribute into a bounded stack buffer with last-write-wins key dedup.
+#[inline]
+fn push_filtered_probe<'a, const N: usize>(
+    buf: &mut [ProbeAttr<'a>; N],
+    count: &mut usize,
+    attr: ProbeAttr<'a>,
+) {
+    if let Some(pos) = buf[..*count].iter().position(|a| a.key_ref == attr.key_ref) {
+        buf[pos] = attr;
+    } else if *count < N {
+        buf[*count] = attr;
+        *count += 1;
+    }
+}
+
+/// Lazily materializes filtered-out `ProbeAttr`s into a shared `Arc<[OwnedTlvAttr]>`
+/// only when a sampled exemplar is actually accepted by the reservoir.
+fn materialize_filtered_probes(buf: &[ProbeAttr<'_>]) -> Option<Arc<[OwnedTlvAttr]>> {
+    if buf.is_empty() {
+        return None;
+    }
+    let out: Vec<OwnedTlvAttr> = buf
+        .iter()
+        .map(|p| OwnedTlvAttr {
+            key_ref: u64::from(p.key_ref),
+            value: p.value.to_owned_value(),
+        })
+        .collect();
+    Some(Arc::from(out))
+}
+
+/// Cached `attr_set_ref` resolution storing both the post-filter series slot and any
+/// immutable filtered-out attributes for zero-alloc warm exemplar capture.
+struct AttrSetCacheEntry {
+    slot: usize,
+    filtered_attrs: Option<Arc<[OwnedTlvAttr]>>,
+}
+
 /// Flat open-addressed series entry stored inside a per-metric table.
 struct SeriesEntry {
     hash: u64,
@@ -894,11 +1087,12 @@ struct MetricTable {
     key_filter: Option<CompiledKeyFilter>,
     /// Bounded O(1) cache mapping immutable Dictionary v2 `key_ref -> allowed` (0 allocs warm).
     key_decision_cache: AHashMap<u32, bool>,
-    /// O(1) direct index from `attr_set_ref` -> `series` slot index (no hashing/sorting!).
-    attr_set_index: AHashMap<u32, usize>,
+    /// O(1) direct index from `attr_set_ref` -> `series` slot index + cached filtered attrs.
+    attr_set_index: AHashMap<u32, AttrSetCacheEntry>,
     /// 1-entry inline L0 cache for consecutive measurements with the same `attr_set_ref`.
     last_attr_set_ref: u32,
     last_attr_set_slot: usize,
+    last_attr_set_filtered: Option<Arc<[OwnedTlvAttr]>>,
     /// Open-addressed hash table storing slot indices (`u32::MAX` = empty).
     buckets: Vec<u32>,
     series: Vec<SeriesEntry>,
@@ -945,6 +1139,7 @@ impl MetricTable {
             attr_set_index: AHashMap::new(),
             last_attr_set_ref: u32::MAX,
             last_attr_set_slot: 0,
+            last_attr_set_filtered: None,
             buckets: vec![EMPTY_BUCKET; 16],
             series: Vec::new(),
             max_series: resolved.max_series.max(1),
@@ -978,21 +1173,24 @@ impl MetricTable {
     }
 
     #[inline]
-    fn record_overflow(
+    fn record_overflow<F>(
         &mut self,
         value: MetricValue,
         time_unix_nano: u64,
         exemplar: Option<SpanContext>,
-    ) {
+        build_filtered: F,
+    ) where
+        F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
+    {
         if let Some(slot) = self.overflow_slot {
             self.series[slot]
                 .state
-                .record(value, time_unix_nano, exemplar);
+                .record(value, time_unix_nano, exemplar, build_filtered);
             return;
         }
         let slot = self.series.len();
         let mut state = self.new_state();
-        state.record(value, time_unix_nano, exemplar);
+        state.record(value, time_unix_nano, exemplar, build_filtered);
         self.series.push(SeriesEntry {
             hash: 0,
             attrs: Vec::new(),
@@ -1001,6 +1199,11 @@ impl MetricTable {
             idle_exports: 0,
         });
         self.overflow_slot = Some(slot);
+    }
+
+    #[inline]
+    fn has_key_filtering(&self) -> bool {
+        self.key_filter.is_some() || !self.allowed_keys.is_empty()
     }
 
     /// Evaluates whether `key_ref` is allowed for this stream.
@@ -1032,7 +1235,8 @@ impl MetricTable {
     ///
     /// On cold miss, probes `self.buckets` AFTER applying SDK/View attribute filtering so
     /// distinct `attr_set_ref`s that project onto the same filtered attribute set merge into
-    /// a single `SeriesEntry` while preserving O(1) warm lookup.
+    /// a single `SeriesEntry` while preserving O(1) warm lookup and caching immutable
+    /// filtered-out exemplar attributes per `attr_set_ref` (0 heap allocations on warm hits).
     #[inline]
     fn record_by_attr_set_ref(
         &mut self,
@@ -1043,17 +1247,26 @@ impl MetricTable {
         dict: &DictionaryReader,
     ) {
         if attr_set_ref == self.last_attr_set_ref {
-            self.series[self.last_attr_set_slot]
-                .state
-                .record(value, time_unix_nano, exemplar);
+            let cached_filtered = &self.last_attr_set_filtered;
+            self.series[self.last_attr_set_slot].state.record(
+                value,
+                time_unix_nano,
+                exemplar,
+                || cached_filtered.as_ref().map(Arc::clone),
+            );
             return;
         }
-        if let Some(&slot) = self.attr_set_index.get(&attr_set_ref) {
+        if let Some(cached) = self.attr_set_index.get(&attr_set_ref) {
+            let slot = cached.slot;
             self.last_attr_set_ref = attr_set_ref;
             self.last_attr_set_slot = slot;
+            self.last_attr_set_filtered = cached.filtered_attrs.as_ref().map(Arc::clone);
+            let cached_filtered = &self.last_attr_set_filtered;
             self.series[slot]
                 .state
-                .record(value, time_unix_nano, exemplar);
+                .record(value, time_unix_nano, exemplar, || {
+                    cached_filtered.as_ref().map(Arc::clone)
+                });
             return;
         }
         // Cold miss: materialize AttributeSet from Dictionary v2 once.
@@ -1062,14 +1275,22 @@ impl MetricTable {
             return;
         };
         let mut attrs: Vec<OwnedTlvAttr> = Vec::with_capacity(aset.attributes.len());
+        let mut filtered: Vec<OwnedTlvAttr> = Vec::new();
         for a in &aset.attributes {
-            if let Ok(k) = u32::try_from(a.key_ref)
-                && self.key_allowed(k, dict)
-            {
+            let Ok(k) = u32::try_from(a.key_ref) else {
+                continue;
+            };
+            if self.key_allowed(k, dict) {
                 attrs.push(a.clone());
+            } else if let Some(existing) = filtered.iter_mut().find(|f| f.key_ref == a.key_ref) {
+                existing.value = a.value.clone();
+            } else if filtered.len() < MAX_EXEMPLAR_FILTERED_ATTRS {
+                filtered.push(a.clone());
             }
         }
         attrs.sort_by_key(|a| a.key_ref);
+        let filtered_arc: Option<Arc<[OwnedTlvAttr]>> =
+            (!filtered.is_empty()).then(|| Arc::from(filtered));
 
         let mut h = self.hasher.build_hasher();
         for a in &attrs {
@@ -1093,11 +1314,20 @@ impl MetricTable {
                     ea.key_ref == fa.key_ref && ProbeVal::from_owned(&fa.value).eq_owned(&ea.value)
                 });
                 if matched {
-                    entry.state.record(value, time_unix_nano, exemplar);
+                    entry.state.record(value, time_unix_nano, exemplar, || {
+                        filtered_arc.as_ref().map(Arc::clone)
+                    });
                     if self.attr_set_index.len() < self.max_series.saturating_mul(4) {
-                        self.attr_set_index.insert(attr_set_ref, slot as usize);
+                        self.attr_set_index.insert(
+                            attr_set_ref,
+                            AttrSetCacheEntry {
+                                slot: slot as usize,
+                                filtered_attrs: filtered_arc.as_ref().map(Arc::clone),
+                            },
+                        );
                         self.last_attr_set_ref = attr_set_ref;
                         self.last_attr_set_slot = slot as usize;
+                        self.last_attr_set_filtered = filtered_arc;
                     }
                     return;
                 }
@@ -1106,13 +1336,17 @@ impl MetricTable {
         }
 
         if self.regular_series_count() >= self.regular_series_limit() {
-            self.record_overflow(value, time_unix_nano, exemplar);
+            self.record_overflow(value, time_unix_nano, exemplar, || {
+                filtered_arc.as_ref().map(Arc::clone)
+            });
             return;
         }
 
         let slot = self.series.len();
         let mut state = self.new_state();
-        state.record(value, time_unix_nano, exemplar);
+        state.record(value, time_unix_nano, exemplar, || {
+            filtered_arc.as_ref().map(Arc::clone)
+        });
         self.series.push(SeriesEntry {
             hash,
             attrs,
@@ -1121,22 +1355,32 @@ impl MetricTable {
             idle_exports: 0,
         });
         if self.attr_set_index.len() < self.max_series.saturating_mul(4) {
-            self.attr_set_index.insert(attr_set_ref, slot);
+            self.attr_set_index.insert(
+                attr_set_ref,
+                AttrSetCacheEntry {
+                    slot,
+                    filtered_attrs: filtered_arc.as_ref().map(Arc::clone),
+                },
+            );
             self.last_attr_set_ref = attr_set_ref;
             self.last_attr_set_slot = slot;
+            self.last_attr_set_filtered = filtered_arc;
         }
         self.insert_bucket(slot, hash);
     }
 
     /// Zero-alloc linear probe path for inline or merged attributes.
     #[inline]
-    fn record_by_probe(
+    fn record_by_probe<F>(
         &mut self,
         probe: &[ProbeAttr<'_>],
         value: MetricValue,
         time_unix_nano: u64,
         exemplar: Option<SpanContext>,
-    ) {
+        build_filtered: F,
+    ) where
+        F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
+    {
         let mut h = self.hasher.build_hasher();
         for a in probe {
             a.key_ref.hash(&mut h);
@@ -1161,7 +1405,9 @@ impl MetricTable {
                     }
                 }
                 if matched {
-                    entry.state.record(value, time_unix_nano, exemplar);
+                    entry
+                        .state
+                        .record(value, time_unix_nano, exemplar, build_filtered);
                     return;
                 }
             }
@@ -1170,7 +1416,7 @@ impl MetricTable {
 
         // Enforce per-metric cardinality ceiling via overflow bucket (`R-06`).
         if self.regular_series_count() >= self.regular_series_limit() {
-            self.record_overflow(value, time_unix_nano, exemplar);
+            self.record_overflow(value, time_unix_nano, exemplar, build_filtered);
             return;
         }
 
@@ -1184,7 +1430,7 @@ impl MetricTable {
             .collect();
         let slot = self.series.len();
         let mut state = self.new_state();
-        state.record(value, time_unix_nano, exemplar);
+        state.record(value, time_unix_nano, exemplar, build_filtered);
         self.series.push(SeriesEntry {
             hash,
             attrs: owned_attrs,
@@ -1231,6 +1477,7 @@ impl MetricTable {
         self.attr_set_index.clear();
         self.last_attr_set_ref = u32::MAX;
         self.last_attr_set_slot = 0;
+        self.last_attr_set_filtered = None;
         self.overflow_slot = self.series.iter().position(|s| s.is_overflow);
         let desired_buckets = (self.series.len().saturating_mul(2)).max(16);
         self.rehash(desired_buckets);
@@ -1730,9 +1977,11 @@ fn record_into_single_table<'a, I>(
 
     // Fast path 2: Zero attributes at all
     if attr_set_ref.is_none() && inline_len == 0 {
-        table.record_by_probe(&[], value, time_unix_nano, exemplar);
+        table.record_by_probe(&[], value, time_unix_nano, exemplar, || None);
         return;
     }
+
+    let capture_filtered = exemplar.is_some() && table.has_key_filtering();
 
     // Fast path 3: Stack-allocated borrowed probe buffer (<= 16 attrs, 0 heap allocs!)
     if attr_set_ref.is_none() && inline_len <= STACK_PROBE_CAP {
@@ -1741,25 +1990,66 @@ fn record_into_single_table<'a, I>(
             value: ProbeVal::Empty,
         }; STACK_PROBE_CAP];
         let mut count = 0usize;
-        for item in inline_attrs {
-            let Ok(attr) = item else { return };
-            let Ok(k) = u32::try_from(attr.key_ref) else {
-                continue;
-            };
-            if !table.key_allowed(k, dict) {
-                continue;
+        if capture_filtered {
+            let mut filtered_buf = [ProbeAttr {
+                key_ref: 0,
+                value: ProbeVal::Empty,
+            }; STACK_PROBE_CAP];
+            let mut filtered_count = 0usize;
+            for item in inline_attrs {
+                let Ok(attr) = item else { return };
+                let Ok(k) = u32::try_from(attr.key_ref) else {
+                    continue;
+                };
+                let pa = ProbeAttr {
+                    key_ref: k,
+                    value: ProbeVal::from_view(&attr.value),
+                };
+                if !table.key_allowed(k, dict) {
+                    push_filtered_probe(&mut filtered_buf, &mut filtered_count, pa);
+                    continue;
+                }
+                if count >= STACK_PROBE_CAP {
+                    break;
+                }
+                stack_buf[count] = pa;
+                count += 1;
             }
-            if count >= STACK_PROBE_CAP {
-                break;
+            let unique = sort_and_dedup_stack(&mut stack_buf[..count]);
+            table.record_by_probe(
+                &stack_buf[..unique],
+                value,
+                time_unix_nano,
+                exemplar,
+                || materialize_filtered_probes(&filtered_buf[..filtered_count]),
+            );
+        } else {
+            for item in inline_attrs {
+                let Ok(attr) = item else { return };
+                let Ok(k) = u32::try_from(attr.key_ref) else {
+                    continue;
+                };
+                if !table.key_allowed(k, dict) {
+                    continue;
+                }
+                if count >= STACK_PROBE_CAP {
+                    break;
+                }
+                stack_buf[count] = ProbeAttr {
+                    key_ref: k,
+                    value: ProbeVal::from_view(&attr.value),
+                };
+                count += 1;
             }
-            stack_buf[count] = ProbeAttr {
-                key_ref: k,
-                value: ProbeVal::from_view(&attr.value),
-            };
-            count += 1;
+            let unique = sort_and_dedup_stack(&mut stack_buf[..count]);
+            table.record_by_probe(
+                &stack_buf[..unique],
+                value,
+                time_unix_nano,
+                exemplar,
+                || None,
+            );
         }
-        let unique = sort_and_dedup_stack(&mut stack_buf[..count]);
-        table.record_by_probe(&stack_buf[..unique], value, time_unix_nano, exemplar);
         return;
     }
 
@@ -1774,33 +2064,78 @@ fn record_into_single_table<'a, I>(
     let mut vec_buf: Vec<ProbeAttr<'_>> = Vec::with_capacity(
         inline_len.saturating_add(aset_arc.as_ref().map(|a| a.attributes.len()).unwrap_or(0)),
     );
-    if let Some(ref aset) = aset_arc {
-        for attr in &aset.attributes {
+    if capture_filtered {
+        let mut filtered_buf = [ProbeAttr {
+            key_ref: 0,
+            value: ProbeVal::Empty,
+        }; MAX_EXEMPLAR_FILTERED_ATTRS];
+        let mut filtered_count = 0usize;
+        if let Some(ref aset) = aset_arc {
+            for attr in &aset.attributes {
+                let Ok(k) = u32::try_from(attr.key_ref) else {
+                    continue;
+                };
+                let pa = ProbeAttr {
+                    key_ref: k,
+                    value: ProbeVal::from_owned(&attr.value),
+                };
+                if table.key_allowed(k, dict) {
+                    vec_buf.push(pa);
+                } else {
+                    push_filtered_probe(&mut filtered_buf, &mut filtered_count, pa);
+                }
+            }
+        }
+        for item in inline_attrs {
+            let Ok(attr) = item else { return };
+            let Ok(k) = u32::try_from(attr.key_ref) else {
+                continue;
+            };
+            let pa = ProbeAttr {
+                key_ref: k,
+                value: ProbeVal::from_view(&attr.value),
+            };
+            if table.key_allowed(k, dict) {
+                vec_buf.push(pa);
+            } else {
+                push_filtered_probe(&mut filtered_buf, &mut filtered_count, pa);
+            }
+        }
+        vec_buf.sort_by_key(|a| a.key_ref);
+        let unique = dedup_sorted(&mut vec_buf);
+        vec_buf.truncate(unique);
+        table.record_by_probe(&vec_buf, value, time_unix_nano, exemplar, || {
+            materialize_filtered_probes(&filtered_buf[..filtered_count])
+        });
+    } else {
+        if let Some(ref aset) = aset_arc {
+            for attr in &aset.attributes {
+                if let Ok(k) = u32::try_from(attr.key_ref)
+                    && table.key_allowed(k, dict)
+                {
+                    vec_buf.push(ProbeAttr {
+                        key_ref: k,
+                        value: ProbeVal::from_owned(&attr.value),
+                    });
+                }
+            }
+        }
+        for item in inline_attrs {
+            let Ok(attr) = item else { return };
             if let Ok(k) = u32::try_from(attr.key_ref)
                 && table.key_allowed(k, dict)
             {
                 vec_buf.push(ProbeAttr {
                     key_ref: k,
-                    value: ProbeVal::from_owned(&attr.value),
+                    value: ProbeVal::from_view(&attr.value),
                 });
             }
         }
+        vec_buf.sort_by_key(|a| a.key_ref);
+        let unique = dedup_sorted(&mut vec_buf);
+        vec_buf.truncate(unique);
+        table.record_by_probe(&vec_buf, value, time_unix_nano, exemplar, || None);
     }
-    for item in inline_attrs {
-        let Ok(attr) = item else { return };
-        if let Ok(k) = u32::try_from(attr.key_ref)
-            && table.key_allowed(k, dict)
-        {
-            vec_buf.push(ProbeAttr {
-                key_ref: k,
-                value: ProbeVal::from_view(&attr.value),
-            });
-        }
-    }
-    vec_buf.sort_by_key(|a| a.key_ref);
-    let unique = dedup_sorted(&mut vec_buf);
-    vec_buf.truncate(unique);
-    table.record_by_probe(&vec_buf, value, time_unix_nano, exemplar);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1828,7 +2163,7 @@ fn record_into_multi_tables<'a, I>(
 
     if attr_set_ref.is_none() && inline_len == 0 {
         for table in tables.iter_mut() {
-            table.record_by_probe(&[], value, time_unix_nano, exemplar);
+            table.record_by_probe(&[], value, time_unix_nano, exemplar, || None);
         }
         return;
     }
@@ -1855,19 +2190,39 @@ fn record_into_multi_tables<'a, I>(
             raw_count += 1;
         }
         for table in tables.iter_mut() {
-            let mut filtered = [ProbeAttr {
+            let mut kept = [ProbeAttr {
                 key_ref: 0,
                 value: ProbeVal::Empty,
             }; STACK_PROBE_CAP];
             let mut count = 0usize;
-            for item in &raw_buf[..raw_count] {
-                if table.key_allowed(item.key_ref, dict) {
-                    filtered[count] = *item;
-                    count += 1;
+            if exemplar.is_some() && table.has_key_filtering() {
+                let mut dropped = [ProbeAttr {
+                    key_ref: 0,
+                    value: ProbeVal::Empty,
+                }; STACK_PROBE_CAP];
+                let mut dropped_count = 0usize;
+                for &item in &raw_buf[..raw_count] {
+                    if table.key_allowed(item.key_ref, dict) {
+                        kept[count] = item;
+                        count += 1;
+                    } else {
+                        push_filtered_probe(&mut dropped, &mut dropped_count, item);
+                    }
                 }
+                let unique = sort_and_dedup_stack(&mut kept[..count]);
+                table.record_by_probe(&kept[..unique], value, time_unix_nano, exemplar, || {
+                    materialize_filtered_probes(&dropped[..dropped_count])
+                });
+            } else {
+                for &item in &raw_buf[..raw_count] {
+                    if table.key_allowed(item.key_ref, dict) {
+                        kept[count] = item;
+                        count += 1;
+                    }
+                }
+                let unique = sort_and_dedup_stack(&mut kept[..count]);
+                table.record_by_probe(&kept[..unique], value, time_unix_nano, exemplar, || None);
             }
-            let unique = sort_and_dedup_stack(&mut filtered[..count]);
-            table.record_by_probe(&filtered[..unique], value, time_unix_nano, exemplar);
         }
         return;
     }
@@ -1894,27 +2249,64 @@ fn record_into_multi_tables<'a, I>(
     );
     for table in tables.iter_mut() {
         vec_buf.clear();
-        if let Some(ref aset) = aset_arc {
-            for attr in &aset.attributes {
-                if let Ok(k) = u32::try_from(attr.key_ref)
-                    && table.key_allowed(k, dict)
-                {
-                    vec_buf.push(ProbeAttr {
+        if exemplar.is_some() && table.has_key_filtering() {
+            let mut dropped = [ProbeAttr {
+                key_ref: 0,
+                value: ProbeVal::Empty,
+            }; MAX_EXEMPLAR_FILTERED_ATTRS];
+            let mut dropped_count = 0usize;
+            if let Some(ref aset) = aset_arc {
+                for attr in &aset.attributes {
+                    let Ok(k) = u32::try_from(attr.key_ref) else {
+                        continue;
+                    };
+                    let pa = ProbeAttr {
                         key_ref: k,
                         value: ProbeVal::from_owned(&attr.value),
-                    });
+                    };
+                    if table.key_allowed(k, dict) {
+                        vec_buf.push(pa);
+                    } else {
+                        push_filtered_probe(&mut dropped, &mut dropped_count, pa);
+                    }
                 }
             }
-        }
-        for attr in &raw_inline {
-            if table.key_allowed(attr.key_ref, dict) {
-                vec_buf.push(*attr);
+            for &attr in &raw_inline {
+                if table.key_allowed(attr.key_ref, dict) {
+                    vec_buf.push(attr);
+                } else {
+                    push_filtered_probe(&mut dropped, &mut dropped_count, attr);
+                }
             }
+            vec_buf.sort_by_key(|a| a.key_ref);
+            let unique = dedup_sorted(&mut vec_buf);
+            vec_buf.truncate(unique);
+            table.record_by_probe(&vec_buf, value, time_unix_nano, exemplar, || {
+                materialize_filtered_probes(&dropped[..dropped_count])
+            });
+        } else {
+            if let Some(ref aset) = aset_arc {
+                for attr in &aset.attributes {
+                    if let Ok(k) = u32::try_from(attr.key_ref)
+                        && table.key_allowed(k, dict)
+                    {
+                        vec_buf.push(ProbeAttr {
+                            key_ref: k,
+                            value: ProbeVal::from_owned(&attr.value),
+                        });
+                    }
+                }
+            }
+            for attr in &raw_inline {
+                if table.key_allowed(attr.key_ref, dict) {
+                    vec_buf.push(*attr);
+                }
+            }
+            vec_buf.sort_by_key(|a| a.key_ref);
+            let unique = dedup_sorted(&mut vec_buf);
+            vec_buf.truncate(unique);
+            table.record_by_probe(&vec_buf, value, time_unix_nano, exemplar, || None);
         }
-        vec_buf.sort_by_key(|a| a.key_ref);
-        let unique = dedup_sorted(&mut vec_buf);
-        vec_buf.truncate(unique);
-        table.record_by_probe(&vec_buf, value, time_unix_nano, exemplar);
     }
 }
 
@@ -1994,19 +2386,23 @@ fn harvest_table(
                     has_value: true,
                     last_value,
                     time_unix_nano,
-                    exemplar,
-                } = &s.state
+                    exemplar_reservoir,
+                } = &mut s.state
                 {
                     let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                     let val = match *last_value {
                         MetricValue::Int(i) => number_data_point::Value::AsInt(i),
                         MetricValue::Double(d) => number_data_point::Value::AsDouble(d),
                     };
+                    let exemplars = exemplar_reservoir
+                        .as_mut()
+                        .map(|r| r.collect(dict))
+                        .unwrap_or_default();
                     dps.push(NumberDataPoint {
                         attributes: attrs,
                         start_time_unix_nano: start_ts,
                         time_unix_nano: (*time_unix_nano).max(effective_export_ns),
-                        exemplars: exemplar.map(|e| e.to_proto()).into_iter().collect(),
+                        exemplars,
                         flags: 0,
                         value: Some(val),
                     });
@@ -2037,9 +2433,9 @@ fn harvest_table(
                     int_sum,
                     double_sum,
                     last_time_unix_nano,
-                    exemplar,
+                    exemplar_reservoir,
                     ..
-                } = &s.state
+                } = &mut s.state
                 {
                     let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                     let val = if *is_double {
@@ -2047,11 +2443,15 @@ fn harvest_table(
                     } else {
                         number_data_point::Value::AsInt(*int_sum)
                     };
+                    let exemplars = exemplar_reservoir
+                        .as_mut()
+                        .map(|r| r.collect(dict))
+                        .unwrap_or_default();
                     dps.push(NumberDataPoint {
                         attributes: attrs,
                         start_time_unix_nano: start_ts,
                         time_unix_nano: (*last_time_unix_nano).max(effective_export_ns),
-                        exemplars: exemplar.map(|e| e.to_proto()).into_iter().collect(),
+                        exemplars,
                         flags: 0,
                         value: Some(val),
                     });
@@ -2090,13 +2490,17 @@ fn harvest_table(
                     has_negative,
                     last_time_unix_nano,
                     bucket_exemplars,
-                } = &s.state
+                } = &mut s.state
                     && *count > 0
                 {
                     let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
                     let exemplars = bucket_exemplars
-                        .as_ref()
-                        .map(|v| v.iter().flatten().map(|e| e.to_proto()).collect())
+                        .as_mut()
+                        .map(|v| {
+                            v.iter_mut()
+                                .filter_map(|slot| slot.take().map(|e| e.into_proto(dict)))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     dps.push(HistogramDataPoint {
                         attributes: attrs,
@@ -2147,12 +2551,16 @@ fn harvest_table(
                     pos_buckets,
                     neg_buckets,
                     last_time_unix_nano,
-                    exemplar,
+                    exemplar_reservoir,
                     ..
-                } = &s.state
+                } = &mut s.state
                     && *count > 0
                 {
                     let attrs = materialize_series_attrs(s.is_overflow, &s.attrs, dict);
+                    let exemplars = exemplar_reservoir
+                        .as_mut()
+                        .map(|r| r.collect(dict))
+                        .unwrap_or_default();
                     dps.push(ExponentialHistogramDataPoint {
                         attributes: attrs,
                         start_time_unix_nano: start_ts,
@@ -2170,7 +2578,7 @@ fn harvest_table(
                             bucket_counts: neg_buckets.counts.clone(),
                         }),
                         flags: 0,
-                        exemplars: exemplar.map(|e| e.to_proto()).into_iter().collect(),
+                        exemplars,
                         min: if *no_min_max { None } else { Some(*min) },
                         max: if *no_min_max { None } else { Some(*max) },
                         zero_threshold: *zero_threshold,
@@ -3431,5 +3839,857 @@ mod tests {
             arr.values[1].value,
             Some(ProtoValue::StringValue("b".into()))
         );
+    }
+
+    fn make_ctx(id: u8) -> SpanContext {
+        SpanContext {
+            trace_id: [id; 16],
+            span_id: [id.wrapping_add(1); 8],
+            flags: 1,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_one(
+        storage: &mut MetricStorage,
+        dict: &DictionaryReader,
+        metric_ref: u32,
+        ts: u64,
+        value: MetricValue,
+        attr_set_ref: Option<u32>,
+        span_context: Option<SpanContext>,
+        attrs: &[otlp_mmap_core::tlv::TlvAttrRef<'_>],
+    ) {
+        let mut buf = [0u8; 4096];
+        let len = encode_measurement(
+            &mut buf,
+            &MeasurementWrite {
+                metric_ref,
+                time_unix_nano: ts,
+                value,
+                no_recorded_value: false,
+                attr_set_ref,
+                span_context,
+                attrs,
+            },
+        )
+        .unwrap();
+        let view = decode_measurement(&buf[..len]).unwrap();
+        storage.record_measurement_view(&view, dict);
+    }
+
+    fn extract_metric<'a>(req: &'a ExportMetricsServiceRequest, name: &str) -> &'a Metric {
+        req.resource_metrics
+            .iter()
+            .flat_map(|rm| &rm.scope_metrics)
+            .flat_map(|sm| &sm.metrics)
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("metric {name} not found"))
+    }
+
+    #[test]
+    fn cumulative_exemplars_reset_on_every_export_all_aggregations() {
+        let (_dir, writer, reader, scope) = make_test_env();
+        let m_sum = register_metric(
+            &writer,
+            scope,
+            "cum_sum",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_gauge = register_metric(
+            &writer,
+            scope,
+            "cum_gauge",
+            Temporality::Cumulative,
+            AggregationConfig::Gauge,
+        );
+        let m_hist = register_metric(
+            &writer,
+            scope,
+            "cum_hist",
+            Temporality::Cumulative,
+            AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![10.0, 50.0],
+            },
+        );
+        let m_exp = register_metric(
+            &writer,
+            scope,
+            "cum_exp",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 3,
+                zero_threshold: 0.0,
+            },
+        );
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1000);
+
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            2000,
+            MetricValue::Int(5),
+            None,
+            Some(make_ctx(0x11)),
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_gauge,
+            2000,
+            MetricValue::Double(12.5),
+            None,
+            Some(make_ctx(0x22)),
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_hist,
+            2000,
+            MetricValue::Double(5.0),
+            None,
+            Some(make_ctx(0x33)),
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_hist,
+            2001,
+            MetricValue::Double(25.0),
+            None,
+            Some(make_ctx(0x34)),
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_exp,
+            2000,
+            MetricValue::Double(8.0),
+            None,
+            Some(make_ctx(0x44)),
+            &[],
+        );
+
+        let c1 = storage.export_otlp(dict, 3000).unwrap();
+        match extract_metric(&c1, "cum_sum").data.as_ref().unwrap() {
+            Data::Sum(s) => {
+                assert_eq!(s.data_points[0].exemplars.len(), 1);
+                assert_eq!(s.data_points[0].exemplars[0].trace_id, vec![0x11; 16]);
+            }
+            other => panic!("expected Sum, got {other:?}"),
+        }
+        match extract_metric(&c1, "cum_gauge").data.as_ref().unwrap() {
+            Data::Gauge(g) => {
+                assert_eq!(g.data_points[0].exemplars.len(), 1);
+                assert_eq!(g.data_points[0].exemplars[0].trace_id, vec![0x22; 16]);
+            }
+            other => panic!("expected Gauge, got {other:?}"),
+        }
+        match extract_metric(&c1, "cum_hist").data.as_ref().unwrap() {
+            Data::Histogram(h) => {
+                assert_eq!(h.data_points[0].exemplars.len(), 2);
+                assert_eq!(h.data_points[0].exemplars[0].trace_id, vec![0x33; 16]);
+                assert_eq!(h.data_points[0].exemplars[1].trace_id, vec![0x34; 16]);
+            }
+            other => panic!("expected Histogram, got {other:?}"),
+        }
+        match extract_metric(&c1, "cum_exp").data.as_ref().unwrap() {
+            Data::ExponentialHistogram(eh) => {
+                assert_eq!(eh.data_points[0].exemplars.len(), 1);
+                assert_eq!(eh.data_points[0].exemplars[0].trace_id, vec![0x44; 16]);
+            }
+            other => panic!("expected ExponentialHistogram, got {other:?}"),
+        }
+
+        // Cycle 2: unsampled observations advance cumulative state; all 4 must emit 0 exemplars.
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            4000,
+            MetricValue::Int(3),
+            None,
+            None,
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_gauge,
+            4000,
+            MetricValue::Double(15.0),
+            None,
+            None,
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_hist,
+            4000,
+            MetricValue::Double(75.0),
+            None,
+            None,
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_exp,
+            4000,
+            MetricValue::Double(16.0),
+            None,
+            None,
+            &[],
+        );
+
+        let c2 = storage.export_otlp(dict, 5000).unwrap();
+        match extract_metric(&c2, "cum_sum").data.as_ref().unwrap() {
+            Data::Sum(s) => {
+                assert_eq!(
+                    s.data_points[0].value,
+                    Some(number_data_point::Value::AsInt(8))
+                );
+                assert!(s.data_points[0].exemplars.is_empty());
+            }
+            other => panic!("expected Sum, got {other:?}"),
+        }
+        match extract_metric(&c2, "cum_gauge").data.as_ref().unwrap() {
+            Data::Gauge(g) => {
+                assert_eq!(
+                    g.data_points[0].value,
+                    Some(number_data_point::Value::AsDouble(15.0))
+                );
+                assert!(g.data_points[0].exemplars.is_empty());
+            }
+            other => panic!("expected Gauge, got {other:?}"),
+        }
+        match extract_metric(&c2, "cum_hist").data.as_ref().unwrap() {
+            Data::Histogram(h) => {
+                assert_eq!(h.data_points[0].count, 3);
+                assert!(h.data_points[0].exemplars.is_empty());
+            }
+            other => panic!("expected Histogram, got {other:?}"),
+        }
+        match extract_metric(&c2, "cum_exp").data.as_ref().unwrap() {
+            Data::ExponentialHistogram(eh) => {
+                assert_eq!(eh.data_points[0].count, 2);
+                assert!(eh.data_points[0].exemplars.is_empty());
+            }
+            other => panic!("expected ExponentialHistogram, got {other:?}"),
+        }
+
+        // Cycle 3 accepts a new sampled observation; cycle 4 clears it again.
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            6000,
+            MetricValue::Int(1),
+            None,
+            Some(make_ctx(0x99)),
+            &[],
+        );
+        let c3 = storage.export_otlp(dict, 7000).unwrap();
+        match extract_metric(&c3, "cum_sum").data.as_ref().unwrap() {
+            Data::Sum(s) => {
+                assert_eq!(s.data_points[0].exemplars.len(), 1);
+                assert_eq!(s.data_points[0].exemplars[0].trace_id, vec![0x99; 16]);
+            }
+            other => panic!("expected Sum, got {other:?}"),
+        }
+        let c4 = storage.export_otlp(dict, 8000).unwrap();
+        match extract_metric(&c4, "cum_sum").data.as_ref().unwrap() {
+            Data::Sum(s) => assert!(s.data_points[0].exemplars.is_empty()),
+            other => panic!("expected Sum, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exemplar_filtered_attributes_captured_across_all_ingest_paths_and_bounded() {
+        use otlp_mmap_core::codec02::{MetricsBatchBuilder, decode_metrics_batch};
+        use otlp_mmap_core::dict_codec::AttributeSetEntry;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope) = make_test_env();
+        let d = writer.dict();
+
+        let k_keep = d.intern_string("http.method").unwrap();
+        let k_req = d.intern_string("request.id").unwrap();
+        let k_user = d.intern_string("user.tier").unwrap();
+        let k_extra_val = d.intern_string("gold").unwrap();
+        let mut extra_keys = Vec::with_capacity(40);
+        for i in 0..40 {
+            extra_keys.push(d.intern_string(&format!("drop.k{i:02}")).unwrap());
+        }
+
+        let mk = |name: &str, agg: AggregationConfig, allowed: Vec<u32>| {
+            let nr = d.intern_string(name).unwrap();
+            d.write_metric_ref(&MetricRefEntry {
+                scope_ref: scope,
+                name_ref: nr,
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: agg,
+                allowed_attr_key_refs: allowed,
+                metadata_attrs: vec![],
+                is_async: false,
+            })
+            .unwrap()
+        };
+
+        let m_inline = mk(
+            "m_inline",
+            AggregationConfig::Sum { is_monotonic: true },
+            vec![k_keep],
+        );
+        let m_aset = mk("m_aset", AggregationConfig::Gauge, vec![k_keep]);
+        let m_merged = mk(
+            "m_merged",
+            AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![10.0, 50.0],
+            },
+            vec![k_keep],
+        );
+        let m_bounded = mk(
+            "m_bounded",
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 3,
+                zero_threshold: 0.0,
+            },
+            vec![k_keep],
+        );
+        let m_soa = mk(
+            "m_soa",
+            AggregationConfig::Sum { is_monotonic: true },
+            vec![k_keep],
+        );
+        let m_unfiltered = mk(
+            "m_unfiltered",
+            AggregationConfig::Sum { is_monotonic: true },
+            vec![],
+        );
+
+        let aset_ref = d
+            .write_attribute_set(&AttributeSetEntry {
+                attributes: vec![
+                    OwnedTlvAttr {
+                        key_ref: k_keep as u64,
+                        value: OwnedAnyValue::String("GET".into()),
+                    },
+                    OwnedTlvAttr {
+                        key_ref: k_req as u64,
+                        value: OwnedAnyValue::String("req-from-aset".into()),
+                    },
+                    OwnedTlvAttr {
+                        key_ref: k_user as u64,
+                        value: OwnedAnyValue::ValueRef(k_extra_val as u64),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1000);
+
+        // 1. Fast Path 3: Inline <= 16 attrs with duplicate filtered key (last-write-wins).
+        record_one(
+            &mut storage,
+            dict,
+            m_inline,
+            2000,
+            MetricValue::Int(1),
+            None,
+            Some(make_ctx(0x10)),
+            &[
+                TlvAttrRef::new(k_keep as u64, AnyValueRef::String("POST")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("old-id")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("new-id")),
+                TlvAttrRef::new(k_user as u64, AnyValueRef::Int(7)),
+            ],
+        );
+
+        // 2. Fast Path 1: Pure attr_set_ref — cold miss (no exemplar) + warm L0 hit (with exemplar).
+        record_one(
+            &mut storage,
+            dict,
+            m_aset,
+            2000,
+            MetricValue::Double(1.0),
+            Some(aset_ref),
+            None,
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_aset,
+            2001,
+            MetricValue::Double(2.0),
+            Some(aset_ref),
+            Some(make_ctx(0x20)),
+            &[],
+        );
+
+        // 3. General path: attr_set_ref + inline override overriding a filtered key.
+        record_one(
+            &mut storage,
+            dict,
+            m_merged,
+            2000,
+            MetricValue::Double(12.0),
+            Some(aset_ref),
+            Some(make_ctx(0x30)),
+            &[TlvAttrRef::new(
+                k_req as u64,
+                AnyValueRef::String("req-overridden"),
+            )],
+        );
+
+        // 4. General path: > 16 inline attrs and > 32 filtered attrs (bound check <= 32).
+        let mut many_attrs = Vec::with_capacity(41);
+        many_attrs.push(TlvAttrRef::new(k_keep as u64, AnyValueRef::String("PUT")));
+        for (i, &k) in extra_keys.iter().enumerate() {
+            many_attrs.push(TlvAttrRef::new(k as u64, AnyValueRef::Int(i as i64)));
+        }
+        record_one(
+            &mut storage,
+            dict,
+            m_bounded,
+            2000,
+            MetricValue::Double(4.0),
+            None,
+            Some(make_ctx(0x40)),
+            &many_attrs,
+        );
+
+        // 5. Codec 0x02 SoA batch with filtered attributes and exemplar.
+        let mut mb = MetricsBatchBuilder::new(4096);
+        mb.try_push(
+            m_soa,
+            2000,
+            MetricValue::Int(9),
+            false,
+            None,
+            Some(make_ctx(0x50)),
+            &[
+                TlvAttrRef::new(k_keep as u64, AnyValueRef::String("DELETE")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("soa-req-42")),
+            ],
+        )
+        .unwrap();
+        let mut soa_buf = [0u8; 4096];
+        let soa_len = mb.finish(&mut soa_buf).unwrap();
+        storage.record_metrics_batch(&decode_metrics_batch(&soa_buf[..soa_len]).unwrap(), dict);
+
+        // 6. Unfiltered metric (empty allowed_keys): filtered_attributes must stay empty.
+        record_one(
+            &mut storage,
+            dict,
+            m_unfiltered,
+            2000,
+            MetricValue::Int(1),
+            None,
+            Some(make_ctx(0x60)),
+            &[
+                TlvAttrRef::new(k_keep as u64, AnyValueRef::String("GET")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("kept-here")),
+            ],
+        );
+
+        let exported = storage.export_otlp(dict, 3000).unwrap();
+
+        if let Data::Sum(s) = extract_metric(&exported, "m_inline").data.as_ref().unwrap() {
+            let dp = &s.data_points[0];
+            assert_eq!(dp.attributes.len(), 1);
+            assert_eq!(dp.attributes[0].key, "http.method");
+            let ex = &dp.exemplars[0];
+            assert_eq!(ex.filtered_attributes.len(), 2);
+            assert!(
+                !ex.filtered_attributes
+                    .iter()
+                    .any(|kv| kv.key == "http.method")
+            );
+            let req_kv = ex
+                .filtered_attributes
+                .iter()
+                .find(|kv| kv.key == "request.id")
+                .unwrap();
+            assert_eq!(
+                req_kv.value.as_ref().and_then(|v| v.value.as_ref()),
+                Some(&ProtoValue::StringValue("new-id".to_owned()))
+            );
+            let user_kv = ex
+                .filtered_attributes
+                .iter()
+                .find(|kv| kv.key == "user.tier")
+                .unwrap();
+            assert_eq!(
+                user_kv.value.as_ref().and_then(|v| v.value.as_ref()),
+                Some(&ProtoValue::IntValue(7))
+            );
+        } else {
+            panic!("expected Sum");
+        }
+
+        if let Data::Gauge(g) = extract_metric(&exported, "m_aset").data.as_ref().unwrap() {
+            let dp = &g.data_points[0];
+            assert_eq!(dp.attributes.len(), 1);
+            assert_eq!(dp.attributes[0].key, "http.method");
+            let ex = &dp.exemplars[0];
+            assert_eq!(ex.filtered_attributes.len(), 2);
+            assert!(
+                ex.filtered_attributes
+                    .iter()
+                    .any(|kv| kv.key == "request.id"
+                        && kv.value.as_ref().and_then(|v| v.value.as_ref())
+                            == Some(&ProtoValue::StringValue("req-from-aset".to_owned())))
+            );
+            assert!(ex.filtered_attributes.iter().any(|kv| kv.key == "user.tier"
+                && kv.value.as_ref().and_then(|v| v.value.as_ref())
+                    == Some(&ProtoValue::StringValue("gold".to_owned()))));
+        } else {
+            panic!("expected Gauge");
+        }
+
+        if let Data::Histogram(h) = extract_metric(&exported, "m_merged").data.as_ref().unwrap() {
+            let dp = &h.data_points[0];
+            assert_eq!(dp.attributes.len(), 1);
+            assert_eq!(dp.attributes[0].key, "http.method");
+            let ex = &dp.exemplars[0];
+            assert_eq!(ex.filtered_attributes.len(), 2);
+            let req_kv = ex
+                .filtered_attributes
+                .iter()
+                .find(|kv| kv.key == "request.id")
+                .unwrap();
+            assert_eq!(
+                req_kv.value.as_ref().and_then(|v| v.value.as_ref()),
+                Some(&ProtoValue::StringValue("req-overridden".to_owned()))
+            );
+        } else {
+            panic!("expected Histogram");
+        }
+
+        if let Data::ExponentialHistogram(eh) = extract_metric(&exported, "m_bounded")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            let dp = &eh.data_points[0];
+            assert_eq!(dp.attributes.len(), 1);
+            assert_eq!(dp.attributes[0].key, "http.method");
+            let ex = &dp.exemplars[0];
+            assert_eq!(ex.filtered_attributes.len(), MAX_EXEMPLAR_FILTERED_ATTRS);
+            assert!(
+                !ex.filtered_attributes
+                    .iter()
+                    .any(|kv| kv.key == "http.method")
+            );
+        } else {
+            panic!("expected ExponentialHistogram");
+        }
+
+        if let Data::Sum(s) = extract_metric(&exported, "m_soa").data.as_ref().unwrap() {
+            let dp = &s.data_points[0];
+            assert_eq!(dp.attributes.len(), 1);
+            assert_eq!(dp.attributes[0].key, "http.method");
+            assert_eq!(dp.exemplars.len(), 1);
+            assert_eq!(dp.exemplars[0].filtered_attributes.len(), 1);
+            assert_eq!(dp.exemplars[0].filtered_attributes[0].key, "request.id");
+            assert_eq!(
+                dp.exemplars[0].filtered_attributes[0]
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.value.as_ref()),
+                Some(&ProtoValue::StringValue("soa-req-42".to_owned()))
+            );
+        } else {
+            panic!("expected Sum");
+        }
+
+        if let Data::Sum(s) = extract_metric(&exported, "m_unfiltered")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            let dp = &s.data_points[0];
+            assert_eq!(dp.attributes.len(), 2);
+            assert_eq!(dp.exemplars.len(), 1);
+            assert!(dp.exemplars[0].filtered_attributes.is_empty());
+        } else {
+            panic!("expected Sum");
+        }
+    }
+
+    #[test]
+    fn simple_fixed_size_reservoir_algorithm_r_bounded_lazy_and_resets_counter() {
+        let (_dir, _writer, reader, _scope) = make_test_env();
+        let dict = reader.dict();
+
+        let mut res =
+            SimpleFixedSizeReservoir::<EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE>::new(0x1234_5678);
+        let mut build_calls = 0usize;
+        for i in 0..500u64 {
+            res.offer(
+                1000 + i,
+                MetricValue::Int(i as i64),
+                make_ctx((i % 250) as u8 + 1),
+                || {
+                    build_calls += 1;
+                    None
+                },
+            );
+        }
+        assert!(
+            build_calls < 80,
+            "expected lazy filtered builder to be skipped on non-replaced hits, got {build_calls} calls out of 500"
+        );
+
+        let exported = res.collect(dict);
+        assert_eq!(exported.len(), EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE);
+        let values: Vec<i64> = exported
+            .iter()
+            .map(|e| match e.value {
+                Some(exemplar::Value::AsInt(v)) => v,
+                other => panic!("expected AsInt, got {other:?}"),
+            })
+            .collect();
+        assert_ne!(
+            values,
+            (0..EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE as i64).collect::<Vec<_>>()
+        );
+        assert_ne!(
+            values,
+            ((500 - EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE as i64)..500).collect::<Vec<_>>()
+        );
+
+        assert_eq!(res.seen, 0);
+        res.offer(9999, MetricValue::Int(4242), make_ctx(0xAB), || None);
+        let next = res.collect(dict);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].value, Some(exemplar::Value::AsInt(4242)));
+        assert_eq!(next[0].trace_id, vec![0xAB; 16]);
+        assert!(res.collect(dict).is_empty());
+    }
+
+    #[test]
+    fn default_reservoir_sizes_differ_between_sum_gauge_and_exponential_histogram() {
+        let (_dir, writer, reader, scope) = make_test_env();
+        let m_sum = register_metric(
+            &writer,
+            scope,
+            "res.sum",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_gauge = register_metric(
+            &writer,
+            scope,
+            "res.gauge",
+            Temporality::Cumulative,
+            AggregationConfig::Gauge,
+        );
+        let m_exp = register_metric(
+            &writer,
+            scope,
+            "res.exp_hist",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 20,
+                zero_threshold: 0.0,
+            },
+        );
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1000);
+        for i in 1..=50u64 {
+            let ctx = Some(make_ctx((i % 250) as u8 + 1));
+            record_one(
+                &mut storage,
+                dict,
+                m_sum,
+                1000 + i,
+                MetricValue::Int(1),
+                None,
+                ctx,
+                &[],
+            );
+            record_one(
+                &mut storage,
+                dict,
+                m_gauge,
+                1000 + i,
+                MetricValue::Int(i as i64),
+                None,
+                ctx,
+                &[],
+            );
+            record_one(
+                &mut storage,
+                dict,
+                m_exp,
+                1000 + i,
+                MetricValue::Double(i as f64),
+                None,
+                ctx,
+                &[],
+            );
+        }
+
+        let exported = storage.export_otlp(dict, 2000).unwrap();
+        if let Data::Sum(s) = extract_metric(&exported, "res.sum").data.as_ref().unwrap() {
+            assert_eq!(
+                s.data_points[0].exemplars.len(),
+                SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE
+            );
+        } else {
+            panic!("expected Sum");
+        }
+        if let Data::Gauge(g) = extract_metric(&exported, "res.gauge")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            assert_eq!(
+                g.data_points[0].exemplars.len(),
+                SUM_GAUGE_EXEMPLAR_RESERVOIR_SIZE
+            );
+        } else {
+            panic!("expected Gauge");
+        }
+        if let Data::ExponentialHistogram(eh) = extract_metric(&exported, "res.exp_hist")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            assert_eq!(
+                eh.data_points[0].exemplars.len(),
+                EXP_HISTOGRAM_EXEMPLAR_RESERVOIR_SIZE
+            );
+        } else {
+            panic!("expected ExponentialHistogram");
+        }
+    }
+
+    #[test]
+    fn view_attribute_keys_filter_populates_exemplar_filtered_attributes_on_single_and_multi_views()
+    {
+        use crate::config::parse_config_str;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope) = make_test_env();
+        let d = writer.dict();
+        let k_method = d.intern_string("http.method").unwrap();
+        let k_req = d.intern_string("request.id").unwrap();
+        let k_tier = d.intern_string("user.tier").unwrap();
+        let m_req = register_metric(
+            &writer,
+            scope,
+            "view.http.requests",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+
+        let cfg = parse_config_str(
+            r#"
+file_format: "1.0"
+meter_provider:
+  exemplar_filter: trace_based
+  views:
+    - selector: { instrument_name: "view.http.requests" }
+      stream:
+        name: "view.http.requests.method_only"
+        attribute_keys:
+          included: ["http.method"]
+    - selector: { instrument_name: "view.http.requests" }
+      stream:
+        name: "view.http.requests.tier_only"
+        attribute_keys:
+          included: ["user.tier"]
+"#,
+        )
+        .unwrap();
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::with_policies(
+            1000,
+            None,
+            Arc::clone(&cfg.views),
+            cfg.exemplar_filter,
+            cfg.temporality_preference,
+            cfg.default_histogram_aggregation,
+            cfg.cardinality_limits,
+            Arc::clone(&cfg.resource_merger),
+        );
+
+        record_one(
+            &mut storage,
+            dict,
+            m_req,
+            2000,
+            MetricValue::Int(1),
+            None,
+            Some(make_ctx(0x55)),
+            &[
+                TlvAttrRef::new(k_method as u64, AnyValueRef::String("GET")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-view-1")),
+                TlvAttrRef::new(k_tier as u64, AnyValueRef::String("pro")),
+            ],
+        );
+
+        let exported = storage.export_otlp(dict, 3000).unwrap();
+        if let Data::Sum(s) = extract_metric(&exported, "view.http.requests.method_only")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            let dp = &s.data_points[0];
+            assert_eq!(dp.attributes.len(), 1);
+            assert_eq!(dp.attributes[0].key, "http.method");
+            let fkeys: Vec<&str> = dp.exemplars[0]
+                .filtered_attributes
+                .iter()
+                .map(|kv| kv.key.as_str())
+                .collect();
+            assert_eq!(fkeys, vec!["request.id", "user.tier"]);
+        } else {
+            panic!("expected Sum");
+        }
+        if let Data::Sum(s) = extract_metric(&exported, "view.http.requests.tier_only")
+            .data
+            .as_ref()
+            .unwrap()
+        {
+            let dp = &s.data_points[0];
+            assert_eq!(dp.attributes.len(), 1);
+            assert_eq!(dp.attributes[0].key, "user.tier");
+            let fkeys: Vec<&str> = dp.exemplars[0]
+                .filtered_attributes
+                .iter()
+                .map(|kv| kv.key.as_str())
+                .collect();
+            assert_eq!(fkeys, vec!["http.method", "request.id"]);
+        } else {
+            panic!("expected Sum");
+        }
     }
 }

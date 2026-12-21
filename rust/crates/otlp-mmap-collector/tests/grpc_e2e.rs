@@ -912,3 +912,176 @@ fn metric_storage_cumulative_sum_delta_aggregation_and_gauge_last_value() {
     assert_eq!(find_int("obs.updown"), 9);
     assert_eq!(find_int("obs.gauge"), 9);
 }
+
+#[tokio::test]
+async fn collector_grpc_exports_exemplar_filtered_attributes_and_resets_cumulative_exemplars() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data as MetricData;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock = MockOtlpCollector::default();
+    let sm = mock.clone();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(sm.clone()))
+            .add_service(TraceServiceServer::new(sm.clone()))
+            .add_service(LogsServiceServer::new(sm))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("exemplar_e2e.otlp");
+
+    let cfg = CollectorConfig {
+        mmap_file: Some(file_path.clone()),
+        mmap_dir: None,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(40),
+        metric_interval: Duration::from_millis(50),
+        ..CollectorConfig::default()
+    };
+
+    let writer =
+        MmapWriter::create(&file_path, FileConfig::from_preset(SizingPreset::Edge2MiB)).unwrap();
+    let d = writer.dict();
+    let k_method = d.intern_string("http.method").unwrap();
+    let k_req_id = d.intern_string("request.id").unwrap();
+    let scope_name = d.intern_string("exemplar.e2e.scope").unwrap();
+    let sum_name = d.intern_string("e2e.filtered.sum").unwrap();
+
+    let res_ref = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope_ref = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res_ref,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+    let sum_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: sum_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::Sum { is_monotonic: true },
+            allowed_attr_key_refs: vec![k_method],
+            metadata_attrs: vec![],
+            is_async: false,
+        })
+        .unwrap();
+
+    // Write 1 sampled measurement with both an allowed key and a filtered-out key.
+    let mut buf = [0u8; 512];
+    let attrs = [
+        TlvAttrRef::new(k_method as u64, AnyValueRef::String("GET")),
+        TlvAttrRef::new(k_req_id as u64, AnyValueRef::String("req-e2e-777")),
+    ];
+    let n = encode_measurement(
+        &mut buf,
+        &MeasurementWrite {
+            metric_ref: sum_ref,
+            time_unix_nano: otlp_mmap_core::shm::now_unix_nanos(),
+            value: MetricValue::Int(1),
+            no_recorded_value: false,
+            attr_set_ref: None,
+            span_context: Some(SpanContext {
+                trace_id: [0xAB; 16],
+                span_id: [0xCD; 8],
+                flags: 1,
+            }),
+            attrs: &attrs,
+        },
+    )
+    .unwrap();
+    writer
+        .write_mpsc(SignalKind::Metrics, CodecId::CompactBinary, &buf[..n])
+        .unwrap();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let c_shutdown = Arc::clone(&shutdown);
+    let collector_handle = tokio::spawn(async move {
+        run_collector(cfg, c_shutdown).await.unwrap();
+    });
+
+    // Wait until at least 2 periodic cumulative metric exports have arrived.
+    for _ in 0..80 {
+        if mock.metrics.lock().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    writer.close();
+    shutdown.store(true, Ordering::Release);
+    collector_handle.await.unwrap();
+    server.abort();
+
+    let metrics = mock.metrics.lock();
+    assert!(
+        metrics.len() >= 2,
+        "expected >= 2 cumulative metric export cycles, got {}",
+        metrics.len()
+    );
+
+    let mut exemplar_counts = Vec::new();
+    for req in metrics.iter() {
+        for rm in &req.resource_metrics {
+            for sm in &rm.scope_metrics {
+                for m in &sm.metrics {
+                    if m.name == "e2e.filtered.sum"
+                        && let Some(MetricData::Sum(ref s)) = m.data
+                    {
+                        let dp = &s.data_points[0];
+                        assert_eq!(dp.attributes.len(), 1);
+                        assert_eq!(dp.attributes[0].key, "http.method");
+                        exemplar_counts.push(dp.exemplars.len());
+                        if let Some(ex) = dp.exemplars.first() {
+                            assert_eq!(ex.trace_id, vec![0xAB; 16]);
+                            assert_eq!(ex.span_id, vec![0xCD; 8]);
+                            assert_eq!(ex.filtered_attributes.len(), 1);
+                            assert_eq!(ex.filtered_attributes[0].key, "request.id");
+                            assert_eq!(
+                                ex.filtered_attributes[0]
+                                    .value
+                                    .as_ref()
+                                    .and_then(|v| v.value.as_ref()),
+                                Some(&ProtoValue::StringValue("req-e2e-777".to_owned()))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        exemplar_counts.len() >= 2,
+        "expected >= 2 exported e2e.filtered.sum points, got {exemplar_counts:?}"
+    );
+    assert_eq!(
+        exemplar_counts[0], 1,
+        "cycle 1 must export the sampled exemplar"
+    );
+    for (idx, &count) in exemplar_counts.iter().enumerate().skip(1) {
+        assert_eq!(
+            count,
+            0,
+            "cumulative cycle {} must emit 0 exemplars after reset (all counts: {exemplar_counts:?})",
+            idx + 1
+        );
+    }
+}
