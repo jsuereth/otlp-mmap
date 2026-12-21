@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/otlp-config-gen",
     "crates/otlp-mmap-core",
     "crates/otlp-mmap-collector",
     "crates/otlp-mmap-csi-driver",

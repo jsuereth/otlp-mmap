@@ -46,12 +46,23 @@ docker build --target test -f sdk/python/Dockerfile -t otlp-mmap-demo-python:tes
 cd sdk/nodejs && npm ci --ignore-scripts && npm run build && npm test
 ```
 
-### Kubernetes Manifests & Version Parity
+### Kubernetes Manifests, OTel Schema Sync & Version Parity
 
 ```bash
 kubectl kustomize deploy/k8s/ >/dev/null
 kubectl kustomize deploy/e2e/k8s/ >/dev/null
 python3 scripts/bump_version.py --check
+./scripts/sync_otel_config_schema.sh --check
+```
+
+To upgrade the pinned upstream `open-telemetry/opentelemetry-configuration` JSON Schema or regenerate `rust/crates/otlp-mmap-collector/src/config/generated_schema.rs` after editing `spec/otlp-mmap-configuration.json`:
+
+```bash
+# Regenerate from vendored upstream schema + spec/otlp-mmap-configuration.json
+./scripts/sync_otel_config_schema.sh
+
+# Sync a new pinned upstream tag and regenerate
+./scripts/sync_otel_config_schema.sh --tag v1.0.0
 ```
 
 ### End-to-End Verification Suites

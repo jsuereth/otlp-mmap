@@ -1,0 +1,638 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OtlpMmapConfigurationExtensions",
+  "description": "OpenTelemetry Declarative Configuration (file_format: \"1.0\") extensions for otlp-mmap-collector.\nAuthored using the same JSON Schema Draft 2020-12 conventions as open-telemetry/opentelemetry-configuration\nso otlp-mmap extensions (distribution.otlp_mmap, otap_grpc, resource.entities) share one unified codegen\npipeline and can be contributed upstream to the OpenTelemetry configuration specification.\n",
+  "type": "object",
+  "$defs": {
+    "Distribution": {
+      "type": "object",
+      "properties": {
+        "otlp_mmap": {
+          "$ref": "#/$defs/OtlpMmapDistribution",
+          "description": "Configure otlp-mmap-collector input discovery, export defaults, named file/lane policies, and resource merge behavior.\nIf omitted, otlp-mmap defaults are used.\n"
+        }
+      }
+    },
+    "Entity": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Configure an optional collector-declared OpenTelemetry Entity (e.g., k8s.cluster, k8s.node).\n",
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "The OpenTelemetry Entity type identifier (e.g., \"k8s.cluster\", \"k8s.node\").\nProperty is required and must be non-null.\n"
+        },
+        "schema_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional Schema URL associated with this Entity.\nIf omitted or null, no schema URL is attached.\n"
+        },
+        "identifying_attributes": {
+          "type": "array",
+          "items": {
+            "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/AttributeNameValue"
+          },
+          "description": "Attributes that uniquely identify this Entity.\n"
+        },
+        "descriptive_attributes": {
+          "type": "array",
+          "items": {
+            "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/AttributeNameValue"
+          },
+          "description": "Additional descriptive attributes associated with this Entity.\n"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "LogRecordExporter": {
+      "type": "object",
+      "properties": {
+        "otap_grpc": {
+          "$ref": "#/$defs/OtapGrpcExporter",
+          "description": "Configure exporter to be OpenTelemetry Arrow Protocol (OTAP) over gRPC.\nIf omitted, ignore.\n"
+        }
+      }
+    },
+    "OtapGrpcExporter": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "OpenTelemetry Arrow Protocol (OTAP) gRPC exporter configuration for traces and logs.\n",
+      "properties": {
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure endpoint, including scheme, host, and port.\nIf omitted or null, http://127.0.0.1:4317 is used.\n"
+        },
+        "ipc_compression": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure Arrow IPC payload compression.\nSupported values: zstd, lz4, none.\nIf omitted or null, distribution.otlp_mmap.export.otap_ipc_compression (default zstd) is used.\n"
+        },
+        "grpc_compression": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure gRPC transport compression.\nSupported values: zstd, gzip, none.\nIf omitted or null, distribution.otlp_mmap.export.otap_grpc_compression (default zstd) is used.\n"
+        },
+        "timeout": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Configure max time (in milliseconds) to wait for each export.\nValue must be non-negative.\nIf omitted or null, 10000 is used.\n"
+        },
+        "headers": {
+          "type": "array",
+          "items": {
+            "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/NameStringValuePair"
+          },
+          "description": "Configure headers related to authentication, routing, etc.\nEntries take precedence over headers_list when keys collide.\n"
+        },
+        "headers_list": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure comma-separated key=value gRPC metadata headers.\n"
+        },
+        "tls": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
+          "description": "Configure gRPC TLS/mTLS settings.\n"
+        }
+      }
+    },
+    "OtapGrpcMetricExporter": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "OpenTelemetry Arrow Protocol (OTAP) gRPC metric exporter configuration.\n",
+      "properties": {
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure endpoint, including scheme, host, and port.\nIf omitted or null, http://127.0.0.1:4317 is used.\n"
+        },
+        "ipc_compression": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure Arrow IPC payload compression.\nSupported values: zstd, lz4, none.\nIf omitted or null, distribution.otlp_mmap.export.otap_ipc_compression (default zstd) is used.\n"
+        },
+        "grpc_compression": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure gRPC transport compression.\nSupported values: zstd, gzip, none.\nIf omitted or null, distribution.otlp_mmap.export.otap_grpc_compression (default zstd) is used.\n"
+        },
+        "timeout": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Configure max time (in milliseconds) to wait for each export.\nValue must be non-negative.\nIf omitted or null, 10000 is used.\n"
+        },
+        "headers": {
+          "type": "array",
+          "items": {
+            "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/NameStringValuePair"
+          },
+          "description": "Configure headers related to authentication, routing, etc.\nEntries take precedence over headers_list when keys collide.\n"
+        },
+        "headers_list": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configure comma-separated key=value gRPC metadata headers.\n"
+        },
+        "tls": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
+          "description": "Configure gRPC TLS/mTLS settings.\n"
+        },
+        "temporality_preference": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/ExporterTemporalityPreference",
+          "description": "Configure metric aggregation temporality preference.\nIf omitted, SDK-declared temporality (defaulting to cumulative) is preserved.\n"
+        },
+        "default_histogram_aggregation": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/ExporterDefaultHistogramAggregation",
+          "description": "Configure default histogram aggregation.\nIf omitted, explicit_bucket_histogram is used.\n"
+        }
+      }
+    },
+    "OtlpGrpcExporter": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "insecure": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Compatibility alias alongside tls.insecure for disabling transport security.\nValidated for conflicts with tls.insecure.\n"
+        }
+      }
+    },
+    "OtlpGrpcMetricExporter": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "insecure": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Compatibility alias alongside tls.insecure for disabling transport security.\nValidated for conflicts with tls.insecure.\n"
+        }
+      }
+    },
+    "OtlpMmapDistribution": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Root otlp-mmap collector distribution configuration under distribution.otlp_mmap.\n",
+      "properties": {
+        "shared_sdk_config": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Acknowledge that this configuration file is shared with in-process OpenTelemetry SDKs.\nWhen true, SDK-owned sections (propagator, instrumentation/development, head samplers) are accepted without error.\nIf omitted or null, false is used.\n"
+        },
+        "resource_merge_mode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Entity-aware merge mode between collector resource config and SDK Dictionary v2 Resources.\nSupported values: fill_missing, override, sdk_only.\nIf omitted or null, fill_missing is used.\n"
+        },
+        "allow_collector_post_sampling": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Enable opt-in deterministic collector-side trace_id post-sampling.\nIf omitted or null, false is used.\n"
+        },
+        "shutdown_drain_grace_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Grace period (in milliseconds) to drain rings and flush downstream exports on shutdown.\nIf omitted or null, 0 is used.\n"
+        },
+        "input": {
+          "$ref": "#/$defs/OtlpMmapInput",
+          "description": "Configure shared-memory mmap input discovery and policy rules.\n"
+        },
+        "export": {
+          "$ref": "#/$defs/OtlpMmapExport",
+          "description": "Configure collector-wide downstream export defaults, concurrency, and retry limits.\n"
+        },
+        "policies": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/OtlpMmapPolicy"
+          },
+          "description": "Named file-level and lane-level priority, backpressure, and shedding policies.\n"
+        },
+        "sdk": {
+          "description": "Optional SDK-specific distribution settings preserved when sharing a configuration file with SDKs.\n"
+        }
+      }
+    },
+    "OtlpMmapExport": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Collector-wide downstream export defaults and transport concurrency settings.\n",
+      "properties": {
+        "default_protocol": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default downstream export protocol when a reader/processor omits an explicit exporter.\nSupported values: otlp, otap.\nIf omitted or null, otlp is used.\n"
+        },
+        "default_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default downstream gRPC endpoint when a reader/processor omits an explicit exporter.\nIf omitted or null, http://127.0.0.1:4317 is used.\n"
+        },
+        "default_compression": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default OTLP/gRPC compression (none, gzip, zstd).\nIf omitted or null, none is used.\n"
+        },
+        "otap_ipc_compression": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default OTAP Arrow IPC compression (zstd, lz4, none).\nIf omitted or null, zstd is used.\n"
+        },
+        "otap_grpc_compression": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default OTAP gRPC transport compression (zstd, gzip, none).\nIf omitted or null, zstd is used.\n"
+        },
+        "concurrency": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Maximum concurrent in-flight export RPCs (clamped to 1..=16).\nIf omitted or null, 1 is used.\n"
+        },
+        "connections": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Number of pooled HTTP/2 gRPC connections (0 = single shared channel, max 16).\nIf omitted or null, 0 is used.\n"
+        },
+        "file_priority_scope": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Scheduling scope for file priority tiers (pod or global).\nIf omitted or null, pod is used.\n"
+        },
+        "max_retries": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Maximum export retry attempts per batch (clamped to 0..=32).\nIf omitted or null, 3 is used.\n"
+        }
+      }
+    },
+    "OtlpMmapInput": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Shared-memory mmap file/directory discovery and policy-matching configuration.\n",
+      "properties": {
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Path to a single .otlp shared-memory file to ingest (mutually exclusive with dir).\n"
+        },
+        "dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Directory watched for .otlp shared-memory files.\nIf omitted or null (and file is unset), /otlp/export is used.\n"
+        },
+        "watch_subdirs": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Watch immediate subdirectories for per-pod .otlp files (DaemonSet mode).\nIf omitted or null, false is used.\n"
+        },
+        "max_files_per_subdir": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Maximum attached .otlp files per watched subdirectory (clamped to 1..=64).\n"
+        },
+        "max_active_files": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Maximum total simultaneously attached .otlp files (clamped to 1..=1024).\n"
+        },
+        "sigbus_guard": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Enable SIGBUS quarantine guard against truncated/corrupted producer files.\nIf omitted or null, true is used.\n"
+        },
+        "max_inflight_spans": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Maximum active in-flight spans tracked per file (clamped to 64..=262144).\n"
+        },
+        "span_stale_timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Timeout (in milliseconds) before evicting unclosed in-flight spans.\n"
+        },
+        "default_policy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name of the fallback policy in distribution.otlp_mmap.policies when no policy_rules entry matches.\n"
+        },
+        "policy_rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OtlpMmapPolicyRule"
+          },
+          "description": "Ordered policy matching rules evaluated top-to-bottom (first match wins).\n"
+        }
+      }
+    },
+    "OtlpMmapLanePolicy": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Per-signal lane backpressure and shedding settings.\n",
+      "properties": {
+        "backpressure": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Lane overflow behavior (drop, shed, or block).\nIf omitted or null, drop is used.\n"
+        },
+        "shed_watermark_pct": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Queue fill percentage (50..=95) at which shedding activates when backpressure is shed.\nIf omitted or null, 75 is used.\n"
+        },
+        "min_severity": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/SeverityNumber",
+          "description": "Minimum log severity retained while shedding on the logs lane (1..=24 or OTel severity name).\nIf omitted or null, warn (13) is used.\n"
+        },
+        "trace_sample_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Deterministic trace_id keep fraction (0.0..=1.0) while shedding on the traces lane.\nIf omitted or null, 0.0 is used.\n"
+        }
+      }
+    },
+    "OtlpMmapPolicy": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Named file-level and lane-level operational policy.\n",
+      "properties": {
+        "priority": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "File scheduling priority tier (critical, high, normal, best_effort).\nIf omitted or null, normal is used.\n"
+        },
+        "export_backpressure": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Per-file export queue backpressure mode (drop or block).\nIf omitted or null, drop is used.\n"
+        },
+        "queue_cap": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Bounded per-file export queue capacity (clamped to 1..=4096).\n"
+        },
+        "priority_signals": {
+          "$ref": "#/$defs/StringOrStringList",
+          "description": "Signals (metrics, traces, logs) granted dedicated intra-file priority queue slots.\nAccepts either a list of signal names or a comma-separated string.\n"
+        },
+        "lanes": {
+          "$ref": "#/$defs/OtlpMmapPolicyLanes",
+          "description": "Per-signal lane backpressure and shedding overrides.\n"
+        }
+      }
+    },
+    "OtlpMmapPolicyLanes": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Per-signal lane policy overrides for metrics, traces, and logs.\n",
+      "properties": {
+        "metrics": {
+          "$ref": "#/$defs/OtlpMmapLanePolicy",
+          "description": "Lane policy applied to metrics.\n"
+        },
+        "traces": {
+          "$ref": "#/$defs/OtlpMmapLanePolicy",
+          "description": "Lane policy applied to traces.\n"
+        },
+        "logs": {
+          "$ref": "#/$defs/OtlpMmapLanePolicy",
+          "description": "Lane policy applied to logs.\n"
+        }
+      }
+    },
+    "OtlpMmapPolicyRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Rule binding matching .otlp files or pods to a named policy.\nAll specified predicates are AND-ed; at least one predicate must be set.\n",
+      "properties": {
+        "file_starts_with": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Prefix match against the .otlp file basename.\n"
+        },
+        "subdir_starts_with": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Prefix match against the immediate pod subdirectory name.\n"
+        },
+        "file_glob": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Wildcard glob (* / ?) match against the .otlp file basename.\n"
+        },
+        "file_regex": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Linear-time regular expression match against the .otlp file basename.\n"
+        },
+        "subdir_regex": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Linear-time regular expression match against the immediate pod subdirectory name.\n"
+        },
+        "service_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Exact or wildcard glob match against the SDK Resource service.name attribute.\n"
+        },
+        "policy": {
+          "type": "string",
+          "description": "Name of a policy defined in distribution.otlp_mmap.policies.\nProperty is required and must be non-null.\n"
+        },
+        "header_priority_precedence": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Precedence between YAML policy and SDK mmap header priority hints (policy_overrides_header or header_overrides_policy).\nIf omitted or null, policy_overrides_header is used.\n"
+        }
+      },
+      "required": [
+        "policy"
+      ]
+    },
+    "PushMetricExporter": {
+      "type": "object",
+      "properties": {
+        "otap_grpc": {
+          "$ref": "#/$defs/OtapGrpcMetricExporter",
+          "description": "Configure exporter to be OpenTelemetry Arrow Protocol (OTAP) over gRPC.\nIf omitted, ignore.\n"
+        }
+      }
+    },
+    "Resource": {
+      "type": "object",
+      "properties": {
+        "entities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Entity"
+          },
+          "description": "Configure optional collector-declared OpenTelemetry Entities (e.g., k8s.cluster, k8s.node).\nIf omitted, no collector-declared entities are added.\n"
+        }
+      }
+    },
+    "SpanExporter": {
+      "type": "object",
+      "properties": {
+        "otap_grpc": {
+          "$ref": "#/$defs/OtapGrpcExporter",
+          "description": "Configure exporter to be OpenTelemetry Arrow Protocol (OTAP) over gRPC.\nIf omitted, ignore.\n"
+        }
+      }
+    },
+    "StringOrStringList": {
+      "description": "Accepts either a list of strings (e.g. [metrics, logs]) or a comma-separated string (e.g. \"metrics,logs\").\n",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "string"
+        }
+      ]
+    }
+  }
+}
