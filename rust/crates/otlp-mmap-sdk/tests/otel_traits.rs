@@ -1,0 +1,591 @@
+#![deny(unsafe_code)]
+
+//! Thorough unit & collector round-trip tests for `otlp-mmap-sdk`'s official
+//! OpenTelemetry Rust API trait implementations (`TracerProvider`, `MeterProvider`,
+//! `LoggerProvider`).
+
+use opentelemetry::logs::{AnyValue, LogRecord, Logger, LoggerProvider, Severity};
+use opentelemetry::metrics::MeterProvider;
+use opentelemetry::trace::{
+    Span, SpanContext, SpanId, SpanKind, Status as SpanStatus, TraceContextExt, TraceFlags,
+    TraceId, TraceState, Tracer, TracerProvider,
+};
+use opentelemetry::{Array, Context, InstrumentationScope, Key, KeyValue, StringValue, Value};
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+    logs_service_server::{LogsService, LogsServiceServer},
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+    metrics_service_server::{MetricsService, MetricsServiceServer},
+};
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest, ExportTraceServiceResponse,
+    trace_service_server::{TraceService, TraceServiceServer},
+};
+use opentelemetry_proto::tonic::common::v1::any_value;
+use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
+use otlp_mmap_collector::{CollectorConfig, run_collector};
+use otlp_mmap_core::dict_codec::{DictEntry, decode_dict_entry};
+use otlp_mmap_core::layout::{DICT_HEADER_SIZE, SizingPreset};
+use otlp_mmap_sdk::otel::{EntityRefConfig, OtlpMmapProvider};
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tonic::{Request, Response, Status};
+
+#[derive(Default, Clone)]
+struct MockReceiver {
+    metrics: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
+    traces: Arc<Mutex<Vec<ExportTraceServiceRequest>>>,
+    logs: Arc<Mutex<Vec<ExportLogsServiceRequest>>>,
+}
+
+#[tonic::async_trait]
+impl MetricsService for MockReceiver {
+    async fn export(
+        &self,
+        req: Request<ExportMetricsServiceRequest>,
+    ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+        self.metrics.lock().unwrap().push(req.into_inner());
+        Ok(Response::new(ExportMetricsServiceResponse {
+            partial_success: None,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl TraceService for MockReceiver {
+    async fn export(
+        &self,
+        req: Request<ExportTraceServiceRequest>,
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        self.traces.lock().unwrap().push(req.into_inner());
+        Ok(Response::new(ExportTraceServiceResponse {
+            partial_success: None,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl LogsService for MockReceiver {
+    async fn export(
+        &self,
+        req: Request<ExportLogsServiceRequest>,
+    ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+        self.logs.lock().unwrap().push(req.into_inner());
+        Ok(Response::new(ExportLogsServiceResponse {
+            partial_success: None,
+        }))
+    }
+}
+
+async fn start_mock_server() -> (
+    std::net::SocketAddr,
+    MockReceiver,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock = MockReceiver::default();
+    let sm = mock.clone();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let handle = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(sm.clone()))
+            .add_service(TraceServiceServer::new(sm.clone()))
+            .add_service(LogsServiceServer::new(sm))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    (addr, mock, handle)
+}
+
+#[derive(Debug)]
+struct SampleErr(&'static str);
+
+impl std::fmt::Display for SampleErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SampleErr {}
+
+#[tokio::test]
+async fn otel_traces_full_lifecycle_status_precedence_and_immutability() {
+    let (addr, mock, server) = start_mock_server().await;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("otel_traces.otlp");
+
+    let cfg = CollectorConfig {
+        mmap_file: Some(path.clone()),
+        mmap_dir: None,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(50),
+        metric_interval: Duration::from_millis(50),
+        ..CollectorConfig::default()
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let c_sd = Arc::clone(&shutdown);
+    let collector = tokio::spawn(async move {
+        run_collector(cfg, c_sd).await.unwrap();
+    });
+
+    let provider = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_service_name("otel-traces-test")
+        .with_resource_schema_url("https://opentelemetry.io/schemas/1.28.0")
+        .with_entity_ref(EntityRefConfig {
+            schema_url: "https://opentelemetry.io/schemas/1.28.0".to_owned(),
+            entity_type: "service".to_owned(),
+            id_keys: vec!["service.name".to_owned()],
+            description_keys: vec![],
+        })
+        .with_observable_interval(Duration::ZERO)
+        .build(&path)
+        .unwrap();
+
+    let scope = InstrumentationScope::builder("test.tracer")
+        .with_version("1.2.3")
+        .with_schema_url("https://opentelemetry.io/schemas/1.28.0")
+        .with_attributes([KeyValue::new("scope.k", "scope.v")])
+        .build();
+    let tracer = provider.tracer_with_scope(scope);
+
+    // 1. Remote parent + TraceState + SpanKind::Server
+    let remote_ts = TraceState::from_str("vendor1=a,vendor2=b").unwrap();
+    let remote_sc = SpanContext::new(
+        TraceId::from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        SpanId::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]),
+        TraceFlags::SAMPLED,
+        true,
+        remote_ts,
+    );
+    let parent_cx = Context::new().with_remote_span_context(remote_sc);
+
+    let mut s1 = tracer
+        .span_builder("initial.name")
+        .with_kind(SpanKind::Server)
+        .with_start_time(UNIX_EPOCH + Duration::from_nanos(1_700_000_000_000_000_000))
+        .with_attributes([KeyValue::new("k", "initial")])
+        .start_with_context(&tracer, &parent_cx);
+    s1.update_name("final.name");
+    s1.set_attributes([
+        KeyValue::new("k", "updated"),
+        KeyValue::new(
+            "arr",
+            Value::Array(Array::String(vec![
+                StringValue::from("a"),
+                StringValue::from("b"),
+            ])),
+        ),
+    ]);
+    s1.add_event_with_timestamp(
+        "custom.event",
+        UNIX_EPOCH + Duration::from_nanos(1_700_000_000_100_000_000),
+        vec![KeyValue::new("ev.seq", 1_i64)],
+    );
+    s1.record_error(&SampleErr("disk full"));
+    let link_sc = SpanContext::new(
+        TraceId::from_bytes([0x10; 16]),
+        SpanId::from_bytes([0x20; 8]),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::from_str("lk=1").unwrap(),
+    );
+    s1.add_link(link_sc, vec![KeyValue::new("link.k", "link.v")]);
+    // Status precedence: Unset -> Error -> Error -> Unset -> Ok -> Error (Ok wins, empty message)
+    s1.set_status(SpanStatus::Unset);
+    s1.set_status(SpanStatus::error("first err"));
+    s1.set_status(SpanStatus::error("second err"));
+    s1.set_status(SpanStatus::Unset);
+    s1.set_status(SpanStatus::Ok);
+    s1.set_status(SpanStatus::error("too late"));
+    s1.end_with_timestamp(UNIX_EPOCH + Duration::from_nanos(1_700_000_000_500_000_000));
+
+    // Post-End immutability: all subsequent mutations & duplicate end MUST be ignored.
+    assert!(!s1.is_recording());
+    s1.update_name("mutated.after.end");
+    s1.set_attribute(KeyValue::new("late", "forbidden"));
+    s1.add_event("late.event", vec![]);
+    s1.set_status(SpanStatus::error("late error"));
+    s1.end();
+
+    // 2. Default SpanKind (must be Internal = 1, not Unspecified) + Error status persistence
+    let mut s2 = tracer.start("default.internal");
+    s2.set_status(SpanStatus::error("db timeout"));
+    s2.set_status(SpanStatus::error("retry failed"));
+    s2.set_status(SpanStatus::Unset);
+    s2.end();
+
+    provider.shutdown();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    shutdown.store(true, Ordering::Release);
+    let _ = collector.await;
+    server.abort();
+
+    let traces = mock.traces.lock().unwrap();
+    let all_spans: Vec<_> = traces
+        .iter()
+        .flat_map(|r| &r.resource_spans)
+        .flat_map(|rs| &rs.scope_spans)
+        .flat_map(|ss| &ss.spans)
+        .collect();
+    assert_eq!(all_spans.len(), 2, "expected exactly 2 spans");
+
+    let sp1 = all_spans.iter().find(|s| s.name == "final.name").unwrap();
+    assert_eq!(sp1.kind, 2, "Server = 2");
+    assert_eq!(sp1.trace_state, "vendor1=a,vendor2=b");
+    assert_eq!(
+        sp1.flags & 0x301,
+        0x301,
+        "remote parent must set HAS_IS_REMOTE|IS_REMOTE|SAMPLED"
+    );
+    assert_eq!(sp1.start_time_unix_nano, 1_700_000_000_000_000_000);
+    assert_eq!(sp1.end_time_unix_nano, 1_700_000_000_500_000_000);
+    let st1 = sp1.status.as_ref().unwrap();
+    assert_eq!(st1.code, 1, "Status::Ok = 1");
+    assert!(st1.message.is_empty());
+    assert!(
+        !sp1.attributes.iter().any(|a| a.key == "late"),
+        "post-end attr must be dropped"
+    );
+    assert!(
+        sp1.events.iter().any(|e| {
+            e.name == "exception"
+                && e.attributes.iter().any(|a| a.key == "exception.type")
+                && e.attributes.iter().any(|a| a.key == "exception.message")
+        }),
+        "record_error must emit exception.type and exception.message"
+    );
+    assert_eq!(sp1.links.len(), 1);
+    assert_eq!(sp1.links[0].trace_state, "lk=1");
+    assert_eq!(sp1.links[0].flags & 0x301, 0x301);
+
+    let sp2 = all_spans
+        .iter()
+        .find(|s| s.name == "default.internal")
+        .unwrap();
+    assert_eq!(sp2.kind, 1, "default SpanKind must be Internal = 1");
+    let st2 = sp2.status.as_ref().unwrap();
+    assert_eq!(st2.code, 2, "Status::Error = 2");
+    assert_eq!(st2.message, "retry failed");
+
+    // Verify Resource EntityRef was written and exported
+    let res = traces[0].resource_spans[0].resource.as_ref().unwrap();
+    assert!(res.entity_refs.iter().any(|e| e.r#type == "service"));
+}
+
+#[tokio::test]
+async fn otel_metrics_sync_and_async_delta_tracking_and_is_async_flag() {
+    let (addr, mock, server) = start_mock_server().await;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("otel_metrics.otlp");
+
+    let cfg = CollectorConfig {
+        mmap_file: Some(path.clone()),
+        mmap_dir: None,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(50),
+        metric_interval: Duration::from_millis(80),
+        ..CollectorConfig::default()
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let c_sd = Arc::clone(&shutdown);
+    let collector = tokio::spawn(async move {
+        run_collector(cfg, c_sd).await.unwrap();
+    });
+
+    let provider = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_service_name("otel-metrics-test")
+        .with_observable_interval(Duration::ZERO)
+        .build(&path)
+        .unwrap();
+
+    let meter = provider.meter("test.meter");
+
+    // Sync instruments
+    let u64_ctr = meter.u64_counter("sync.u64.ctr").build();
+    let f64_ctr = meter.f64_counter("sync.f64.ctr").build();
+    let i64_ud = meter.i64_up_down_counter("sync.i64.ud").build();
+    let f64_gauge = meter.f64_gauge("sync.f64.gauge").build();
+    let f64_hist = meter
+        .f64_histogram("sync.f64.hist")
+        .with_boundaries(vec![10.0, 50.0, 100.0])
+        .build();
+
+    // Duplicate key dedup (last wins)
+    u64_ctr.add(
+        5,
+        &[KeyValue::new("k", "first"), KeyValue::new("k", "second")],
+    );
+    u64_ctr.add(7, &[KeyValue::new("k", "second")]);
+    f64_ctr.add(1.5, &[]);
+    f64_ctr.add(f64::NAN, &[]);
+    f64_ctr.add(-99.0, &[]); // monotonic ignores negative
+    f64_ctr.add(2.5, &[]);
+    i64_ud.add(10, &[]);
+    i64_ud.add(-13, &[]);
+    f64_gauge.record(42.0, &[]);
+    f64_gauge.record(f64::NAN, &[]);
+    f64_gauge.record(17.5, &[]);
+    f64_hist.record(5.0, &[]);
+    f64_hist.record(50.0, &[]);
+    f64_hist.record(f64::NAN, &[]);
+    f64_hist.record(f64::INFINITY, &[]);
+
+    // Async instruments with cumulative-to-delta tracking
+    let async_ctr_val = Arc::new(AtomicU64::new(100));
+    let c_ref = Arc::clone(&async_ctr_val);
+    let _obs_ctr = meter
+        .u64_observable_counter("async.u64.ctr")
+        .with_callback(move |obs| {
+            obs.observe(
+                c_ref.load(Ordering::Relaxed),
+                &[KeyValue::new("src", "proc")],
+            );
+        })
+        .build();
+
+    let async_ud_val = Arc::new(AtomicI64::new(50));
+    let u_ref = Arc::clone(&async_ud_val);
+    let _obs_ud = meter
+        .i64_observable_up_down_counter("async.i64.ud")
+        .with_callback(move |obs| {
+            obs.observe(
+                u_ref.load(Ordering::Relaxed),
+                &[KeyValue::new("src", "proc")],
+            );
+        })
+        .build();
+
+    let gauge_cycle = Arc::new(AtomicU64::new(1));
+    let g_ref = Arc::clone(&gauge_cycle);
+    let _obs_gauge = meter
+        .i64_observable_gauge("async.i64.gauge")
+        .with_callback(move |obs| match g_ref.load(Ordering::Relaxed) {
+            1 => {
+                obs.observe(10, &[KeyValue::new("host", "a")]);
+                obs.observe(20, &[KeyValue::new("host", "b")]);
+            }
+            _ => {
+                obs.observe(15, &[KeyValue::new("host", "a")]);
+            }
+        })
+        .build();
+
+    // Verify IS_ASYNCHRONOUS = 0x04 bit is set in Dictionary v2 MetricRef entries for async instruments
+    {
+        let file_bytes = std::fs::read(&path).unwrap();
+        let dict_off = provider.writer().header().dict_offset as usize + DICT_HEADER_SIZE;
+        let dict_end = provider.writer().header().dict_offset as usize
+            + provider.writer().dict().current_end() as usize;
+        let mut pos = dict_off;
+        let mut async_flags_found = 0usize;
+        while pos < dict_end {
+            let (entry, next) = decode_dict_entry(&file_bytes[pos..dict_end]).unwrap();
+            if let DictEntry::MetricRef(m) = entry
+                && m.is_async
+            {
+                async_flags_found += 1;
+            }
+            pos += next;
+        }
+        assert_eq!(
+            async_flags_found, 3,
+            "all 3 observable instruments must set IS_ASYNCHRONOUS (0x04)"
+        );
+    }
+
+    // Cycle 1: 100, 50, gauge {a:10, b:20}
+    provider.flush();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    // Cycle 2: 130, 35, gauge {a:15} (b absent -> pruned!)
+    async_ctr_val.store(130, Ordering::Relaxed);
+    async_ud_val.store(35, Ordering::Relaxed);
+    gauge_cycle.store(2, Ordering::Relaxed);
+    provider.flush();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    // Cycle 3: 130 (unchanged), 45
+    async_ctr_val.store(130, Ordering::Relaxed);
+    async_ud_val.store(45, Ordering::Relaxed);
+    provider.flush();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    provider.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    shutdown.store(true, Ordering::Release);
+    let _ = collector.await;
+    server.abort();
+
+    let metrics_reqs = mock.metrics.lock().unwrap();
+    let latest_value = |name: &str| -> Option<number_data_point::Value> {
+        for req in metrics_reqs.iter().rev() {
+            for rm in &req.resource_metrics {
+                for sm in &rm.scope_metrics {
+                    for m in &sm.metrics {
+                        if m.name == name {
+                            match &m.data {
+                                Some(metric::Data::Sum(s)) => {
+                                    if let Some(dp) = s.data_points.first() {
+                                        return dp.value;
+                                    }
+                                }
+                                Some(metric::Data::Gauge(g)) => {
+                                    if let Some(dp) = g.data_points.first() {
+                                        return dp.value;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    assert_eq!(
+        latest_value("sync.u64.ctr"),
+        Some(number_data_point::Value::AsInt(12))
+    );
+    assert_eq!(
+        latest_value("sync.f64.ctr"),
+        Some(number_data_point::Value::AsDouble(4.0))
+    );
+    assert_eq!(
+        latest_value("sync.i64.ud"),
+        Some(number_data_point::Value::AsInt(-3))
+    );
+    assert_eq!(
+        latest_value("sync.f64.gauge"),
+        Some(number_data_point::Value::AsDouble(17.5))
+    );
+    assert_eq!(
+        latest_value("async.u64.ctr"),
+        Some(number_data_point::Value::AsInt(130)),
+        "async counter must report exact cumulative 130 (no double-counting)"
+    );
+    assert_eq!(
+        latest_value("async.i64.ud"),
+        Some(number_data_point::Value::AsInt(45)),
+        "async updown counter must report exact cumulative 45"
+    );
+}
+
+#[tokio::test]
+async fn otel_logs_anyvalue_bodies_and_trace_correlation_8bit_flags() {
+    let (addr, mock, server) = start_mock_server().await;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("otel_logs.otlp");
+
+    let cfg = CollectorConfig {
+        mmap_file: Some(path.clone()),
+        mmap_dir: None,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(50),
+        metric_interval: Duration::from_millis(50),
+        ..CollectorConfig::default()
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let c_sd = Arc::clone(&shutdown);
+    let collector = tokio::spawn(async move {
+        run_collector(cfg, c_sd).await.unwrap();
+    });
+
+    let provider = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_service_name("otel-logs-test")
+        .with_observable_interval(Duration::ZERO)
+        .build(&path)
+        .unwrap();
+
+    let tracer = provider.tracer("test.logs");
+    let logger = provider.logger("test.logs");
+
+    // 1. Nested Map + ListAny + Bytes body correlated with active sampled span
+    tracer.in_span("active.span", |_cx| {
+        let mut inner_map = HashMap::new();
+        inner_map.insert(Key::new("ok"), AnyValue::Boolean(true));
+        let mut root_map = HashMap::new();
+        root_map.insert(Key::new("msg"), AnyValue::String("nested".into()));
+        root_map.insert(
+            Key::new("tags"),
+            AnyValue::ListAny(Box::new(vec![
+                AnyValue::String("vip".into()),
+                AnyValue::Int(7),
+            ])),
+        );
+        root_map.insert(
+            Key::new("raw"),
+            AnyValue::Bytes(Box::new(vec![0xDE, 0xAD, 0xBE, 0xEF])),
+        );
+        root_map.insert(Key::new("inner"), AnyValue::Map(Box::new(inner_map)));
+
+        let mut rec = logger.create_log_record();
+        rec.set_timestamp(UNIX_EPOCH + Duration::from_nanos(1_700_000_000_000_000_000));
+        rec.set_observed_timestamp(UNIX_EPOCH + Duration::from_nanos(1_700_000_000_500_000_000));
+        rec.set_severity_number(Severity::Warn);
+        rec.set_severity_text("WARN");
+        rec.set_event_name("order.checkout");
+        rec.set_body(AnyValue::Map(Box::new(root_map)));
+        rec.add_attribute("order.id", 42_i64);
+        logger.emit(rec);
+    });
+
+    // 2. Unspecified severity (0) without span context
+    let mut rec2 = logger.create_log_record();
+    rec2.set_event_name("plain.event");
+    rec2.set_body(AnyValue::String("no span".into()));
+    logger.emit(rec2);
+
+    provider.shutdown();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    shutdown.store(true, Ordering::Release);
+    let _ = collector.await;
+    server.abort();
+
+    let logs = mock.logs.lock().unwrap();
+    let all_logs: Vec<_> = logs
+        .iter()
+        .flat_map(|r| &r.resource_logs)
+        .flat_map(|rl| &rl.scope_logs)
+        .flat_map(|sl| &sl.log_records)
+        .collect();
+    assert_eq!(all_logs.len(), 2);
+
+    let l1 = all_logs
+        .iter()
+        .find(|l| l.event_name == "order.checkout")
+        .unwrap();
+    assert_eq!(l1.time_unix_nano, 1_700_000_000_000_000_000);
+    assert_eq!(l1.observed_time_unix_nano, 1_700_000_000_500_000_000);
+    assert_eq!(l1.severity_number, 13);
+    assert_eq!(l1.severity_text, "WARN");
+    assert_eq!(l1.trace_id.len(), 16);
+    assert_eq!(l1.span_id.len(), 8);
+    assert_eq!(l1.flags, 1, "LogRecord.flags must be 8-bit W3C trace flags");
+    assert!(matches!(
+        l1.body.as_ref().and_then(|b| b.value.as_ref()),
+        Some(any_value::Value::KvlistValue(_))
+    ));
+
+    let l2 = all_logs
+        .iter()
+        .find(|l| l.event_name == "plain.event")
+        .unwrap();
+    assert_eq!(l2.severity_number, 0);
+    assert!(l2.trace_id.is_empty());
+    assert!(l2.span_id.is_empty());
+    assert_eq!(l2.flags, 0);
+}

@@ -152,8 +152,9 @@ const VALUE_OR_TIMESTAMP: &[DiffCategory] = &[
 const EXEMPLAR_MISMATCH_ONLY: &[DiffCategory] = &[DiffCategory::ExemplarMismatch];
 const MISSING_IN_CANDIDATE_ONLY: &[DiffCategory] = &[DiffCategory::MissingInCandidate];
 const EXTRA_IN_CANDIDATE_ONLY: &[DiffCategory] = &[DiffCategory::ExtraInCandidate];
+const COUNT_MISMATCH_ONLY: &[DiffCategory] = &[DiffCategory::CountMismatch];
 
-/// Verified upstream reference SDK quirks across Go, Node.js, Python, and Java.
+/// Verified upstream reference SDK quirks across Go, Node.js, Python, Java, and Rust.
 const BASELINE_QUIRKS: &[BaselineQuirk] = &[
     // =========================================================================
     // Go OTel SDK v1.48.0
@@ -773,6 +774,351 @@ const BASELINE_QUIRKS: &[BaselineQuirk] = &[
         spec_ref: "OTel 1.0 Declarative Config — View Selector case-insensitive instrument_name glob",
         explanation: "otlp-mmap-collector properly renames HTTP.Server.Duration to http.server.renamed via case-insensitive glob matching, whereas Java OTel SDK 1.67.0 leaves it unrenamed.",
     },
+    // =========================================================================
+    // Rust opentelemetry_sdk 0.33.1
+    // =========================================================================
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "B2",
+        path_contains: ".events[",
+        path_suffixes: &[".attributes[exception.type]"],
+        categories: EXTRA_IN_CANDIDATE_ONLY,
+        baseline_equals: Some("<missing>"),
+        baseline_contains: None,
+        candidate_must_not_contain: Some(r#""value":"""#),
+        candidate_equals: None,
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Trace Semantic Conventions — Exception Event (exception.type)",
+        explanation: "opentelemetry 0.33.1 default Span::record_error (used by opentelemetry_sdk 0.33.1) emits only exception.message and omits required exception.type, whereas otlp-mmap-sdk emits both exception.type and exception.message.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "B5",
+        path_contains: "spans[",
+        path_suffixes: &[".attributes[a1.long]"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("0123456789ABCDEF"),
+        candidate_must_not_contain: None,
+        candidate_equals: Some(r#"{"type":"String","value":"01234567"}"#),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Common — Attribute Limits (attribute_value_length_limit on Spans)",
+        explanation: "opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit, leaving span string attributes untruncated, whereas otlp-mmap-collector truncates to 8 chars.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "B5",
+        path_contains: "spans[",
+        path_suffixes: &[".attributes[a2.arr]"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("abcdefghijkl"),
+        candidate_must_not_contain: None,
+        candidate_equals: Some(
+            r#"{"type":"Array","value":[{"type":"String","value":"abcdefgh"},{"type":"String","value":"short"}]}"#,
+        ),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Common — Attribute Limits (attribute_value_length_limit on String Arrays)",
+        explanation: "opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit on string array elements, whereas otlp-mmap-collector truncates each element to 8 chars.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "B5",
+        path_contains: ".events[",
+        path_suffixes: &[".attributes[ea1]"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("1234567890123456"),
+        candidate_must_not_contain: None,
+        candidate_equals: Some(r#"{"type":"String","value":"12345678"}"#),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Common — Attribute Limits (attribute_value_length_limit on Events)",
+        explanation: "opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit on event attributes, whereas otlp-mmap-collector truncates to 8 chars.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "B5",
+        path_contains: ".links[",
+        path_suffixes: &[".attributes[la1]"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("0123456789ABCDEF"),
+        candidate_must_not_contain: None,
+        candidate_equals: Some(r#"{"type":"String","value":"01234567"}"#),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Common — Attribute Limits (attribute_value_length_limit on Links)",
+        explanation: "opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit on link attributes, whereas otlp-mmap-collector truncates to 8 chars.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "C4",
+        path_contains: "metric[c4.float.hist.negative].hist[",
+        path_suffixes: &[".sum"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("Some("),
+        candidate_must_not_contain: None,
+        candidate_equals: Some("None"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Metrics SDK — HistogramDataPoint.sum (Negative values)",
+        explanation: "OTel Metrics SDK specifies Histogram sum MUST NOT be populated when negative values are recorded; opentelemetry_sdk 0.33.1 emits sum on negative histograms, whereas otlp-mmap-collector omits sum (None).",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "C5",
+        path_contains: "metric[exp.latency.negative].exp_hist[",
+        path_suffixes: &[".sum"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("Some("),
+        candidate_must_not_contain: None,
+        candidate_equals: Some("None"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Metrics SDK — ExponentialHistogramDataPoint.sum (Negative values)",
+        explanation: "OTel Metrics SDK specifies ExponentialHistogram sum MUST NOT be populated when negative values are recorded; opentelemetry_sdk 0.33.1 emits sum on negative exponential histograms, whereas otlp-mmap-collector omits sum (None).",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "C8",
+        path_contains: r#"metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"first"}}"#,
+        path_suffixes: &[],
+        categories: MISSING_IN_CANDIDATE_ONLY,
+        baseline_equals: Some("Int(2)"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("<missing series>"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Metrics SDK — Attribute Set Duplicate Key Deduplication (last-write-wins)",
+        explanation: "opentelemetry_sdk 0.33.1 sort_and_dedup uses Vec::dedup_by (keeping k=first instead of last-write-wins k=second) and inserts both raw [k=first, k=second] and deduped [k=first] keys into a HashMap, exporting one of them as a separate Int(2) series, whereas otlp-mmap-sdk applies last-write-wins deduplication into k=second.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "C8",
+        path_contains: r#"metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"second"}}]]"#,
+        path_suffixes: &[".value"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: Some("Int(3)"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("Int(5)"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Metrics SDK — Attribute Set Duplicate Key Deduplication",
+        explanation: "Because otlp-mmap-sdk deduplicates [k=first, k=second] into k=second, the merged series equals 2 + 3 = Int(5), whereas opentelemetry_sdk 0.33.1 leaves it split at Int(3).",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "E4",
+        path_contains: "metric[e4.hist.empty_bounds].hist[",
+        path_suffixes: &[".bucket_counts"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: Some("[]"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("[2]"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTLP Metrics Proto — HistogramDataPoint.bucket_counts with empty explicit_bounds",
+        explanation: "OTLP allows either empty bucket_counts ([]) or len(explicit_bounds)+1 ([2]) when explicit_bounds is []; opentelemetry_sdk 0.33.1 omits bucket_counts ([]), whereas otlp-mmap-collector and Go OTel SDK emit the single catch-all bucket [2].",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "F1_trace_based",
+        path_contains: "metrics[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: None,
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: true,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — Exemplars (trace_based exemplar collection)",
+        explanation: "opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (hardcoding exemplars: vec![]), whereas otlp-mmap-sdk + otlp-mmap-collector record trace_based exemplars.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "F2",
+        path_contains: "metric[f2.http.requests].dp[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("1"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — Exemplars (filtered_attributes population)",
+        explanation: "opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (hardcoding exemplars: vec![]), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1 exemplar with View-dropped filtered_attributes.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "F3",
+        path_contains: "metric[f3.counter].dp[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("2"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Sum reservoir)",
+        explanation: "opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas otlp-mmap-collector populates its bounded SimpleFixedSizeExemplarReservoir (2 exemplars for Sum).",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "F3",
+        path_contains: "metric[f3.gauge].dp[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("2"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Gauge reservoir)",
+        explanation: "opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas otlp-mmap-collector populates its bounded SimpleFixedSizeExemplarReservoir (2 exemplars for Gauge).",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "F3",
+        path_contains: "metric[f3.explicit_hist].hist[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("4"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — AlignedHistogramBucketExemplarReservoir",
+        explanation: "opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas otlp-mmap-collector emits 1 exemplar per hit ExplicitBucketHistogram bucket (4 exemplars).",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "F3",
+        path_contains: "metric[f3.exp_hist].exp_hist[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("8"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (ExponentialHistogram reservoir)",
+        explanation: "opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas otlp-mmap-collector populates its bounded SimpleFixedSizeExemplarReservoir (8 exemplars for ExponentialHistogram).",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "G4",
+        path_contains: "logs[0].scope[conformance.g4@]",
+        path_suffixes: &[".attributes[k1]"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("11111111vvvv"),
+        candidate_must_not_contain: None,
+        candidate_equals: Some(r#"{"type":"String","value":"11111111"}"#),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Logs SDK — LogRecordLimits (attribute_value_length_limit)",
+        explanation: "opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord attribute_value_length_limit, whereas otlp-mmap-collector truncates string attributes to 8 chars while keeping body exempt.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "G4",
+        path_contains: "logs[0].scope[conformance.g4@]",
+        path_suffixes: &[".attributes[k2]"],
+        categories: VALUE_MISMATCH_ONLY,
+        baseline_equals: None,
+        baseline_contains: Some("22222222vvvv"),
+        candidate_must_not_contain: None,
+        candidate_equals: Some(r#"{"type":"String","value":"22222222"}"#),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Logs SDK — LogRecordLimits (attribute_value_length_limit)",
+        explanation: "opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord attribute_value_length_limit, whereas otlp-mmap-collector truncates string attributes to 8 chars while keeping body exempt.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "G4",
+        path_contains: "logs[0].scope[conformance.g4@]",
+        path_suffixes: &[
+            ".attributes[k3.drop]",
+            ".attributes[k4.drop]",
+            ".attributes[k5.drop]",
+        ],
+        categories: MISSING_IN_CANDIDATE_ONLY,
+        baseline_equals: None,
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("<missing>"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Logs SDK — LogRecordLimits (attribute_count_limit)",
+        explanation: "opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord attribute_count_limit, exporting all 5 attributes, whereas otlp-mmap-collector caps attributes at 2.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "G4",
+        path_contains: "logs[0].scope[conformance.g4@]",
+        path_suffixes: &[".dropped_attributes_count"],
+        categories: COUNT_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: Some("3"),
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: false,
+        kind: QuirkKind::UpstreamSdkSpecViolation,
+        spec_ref: "OTel Logs SDK — LogRecordLimits (dropped_attributes_count)",
+        explanation: "opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord attribute_count_limit (dropped_attributes_count=0), whereas otlp-mmap-collector enforces limit=2 and reports dropped_attributes_count=3.",
+    },
+    BaselineQuirk {
+        language: "rust",
+        scenario_id: "H1_otap",
+        path_contains: "metrics[",
+        path_suffixes: &[".exemplars.len"],
+        categories: EXEMPLAR_MISMATCH_ONLY,
+        baseline_equals: Some("0"),
+        baseline_contains: None,
+        candidate_must_not_contain: None,
+        candidate_equals: None,
+        candidate_must_be_finite: false,
+        candidate_must_be_positive_uint: true,
+        kind: QuirkKind::SpecOptionalOrShould,
+        spec_ref: "OTel Metrics SDK — Exemplars (trace_based exemplar collection over OTAP)",
+        explanation: "opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (0 exemplars), whereas otlp-mmap-sdk + otlp-mmap-collector preserve trace_based exemplars across OTAP/gRPC.",
+    },
 ];
 
 /// Returns all registered per-SDK baseline quirks.
@@ -1105,6 +1451,160 @@ mod tests {
         );
         assert_eq!(matched.len(), 2);
         assert_eq!(rem, vec![temp_bug]);
+    }
+
+    #[test]
+    fn rust_sdk_quirks_match_verified_divergences_and_reject_sdk_bugs() {
+        // B2: exception.type present in candidate is matched; empty string is rejected.
+        let b2_ok = DiffItem {
+            path: "traces[0].scope[conformance.b2@].spans[0:b2.final.name].events[1].attributes[exception.type]"
+                .to_owned(),
+            category: DiffCategory::ExtraInCandidate,
+            baseline: "<missing>".to_owned(),
+            candidate: r#"{"type":"String","value":"dyn core::error::Error"}"#.to_owned(),
+            note: "unexpected attribute".to_owned(),
+        };
+        let b2_empty_bug = DiffItem {
+            path: "traces[0].scope[conformance.b2@].spans[0:b2.final.name].events[1].attributes[exception.type]"
+                .to_owned(),
+            category: DiffCategory::ExtraInCandidate,
+            baseline: "<missing>".to_owned(),
+            candidate: r#"{"type":"String","value":""}"#.to_owned(),
+            note: "empty exception.type must not be masked".to_owned(),
+        };
+        let (rem, matched) = apply_baseline_quirks("rust", "B2", vec![b2_ok, b2_empty_bug.clone()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(rem, vec![b2_empty_bug]);
+
+        // C8: merged sum must be exact Int(5); wrong sum Int(9) must remain FAIL.
+        let c8_merged_ok = DiffItem {
+            path: r#"metrics[0].scope[conformance.c8@].metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"second"}}]].value"#
+                .to_owned(),
+            category: DiffCategory::ValueMismatch,
+            baseline: "Int(3)".to_owned(),
+            candidate: "Int(5)".to_owned(),
+            note: "value mismatch".to_owned(),
+        };
+        let c8_wrong_sum = DiffItem {
+            path: r#"metrics[0].scope[conformance.c8@].metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"second"}}]].value"#
+                .to_owned(),
+            category: DiffCategory::ValueMismatch,
+            baseline: "Int(3)".to_owned(),
+            candidate: "Int(9)".to_owned(),
+            note: "wrong sum".to_owned(),
+        };
+        let (rem, matched) =
+            apply_baseline_quirks("rust", "C8", vec![c8_merged_ok, c8_wrong_sum.clone()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(rem, vec![c8_wrong_sum]);
+
+        // G4: dropped_attributes_count must be exact 3; wrong count 1 must remain FAIL.
+        let g4_drop_ok = DiffItem {
+            path: "logs[0].scope[conformance.g4@].logs[0].dropped_attributes_count".to_owned(),
+            category: DiffCategory::CountMismatch,
+            baseline: "0".to_owned(),
+            candidate: "3".to_owned(),
+            note: "dropped count".to_owned(),
+        };
+        let g4_drop_bug = DiffItem {
+            path: "logs[0].scope[conformance.g4@].logs[0].dropped_attributes_count".to_owned(),
+            category: DiffCategory::CountMismatch,
+            baseline: "0".to_owned(),
+            candidate: "1".to_owned(),
+            note: "wrong dropped count".to_owned(),
+        };
+        let (rem, matched) =
+            apply_baseline_quirks("rust", "G4", vec![g4_drop_ok, g4_drop_bug.clone()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(rem, vec![g4_drop_bug]);
+
+        // F1_trace_based: candidate exemplar count must be > 0; 0 must remain FAIL.
+        let f1_ok = DiffItem {
+            path: "metrics[0].scope[conformance.f1@].metric[f1.exemplar.counter].dp[ctx=sampled].exemplars.len"
+                .to_owned(),
+            category: DiffCategory::ExemplarMismatch,
+            baseline: "0".to_owned(),
+            candidate: "1".to_owned(),
+            note: "exemplar count".to_owned(),
+        };
+        let f1_zero_bug = DiffItem {
+            path: "metrics[0].scope[conformance.f1@].metric[f1.exemplar.counter].dp[ctx=sampled].exemplars.len"
+                .to_owned(),
+            category: DiffCategory::ExemplarMismatch,
+            baseline: "0".to_owned(),
+            candidate: "0".to_owned(),
+            note: "zero candidate exemplars".to_owned(),
+        };
+        let (rem, matched) =
+            apply_baseline_quirks("rust", "F1_trace_based", vec![f1_ok, f1_zero_bug.clone()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(rem, vec![f1_zero_bug]);
+
+        // F2: exact candidate=1 matched; wrong candidate=2 rejected.
+        let f2_ok = DiffItem {
+            path: r#"metrics[0].scope[conformance.f2@].metric[f2.http.requests].dp[[{"key":"http.method","value":{"type":"String","value":"POST"}}]].exemplars.len"#
+                .to_owned(),
+            category: DiffCategory::ExemplarMismatch,
+            baseline: "0".to_owned(),
+            candidate: "1".to_owned(),
+            note: "exemplar count".to_owned(),
+        };
+        let f2_bad = DiffItem {
+            candidate: "2".to_owned(),
+            ..f2_ok.clone()
+        };
+        let (rem, matched) = apply_baseline_quirks("rust", "F2", vec![f2_ok, f2_bad.clone()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(rem, vec![f2_bad]);
+
+        // F3: exact reservoir sizes (2, 2, 4, 8) matched; wrong size (1) rejected.
+        let mut f3_all = vec![
+            DiffItem {
+                path: "metrics[0].scope[conformance.f3@].metric[f3.counter].dp[[]].exemplars.len"
+                    .to_owned(),
+                category: DiffCategory::ExemplarMismatch,
+                baseline: "0".to_owned(),
+                candidate: "2".to_owned(),
+                note: "reservoir".to_owned(),
+            },
+            DiffItem {
+                path: "metrics[0].scope[conformance.f3@].metric[f3.gauge].dp[[]].exemplars.len"
+                    .to_owned(),
+                category: DiffCategory::ExemplarMismatch,
+                baseline: "0".to_owned(),
+                candidate: "2".to_owned(),
+                note: "reservoir".to_owned(),
+            },
+            DiffItem {
+                path: "metrics[0].scope[conformance.f3@].metric[f3.explicit_hist].hist[[]].exemplars.len"
+                    .to_owned(),
+                category: DiffCategory::ExemplarMismatch,
+                baseline: "0".to_owned(),
+                candidate: "4".to_owned(),
+                note: "reservoir".to_owned(),
+            },
+            DiffItem {
+                path: "metrics[0].scope[conformance.f3@].metric[f3.exp_hist].exp_hist[[]].exemplars.len"
+                    .to_owned(),
+                category: DiffCategory::ExemplarMismatch,
+                baseline: "0".to_owned(),
+                candidate: "8".to_owned(),
+                note: "reservoir".to_owned(),
+            },
+        ];
+        let f3_bad = DiffItem {
+            path:
+                "metrics[0].scope[conformance.f3@].metric[f3.exp_hist].exp_hist[[]].exemplars.len"
+                    .to_owned(),
+            category: DiffCategory::ExemplarMismatch,
+            baseline: "0".to_owned(),
+            candidate: "1".to_owned(),
+            note: "wrong exp_hist reservoir size".to_owned(),
+        };
+        f3_all.push(f3_bad.clone());
+        let (rem, matched) = apply_baseline_quirks("rust", "F3", f3_all);
+        assert_eq!(matched.len(), 4);
+        assert_eq!(rem, vec![f3_bad]);
     }
 
     #[test]
