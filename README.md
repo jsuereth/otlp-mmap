@@ -156,11 +156,11 @@ Run the local multi-language demos, benchmark suites, and end-to-end verificatio
 # 5-language Docker Compose demo (Rust, Java, Go, Python, Node.js -> otlp-mmap-collector -> OTel Collector)
 docker compose -f demos/docker-compose.yml up --build
 
-# 4-pod simultaneous flood, isolation & fault-isolation chaos benchmark
-./demos/node-daemon/run_flood_comparison.sh
+# Run all benchmark suites (vs-pure-sdk, node-daemon, micro) and regenerate all SVG charts
+./demos/run_all_benchmarks.sh
 
-# Single-service 4-language comparison vs. official OpenTelemetry SDKs
-./demos/vs-pure-sdk/run_comparison.sh --sweep
+# Regenerate all SVG charts deterministically from existing results.json files
+./demos/run_all_benchmarks.sh --charts-only
 
 # Automated Docker chaos E2E (5-language interop, SIGKILL survival, collector restart)
 ./deploy/e2e/test_docker_e2e.sh
@@ -183,7 +183,7 @@ Use OTLP-MMAP when your services run on Linux (Kubernetes, Docker, or VMs) and c
 
 #### Benchmark Setup & Scenarios
 
-Measured with [`demos/node-daemon/run_flood_comparison.sh`](demos/node-daemon/run_flood_comparison.sh) running **4 polyglot HTTP services simultaneously on one host** — **Java 25**, **Python 3.14**, **Node.js 24**, and **Go 1.26** (each capped at `1.5 vCPU / 768 MiB`). Every HTTP request emits **1 span, 1 trace-correlated log record, and 2 metric observations** (1 counter + 1 histogram). Four topologies are compared at **`0.00%` span, log, and metric loss** across all 12 trials:
+Measured with [`demos/run_all_benchmarks.sh --suite node-daemon`](demos/run_all_benchmarks.sh) running **4 polyglot HTTP services simultaneously on one host** — **Java 25**, **Python 3.14**, **Node.js 24**, and **Go 1.26** (each capped at `1.5 vCPU / 768 MiB`). Every HTTP request emits **1 span, 1 trace-correlated log record, and 2 metric observations** (1 counter + 1 histogram), alongside standard OpenTelemetry runtime/system metrics on Java and Python identically in every topology. Four topologies are compared at **`0.00%` span, log, and metric loss** across all 12 trials:
 
 - `pure`: Standard in-process OpenTelemetry SDKs (`OTLP+gzip`) exporting directly to the downstream OTel Collector.
 - `sidecar-4x`: OTLP-MMAP SDKs with 4 separate `otlp-mmap-collector` sidecars (`0.5 vCPU / 192 MiB` each, `OTLP+gzip`).
@@ -204,34 +204,34 @@ Each topology is tested under three load patterns:
 
 | Scenario | Topology | Aggregate RPS | App CPU% | Collector CPU% | Total CPU% | CPU ms / 1k req | Collector RAM (Anon) MiB | Total RAM (Anon) MiB | 3-Signal Drop % |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **sustained** *(10.8k RPS)* | `pure` *(In-process OTel SDKs)* | 10,799 | 116.8% | 0.0% | 116.8% | 108.12 | 0.0 (0.0) | 236.5 (222.2) | `0.00%` |
-| **sustained** *(10.8k RPS)* | `sidecar-4x` *(4× OTLP+gzip)* | 10,798 | 98.0% | 23.8% | 121.7% | 112.73 | 40.6 (37.4) | 184.9 (157.3) | `0.00%` |
-| **sustained** *(10.8k RPS)* | `node-daemon` *(1× OTLP+gzip)* | 10,799 | 96.5% | 21.4% | 118.0% | 109.22 | 23.9 (21.9) | 169.8 (146.2) | `0.00%` |
-| **sustained** *(10.8k RPS)* | **`node-daemon-otap` (Direct Arrow)** | **10,798** | **97.0%** | **13.9%** | **110.9%** | **102.70** | **22.4 (20.2)** | **172.6 (144.9)** | **`0.00%`** |
-| **flood** *(4-pod max RPS)* | `pure` *(In-process OTel SDKs)* | 106,945 | 380.5% | 0.0% | 380.5% | 35.58 | 0.0 (0.0) | 358.5 (341.2) | `0.00%` |
-| **flood** *(4-pod max RPS)* | `sidecar-4x` *(4× OTLP+gzip)* | 102,326 | 286.9% | 135.1% | 422.0% | 41.24 | 154.8 (141.1) | 350.6 (280.1) | `0.00%` |
-| **flood** *(4-pod max RPS)* | `node-daemon` *(1× OTLP+gzip)* | 94,462 | 301.4% | 195.8% | 497.2% | 52.63 | 192.8 (210.0) | 385.9 (343.2) | `0.00%` |
-| **flood** *(4-pod max RPS)* | **`node-daemon-otap` (Direct Arrow)** | **116,312** | **305.2%** | **75.9%** | **381.1%** | **32.77** | **45.3 (36.3)** | **243.5 (170.8)** | **`0.00%`** |
-| **fairness** *(Py 200 + 3-pod flood)* | `pure` *(In-process OTel SDKs)* | 117,004 | 342.3% | 0.0% | 342.3% | 29.25 | 0.0 (0.0) | 349.5 (335.4) | `0.00%` |
-| **fairness** *(Py 200 + 3-pod flood)* | **`node-daemon-otap` (Direct Arrow)** | **136,159** | **261.8%** | **88.2%** | **350.0%** | **25.71** | **46.2 (40.4)** | **241.0 (176.9)** | **`0.00%`** |
+| **sustained** *(target 10.8k RPS)* | `pure` *(In-process OTel SDKs)* | 9,451 | 424.9% | 0.0% | 424.9% | 449.60 | 0.0 (0.0) | 246.1 (221.6) | `0.00%` |
+| **sustained** *(target 10.8k RPS)* | `sidecar-4x` *(4× OTLP+gzip)* | 9,631 | 349.0% | 90.6% | 439.6% | 456.44 | 30.2 (26.4) | 181.8 (151.1) | `0.00%` |
+| **sustained** *(target 10.8k RPS)* | `node-daemon` *(1× OTLP+gzip)* | 9,110 | 357.5% | 124.2% | 481.7% | 528.78 | 24.7 (21.9) | 176.4 (146.8) | `0.00%` |
+| **sustained** *(target 10.8k RPS)* | **`node-daemon-otap` (Direct Arrow)** | **10,772** | **264.7%** | **46.6%** | **311.3%** | **289.04** | **20.1 (17.1)** | **176.4 (142.3)** | **`0.00%`** |
+| **flood** *(4-pod max RPS)* | `pure` *(In-process OTel SDKs)* | 23,103 | 472.6% | 0.0% | 472.6% | 204.58 | 0.0 (0.0) | 276.4 (257.6) | `0.00%` |
+| **flood** *(4-pod max RPS)* | `sidecar-4x` *(4× OTLP+gzip)* | 26,830 | 441.5% | 135.4% | 576.9% | 215.03 | 86.5 (82.6) | 270.1 (222.0) | `0.00%` |
+| **flood** *(4-pod max RPS)* | `node-daemon` *(1× OTLP+gzip)* | 21,878 | 455.9% | 286.1% | 742.1% | 339.18 | 140.2 (138.6) | 331.6 (280.6) | `0.00%` |
+| **flood** *(4-pod max RPS)* | **`node-daemon-otap` (Direct Arrow)** | **26,823** | **437.2%** | **126.0%** | **563.2%** | **209.99** | **27.5 (24.4)** | **195.8 (150.3)** | **`0.00%`** |
+| **fairness** *(Py 200 + 3-pod flood)* | `pure` *(In-process OTel SDKs)* | 23,083 | 432.6% | 0.0% | 432.6% | 187.43 | 0.0 (0.0) | 269.2 (244.6) | `0.00%` |
+| **fairness** *(Py 200 + 3-pod flood)* | **`node-daemon-otap` (Direct Arrow)** | **26,192** | **350.0%** | **119.1%** | **469.1%** | **179.09** | **28.9 (24.7)** | **191.8 (151.9)** | **`0.00%`** |
 
 #### Key Observations & Per-Language Recommendations
 
-- **Enable OTAP (`OTLP_MMAP_EXPORT_PROTOCOL=otap`) whenever your downstream collector supports `otelarrow`**: Direct shared-memory-to-Arrow encoding cuts collector CPU by **2.6×** (`195.8% → 75.9%`) and collector RAM by **4.3×** (`192.8 → 45.3 MiB`) under heavy load—using less total node CPU per request than in-process SDKs (`-5.0%` sustained, `-7.9%` flood, `-12.1%` fairness) and roughly half the private memory (`-49.9%` Anon RSS under flood).
-- **Prefer the per-node DaemonSet on multi-pod hosts**: Consolidating 4 sidecars into 1 shared collector cuts collector memory by **45% at steady state** (`40.6 → 22.4 MiB`) and **71% under flood** (`154.8 → 45.3 MiB` with OTAP), while keeping quiet pods isolated during noisy-neighbor bursts (Python p99 dropped **82.6%** vs. `pure`, `27.50 → 4.79 ms`, with `0.00%` loss).
+- **Enable OTAP (`OTLP_MMAP_EXPORT_PROTOCOL=otap`) whenever your downstream collector supports `otelarrow`**: Direct shared-memory-to-Arrow encoding cuts collector CPU by **2.3×–2.7×** (`124.2% → 46.6%` sustained; `286.1% → 126.0%` flood) and collector RAM by **5.1×** (`140.2 → 27.5 MiB`) under heavy load—using less total node CPU per request than in-process SDKs at steady state (`-35.7%`) and under noisy-neighbor fairness (`-4.4%`), and roughly **42% less private memory** (`-41.7%` Anon RSS under flood).
+- **Prefer the per-node DaemonSet on multi-pod hosts**: Consolidating 4 sidecars into 1 shared collector cuts collector memory by **33% at steady state** (`30.2 → 20.1 MiB`) and **68% under flood** (`86.5 → 27.5 MiB` with OTAP), while keeping quiet pods isolated during noisy-neighbor bursts (Python p99 dropped **96.6%** vs. `pure`, `105.94 → 3.59 ms`, with `0.00%` loss).
 
 What to expect by language (combining multi-pod and single-service measurements):
 
-- **Python — Biggest win across every metric (strongest candidate)**: Moving serialization, aggregation, and networking off the Python GIL cuts steady-state p99 latency by **98–99%** (`51.1 → 0.83 ms` multi-pod; `208.0 → 1.67 ms` single-service), cuts app CPU by **42–52%**, cuts private memory by **43–46%**, and more than **doubles peak throughput (`+115%` to `+118%`)**.
-- **Node.js — Major event-loop & reliability win**: Keeping telemetry export off the single-threaded event loop cuts steady-state p99 by **34–88%** (`0.61 → 0.40 ms` multi-pod; `6.96 → 0.84 ms` single-service), boosts peak throughput by **+32% to +45%**, cuts app private memory by **38–57%**, and delivers **100% of logs** under load where the standard Node.js OTel log batch processor silently dropped 57–88%.
-- **Java — Strong memory, GC, and tail-latency win**: Offloading protobuf/gRPC heap churn cuts Java private memory by **up to 72% under flood** (`183.8 → 52.0 MiB`) and cuts steady-state p99 by **36–60%**, while lifting single-service throughput **+21% to +29%** and lowering total CPU (app + collector) by **-3.4%** with OTAP.
-- **Go — Major tail-latency & app-memory win; use a shared OTAP DaemonSet for net CPU savings**: Go's in-process OTel SDK is already CPU-light, so a dedicated 1:1 sidecar adds modest total CPU (`+9%` to `+16%` combined app + sidecar) even though **app** CPU drops (`-6%` sustained, `-25%` saturation), p99 drops **-82%** (`3.55 → 0.64 ms`), app private RSS drops **-64% to -66%** (`30.3 → 10.9 MiB`), and peak throughput rises **+32%**. On a shared per-node DaemonSet with OTAP, Go keeps all of those wins while beating in-process SDKs on total node CPU per request as well.
+- **Python — Biggest win across every metric (strongest candidate)**: Moving serialization, aggregation, and networking off the Python GIL cuts steady-state p99 latency by **99%** (`238.6 → 2.17 ms` multi-pod; `170.5 → 1.23 ms` single-service), cuts app CPU by **57–67%**, cuts private memory by **36–43%**, and more than **doubles peak throughput (`+117%` to `+134%`)**.
+- **Node.js — Major event-loop & latency win**: Keeping telemetry export off the single-threaded event loop cuts steady-state p99 by **91–96%** (`27.9 → 1.15 ms` multi-pod; `6.87 → 0.64 ms` single-service), boosts peak throughput by **+30% to +39%**, cuts app CPU by **21–51%**, and cuts private memory by **31–61%** at `0.00%` loss across all 3 signals.
+- **Java — Strong memory, GC, and throughput win**: Offloading protobuf/gRPC heap churn cuts Java private memory by **up to 45–53% under load** (`146.4 → 72.3 MiB` single-service saturation; `108.4 → 59.5 MiB` multi-pod flood), cuts steady-state p99 by **44–65%**, lifts single-service throughput **+31% to +46%**, and lowers total CPU (app + collector) by **-17% to -19%** at saturation.
+- **Go — Major tail-latency, memory & wire-efficiency win; pair with OTAP for best CPU efficiency**: Go's in-process OTel SDK is already CPU-light, so a dedicated 1:1 `OTLP+gzip` sidecar adds modest total CPU (`+11%` to `+19%`), whereas **OTAP** cuts Go fixed-rate p99 by **-88%** (`4.02 → 0.50 ms`), cuts Go app private RSS by **-68%** (`31.6 → 9.7 MiB`), lifts peak throughput **+25%**, cuts wire bytes **-17%**, and beats `pure` on total CPU per request across the entire concurrency sweep (`c=1, 4, 16, 32`) as well as multi-pod sustained load (`-36%` node CPU ms/1k req).
 
 Full methodology, per-pod breakdowns, and delivery verification charts are in [`demos/node-daemon/README.md`](demos/node-daemon/README.md).
 
 ### Single-Service OTel SDK vs. OTLP-MMAP
 
-Measured sequentially per language across 72 isolated trials (7.73M+ requests; 2 vCPU app + 1 vCPU sidecar; identical 1 span + 1 log + 2 metrics per request) using [`demos/vs-pure-sdk/run_comparison.sh --sweep`](demos/vs-pure-sdk/run_comparison.sh) with compression enabled on all stacks (**OTel SDK `OTLP+gzip`** vs. **OTLP-MMAP `OTLP+gzip`** / **OTLP-MMAP `OTAP+zstd`**):
+Measured sequentially per language across 72 isolated trials (8.49M+ measured requests; 2 vCPU app + 1 vCPU sidecar; identical 1 span + 1 log + 2 metrics per request, plus standard runtime metrics on Java and Python) using [`demos/run_all_benchmarks.sh --suite vs-pure-sdk`](demos/run_all_benchmarks.sh) with compression enabled on all stacks (**OTel SDK `OTLP+gzip`** vs. **OTLP-MMAP `OTLP+gzip`** / **OTLP-MMAP `OTAP+zstd`**):
 
 ![Single-Service Throughput Comparison](demos/vs-pure-sdk/charts/throughput-comparison.svg)
 
@@ -239,12 +239,12 @@ Measured sequentially per language across 72 isolated trials (7.73M+ requests; 2
 
 | Workload | Metric (Delta vs. OTel SDK `OTLP+gzip`, shown as `OTLP / OTAP`) | Java | Go | Python | Node.js | 4-Lang Avg |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Sustained** *(Java 4k, Go 8k, Py 350, Node 2k RPS)* | **Latency p99** | **`-56.8%`** / **`-60.4%`** | **`-81.9%`** / **`-82.0%`** | **`-99.2%`** / **`-99.2%`** | **`-88.4%`** / **`-87.9%`** | **`-81.6%`** / **`-82.4%`** |
-| **Sustained** | **App CPU** | **`-12.0%`** / **`-15.8%`** | **`-4.3%`** / **`-5.9%`** | **`-52.0%`** / **`-51.9%`** | **`-22.2%`** / **`-21.2%`** | **`-22.6%`** / **`-23.7%`** |
-| **Sustained** | **Total Private Anon RSS** | **`-15.0%`** / **`-15.2%`** | **`-47.2%`** / **`-40.8%`** | **`-45.7%`** / **`-45.5%`** | **`-38.4%`** / **`-39.3%`** | **`-36.6%`** / **`-35.2%`** |
-| **Saturation** *(max RPS)* | **Throughput (req/s)** | **`+28.5%`** / **`+20.7%`** | **`+33.7%`** / **`+31.7%`** | **`+119.1%`** / **`+114.8%`** | **`+45.3%`** / **`+42.5%`** | **`+56.6%`** / **`+52.4%`** |
-| **Saturation** | **Latency p99** | **`-1.3%`** / **`-1.5%`** | **`-58.7%`** / **`-57.5%`** | **`-84.5%`** / **`-84.3%`** | **`-52.4%`** / **`-51.0%`** | **`-49.2%`** / **`-48.6%`** |
-| **Saturation** | **Wire B/req (`OTAP vs OTLP`)** | **`-11.6%`** | **`-12.3%`** | **`-5.6%`** | **`-11.2%`** | **`-10.2%`** |
+| **Sustained** *(Java 4k, Go 8k, Py 350, Node 2k RPS)* | **Latency p99** | **`-64.7%`** / **`-48.7%`** | **`-87.5%`** / **`-87.6%`** | **`-99.3%`** / **`-99.3%`** | **`-90.8%`** / **`-90.6%`** | **`-85.6%`** / **`-81.5%`** |
+| **Sustained** | **App CPU** | **`-18.2%`** / **`-9.1%`** | **`-7.2%`** / **`-8.7%`** | **`-56.7%`** / **`-56.9%`** | **`-21.6%`** / **`-20.7%`** | **`-25.9%`** / **`-23.8%`** |
+| **Sustained** | **Total Private Anon RSS** | **`-27.0%`** / **`-23.0%`** | **`-38.7%`** / **`-42.7%`** | **`-36.1%`** / **`-36.1%`** | **`-30.2%`** / **`-30.8%`** | **`-33.0%`** / **`-33.1%`** |
+| **Saturation** *(max RPS)* | **Throughput (req/s)** | **`+46.4%`** / **`+30.5%`** | **`+32.3%`** / **`+24.6%`** | **`+116.9%`** / **`+118.7%`** | **`+38.8%`** / **`+33.2%`** | **`+58.6%`** / **`+51.8%`** |
+| **Saturation** | **Latency p99** | **`-5.6%`** / **`-0.8%`** | **`-57.7%`** / **`-46.9%`** | **`-86.2%`** / **`-86.3%`** | **`-57.5%`** / **`-32.4%`** | **`-51.8%`** / **`-41.6%`** |
+| **Saturation** | **Wire B/req (`OTAP vs 100%-del. OTLP`)** | **`-14.7%`** | **`-16.6%`** | **`-6.6%`** | **`-14.8%`** | **`-13.2%`** |
 
 See [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULTS.md) for the compression isolation matrix (`none` vs `gzip` vs `zstd`), raw tables, and concurrency scaling plots.
 
@@ -265,7 +265,8 @@ Measured on Linux `x86_64` (Intel Xeon 2.20 GHz):
 | Benchmark / Verification Gate | Measured Result | Notes |
 | :--- | ---: | :--- |
 | **Collector Steady-State Allocation Audit** | **0 allocs / 0 B** | Across 50k dict lookups + 52k metric aggregations (incl. atomic snapshot copy) |
-| **Rust E2E Pipeline (Columnar Metrics + Histogram)** | **17.56M meas/s** (`57.0 ns/row`) | `0.00 allocs/op` single-consumer E2E ingest |
+| **Rust E2E Pipeline (Columnar Metrics + Histogram)** | **18.93M meas/s** (`52.8 ns/row`) | `0.00 allocs/op` single-consumer E2E write + drain + aggregate (`collector_bench`) |
+| **Collector Aggregation (Columnar SoA / O(1) AttrSet)** | **24.87M / 19.52M meas/s** | `40.2 ns/row` columnar batch / `51.2 ns/op` single-record; `19.14M meas/s` with 10 non-matching views |
 | **Rust Core IPC (Per-Thread / Shared Overflow, 64 B)** | **29.1M / 16.3M ops/s** | `34.4 ns/op` write + atomic snapshot drain |
 | **Java FFM SDK (Raw Ring / OTel Counter)** | **9.20M / 7.27M ops/s** | `0.0 B/op`, single VMA, Virtual Thread safe |
 | **Go SDK (Columnar / Single-Record / OTel Counter)** | **14.3M / 8.17M / 3.97M ops/s** | `0 B/op, 0 allocs/op`, pure Go (`CGO_ENABLED=0`) |

@@ -83,6 +83,58 @@ PYTHON_CONCURRENCY="${PYTHON_CONCURRENCY:-12}"
 
 JSON_OUT="${JSON_OUT:-${SCRIPT_DIR}/results.json}"
 
+usage() {
+  cat <<'EOF'
+Usage: ./demos/node-daemon/run_flood_comparison.sh [OPTIONS]
+
+Options:
+  --skip-build           Reuse already-built Docker images (same as SKIP_BUILD=1)
+  --json-out <path>      Write structured benchmark JSON report to <path>
+  --scenarios "<list>"   Space-separated scenarios (default: "isolation sustained flood fairness")
+  --topologies "<list>"  Space-separated topologies (default: "pure sidecar-4x node-daemon node-daemon-otap")
+  -h, --help             Show this help text
+
+Environment overrides:
+  SKIP_BUILD=1
+  SCENARIOS="isolation sustained flood fairness"
+  TOPOLOGIES="pure sidecar-4x node-daemon node-daemon-otap"
+  WARMUP_SECS=4 DURATION_SECS=15
+  APP_CPUS=1.5 APP_MEM=768m SIDECAR_CPUS=0.5 SIDECAR_MEM=192m
+  NODE_COLLECTOR_CPUS=3 NODE_COLLECTOR_MEM=512m
+  JSON_OUT=demos/node-daemon/results.json
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-build)
+      SKIP_BUILD=1
+      shift
+      ;;
+    --json-out)
+      JSON_OUT="$2"
+      shift 2
+      ;;
+    --scenarios)
+      SCENARIOS="$2"
+      shift 2
+      ;;
+    --topologies)
+      TOPOLOGIES="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
 RUN_ID="nodedemo-$$"
 TMP_DIR="$(mktemp -d "/tmp/${RUN_ID}.XXXXXX")"
 RESULTS_JSONL="${TMP_DIR}/trials.jsonl"
@@ -154,7 +206,12 @@ build_images() {
   log "Building Docker images (otlp-mmap-collector, loadgen, and 4 polyglot servers)..."
   docker build -q -f "${REPO_ROOT}/rust/collector.Dockerfile" -t "otlp-mmap-collector:v2" "${REPO_ROOT}/rust" >/dev/null
   docker build -q -f "${VS_DIR}/loadgen/Dockerfile" -t "otlp-mmap-bench-loadgen:v2" "${VS_DIR}/loadgen" >/dev/null
-  docker build -q -f "${VS_DIR}/java-server/Dockerfile" -t "otlp-mmap-vs-pure-java:v2" "${REPO_ROOT}" >/dev/null
+  local m2_args=()
+  local m2_dir="${M2_REPO:-${HOME}/.m2/repository}"
+  if [[ -d "${m2_dir}" ]]; then
+    m2_args=(--build-context "m2=${m2_dir}")
+  fi
+  docker build -q "${m2_args[@]}" -f "${VS_DIR}/java-server/Dockerfile" -t "otlp-mmap-vs-pure-java:v2" "${REPO_ROOT}" >/dev/null
   docker build -q -f "${VS_DIR}/python-server/Dockerfile" -t "otlp-mmap-vs-pure-python:v2" "${REPO_ROOT}" >/dev/null
   docker build -q -f "${VS_DIR}/nodejs-server/Dockerfile" -t "otlp-mmap-vs-pure-nodejs:v2" "${REPO_ROOT}" >/dev/null
   docker build -q -f "${VS_DIR}/go-server/Dockerfile" -t "otlp-mmap-vs-pure-go:v2" "${REPO_ROOT}" >/dev/null

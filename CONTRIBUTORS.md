@@ -64,6 +64,25 @@ python3 scripts/bump_version.py --check
 ./deploy/e2e/test_k8s_e2e.sh
 ```
 
+### Reproducing & Refreshing Performance Benchmarks
+
+Use `./demos/run_all_benchmarks.sh` to run the Docker and microbenchmark suites and deterministically regenerate all SVG charts under `demos/vs-pure-sdk/charts/` and `demos/node-daemon/charts/`:
+
+```bash
+# Run all suites (vs-pure-sdk + node-daemon + Rust collector Criterion microbenchmarks) and refresh all SVGs:
+./demos/run_all_benchmarks.sh
+
+# Run a single suite (all | vs-pure-sdk | node-daemon | micro):
+./demos/run_all_benchmarks.sh --suite vs-pure-sdk
+./demos/run_all_benchmarks.sh --suite node-daemon --skip-build
+./demos/run_all_benchmarks.sh --suite micro
+
+# Deterministically regenerate all SVG charts from existing results.json files without running Docker load tests:
+./demos/run_all_benchmarks.sh --charts-only
+```
+
+Run benchmarks on an otherwise idle host so CPU measurements reflect steady-state behavior. After running the `micro` suite, you can reclaim local disk space with `rm -rf rust/target`.
+
 ## Security, Releasing & License
 
 - **Security**: See [`SECURITY.md`](SECURITY.md) for supported versions and private vulnerability reporting.

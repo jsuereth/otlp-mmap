@@ -825,9 +825,23 @@ def main():
     by_key = {(t["scenario"], t["topology"]): t for t in trials}
 
     charts_dir = base / "charts"
+    all_lossless = all(
+        not bool(t.get("has_drops"))
+        and max(
+            float(t["otelcol_counts"]["aggregate"].get("span_drop_pct", 0.0)),
+            float(t["otelcol_counts"]["aggregate"].get("log_drop_pct", 0.0)),
+            float(t["otelcol_counts"]["aggregate"].get("metric_drop_pct", 0.0)),
+        ) <= 0.1
+        for t in trials
+    )
+    loss_note = (
+        "all 4 pods concurrent, 0.00% loss across all 3 signals"
+        if all_lossless
+        else "all 4 pods concurrent · red outline indicates >0.1% telemetry loss"
+    )
     render_stacked_throughput_svg(
         "Per-Node Collector: Stacked Per-Language Throughput (req/s)",
-        "Higher req/s is better · Each bar stacks Go + Java + Node.js + Python HTTP RPS (all 4 pods concurrent, 0.00% loss across all 3 signals)",
+        f"Higher req/s is better · Each bar stacks Go + Java + Node.js + Python HTTP RPS ({loss_note})",
         scenarios,
         by_key,
         charts_dir / "throughput-comparison.svg",

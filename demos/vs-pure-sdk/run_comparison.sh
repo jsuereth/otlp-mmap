@@ -69,9 +69,12 @@ OTAP_IPC_COMPRESSION="${OTAP_IPC_COMPRESSION:-none}"
 OTAP_GRPC_COMPRESSION="${OTAP_GRPC_COMPRESSION:-zstd}"
 CASES="${CASES:-fixed-rate saturation}"
 RUN_CONCURRENCY_SWEEP="${RUN_CONCURRENCY_SWEEP:-0}"
+RUN_COMPRESSION_ISOLATION="${RUN_COMPRESSION_ISOLATION:-0}"
 SWEEP_CONCURRENCIES="${SWEEP_CONCURRENCIES:-1 4 16 32}"
 SWEEP_WARMUP_SECS="${SWEEP_WARMUP_SECS:-3}"
 SWEEP_DURATION_SECS="${SWEEP_DURATION_SECS:-10}"
+ISO_WARMUP_SECS="${ISO_WARMUP_SECS:-3}"
+ISO_DURATION_SECS="${ISO_DURATION_SECS:-10}"
 JSON_OUT="${JSON_OUT:-}"
 MERGE_JSON="${MERGE_JSON:-0}"
 
@@ -80,22 +83,25 @@ usage() {
 Usage: ./demos/vs-pure-sdk/run_comparison.sh [OPTIONS]
 
 Options:
-  --sweep              Also run 4-language concurrency scaling sweep (c = 1, 4, 16, 32)
-  --sweep-only         Run only the concurrency scaling sweep (skip fixed-rate & saturation)
-  --skip-build         Reuse already-built Docker images (same as SKIP_BUILD=1)
-  --modes "<list>"     Space-separated modes to run (default: "pure mmap mmap-otap")
-  --json-out <path>    Write structured benchmark JSON report to <path>
-  --merge-into <path>  Merge newly run trials into an existing <path> JSON (replaces only
-                       matching (case, lang, concurrency, mode) entries & recomputes deltas)
-  -h, --help           Show this help text
+  --sweep                  Also run 4-language concurrency scaling sweep (c = 1, 4, 16, 32)
+  --sweep-only             Run only the concurrency scaling sweep (skip fixed-rate & saturation)
+  --compression-isolation  Also run 10-trial Go compressor-matched isolation matrix (none/gzip/zstd)
+  --skip-build             Reuse already-built Docker images (same as SKIP_BUILD=1)
+  --modes "<list>"         Space-separated modes to run (default: "pure mmap mmap-otap")
+  --json-out <path>        Write structured benchmark JSON report to <path>
+  --merge-into <path>      Merge newly run trials into an existing <path> JSON (replaces only
+                           matching (case, lang, concurrency, mode) entries & recomputes deltas)
+  -h, --help               Show this help text
 
 Environment overrides:
   LANGUAGES="java go python nodejs"
   MODES="pure mmap mmap-otap"
   OTLP_COMPRESSION="gzip"       # gzip | zstd (collector only) | none
-  OTAP_IPC_COMPRESSION="zstd"   # zstd | lz4 | none
+  OTAP_IPC_COMPRESSION="none"   # zstd | lz4 | none
+  OTAP_GRPC_COMPRESSION="zstd"  # zstd | gzip | none
   CASES="fixed-rate saturation"
   RUN_CONCURRENCY_SWEEP=1
+  RUN_COMPRESSION_ISOLATION=1
   SWEEP_CONCURRENCIES="1 4 16 32"
   SWEEP_WARMUP_SECS=3 SWEEP_DURATION_SECS=10
   WARMUP_SECS=5 DURATION_SECS=20
@@ -113,6 +119,10 @@ while [[ $# -gt 0 ]]; do
     --sweep-only)
       RUN_CONCURRENCY_SWEEP=1
       CASES=""
+      shift
+      ;;
+    --compression-isolation)
+      RUN_COMPRESSION_ISOLATION=1
       shift
       ;;
     --skip-build)
@@ -147,7 +157,9 @@ done
 RUN_ID="vsbench-$$"
 TMP_DIR="$(mktemp -d "/tmp/${RUN_ID}.XXXXXX")"
 RESULTS_JSONL="${TMP_DIR}/runs.jsonl"
+ISO_JSONL="${TMP_DIR}/iso.jsonl"
 : > "${RESULTS_JSONL}"
+: > "${ISO_JSONL}"
 
 cleanup() {
   docker rm -f \
@@ -831,10 +843,11 @@ print_summary() {
   host_info="Linux $(uname -r | cut -d- -f1) $(uname -m) (cgroup v2), $(nproc) vCPU ($(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo || echo unknown)), $(awk '/MemTotal/{printf "%.0f GiB RAM", $2/1048576}' /proc/meminfo)"
   docker_ver="$(docker version --format 'Docker {{.Server.Version}}' 2>/dev/null || echo Docker)"
 
-  python3 - "${RESULTS_JSONL}" "${JSON_OUT}" "${MERGE_JSON}" \
+  python3 - "${RESULTS_JSONL}" "${ISO_JSONL}" "${JSON_OUT}" "${MERGE_JSON}" \
     "${host_info}" "${docker_ver}" \
     "${APP_CPUS}" "${APP_MEM}" "${COLLECTOR_CPUS}" "${COLLECTOR_MEM}" \
     "${WARMUP_SECS}" "${DURATION_SECS}" "${SWEEP_WARMUP_SECS}" "${SWEEP_DURATION_SECS}" \
+    "${ISO_WARMUP_SECS}" "${ISO_DURATION_SECS}" \
     "${MMAP_PRESET}" "${OTLP_COMPRESSION}" "${OTAP_IPC_COMPRESSION}" "${OTAP_GRPC_COMPRESSION}" \
     "${JAVA_FIXED_RPS}" "${JAVA_CONCURRENCY}" \
     "${GO_FIXED_RPS}" "${GO_CONCURRENCY}" \
@@ -843,16 +856,17 @@ print_summary() {
 import json, os, sys
 
 (
-    jsonl_path, json_out, merge_json_flag,
+    jsonl_path, iso_jsonl_path, json_out, merge_json_flag,
     host_info, docker_ver,
     app_cpus, app_mem, col_cpus, col_mem,
     warmup_s, dur_s, sweep_warmup_s, sweep_dur_s,
+    iso_warmup_s, iso_dur_s,
     mmap_preset, otlp_compression, otap_ipc_compression, otap_grpc_compression,
     java_rps, java_conc,
     go_rps, go_conc,
     py_rps, py_conc,
     node_rps, node_conc,
-) = sys.argv[1:26]
+) = sys.argv[1:29]
 
 new_rows = []
 with open(jsonl_path, "r", encoding="utf-8") as fh:
@@ -982,7 +996,7 @@ if json_out:
             "java": {
                 "display_name": "Java 25",
                 "runtime": "Eclipse Temurin 25 JRE",
-                "pure_sdk": "opentelemetry-sdk 1.49.0",
+                "pure_sdk": "opentelemetry-sdk 1.67.0",
                 "mmap_sdk": "OTLP-MMAP Java",
                 "fixed_rps": int(java_rps),
                 "saturation_concurrency": int(java_conc),
@@ -1006,7 +1020,7 @@ if json_out:
             "nodejs": {
                 "display_name": "Node.js 24",
                 "runtime": "Node.js 24 (node:http)",
-                "pure_sdk": "@opentelemetry/sdk-* 2.0.1 / 0.202.0",
+                "pure_sdk": "@opentelemetry/sdk-* 2.12.1 / 0.223.2",
                 "mmap_sdk": "OTLP-MMAP Node.js",
                 "fixed_rps": int(node_rps),
                 "saturation_concurrency": int(node_conc),
@@ -1018,7 +1032,18 @@ if json_out:
         "deltas_otap_vs_mmap_pct": deltas_otap_vs_mmap_pct,
         "concurrency_sweep": sweep_rows,
     }
-    if existing_doc and "compression_isolation" in existing_doc:
+    iso_entries = []
+    if iso_jsonl_path and os.path.exists(iso_jsonl_path):
+        with open(iso_jsonl_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    iso_entries.append(json.loads(line))
+    if iso_entries:
+        doc["compression_isolation"] = {
+            "workload": f"Go 1.26 fixed-rate {int(go_rps):,} req/s ({iso_warmup_s}s warmup + {iso_dur_s}s measured, 0% drops)",
+            "entries": iso_entries,
+        }
+    elif existing_doc and "compression_isolation" in existing_doc:
         doc["compression_isolation"] = existing_doc["compression_isolation"]
     with open(json_out, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=2)
@@ -1151,6 +1176,73 @@ if drop_alerts:
 PYEOF
 }
 
+run_compression_isolation_trial() {
+  local iso_id="$1"
+  local iso_label="$2"
+  local proto="$3"
+  local mode="$4"
+  local otlp_c="$5"
+  local ipc_c="$6"
+  local grpc_c="$7"
+
+  local saved_results="${RESULTS_JSONL}"
+  local saved_otlp="${OTLP_COMPRESSION}"
+  local saved_ipc="${OTAP_IPC_COMPRESSION}"
+  local saved_grpc="${OTAP_GRPC_COMPRESSION}"
+  local tmp_iso_run="${TMP_DIR}/iso_single_${iso_id}.jsonl"
+  : > "${tmp_iso_run}"
+
+  RESULTS_JSONL="${tmp_iso_run}"
+  OTLP_COMPRESSION="${otlp_c}"
+  OTAP_IPC_COMPRESSION="${ipc_c}"
+  OTAP_GRPC_COMPRESSION="${grpc_c}"
+
+  run_single_trial "go" "${mode}" "fixed-rate" "${GO_CONCURRENCY}" "${ISO_WARMUP_SECS}" "${ISO_DURATION_SECS}"
+
+  RESULTS_JSONL="${saved_results}"
+  OTLP_COMPRESSION="${saved_otlp}"
+  OTAP_IPC_COMPRESSION="${saved_ipc}"
+  OTAP_GRPC_COMPRESSION="${saved_grpc}"
+
+  python3 - "${iso_id}" "${iso_label}" "${proto}" "${grpc_c}" "${ipc_c}" "${tmp_iso_run}" >> "${ISO_JSONL}" <<'PYEOF'
+import json, sys
+iso_id, iso_label, proto, grpc_c, ipc_c, run_path = sys.argv[1:7]
+with open(run_path, "r", encoding="utf-8") as fh:
+    rec = json.loads(fh.readlines()[-1])
+entry = {
+    "id": iso_id,
+    "label": iso_label,
+    "protocol": proto,
+    "grpc_compression": grpc_c,
+    "ipc_compression": ipc_c,
+    "lang": rec["lang"],
+    "mode": rec["mode"],
+    "throughput_rps": rec["load"]["throughput_rps"],
+    "collector_cpu_pct": rec["collector"]["cpu_pct"],
+    "collector_ram_avg_mib": rec["collector"]["ram_avg_mib"],
+    "network": rec["network"],
+    "span_drop_pct": rec["span_drop_pct"],
+    "log_drop_pct": rec["log_drop_pct"],
+    "metric_drop_pct": rec.get("metric_drop_pct", 0.0),
+}
+print(json.dumps(entry))
+PYEOF
+}
+
+run_compression_isolation_matrix() {
+  log "=== Running 10-trial Compressor-Matched Isolation Matrix (Go ${GO_FIXED_RPS} req/s) ==="
+  run_compression_isolation_trial "otlp-none-pure"  "OTel SDK (OTLP none)"            "otlp" "pure"      "none" "none" "none"
+  run_compression_isolation_trial "otlp-none-mmap"  "OTLP-MMAP (OTLP none)"           "otlp" "mmap"      "none" "none" "none"
+  run_compression_isolation_trial "otap-none"       "OTLP-MMAP (OTAP none)"           "otap" "mmap-otap" "none" "none" "none"
+  run_compression_isolation_trial "otlp-gzip-pure"  "OTel SDK (OTLP gzip)"            "otlp" "pure"      "gzip" "none" "gzip"
+  run_compression_isolation_trial "otlp-gzip-mmap"  "OTLP-MMAP (OTLP gzip)"           "otlp" "mmap"      "gzip" "none" "gzip"
+  run_compression_isolation_trial "otap-gzip"       "OTLP-MMAP (OTAP grpc=gzip)"      "otap" "mmap-otap" "gzip" "none" "gzip"
+  run_compression_isolation_trial "otlp-zstd-mmap"  "OTLP-MMAP (OTLP zstd)"           "otlp" "mmap"      "zstd" "none" "zstd"
+  run_compression_isolation_trial "otap-zstd-grpc"  "OTLP-MMAP (OTAP grpc=zstd)"      "otap" "mmap-otap" "zstd" "none" "zstd"
+  run_compression_isolation_trial "otap-zstd-both"  "OTLP-MMAP (OTAP ipc+grpc=zstd)"  "otap" "mmap-otap" "zstd" "zstd" "zstd"
+  run_compression_isolation_trial "otap-zstd-ipc"   "OTLP-MMAP (OTAP ipc=zstd only)"  "otap" "mmap-otap" "zstd" "zstd" "none"
+}
+
 main() {
   build_images
   for case_name in ${CASES}; do
@@ -1168,6 +1260,9 @@ main() {
         done
       done
     done
+  fi
+  if [[ "${RUN_COMPRESSION_ISOLATION}" == "1" ]]; then
+    run_compression_isolation_matrix
   fi
   print_summary
 }
