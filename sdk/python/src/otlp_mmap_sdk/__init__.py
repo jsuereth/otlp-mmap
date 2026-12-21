@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from otlp_mmap_sdk.client import OtlpMmapClient
+from otlp_mmap_sdk import gunicorn
+from otlp_mmap_sdk.client import (
+    BoundAttributeSet,
+    OtlpMmapClient,
+    VALID_FORK_STRATEGIES,
+    derive_worker_path,
+)
+from otlp_mmap_sdk.gunicorn import register_sdk as _register_sdk
 from otlp_mmap_sdk.logs import (
     HAS_PUBLIC_LOGS_API,
     LogRecord,
@@ -46,6 +53,8 @@ class OtlpMmapSdk:
         max_cached_attr_sets: int = 4096,
         async_collect_interval_secs: float | None = 5.0,
         min_log_severity: SeverityNumber | int = 0,
+        fork_strategy: str | None = None,
+        per_pid_path: bool | None = None,
     ) -> None:
         self.client = OtlpMmapClient(
             path,
@@ -58,6 +67,8 @@ class OtlpMmapSdk:
             use_columnar_metrics=use_columnar_metrics,
             max_dict_bytes=max_dict_bytes,
             max_cached_attr_sets=max_cached_attr_sets,
+            fork_strategy=fork_strategy,
+            per_pid_path=per_pid_path,
         )
         self.tracer_provider = MmapTracerProvider(self.client, owns_client=False)
         self.meter_provider = MmapMeterProvider(
@@ -70,8 +81,30 @@ class OtlpMmapSdk:
             owns_client=False,
             min_severity=min_log_severity,
         )
+        _register_sdk(self)
+
+    def reopen_after_fork(
+        self,
+        path: str | None = None,
+        *,
+        resource_attributes: Mapping[str, Any] | None = None,
+        worker_id: int | str | None = None,
+    ) -> str:
+        """Reopens this SDK on an isolated per-worker ``.otlp`` file after ``os.fork()``.
+
+        Pre-existing tracers, meters, instruments, loggers, and bound attribute sets
+        automatically re-register into the worker's fresh Dictionary v2 on next use,
+        and periodic async metric collection restarts if configured.
+        """
+        return self.client.reopen_after_fork(
+            path=path,
+            resource_attributes=resource_attributes,
+            worker_id=worker_id,
+        )
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
+        if self.client.is_unreopened_fork_child or self.client.is_shutdown:
+            return False
         try:
             self.meter_provider.force_flush(timeout_millis=timeout_millis)
             self.client.flush()
@@ -98,6 +131,7 @@ class OtlpMmapSdk:
 
 
 __all__ = [
+    "BoundAttributeSet",
     "DEFAULT_HISTOGRAM_BOUNDARIES",
     "HAS_PUBLIC_LOGS_API",
     "LogRecord",
@@ -118,5 +152,8 @@ __all__ = [
     "OtlpMmapClient",
     "OtlpMmapSdk",
     "SeverityNumber",
+    "VALID_FORK_STRATEGIES",
+    "derive_worker_path",
+    "gunicorn",
     "otel_logs",
 ]

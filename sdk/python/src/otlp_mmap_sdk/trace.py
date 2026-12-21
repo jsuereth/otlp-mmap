@@ -87,6 +87,7 @@ class MmapSpan(Span):
     __slots__ = (
         "_client",
         "_scope_ref",
+        "_writer_epoch",
         "_context",
         "_lock",
         "_recording",
@@ -101,24 +102,38 @@ class MmapSpan(Span):
         context: SpanContext,
         *,
         recording: bool = True,
+        writer_epoch: int | None = None,
     ) -> None:
         self._client = client
         self._scope_ref = scope_ref
+        self._writer_epoch = (
+            client.writer_epoch if writer_epoch is None else writer_epoch
+        )
         self._context = context
         self._lock = threading.Lock()
         self._recording = recording
         self._status_code = 0
         self._status_message: str | None = None
 
+    def _same_writer_epoch(self) -> bool:
+        return (
+            self._scope_ref > 0
+            and not self._client.is_shutdown
+            and not self._client.is_unreopened_fork_child
+            and self._writer_epoch == self._client.writer_epoch
+        )
+
     def get_span_context(self) -> SpanContext:
         return self._context
 
     def is_recording(self) -> bool:
+        if not self._same_writer_epoch():
+            return False
         with self._lock:
             return self._recording
 
     def set_attribute(self, key: str, value: otel_types.AttributeValue) -> None:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        if not self._same_writer_epoch():
             return
         try:
             with self._lock:
@@ -136,7 +151,7 @@ class MmapSpan(Span):
     def set_attributes(
         self, attributes: Mapping[str, otel_types.AttributeValue]
     ) -> None:
-        if not attributes or self._client.is_shutdown or self._scope_ref <= 0:
+        if not attributes or not self._same_writer_epoch():
             return
         try:
             with self._lock:
@@ -157,7 +172,7 @@ class MmapSpan(Span):
         attributes: otel_types.Attributes = None,
         timestamp: int | None = None,
     ) -> None:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        if not self._same_writer_epoch():
             return
         try:
             with self._lock:
@@ -179,7 +194,7 @@ class MmapSpan(Span):
         context: SpanContext,
         attributes: otel_types.Attributes = None,
     ) -> None:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        if not self._same_writer_epoch():
             return
         try:
             if context is None or not context.is_valid:
@@ -208,7 +223,7 @@ class MmapSpan(Span):
             self._client.record_sdk_drop(2)
 
     def update_name(self, name: str) -> None:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        if not self._same_writer_epoch():
             return
         try:
             with self._lock:
@@ -228,7 +243,7 @@ class MmapSpan(Span):
         status: Status | StatusCode,
         description: str | None = None,
     ) -> None:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        if not self._same_writer_epoch():
             return
         try:
             if isinstance(status, Status):
@@ -263,7 +278,7 @@ class MmapSpan(Span):
         timestamp: int | None = None,
         escaped: bool = False,
     ) -> None:
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        if not self._same_writer_epoch():
             return
         try:
             with self._lock:
@@ -295,12 +310,15 @@ class MmapSpan(Span):
             self._client.record_sdk_drop(2)
 
     def end(self, end_time: int | None = None) -> None:
+        if not self._same_writer_epoch():
+            self._recording = False
+            return
         try:
             with self._lock:
                 if not self._recording:
                     return
                 self._recording = False
-                if self._client.is_shutdown or self._scope_ref <= 0:
+                if not self._same_writer_epoch():
                     return
                 self._client.writer.end_span(
                     self._scope_ref,
@@ -317,9 +335,54 @@ class MmapSpan(Span):
 class MmapTracer(Tracer):
     """OpenTelemetry Tracer writing crash-immediate Codec 0x01 SpanEvents."""
 
-    def __init__(self, client: OtlpMmapClient, scope_ref: int) -> None:
+    def __init__(
+        self,
+        client: OtlpMmapClient,
+        scope_ref: int,
+        *,
+        scope_name: str | None = None,
+        scope_version: str = "",
+        scope_schema_url: str = "",
+        scope_attributes: Mapping[str, Any] | None = None,
+    ) -> None:
         self._client = client
         self._scope_ref = scope_ref
+        self._scope_name = scope_name
+        self._scope_version = scope_version
+        self._scope_schema_url = scope_schema_url
+        self._scope_attributes = (
+            dict(scope_attributes) if scope_attributes is not None else None
+        )
+        self._writer_epoch = client.writer_epoch
+        self._lock = threading.Lock()
+        client._register_fork_listener(self)
+
+    def _on_after_fork_in_child(self) -> None:
+        self._lock = threading.Lock()
+
+    def _resolve_scope_ref(self) -> tuple[int, int]:
+        """Returns ``(scope_ref, writer_epoch)``, lazily re-registering scope after fork."""
+        client = self._client
+        if not client.ensure_active():
+            return 0, client.writer_epoch
+        epoch = client.writer_epoch
+        if self._writer_epoch == epoch and self._scope_ref > 0:
+            return self._scope_ref, epoch
+        if self._scope_name is None:
+            return (self._scope_ref if self._writer_epoch == epoch else 0), epoch
+        with self._lock:
+            epoch = client.writer_epoch
+            if self._writer_epoch == epoch and self._scope_ref > 0:
+                return self._scope_ref, epoch
+            new_ref = client.register_scope(
+                self._scope_name,
+                self._scope_version,
+                self._scope_schema_url,
+                self._scope_attributes,
+            )
+            self._scope_ref = new_ref
+            self._writer_epoch = epoch
+            return new_ref, epoch
 
     def start_span(
         self,
@@ -347,7 +410,8 @@ class MmapTracer(Tracer):
             trace_state = TraceState()
             flags = int(TraceFlags.SAMPLED) | (1 << 8)
 
-        if self._client.is_shutdown or self._scope_ref <= 0:
+        scope_ref, writer_epoch = self._resolve_scope_ref()
+        if scope_ref <= 0:
             tid = trace_id if trace_id is not None else _native.next_trace_id()
             sid = _native.next_span_id()
             span_ctx = SpanContext(
@@ -357,12 +421,18 @@ class MmapTracer(Tracer):
                 trace_flags=TraceFlags(TraceFlags.SAMPLED),
                 trace_state=trace_state,
             )
-            return MmapSpan(self._client, self._scope_ref, span_ctx, recording=False)
+            return MmapSpan(
+                self._client,
+                scope_ref,
+                span_ctx,
+                recording=False,
+                writer_epoch=writer_epoch,
+            )
 
         wire_kind = _SPAN_KIND_TO_WIRE.get(kind, 1)
         try:
             tid, sid, _ok = self._client.writer.start_span(
-                self._scope_ref,
+                scope_ref,
                 name,
                 span_kind=wire_kind,
                 trace_id=trace_id,
@@ -384,11 +454,13 @@ class MmapTracer(Tracer):
             trace_flags=TraceFlags(TraceFlags.SAMPLED),
             trace_state=trace_state,
         )
-        span = MmapSpan(self._client, self._scope_ref, span_ctx)
+        span = MmapSpan(
+            self._client, scope_ref, span_ctx, writer_epoch=writer_epoch
+        )
         if links:
             try:
                 self._client.writer.add_span_link(
-                    self._scope_ref,
+                    scope_ref,
                     tid,
                     sid,
                     links,
@@ -445,6 +517,10 @@ class MmapTracerProvider(TracerProvider):
         self._max_cached_tracers = max(0, max_cached_tracers)
         self._tracers: dict[tuple[str, str, str, Any], MmapTracer] = {}
         self._lock = threading.Lock()
+        client._register_fork_listener(self)
+
+    def _on_after_fork_in_child(self) -> None:
+        self._lock = threading.Lock()
 
     def get_tracer(
         self,
@@ -453,7 +529,7 @@ class MmapTracerProvider(TracerProvider):
         schema_url: str | None = None,
         attributes: otel_types.Attributes = None,
     ) -> MmapTracer:
-        if self._client.is_shutdown:
+        if not self._client.ensure_active():
             return MmapTracer(self._client, 0)
         try:
             name = instrumenting_module_name or ""
@@ -469,10 +545,18 @@ class MmapTracerProvider(TracerProvider):
                     cached = self._tracers.get(key)
                     if cached is not None:
                         return cached
+                    effective_attrs = attributes if attr_key else None
                     scope_ref = self._client.register_scope(
-                        name, version, schema, attributes if attr_key else None
+                        name, version, schema, effective_attrs
                     )
-                    tracer = MmapTracer(self._client, scope_ref)
+                    tracer = MmapTracer(
+                        self._client,
+                        scope_ref,
+                        scope_name=name,
+                        scope_version=version,
+                        scope_schema_url=schema,
+                        scope_attributes=effective_attrs,
+                    )
                     if (
                         scope_ref > 0
                         and len(self._tracers) < self._max_cached_tracers
@@ -480,7 +564,14 @@ class MmapTracerProvider(TracerProvider):
                         self._tracers[key] = tracer
                     return tracer
             scope_ref = self._client.register_scope(name, version, schema, attributes)
-            return MmapTracer(self._client, scope_ref)
+            return MmapTracer(
+                self._client,
+                scope_ref,
+                scope_name=name,
+                scope_version=version,
+                scope_schema_url=schema,
+                scope_attributes=attributes,
+            )
         except Exception:
             self._client.record_sdk_drop(2)
             return MmapTracer(self._client, 0)
