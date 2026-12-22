@@ -1199,7 +1199,8 @@ meter_provider:
 "#;
     assert!(parse_config_str(insecure_with_https).is_err());
 
-    // 5. `https://` or `ca_file` or paired `cert_file`/`key_file` fails fast with clear error.
+    // 5. `https://` with `ca_file`, paired `cert_file`/`key_file`, and `server_name` parses
+    //    cleanly into `GrpcTlsConfig`, and constructing the exporter fails fast on missing PEMs.
     let https_with_mtls = r#"
 file_format: "1.0"
 meter_provider:
@@ -1209,14 +1210,22 @@ meter_provider:
           otlp_grpc:
             endpoint: https://collector:4317
             tls:
-              ca_file: /etc/certs/ca.pem
-              cert_file: /etc/certs/client.pem
-              key_file: /etc/certs/client.key
+              ca_file: /nonexistent/certs/ca.pem
+              cert_file: /nonexistent/certs/client.pem
+              key_file: /nonexistent/certs/client.key
+              server_name: collector.internal
 "#;
-    let err_tls = parse_config_str(https_with_mtls).unwrap_err().to_string();
+    let parsed_mtls = parse_config_str(https_with_mtls).unwrap();
+    let m_spec = parsed_mtls.effective_metrics_exporter();
+    assert!(m_spec.tls.uses_tls(&m_spec.endpoint));
+    assert!(m_spec.tls.is_mtls());
+    assert_eq!(
+        m_spec.tls.server_name.as_deref(),
+        Some("collector.internal")
+    );
     assert!(
-        err_tls.contains("TLS/mTLS"),
-        "expected actionable TLS error, got: {err_tls}"
+        otlp_mmap_collector::TelemetryExporter::from_spec(&m_spec, 0).is_err(),
+        "constructing exporter with missing CA/client PEM files must fail fast"
     );
 
     let otap_https = r#"
@@ -1228,11 +1237,39 @@ tracer_provider:
           otap_grpc:
             endpoint: https://collector:4317
 "#;
-    assert!(
-        parse_config_str(otap_https)
-            .unwrap_err()
-            .to_string()
-            .contains("TLS/mTLS")
+    let parsed_otap = parse_config_str(otap_https).unwrap();
+    let t_spec = parsed_otap.effective_traces_exporter();
+    assert!(t_spec.tls.uses_tls(&t_spec.endpoint));
+    assert!(!t_spec.tls.is_mtls());
+
+    // 6. Default embedded YAML interpolates standard OTEL_EXPORTER_OTLP_* TLS and header env vars.
+    let tls_env = env_map(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otel.internal:4317"),
+        ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/etc/tls/ca.crt"),
+        ("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "/etc/tls/tls.crt"),
+        ("OTEL_EXPORTER_OTLP_CLIENT_KEY", "/etc/tls/tls.key"),
+        ("OTLP_MMAP_TLS_SERVER_NAME", "otel.internal"),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "Authorization=Bearer%20tok+1%3D%3D,X-Tenant-Id=prod",
+        ),
+    ]);
+    let default_tls_cfg =
+        parse_config_str_with_env(otlp_mmap_collector::DEFAULT_CONFIG_YAML, &tls_env).unwrap();
+    let dm = default_tls_cfg.effective_metrics_exporter();
+    assert_eq!(dm.endpoint, "https://otel.internal:4317");
+    assert!(dm.tls.is_mtls());
+    assert_eq!(
+        dm.tls.ca_file.as_deref(),
+        Some(std::path::Path::new("/etc/tls/ca.crt"))
+    );
+    assert_eq!(dm.tls.server_name.as_deref(), Some("otel.internal"));
+    assert_eq!(
+        dm.headers.entries(),
+        &[
+            ("authorization".to_owned(), "Bearer tok+1==".to_owned()),
+            ("x-tenant-id".to_owned(), "prod".to_owned()),
+        ]
     );
 }
 

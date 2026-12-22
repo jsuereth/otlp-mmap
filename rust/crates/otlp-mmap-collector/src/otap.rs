@@ -19,14 +19,15 @@
 //! bidirectional gRPC stream preserves Arrow IPC schemas and delta-encoded dictionaries across
 //! batches.
 
+use crate::auth::{AuthProvider, CachedAuthHeader};
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
-use crate::config::RedactedHeaders;
+use crate::config::{GrpcTlsConfig, RedactedHeaders};
 use crate::exporter::{
-    MAX_BACKOFF, OtlpCompression, RetryDecision, apply_redacted_headers, classify_grpc_status,
-    is_oversized_resource_exhausted_msg, is_plaintext_non_loopback, is_status_retryable,
-    jittered_backoff, normalize_endpoint,
+    MAX_BACKOFF, OtlpCompression, RetryDecision, classify_grpc_status,
+    is_oversized_resource_exhausted_msg, is_status_retryable, jittered_backoff,
 };
 use crate::otap_views::{ProtoLogsView, ProtoMetricsView, ProtoTracesView};
+use crate::transport::{apply_redacted_headers, build_tonic_endpoint};
 use anyhow::Result;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -60,7 +61,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 pub use otel_arrow_dfe_pdata::OtapArrowRecords;
 pub use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::{
@@ -433,6 +434,7 @@ struct OtapStreamSession {
     tx: mpsc::Sender<BatchArrowRecords>,
     responses: tonic::Streaming<BatchStatus>,
     ack_timeout: Duration,
+    auth_generation: u64,
 }
 
 impl OtapStreamSession {
@@ -442,6 +444,7 @@ impl OtapStreamSession {
         channel: Channel,
         grpc_compression: OtlpCompression,
         headers: &RedactedHeaders,
+        auth_header: Option<&CachedAuthHeader>,
         encoder: OtapEncoder,
         first_bar: BatchArrowRecords,
         connect_timeout: Duration,
@@ -460,6 +463,13 @@ impl OtapStreamSession {
             })?;
         let mut req = tonic::Request::new(ReceiverStream::new(rx));
         apply_redacted_headers(&mut req, headers);
+        let auth_generation = if let Some(hdr) = auth_header {
+            req.metadata_mut()
+                .insert(hdr.key.clone(), hdr.value.clone());
+            hdr.generation
+        } else {
+            0
+        };
         let open_fut = async {
             let responses = match signal {
                 OtapSignal::Metrics => {
@@ -499,6 +509,7 @@ impl OtapStreamSession {
             tx,
             responses,
             ack_timeout,
+            auth_generation,
         };
         let status = session.await_ack(first_batch_id).await?;
         Ok((session, status))
@@ -575,6 +586,7 @@ pub struct OtapGrpcExporter {
     ipc_compression: IpcCompression,
     grpc_compression: OtlpCompression,
     headers: RedactedHeaders,
+    auth: Option<Arc<AuthProvider>>,
     max_retries: usize,
     initial_backoff: Duration,
     connect_timeout: Duration,
@@ -592,16 +604,25 @@ impl OtapGrpcExporter {
         max_retries: usize,
         ipc_compression: IpcCompression,
     ) -> Result<Self> {
-        let endpoint = normalize_endpoint(endpoint.into());
-        if is_plaintext_non_loopback(&endpoint) {
-            tracing::warn!(
-                endpoint = %endpoint,
-                "exporting OTAP telemetry over plaintext http:// to a non-loopback endpoint; configure TLS/https:// or a loopback sidecar"
-            );
-        }
+        Self::new_with_tls(
+            endpoint,
+            max_retries,
+            ipc_compression,
+            &GrpcTlsConfig::default(),
+        )
+    }
+
+    /// Creates a lazy-connecting OTAP/gRPC streaming exporter with explicit TLS/mTLS configuration (`R-16`).
+    pub fn new_with_tls(
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        ipc_compression: IpcCompression,
+        tls: &GrpcTlsConfig,
+    ) -> Result<Self> {
         // Do NOT set a unary `.timeout(...)` on the transport Endpoint because OTAP keeps
         // bidirectional streams open across batches; per-batch acks are bounded by `ack_timeout`.
-        let ep = Endpoint::from_shared(endpoint.clone())?.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+        let (endpoint, ep) =
+            build_tonic_endpoint(endpoint, tls, "OTAP", DEFAULT_CONNECT_TIMEOUT, None)?;
         let channel = ep.connect_lazy();
         Ok(Self {
             endpoint,
@@ -609,6 +630,7 @@ impl OtapGrpcExporter {
             ipc_compression,
             grpc_compression: OtlpCompression::None,
             headers: RedactedHeaders::default(),
+            auth: None,
             max_retries,
             initial_backoff: Duration::from_millis(50),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -631,6 +653,13 @@ impl OtapGrpcExporter {
     #[must_use]
     pub fn with_headers(mut self, headers: RedactedHeaders) -> Self {
         self.headers = headers;
+        self
+    }
+
+    /// Configures a dynamic [`AuthProvider`] used when opening and rotating OTAP streams.
+    #[must_use]
+    pub fn with_auth(mut self, auth: Arc<AuthProvider>) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -687,9 +716,25 @@ impl OtapGrpcExporter {
         F: FnMut(&mut OtapEncoder) -> std::result::Result<BatchArrowRecords, OtapError>,
     {
         let mut guard = slot.lock().await;
+        let mut auth_header = match &self.auth {
+            Some(provider) => Some(provider.current_header().await?),
+            None => None,
+        };
+        let mut auth_refreshed = false;
         let mut backoff = self.initial_backoff;
+        let mut attempt = 0usize;
 
-        for attempt in 0..=self.max_retries {
+        loop {
+            // Proactively reconnect the stream if the dynamic auth token rotated to a newer generation.
+            if let Some(ref hdr) = auth_header
+                && guard
+                    .as_ref()
+                    .is_some_and(|session| session.auth_generation != hdr.generation)
+                && let Some(old_session) = guard.take()
+            {
+                let _ = old_session.close().await;
+            }
+
             let send_res = if let Some(session) = guard.as_mut() {
                 match encode(&mut session.encoder) {
                     Ok(bar) => session.send_and_ack(bar).await,
@@ -704,6 +749,7 @@ impl OtapGrpcExporter {
                             self.channel.clone(),
                             self.grpc_compression,
                             &self.headers,
+                            auth_header.as_ref(),
                             encoder,
                             first_bar,
                             self.connect_timeout,
@@ -728,6 +774,22 @@ impl OtapGrpcExporter {
                     // Always reset the stream after any send/ack error so the next attempt opens
                     // a fresh stream with synchronized Arrow IPC schemas and delta dictionaries.
                     *guard = None;
+
+                    if let OtapError::GrpcStatus(ref status) = err
+                        && status.code() == tonic::Code::Unauthenticated
+                        && !auth_refreshed
+                        && let Some(provider) = &self.auth
+                    {
+                        let failed_gen = auth_header.as_ref().map_or(0, |h| h.generation);
+                        if let Ok(Some(fresh)) =
+                            provider.refresh_on_unauthenticated(failed_gen).await
+                        {
+                            auth_header = Some(fresh);
+                            auth_refreshed = true;
+                            continue;
+                        }
+                    }
+
                     if attempt < self.max_retries && is_otap_error_retryable(&err) {
                         let retry_delay = match &err {
                             OtapError::GrpcStatus(status) => match classify_grpc_status(status) {
@@ -745,14 +807,13 @@ impl OtapGrpcExporter {
                             .into());
                         }
                         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                        attempt += 1;
                         continue;
                     }
                     return Err(err.into());
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Exports an OTLP metrics batch over `ArrowMetricsService`.

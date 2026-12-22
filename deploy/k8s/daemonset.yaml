@@ -43,6 +43,14 @@ spec:
             # explicitly set here so it overrides the image default and can be patched by overlays.
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://otel-collector.observability.svc.cluster.local:4317
+            # For downstream TLS/mTLS, switch OTEL_EXPORTER_OTLP_ENDPOINT to `https://...`,
+            # mount a TLS Secret at /etc/otlp-mmap/tls, and set `OTEL_EXPORTER_OTLP_CERTIFICATE`
+            # (plus `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` / `OTEL_EXPORTER_OTLP_CLIENT_KEY` for mTLS)
+            # or configure `default_tls` / per-signal `tls` directly in `otlp-mmap-collector-config.yaml`.
+          # To inject `OTEL_EXPORTER_OTLP_HEADERS` from a Kubernetes Secret:
+          # envFrom:
+          #   - secretRef:
+          #       name: otlp-downstream-headers
           resources:
             requests:
               cpu: 100m

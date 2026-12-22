@@ -99,6 +99,126 @@ pub struct GrpcTlsConfig {
     pub ca_file: Option<PathBuf>,
     pub cert_file: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
+    pub server_name: Option<String>,
+}
+
+impl GrpcTlsConfig {
+    /// Returns `true` if any TLS-specific setting (custom CA, mTLS identity, or SNI override) is set.
+    #[must_use]
+    pub fn has_tls_options(&self) -> bool {
+        self.ca_file.is_some()
+            || self.cert_file.is_some()
+            || self.key_file.is_some()
+            || self.server_name.is_some()
+    }
+
+    /// Returns `true` if both client certificate and client private key paths are configured.
+    #[must_use]
+    pub fn is_mtls(&self) -> bool {
+        self.cert_file.is_some() && self.key_file.is_some()
+    }
+
+    /// Returns `true` if this TLS configuration combined with `endpoint` uses `https://`.
+    #[must_use]
+    pub fn uses_tls(&self, endpoint: &str) -> bool {
+        crate::transport::normalize_endpoint_with_tls(endpoint.to_owned(), self)
+            .is_ok_and(|ep| ep.starts_with("https://"))
+    }
+}
+
+/// Compiled reloadable bearer token file authentication configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BearerTokenFileAuthConfig {
+    pub path: PathBuf,
+    pub scheme: String,
+    pub header: String,
+    pub refresh_interval: Duration,
+}
+
+/// Supported OAuth 2.0 / RFC 8693 STS grant types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StsGrantType {
+    /// RFC 8693 OAuth 2.0 Token Exchange (`urn:ietf:params:oauth:grant-type:token-exchange`).
+    TokenExchange,
+    /// RFC 6749 / RFC 7523 OAuth 2.0 Client Credentials (`client_credentials`).
+    ClientCredentials,
+}
+
+impl StsGrantType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TokenExchange => "urn:ietf:params:oauth:grant-type:token-exchange",
+            Self::ClientCredentials => "client_credentials",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::TokenExchange => "token-exchange",
+            Self::ClientCredentials => "client_credentials",
+        }
+    }
+}
+
+/// Compiled OAuth 2.0 / RFC 8693 STS token exchange authentication configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StsAuthConfig {
+    pub token_url: String,
+    pub grant_type: StsGrantType,
+    pub subject_token_file: Option<PathBuf>,
+    pub subject_token_type: String,
+    pub requested_token_type: Option<String>,
+    pub audience: Option<String>,
+    pub scope: Option<String>,
+    pub resource: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret_file: Option<PathBuf>,
+    pub client_assertion_file: Option<PathBuf>,
+    pub client_assertion_type: Option<String>,
+    pub impersonation_url: Option<String>,
+    pub tls: GrpcTlsConfig,
+    pub scheme: String,
+    pub header: String,
+    pub timeout: Duration,
+    pub refresh_margin: Duration,
+}
+
+/// Compiled dynamic authentication configuration for a downstream exporter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExporterAuthConfig {
+    BearerTokenFile(BearerTokenFileAuthConfig),
+    Sts(Box<StsAuthConfig>),
+}
+
+impl ExporterAuthConfig {
+    /// Returns the normalized lowercase HTTP/2 metadata header name managed by this auth provider.
+    #[must_use]
+    pub fn header_name(&self) -> &str {
+        match self {
+            Self::BearerTokenFile(cfg) => &cfg.header,
+            Self::Sts(cfg) => &cfg.header,
+        }
+    }
+}
+
+impl fmt::Display for ExporterAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BearerTokenFile(cfg) => {
+                write!(f, "bearer_token_file(header={})", cfg.header)
+            }
+            Self::Sts(cfg) => {
+                write!(
+                    f,
+                    "sts(grant_type={}, header={})",
+                    cfg.grant_type.short_label(),
+                    cfg.header
+                )
+            }
+        }
+    }
 }
 
 /// Per-signal resolved exporter specification (`otlp_grpc` or `otap_grpc`).
@@ -112,6 +232,7 @@ pub struct SignalExporterSpec {
     pub otap_grpc_compression: OtlpCompression,
     pub headers: RedactedHeaders,
     pub tls: GrpcTlsConfig,
+    pub auth: Option<ExporterAuthConfig>,
 }
 
 impl Default for SignalExporterSpec {
@@ -125,6 +246,7 @@ impl Default for SignalExporterSpec {
             otap_grpc_compression: OtlpCompression::Zstd,
             headers: RedactedHeaders::default(),
             tls: GrpcTlsConfig::default(),
+            auth: None,
         }
     }
 }
@@ -1324,10 +1446,23 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         .map(str::to_owned)
         .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
     let default_tls = compile_grpc_tls(
-        "distribution.otlp_mmap.export.default_endpoint",
+        "distribution.otlp_mmap.export.default_tls",
         &default_endpoint,
         None,
-        None,
+        exp_dist.default_tls,
+    )?;
+    let default_headers = compile_headers(Vec::new(), exp_dist.default_headers_list)?;
+    let default_auth = match exp_dist.default_auth {
+        Some(a) => Some(compile_exporter_auth(
+            "distribution.otlp_mmap.export.default_auth",
+            a,
+        )?),
+        None => None,
+    };
+    validate_auth_header_conflict(
+        "distribution.otlp_mmap.export",
+        &default_headers,
+        default_auth.as_ref(),
     )?;
     let default_otlp_compression = parse_otlp_compression(
         exp_dist.default_compression.as_deref(),
@@ -1340,8 +1475,9 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         otlp_compression: default_otlp_compression,
         otap_ipc_compression: default_otap_ipc,
         otap_grpc_compression: default_otap_grpc,
-        headers: RedactedHeaders::default(),
+        headers: default_headers,
         tls: default_tls,
+        auth: default_auth,
     };
     let export_concurrency = exp_dist
         .concurrency
@@ -1444,6 +1580,7 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
                 let (spec, temp_pref, hist_pref) = compile_push_metric_exporter(
                     "meter_provider.readers[0].periodic.exporter",
                     exporter_union,
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     reader_timeout,
@@ -1861,33 +1998,19 @@ fn compile_default_histogram_agg(
 fn compile_headers(
     entries: Vec<schema::NameStringValuePair>,
     headers_list: Option<String>,
-) -> RedactedHeaders {
-    let mut map: Vec<(String, String)> = Vec::new();
-    if let Some(list) = headers_list {
-        for pair in list.split(',') {
-            let pair = pair.trim();
-            if let Some((k, v)) = pair.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                if !key.is_empty() {
-                    map.push((key, v.trim().to_owned()));
-                }
-            }
-        }
+) -> Result<RedactedHeaders> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(list) = headers_list
+        && !list.trim().is_empty()
+    {
+        pairs.extend(crate::transport::parse_otel_header_pairs(&list)?);
     }
-    // `headers` list has higher precedence than `headers_list`.
+    // `headers` list has higher precedence than `headers_list` (validated last-one-wins).
     for h in entries {
-        let key = h.name.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            continue;
-        }
         let val = h.value.unwrap_or_default();
-        if let Some(existing) = map.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = val;
-        } else {
-            map.push((key, val));
-        }
+        pairs.push((h.name, val));
     }
-    RedactedHeaders::new(map)
+    crate::transport::validate_redacted_headers(pairs)
 }
 
 fn compile_grpc_tls(
@@ -1909,6 +2032,7 @@ fn compile_grpc_tls(
     let ca_file = trim_opt(tls.ca_file);
     let cert_file = trim_opt(tls.cert_file);
     let key_file = trim_opt(tls.key_file);
+    let server_name = trim_opt(tls.server_name);
 
     if cert_file.is_some() != key_file.is_some() {
         bail!(
@@ -1916,18 +2040,36 @@ fn compile_grpc_tls(
         );
     }
 
-    let ep_lc = endpoint.trim().to_ascii_lowercase();
+    let cfg = GrpcTlsConfig {
+        insecure,
+        ca_file: ca_file.map(PathBuf::from),
+        cert_file: cert_file.map(PathBuf::from),
+        key_file: key_file.map(PathBuf::from),
+        server_name,
+    };
+
+    let ep_trimmed = endpoint.trim();
+    if let Some((scheme, _)) = ep_trimmed.split_once("://") {
+        let scheme_lc = scheme.to_ascii_lowercase();
+        if scheme_lc != "http" && scheme_lc != "https" {
+            bail!(
+                "{path}: unsupported endpoint scheme '{scheme}' in '{endpoint}' (expected 'http://' or 'https://')"
+            );
+        }
+    }
+
+    let ep_lc = ep_trimmed.to_ascii_lowercase();
     let is_https = ep_lc.starts_with("https://");
     let is_http = ep_lc.starts_with("http://");
-    let has_tls_files = ca_file.is_some() || cert_file.is_some() || key_file.is_some();
+    let has_tls_options = cfg.has_tls_options();
 
     if insecure == Some(true) {
         if is_https {
             bail!("{path}: `tls.insecure: true` conflicts with `https://` endpoint '{endpoint}'");
         }
-        if has_tls_files {
+        if has_tls_options {
             bail!(
-                "{path}.tls: `insecure: true` cannot be combined with `ca_file`, `cert_file`, or `key_file`"
+                "{path}.tls: `insecure: true` cannot be combined with `ca_file`, `cert_file`, `key_file`, or `server_name`"
             );
         }
     }
@@ -1936,25 +2078,223 @@ fn compile_grpc_tls(
             "{path}: `tls.insecure: false` conflicts with plaintext `http://` endpoint '{endpoint}'; use an `https://` endpoint or set `tls.insecure: true`"
         );
     }
-
-    if is_https || has_tls_files || insecure == Some(false) {
+    if is_http && has_tls_options {
         bail!(
-            "{path}: TLS/mTLS downstream transport (`https://`, `tls.ca_file`/`cert_file`/`key_file`, or `tls.insecure: false`) is not enabled in this build yet; use a plaintext `http://` endpoint (with optional `tls.insecure: true`) or build with downstream TLS support"
+            "{path}: TLS options (`ca_file`, `cert_file`, `key_file`, `server_name`) require an `https://` endpoint, got '{endpoint}'"
         );
     }
 
-    Ok(GrpcTlsConfig {
-        insecure,
-        ca_file: ca_file.map(PathBuf::from),
-        cert_file: cert_file.map(PathBuf::from),
-        key_file: key_file.map(PathBuf::from),
-    })
+    Ok(cfg)
+}
+
+fn validate_sts_endpoint_url(
+    field_path: &str,
+    raw_url: &str,
+    tls: &GrpcTlsConfig,
+) -> Result<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        bail!("{field_path}: URL must not be empty");
+    }
+    let parsed = url::Url::parse(trimmed)
+        .with_context(|| format!("{field_path}: invalid URL {trimmed:?}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        bail!(
+            "{field_path}: unsupported URL scheme {scheme:?} in {trimmed:?} (expected \"https\" or explicit insecure \"http\")"
+        );
+    }
+    if parsed.host_str().is_none() {
+        bail!("{field_path}: URL {trimmed:?} must include a host");
+    }
+    if scheme == "http" && tls.insecure != Some(true) {
+        bail!(
+            "{field_path}: plaintext http:// URL {trimmed:?} is rejected by default; use https:// or set `tls.insecure: true` explicitly"
+        );
+    }
+    if scheme == "https" && tls.insecure == Some(true) {
+        bail!("{field_path}: `tls.insecure: true` conflicts with https:// URL {trimmed:?}");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn compile_exporter_auth(
+    path: &str,
+    auth: schema::OtlpMmapExporterAuth,
+) -> Result<ExporterAuthConfig> {
+    match (auth.bearer_token_file, auth.sts) {
+        (Some(_), Some(_)) => {
+            bail!("{path}: specify either `bearer_token_file` or `sts`, not both");
+        }
+        (None, None) => {
+            bail!(
+                "{path}: must specify a supported authentication mechanism (`bearer_token_file` or `sts`)"
+            );
+        }
+        (Some(btf), None) => {
+            let token_path = btf.path.trim();
+            if token_path.is_empty() {
+                bail!("{path}.bearer_token_file.path: path must not be empty");
+            }
+            let header = match btf.header.as_deref() {
+                Some(raw) => crate::auth::validate_auth_header_name(
+                    raw,
+                    &format!("{path}.bearer_token_file.header"),
+                )?,
+                None => "authorization".to_owned(),
+            };
+            let scheme = crate::auth::validate_auth_scheme(
+                btf.scheme,
+                &format!("{path}.bearer_token_file.scheme"),
+            )?;
+            let refresh_ms = btf
+                .refresh_interval_ms
+                .unwrap_or(crate::auth::DEFAULT_BEARER_REFRESH_INTERVAL.as_millis() as u64);
+            if refresh_ms < crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis() as u64 {
+                bail!(
+                    "{path}.bearer_token_file.refresh_interval_ms: must be at least {} ms, got {refresh_ms}",
+                    crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis()
+                );
+            }
+            Ok(ExporterAuthConfig::BearerTokenFile(
+                BearerTokenFileAuthConfig {
+                    path: PathBuf::from(token_path),
+                    scheme,
+                    header,
+                    refresh_interval: Duration::from_millis(refresh_ms),
+                },
+            ))
+        }
+        (None, Some(sts)) => {
+            let trim_opt = |v: Option<String>| -> Option<String> {
+                v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+            };
+            let token_url_raw = sts.token_url.trim().to_owned();
+            let tls = compile_grpc_tls(&format!("{path}.sts"), &token_url_raw, None, sts.tls)?;
+            let token_url =
+                validate_sts_endpoint_url(&format!("{path}.sts.token_url"), &token_url_raw, &tls)?;
+            let impersonation_url = match trim_opt(sts.impersonation_url) {
+                Some(raw) => Some(validate_sts_endpoint_url(
+                    &format!("{path}.sts.impersonation_url"),
+                    &raw,
+                    &tls,
+                )?),
+                None => None,
+            };
+
+            let grant_type = match trim_opt(sts.grant_type).as_deref() {
+                None | Some("urn:ietf:params:oauth:grant-type:token-exchange") => {
+                    StsGrantType::TokenExchange
+                }
+                Some("client_credentials") => StsGrantType::ClientCredentials,
+                Some(other) => bail!(
+                    "{path}.sts.grant_type: unsupported grant_type {other:?} (expected \"urn:ietf:params:oauth:grant-type:token-exchange\" or \"client_credentials\")"
+                ),
+            };
+
+            let subject_token_file = trim_opt(sts.subject_token_file).map(PathBuf::from);
+            let client_secret_file = trim_opt(sts.client_secret_file).map(PathBuf::from);
+            let client_assertion_file = trim_opt(sts.client_assertion_file).map(PathBuf::from);
+
+            if client_secret_file.is_some() && client_assertion_file.is_some() {
+                bail!(
+                    "{path}.sts: `client_secret_file` and `client_assertion_file` are mutually exclusive"
+                );
+            }
+
+            match grant_type {
+                StsGrantType::TokenExchange => {
+                    if subject_token_file.is_none() {
+                        bail!(
+                            "{path}.sts.subject_token_file: required for RFC 8693 token-exchange grant_type"
+                        );
+                    }
+                }
+                StsGrantType::ClientCredentials => {
+                    if client_secret_file.is_none()
+                        && client_assertion_file.is_none()
+                        && !tls.is_mtls()
+                    {
+                        bail!(
+                            "{path}.sts: `client_credentials` grant_type requires `client_secret_file`, `client_assertion_file`, or mTLS (`tls.cert_file` + `tls.key_file`)"
+                        );
+                    }
+                }
+            }
+
+            let subject_token_type = trim_opt(sts.subject_token_type)
+                .unwrap_or_else(|| "urn:ietf:params:oauth:token-type:jwt".to_owned());
+            let client_assertion_type = if client_assertion_file.is_some() {
+                Some(trim_opt(sts.client_assertion_type).unwrap_or_else(|| {
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_owned()
+                }))
+            } else {
+                trim_opt(sts.client_assertion_type)
+            };
+
+            let header = match sts.header.as_deref() {
+                Some(raw) => {
+                    crate::auth::validate_auth_header_name(raw, &format!("{path}.sts.header"))?
+                }
+                None => "authorization".to_owned(),
+            };
+            let scheme =
+                crate::auth::validate_auth_scheme(sts.scheme, &format!("{path}.sts.scheme"))?;
+
+            let timeout_ms = sts.timeout_ms.unwrap_or(10_000);
+            if timeout_ms < 100 {
+                bail!("{path}.sts.timeout_ms: must be at least 100 ms, got {timeout_ms}");
+            }
+            let timeout = Duration::from_millis(timeout_ms.min(120_000));
+            let refresh_margin =
+                Duration::from_secs(sts.refresh_margin_secs.unwrap_or(60).min(86_400));
+
+            Ok(ExporterAuthConfig::Sts(Box::new(StsAuthConfig {
+                token_url,
+                grant_type,
+                subject_token_file,
+                subject_token_type,
+                requested_token_type: trim_opt(sts.requested_token_type),
+                audience: trim_opt(sts.audience),
+                scope: trim_opt(sts.scope),
+                resource: trim_opt(sts.resource),
+                client_id: trim_opt(sts.client_id),
+                client_secret_file,
+                client_assertion_file,
+                client_assertion_type,
+                impersonation_url,
+                tls,
+                scheme,
+                header,
+                timeout,
+                refresh_margin,
+            })))
+        }
+    }
+}
+
+fn validate_auth_header_conflict(
+    path: &str,
+    headers: &RedactedHeaders,
+    auth: Option<&ExporterAuthConfig>,
+) -> Result<()> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    let target = auth.header_name();
+    if headers.entries().iter().any(|(k, _)| k == target) {
+        bail!(
+            "{path}: conflicting authentication configuration: static header {target:?} in `headers`/`headers_list` cannot be combined with dynamic `auth` targeting the same header"
+        );
+    }
+    Ok(())
 }
 
 struct OtlpGrpcCommon {
     endpoint: Option<String>,
     insecure: Option<bool>,
     tls: Option<schema::GrpcTls>,
+    auth: Option<schema::OtlpMmapExporterAuth>,
     timeout: Option<u64>,
     compression: Option<String>,
     headers: Vec<schema::NameStringValuePair>,
@@ -1964,6 +2304,7 @@ struct OtlpGrpcCommon {
 fn compile_otlp_grpc_parts(
     path: &str,
     otlp: OtlpGrpcCommon,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -1984,7 +2325,12 @@ fn compile_otlp_grpc_parts(
         .or(fallback_timeout)
         .unwrap_or_else(|| Duration::from_secs(10));
     let compression = parse_otlp_compression(otlp.compression.as_deref(), OtlpCompression::None)?;
-    let headers = compile_headers(otlp.headers, otlp.headers_list);
+    let headers = compile_headers(otlp.headers, otlp.headers_list)?;
+    let auth = match otlp.auth {
+        Some(a) => Some(compile_exporter_auth(&format!("{path}.otlp_grpc.auth"), a)?),
+        None => default_auth.cloned(),
+    };
+    validate_auth_header_conflict(&format!("{path}.otlp_grpc"), &headers, auth.as_ref())?;
     Ok(SignalExporterSpec {
         protocol: ExportProtocol::Otlp,
         endpoint,
@@ -1994,6 +2340,7 @@ fn compile_otlp_grpc_parts(
         otap_grpc_compression: default_otap_grpc,
         headers,
         tls,
+        auth,
     })
 }
 
@@ -2005,11 +2352,13 @@ struct OtapGrpcCommon {
     headers: Vec<schema::NameStringValuePair>,
     headers_list: Option<String>,
     tls: Option<schema::GrpcTls>,
+    auth: Option<schema::OtlpMmapExporterAuth>,
 }
 
 fn compile_otap_grpc_parts(
     path: &str,
     otap: OtapGrpcCommon,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -2027,7 +2376,12 @@ fn compile_otap_grpc_parts(
     let ipc_compression = parse_ipc_compression(otap.ipc_compression.as_deref(), default_otap_ipc)?;
     let grpc_compression =
         parse_otlp_compression(otap.grpc_compression.as_deref(), default_otap_grpc)?;
-    let headers = compile_headers(otap.headers, otap.headers_list);
+    let headers = compile_headers(otap.headers, otap.headers_list)?;
+    let auth = match otap.auth {
+        Some(a) => Some(compile_exporter_auth(&format!("{path}.otap_grpc.auth"), a)?),
+        None => default_auth.cloned(),
+    };
+    validate_auth_header_conflict(&format!("{path}.otap_grpc"), &headers, auth.as_ref())?;
     Ok(SignalExporterSpec {
         protocol: ExportProtocol::Otap,
         endpoint,
@@ -2037,6 +2391,7 @@ fn compile_otap_grpc_parts(
         otap_grpc_compression: grpc_compression,
         headers,
         tls,
+        auth,
     })
 }
 
@@ -2072,6 +2427,7 @@ fn reject_unsupported_exporters(
 fn compile_push_metric_exporter(
     path: &str,
     union: schema::PushMetricExporter,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -2099,11 +2455,13 @@ fn compile_push_metric_exporter(
                     endpoint: otlp.endpoint,
                     insecure: otlp.insecure,
                     tls: otlp.tls,
+                    auth: otlp.auth,
                     timeout: otlp.timeout,
                     compression: otlp.compression,
                     headers: otlp.headers,
                     headers_list: otlp.headers_list,
                 },
+                default_auth,
                 default_otap_ipc,
                 default_otap_grpc,
                 fallback_timeout,
@@ -2123,7 +2481,9 @@ fn compile_push_metric_exporter(
                     headers: otap.headers,
                     headers_list: otap.headers_list,
                     tls: otap.tls,
+                    auth: otap.auth,
                 },
+                default_auth,
                 default_otap_ipc,
                 default_otap_grpc,
                 fallback_timeout,
@@ -2145,6 +2505,7 @@ struct SignalExporterParts {
 fn compile_signal_exporter(
     path: &str,
     parts: SignalExporterParts,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -2165,11 +2526,13 @@ fn compile_signal_exporter(
                 endpoint: otlp.endpoint,
                 insecure: otlp.insecure,
                 tls: otlp.tls,
+                auth: otlp.auth,
                 timeout: otlp.timeout,
                 compression: otlp.compression,
                 headers: otlp.headers,
                 headers_list: otlp.headers_list,
             },
+            default_auth,
             default_otap_ipc,
             default_otap_grpc,
             fallback_timeout,
@@ -2184,7 +2547,9 @@ fn compile_signal_exporter(
                 headers: otap.headers,
                 headers_list: otap.headers_list,
                 tls: otap.tls,
+                auth: otap.auth,
             },
+            default_auth,
             default_otap_ipc,
             default_otap_grpc,
             fallback_timeout,
@@ -2251,6 +2616,7 @@ fn compile_span_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     timeout,
@@ -2276,6 +2642,7 @@ fn compile_span_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     None,
@@ -2347,6 +2714,7 @@ fn compile_log_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     timeout,
@@ -2372,6 +2740,7 @@ fn compile_log_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     None,

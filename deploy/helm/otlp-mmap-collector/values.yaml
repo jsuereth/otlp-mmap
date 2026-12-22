@@ -53,6 +53,21 @@ collector:
   runAsUser: 10001
   runAsGroup: 10001
   endpoint: http://otel-collector.observability.svc.cluster.local:4317
+  # Explicitly acknowledge plaintext http:// to non-loopback endpoints (`OTEL_EXPORTER_OTLP_INSECURE`).
+  insecure: false
+  # Downstream TLS / mTLS configuration.
+  # Set `collector.endpoint` to `https://...` and reference an existing Kubernetes Secret
+  # containing `ca.crt` (and optionally `tls.crt` + `tls.key` for mTLS).
+  tls:
+    secretName: ""
+    mountPath: /etc/otlp-mmap/tls
+    caCertFile: ""
+    clientCertFile: ""
+    clientKeyFile: ""
+    # Optional TLS SNI / certificate hostname override (`OTLP_MMAP_TLS_SERVER_NAME`).
+    serverName: ""
+  # Optional Kubernetes Secret name containing `OTEL_EXPORTER_OTLP_HEADERS` (injected via `envFrom`).
+  headersSecretName: ""
   # `otap` (Apache Arrow streaming) or `otlp` (standard OTLP/gRPC)
   exportProtocol: otap
   otlpCompression: gzip

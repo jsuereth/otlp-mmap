@@ -48,6 +48,18 @@
         "type"
       ]
     },
+    "GrpcTls": {
+      "type": "object",
+      "properties": {
+        "server_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional TLS SNI / server certificate hostname override when the endpoint host differs from the certificate SAN.\nIf omitted or null, the endpoint host is used.\n"
+        }
+      }
+    },
     "LogRecordExporter": {
       "type": "object",
       "properties": {
@@ -111,6 +123,10 @@
         "tls": {
           "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
           "description": "Configure gRPC TLS/mTLS settings.\n"
+        },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
         }
       }
     },
@@ -169,6 +185,10 @@
           "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
           "description": "Configure gRPC TLS/mTLS settings.\n"
         },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
+        },
         "temporality_preference": {
           "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/ExporterTemporalityPreference",
           "description": "Configure metric aggregation temporality preference.\nIf omitted, SDK-declared temporality (defaulting to cumulative) is preserved.\n"
@@ -191,6 +211,10 @@
             "null"
           ],
           "description": "Compatibility alias alongside tls.insecure for disabling transport security.\nValidated for conflicts with tls.insecure.\n"
+        },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
         }
       }
     },
@@ -206,8 +230,51 @@
             "null"
           ],
           "description": "Compatibility alias alongside tls.insecure for disabling transport security.\nValidated for conflicts with tls.insecure.\n"
+        },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
         }
       }
+    },
+    "OtlpMmapBearerTokenFileAuth": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Reloadable bearer token file authentication (e.g., Kubernetes Secrets Store CSI, projected ServiceAccount tokens, Vault Agent, SPIRE, or cron-refreshed token files).\n",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to the file containing the authentication token (follows symlinks such as Kubernetes ..data/ mounts; max 64 KiB).\nProperty is required and must be non-null.\n"
+        },
+        "scheme": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional authentication scheme prefix prepended before the token (e.g., \"Bearer\").\nSet to an empty string (\"\") to send the raw token without a scheme prefix.\nIf omitted or null, \"Bearer\" is used.\n"
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Target HTTP/2 gRPC metadata header name (case-insensitive, normalized to lowercase).\nIf omitted or null, \"authorization\" is used.\n"
+        },
+        "refresh_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1000,
+          "description": "Interval (in milliseconds) to re-check the token file for rotations (minimum 1000).\nIf omitted or null, 60000 is used.\n"
+        }
+      },
+      "required": [
+        "path"
+      ]
     },
     "OtlpMmapDistribution": {
       "type": [
@@ -295,6 +362,21 @@
           ],
           "description": "Default OTLP/gRPC compression (none, gzip, zstd).\nIf omitted or null, none is used.\n"
         },
+        "default_headers_list": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default comma-separated key=value gRPC metadata headers (percent-decoded per the OpenTelemetry/W3C Baggage specification) when a reader/processor omits an explicit exporter.\nIf omitted or null, no default headers are attached.\n"
+        },
+        "default_tls": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
+          "description": "Default gRPC TLS/mTLS settings when a reader/processor omits an explicit exporter.\nIf omitted or null, system trust roots are used for https:// endpoints.\n"
+        },
+        "default_auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Default dynamic downstream authentication applied to signal exporters unless overridden by an exporter's own auth block.\nIf omitted or null, no dynamic authentication is used.\n"
+        },
         "otap_ipc_compression": {
           "type": [
             "string",
@@ -341,6 +423,159 @@
           "description": "Maximum export retry attempts per batch (clamped to 0..=32).\nIf omitted or null, 3 is used.\n"
         }
       }
+    },
+    "OtlpMmapExporterAuth": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Dynamic authentication settings for a downstream OTLP/gRPC or OTAP/gRPC exporter.\nExactly one authentication mechanism (`bearer_token_file` or `sts`) must be configured.\n",
+      "properties": {
+        "bearer_token_file": {
+          "$ref": "#/$defs/OtlpMmapBearerTokenFileAuth",
+          "description": "Authenticate using a periodically reloaded token file on disk.\n"
+        },
+        "sts": {
+          "$ref": "#/$defs/OtlpMmapStsAuth",
+          "description": "Authenticate using OAuth 2.0 / RFC 8693 Security Token Service (STS) token exchange or client credentials.\n"
+        }
+      }
+    },
+    "OtlpMmapStsAuth": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "General OAuth 2.0 / RFC 8693 Security Token Service (STS) token exchange and client credentials authentication (including RFC 7523 JWT client assertions and optional token impersonation).\n",
+      "properties": {
+        "token_url": {
+          "type": "string",
+          "description": "HTTPS token endpoint URL (http:// is rejected unless tls.insecure is explicitly true).\nProperty is required and must be non-null.\n"
+        },
+        "grant_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "OAuth 2.0 grant type: \"urn:ietf:params:oauth:grant-type:token-exchange\" (RFC 8693, default) or \"client_credentials\" (RFC 6749 / RFC 7523).\n"
+        },
+        "subject_token_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Path to the subject token file re-read on each exchange (required for RFC 8693 token-exchange; follows symlinks such as Kubernetes projected ServiceAccount tokens).\n"
+        },
+        "subject_token_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "RFC 8693 subject_token_type URI.\nIf omitted or null, \"urn:ietf:params:oauth:token-type:jwt\" is used.\n"
+        },
+        "requested_token_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional RFC 8693 requested_token_type URI (for example, \"urn:ietf:params:oauth:token-type:access_token\").\n"
+        },
+        "audience": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional target audience parameter sent in the token request.\n"
+        },
+        "scope": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional space-delimited OAuth 2.0 scope string sent in the token request (and impersonation request when impersonation_url is set).\n"
+        },
+        "resource": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional RFC 8707 / RFC 8693 target resource URI.\n"
+        },
+        "client_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional OAuth 2.0 client_id.\n"
+        },
+        "client_secret_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional path to a file containing the OAuth 2.0 client_secret (re-read on each exchange; mutually exclusive with client_assertion_file).\n"
+        },
+        "client_assertion_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional path to a file containing an RFC 7523 JWT client assertion (re-read on each exchange; mutually exclusive with client_secret_file).\n"
+        },
+        "client_assertion_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional RFC 7523 client_assertion_type URI.\nIf omitted or null when client_assertion_file is set, \"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\" is used.\n"
+        },
+        "impersonation_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional secondary HTTPS endpoint URL to exchange the STS access token for an impersonated short-lived access token (http:// is rejected unless tls.insecure is explicitly true).\n"
+        },
+        "tls": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
+          "description": "Optional TLS/mTLS configuration (custom CA, client cert/key, server_name, or explicit insecure opt-in) for token_url and impersonation_url.\n"
+        },
+        "scheme": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional authentication scheme prefix prepended before the access token (e.g., \"Bearer\").\nSet to \"\" to send the raw token without a scheme prefix.\nIf omitted or null, \"Bearer\" is used.\n"
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Target HTTP/2 gRPC metadata header name (case-insensitive, normalized to lowercase).\nIf omitted or null, \"authorization\" is used.\n"
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100,
+          "description": "Timeout (in milliseconds) for each STS / impersonation HTTP request (minimum 100).\nIf omitted or null, 10000 is used.\n"
+        },
+        "refresh_margin_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Seconds before token expiration to proactively refresh the access token.\nIf omitted or null, 60 is used.\n"
+        }
+      },
+      "required": [
+        "token_url"
+      ]
     },
     "OtlpMmapInput": {
       "type": [

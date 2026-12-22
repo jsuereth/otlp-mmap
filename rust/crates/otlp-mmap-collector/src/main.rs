@@ -3,7 +3,8 @@
 use anyhow::Result;
 use clap::Parser;
 use otlp_mmap_collector::{
-    DEFAULT_CONFIG_YAML, load_config_from_path, load_default_config, run_collector,
+    AuthProvider, DEFAULT_CONFIG_YAML, load_config_from_path, load_default_config, run_collector,
+    transport::validate_exporter_transport,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,6 +58,39 @@ async fn main() -> Result<()> {
     let l_exp = cfg.effective_logs_exporter();
 
     if args.validate_config {
+        validate_exporter_transport(
+            &m_exp.endpoint,
+            &m_exp.tls,
+            &m_exp.headers,
+            &m_exp.protocol.to_string(),
+        )?;
+        if let Some(ref auth) = m_exp.auth {
+            AuthProvider::validate_offline(auth)?;
+        }
+        validate_exporter_transport(
+            &t_exp.endpoint,
+            &t_exp.tls,
+            &t_exp.headers,
+            &t_exp.protocol.to_string(),
+        )?;
+        if let Some(ref auth) = t_exp.auth {
+            AuthProvider::validate_offline(auth)?;
+        }
+        validate_exporter_transport(
+            &l_exp.endpoint,
+            &l_exp.tls,
+            &l_exp.headers,
+            &l_exp.protocol.to_string(),
+        )?;
+        if let Some(ref auth) = l_exp.auth {
+            AuthProvider::validate_offline(auth)?;
+        }
+
+        let fmt_auth = |a: &Option<otlp_mmap_collector::ExporterAuthConfig>| -> String {
+            a.as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string)
+        };
+
         println!("Configuration valid.");
         println!(
             "  source: {}",
@@ -82,25 +116,34 @@ async fn main() -> Result<()> {
             cfg.shutdown_drain_grace.as_millis()
         );
         println!(
-            "  metrics_exporter: {} -> {} (headers: {}, interval_ms: {}, views: {})",
+            "  metrics_exporter: {} -> {} (tls: {}, mtls: {}, headers: {}, auth: {}, interval_ms: {}, views: {})",
             m_exp.protocol,
             m_exp.endpoint,
+            m_exp.tls.uses_tls(&m_exp.endpoint),
+            m_exp.tls.is_mtls(),
             m_exp.headers,
+            fmt_auth(&m_exp.auth),
             cfg.metric_interval.as_millis(),
             cfg.views.views.len()
         );
         println!(
-            "  traces_exporter:  {} -> {} (headers: {}, flush_ms: {})",
+            "  traces_exporter:  {} -> {} (tls: {}, mtls: {}, headers: {}, auth: {}, flush_ms: {})",
             t_exp.protocol,
             t_exp.endpoint,
+            t_exp.tls.uses_tls(&t_exp.endpoint),
+            t_exp.tls.is_mtls(),
             t_exp.headers,
+            fmt_auth(&t_exp.auth),
             cfg.effective_trace_flush_interval().as_millis()
         );
         println!(
-            "  logs_exporter:    {} -> {} (headers: {}, flush_ms: {}, logger_rules: {})",
+            "  logs_exporter:    {} -> {} (tls: {}, mtls: {}, headers: {}, auth: {}, flush_ms: {}, logger_rules: {})",
             l_exp.protocol,
             l_exp.endpoint,
+            l_exp.tls.uses_tls(&l_exp.endpoint),
+            l_exp.tls.is_mtls(),
             l_exp.headers,
+            fmt_auth(&l_exp.auth),
             cfg.effective_log_flush_interval().as_millis(),
             cfg.logger_configurator.rules.len()
         );
@@ -112,6 +155,11 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+
+    let fmt_auth = |a: &Option<otlp_mmap_collector::ExporterAuthConfig>| -> String {
+        a.as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    };
 
     tracing::info!(
         config = ?args.config,
@@ -126,11 +174,20 @@ async fn main() -> Result<()> {
         sigbus_guard = cfg.enable_sigbus_guard,
         metrics_endpoint = %m_exp.endpoint,
         metrics_protocol = %m_exp.protocol,
+        metrics_tls = m_exp.tls.uses_tls(&m_exp.endpoint),
+        metrics_mtls = m_exp.tls.is_mtls(),
         metrics_headers = %m_exp.headers,
+        metrics_auth = %fmt_auth(&m_exp.auth),
         traces_endpoint = %t_exp.endpoint,
         traces_protocol = %t_exp.protocol,
+        traces_tls = t_exp.tls.uses_tls(&t_exp.endpoint),
+        traces_mtls = t_exp.tls.is_mtls(),
+        traces_auth = %fmt_auth(&t_exp.auth),
         logs_endpoint = %l_exp.endpoint,
         logs_protocol = %l_exp.protocol,
+        logs_tls = l_exp.tls.uses_tls(&l_exp.endpoint),
+        logs_mtls = l_exp.tls.is_mtls(),
+        logs_auth = %fmt_auth(&l_exp.auth),
         metric_ms = cfg.metric_interval.as_millis(),
         shutdown_drain_grace_ms = cfg.shutdown_drain_grace.as_millis(),
         trace_flush_ms = cfg.effective_trace_flush_interval().as_millis(),

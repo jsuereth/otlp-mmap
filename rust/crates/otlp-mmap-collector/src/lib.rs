@@ -3,6 +3,7 @@
 //! `otlp-mmap-collector`: Zero-allocation OTLP-MMAP v2 collector daemon with OTLP/gRPC and
 //! OTAP (OpenTelemetry with Apache Arrow) exporters.
 
+pub mod auth;
 pub mod compact;
 pub mod config;
 pub mod convert;
@@ -13,10 +14,14 @@ pub mod otap;
 pub mod otap_views;
 pub mod pipeline;
 pub mod traces;
+pub mod transport;
 
+pub use auth::{AuthProvider, CachedAuthHeader};
 pub use compact::{CompactLogsBatch, CompactTracesBatch};
 pub use config::{
-    DEFAULT_CONFIG_YAML, load_config_from_path, load_default_config, parse_config_str,
+    BearerTokenFileAuthConfig, DEFAULT_CONFIG_YAML, ExporterAuthConfig, GrpcTlsConfig,
+    RedactedHeaders, SignalExporterSpec, StsAuthConfig, StsGrantType, load_config_from_path,
+    load_default_config, parse_config_str,
 };
 pub use exporter::{ExportProtocol, OtlpCompression, OtlpGrpcExporter, TelemetryExporter};
 pub use logs::EventCollector;
@@ -29,3 +34,4 @@ pub use pipeline::{
     run_collector,
 };
 pub use traces::ActiveSpans;
+pub use transport::PemKind;
