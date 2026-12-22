@@ -57,6 +57,10 @@ inline DrainedMmapSnapshot drain_mmap_file(const std::string& path, bool advance
         ::close(fd);
         throw ProtocolError("Mmap file size invalid or too small to drain");
     }
+    if (static_cast<uint64_t>(st.st_size) > MAX_FILE_SIZE) {
+        ::close(fd);
+        throw ProtocolError("Mmap file exceeds MAX_FILE_SIZE (256 MiB)");
+    }
     size_t file_len = static_cast<size_t>(st.st_size);
     int prot = advance_heads ? (PROT_READ | PROT_WRITE) : PROT_READ;
     void* ptr = ::mmap(nullptr, file_len, prot, MAP_SHARED, fd, 0);
@@ -74,22 +78,35 @@ inline DrainedMmapSnapshot drain_mmap_file(const std::string& path, bool advance
         }
     } cleanup{ptr, file_len, fd};
 
+    // SAFETY: All reads from `MAP_SHARED` memory below use either Acquire-ordered atomic control
+    // loads (`producer_state`, `dict_end`, `entry_len`, `avail_tail`, `raw_len`) or relaxed-atomic
+    // snapshot copies (`copy_from_shm_relaxed`) into consumer-private buffers BEFORE validation
+    // and decoding (OTLP_MMAP_SPEC.md §2.2.7 & §3.1 step 4). This prevents both C++20 data-race UB
+    // and TOCTOU corruption under concurrent adversarial producer mutation.
     uint8_t* base = static_cast<uint8_t*>(ptr);
     DrainedMmapSnapshot snap;
-    snap.header = decode_file_header(base, file_len);
+
+    // Acquire-load `producer_state` BEFORE copying File Header CL0 and Lane Directory bytes
+    // (guarantees Acquire-Release visibility on weakly-ordered architectures like ARM64).
+    (void)atomic_u32_at(base, 72).load(std::memory_order_acquire);
+    std::array<uint8_t, FIRST_LANE_OFFSET> hdr_snap{};
+    copy_from_shm_relaxed(base, file_len, 0, hdr_snap.data(), hdr_snap.size());
+
+    snap.header = decode_file_header(hdr_snap.data(), hdr_snap.size());
 
     bool has_staged = (snap.header.feature_flags & FeatureFlags::HAS_MMAP_STAGED_SOA) != 0;
 
-    // Decode Lane Directory
+    // Decode Lane Directory from private snapshot
     for (size_t i = 0; i < NUM_LANES; ++i) {
-        snap.lanes[i] = decode_lane_descriptor(base + LANE_DIR_OFFSET + i * LANE_DESC_SIZE,
-                                               LANE_DESC_SIZE);
+        snap.lanes[i] = decode_lane_descriptor(
+            hdr_snap.data() + LANE_DIR_OFFSET + i * LANE_DESC_SIZE, LANE_DESC_SIZE);
     }
 
-    // Validate overflow-safe region bounds and pairwise non-overlap
+    // Validate overflow-safe region bounds, hard ceilings (MAX_FILE_SIZE, MAX_TOTAL_RING_BYTES),
+    // and pairwise non-overlap.
     validate_file_layout(snap.header, snap.lanes, static_cast<uint64_t>(file_len));
 
-    // Read Dictionary v2 entries
+    // Read Dictionary v2 entries via relaxed-atomic snapshot copies
     uint64_t dict_end =
         atomic_u64_at(base, snap.header.dict_offset + 0).load(std::memory_order_acquire);
     uint64_t dict_total_end = 0;
@@ -99,23 +116,35 @@ inline DrainedMmapSnapshot drain_mmap_file(const std::string& path, bool advance
         throw ProtocolError("dict_end out of bounds");
     }
     uint64_t dpos = DICT_HEADER_SIZE;
+    std::vector<uint8_t> dict_entry_snap;
     while (dpos < dict_end) {
         if ((dpos % 8) != 0 || dict_end - dpos < DICT_ENTRY_HEADER_SIZE ||
             dpos > std::numeric_limits<uint32_t>::max()) {
             throw ProtocolError("Corrupt dictionary entry alignment or offset");
         }
-        uint8_t* ep = base + snap.header.dict_offset + dpos;
-        uint32_t elen = atomic_u32_at(ep, 0).load(std::memory_order_acquire);
+        size_t abs_ep = static_cast<size_t>(snap.header.dict_offset + dpos);
+        uint32_t elen = atomic_u32_at(base, abs_ep).load(std::memory_order_acquire);
         uint64_t aligned_elen = align_up_checked(static_cast<uint64_t>(elen), 8);
-        if (elen < DICT_ENTRY_HEADER_SIZE || static_cast<uint64_t>(elen) > dict_end - dpos ||
-            aligned_elen > dict_end - dpos) {
+        if (elen < DICT_ENTRY_HEADER_SIZE || elen > MAX_DICT_ENTRY_BYTES ||
+            static_cast<uint64_t>(elen) > dict_end - dpos || aligned_elen > dict_end - dpos) {
             throw ProtocolError("Corrupt dictionary entry_len");
+        }
+        // Snapshot the entire dictionary entry into private memory once before decoding, and
+        // pin the Acquire-loaded `elen` into bytes [0..4] to eliminate TOCTOU on `entry_len`.
+        dict_entry_snap.resize(elen);
+        put_u32_le(dict_entry_snap.data(), elen);
+        if (elen > 4) {
+            copy_from_shm_relaxed(base, file_len, abs_ep + 4, dict_entry_snap.data() + 4, elen - 4);
         }
         DrainedDictEntry de;
         de.ref = static_cast<uint32_t>(dpos);
-        de.entry = decode_dict_entry(ep, elen);
+        de.entry = decode_dict_entry(dict_entry_snap.data(), elen);
         snap.dict_entries.push_back(std::move(de));
-        dpos += aligned_elen;
+        uint64_t next_dpos = 0;
+        if (!checked_add_u64(dpos, aligned_elen, next_dpos)) {
+            throw ProtocolError("Dictionary offset overflow");
+        }
+        dpos = next_dpos;
     }
 
     // Drain each lane (SPSC shards + MPSC overflow shard)
@@ -146,51 +175,77 @@ inline DrainedMmapSnapshot drain_mmap_file(const std::string& path, bool advance
                     throw ProtocolError("SPSC shard out of bounds");
                 }
                 uint64_t start_head =
-                    atomic_u64_at(base, sh_off + 0).load(std::memory_order_relaxed);
+                    atomic_u64_at(base, sh_off + 0).load(std::memory_order_acquire);
                 uint64_t cur = start_head;
                 uint64_t avail_tail =
                     atomic_u64_at(base, sh_off + 64).load(std::memory_order_acquire);
                 if ((cur % 8) != 0) {
                     throw ProtocolError("Unaligned SPSC head");
                 }
-                if (avail_tail > cur && (avail_tail - cur) > cap) {
+                if (avail_tail < cur) {
+                    throw ProtocolError("SPSC tail regressed below head");
+                }
+                if ((avail_tail - cur) > cap) {
                     throw ProtocolError("SPSC avail_tail exceeds head + capacity");
                 }
-                const uint8_t* data = base + sh_off + SPSC_HEADER_SIZE;
+                uint8_t* data = base + sh_off + SPSC_HEADER_SIZE;
 
                 while (cur < avail_tail) {
                     size_t off = static_cast<size_t>(cur & mask);
                     if ((off % 8) != 0 || off + FRAME_HEADER_SIZE > cap) {
                         throw ProtocolError("Unaligned or out-of-bounds SPSC frame header");
                     }
-                    int32_t frame_len = get_i32_le(data + off);
-                    uint8_t codec_id = data[off + 4];
-                    uint8_t signal_kind = data[off + 5];
-                    if (frame_len < static_cast<int32_t>(FRAME_HEADER_SIZE) ||
-                        static_cast<uint32_t>(frame_len) > ld.max_frame_size) {
+                    std::array<uint8_t, FRAME_HEADER_SIZE> env{};
+                    copy_from_shm_relaxed(data, static_cast<size_t>(cap), off, env.data(),
+                                          FRAME_HEADER_SIZE);
+                    int32_t frame_len = get_i32_le(env.data());
+                    uint8_t codec_id = env[4];
+                    uint8_t signal_kind = env[5];
+                    uint16_t frame_flags = get_u16_le(env.data() + 6);
+                    if (frame_flags != 0) {
+                        throw ProtocolError("Non-zero SPSC frame_flags");
+                    }
+                    if (frame_len < static_cast<int32_t>(FRAME_HEADER_SIZE)) {
                         throw ProtocolError("Invalid SPSC frame_len");
                     }
                     if (codec_id == CodecId::WRAP_PADDING) {
                         uint64_t pad_len = static_cast<uint64_t>(frame_len);
-                        if ((pad_len % 8) != 0 || off + pad_len > cap ||
-                            pad_len > (avail_tail - cur)) {
+                        uint64_t next_cur = 0;
+                        if ((pad_len % 8) != 0 || off + pad_len != cap ||
+                            pad_len > (avail_tail - cur) ||
+                            !checked_add_u64(cur, pad_len, next_cur)) {
                             throw ProtocolError("Invalid SPSC WRAP_PADDING length");
                         }
-                        cur += pad_len;
+                        cur = next_cur;
                         continue;
                     }
+                    if (static_cast<uint32_t>(frame_len) > ld.max_frame_size) {
+                        throw ProtocolError("Invalid SPSC frame_len");
+                    }
                     uint64_t aligned_len = align_up_checked(static_cast<uint64_t>(frame_len), 8);
+                    uint64_t next_cur = 0;
                     if (aligned_len > ld.max_frame_size || off + aligned_len > cap ||
-                        aligned_len > (avail_tail - cur)) {
+                        aligned_len > (avail_tail - cur) ||
+                        !checked_add_u64(cur, aligned_len, next_cur)) {
                         throw ProtocolError("SPSC frame extends past shard or avail_tail");
                     }
+                    // Snapshot payload bytes ONCE into private `raw_frame` and derive `payload`
+                    // from `raw_frame` so there is zero double-read TOCTOU.
                     DrainedFrame df;
                     df.codec_id = codec_id;
                     df.signal_kind = signal_kind;
-                    df.raw_frame.assign(data + off, data + off + aligned_len);
-                    df.payload.assign(data + off + FRAME_HEADER_SIZE, data + off + frame_len);
+                    df.raw_frame.resize(static_cast<size_t>(aligned_len));
+                    std::memcpy(df.raw_frame.data(), env.data(), FRAME_HEADER_SIZE);
+                    if (aligned_len > FRAME_HEADER_SIZE) {
+                        copy_from_shm_relaxed(data, static_cast<size_t>(cap),
+                                              off + FRAME_HEADER_SIZE,
+                                              df.raw_frame.data() + FRAME_HEADER_SIZE,
+                                              static_cast<size_t>(aligned_len) - FRAME_HEADER_SIZE);
+                    }
+                    df.payload.assign(df.raw_frame.begin() + FRAME_HEADER_SIZE,
+                                      df.raw_frame.begin() + frame_len);
                     frames.push_back(std::move(df));
-                    cur += aligned_len;
+                    cur = next_cur;
                 }
 
                 if (advance_heads && cur > start_head) {
@@ -212,7 +267,7 @@ inline DrainedMmapSnapshot drain_mmap_file(const std::string& path, bool advance
                 throw ProtocolError("MPSC shard out of bounds");
             }
             uint64_t start_head =
-                atomic_u64_at(base, mpsc_off + 64).load(std::memory_order_relaxed);
+                atomic_u64_at(base, mpsc_off + 64).load(std::memory_order_acquire);
             if ((start_head % 8) != 0) {
                 throw ProtocolError("Unaligned MPSC head");
             }
@@ -225,17 +280,21 @@ inline DrainedMmapSnapshot drain_mmap_file(const std::string& path, bool advance
             auto zero_and_advance = [&](uint64_t from, uint64_t to) {
                 if (!advance_heads || to <= from) return;
                 uint64_t span = to - from;
+                // SAFETY: Relaxed-atomic zeroing strictly precedes `MPSC_HEAD.store(Release)`,
+                // eliminating C++20 data-race UB even under adversarial concurrent mutation.
                 if (span >= cap) {
-                    std::memset(data, 0, static_cast<size_t>(cap));
+                    zero_shm_relaxed(data, static_cast<size_t>(cap), 0, static_cast<size_t>(cap));
                 } else {
                     size_t start_off = static_cast<size_t>(from & mask);
                     size_t end_off = static_cast<size_t>(to & mask);
                     if (start_off < end_off) {
-                        std::memset(data + start_off, 0, end_off - start_off);
+                        zero_shm_relaxed(data, static_cast<size_t>(cap), start_off,
+                                         end_off - start_off);
                     } else {
-                        std::memset(data + start_off, 0, static_cast<size_t>(cap) - start_off);
+                        zero_shm_relaxed(data, static_cast<size_t>(cap), start_off,
+                                         static_cast<size_t>(cap) - start_off);
                         if (end_off > 0) {
-                            std::memset(data, 0, end_off);
+                            zero_shm_relaxed(data, static_cast<size_t>(cap), 0, end_off);
                         }
                     }
                 }
@@ -262,46 +321,70 @@ inline DrainedMmapSnapshot drain_mmap_file(const std::string& path, bool advance
                     // Widen to int64_t before negation to prevent INT32_MIN signed-overflow UB
                     uint64_t skip_len =
                         static_cast<uint64_t>(-static_cast<int64_t>(raw_len));
+                    uint64_t next_cur = 0;
                     if (skip_len < FRAME_HEADER_SIZE || (skip_len % 8) != 0 ||
                         skip_len > ld.max_frame_size || off + skip_len > cap ||
-                        skip_len > (cap - total_drained)) {
+                        skip_len > (cap - total_drained) ||
+                        !checked_add_u64(cur, skip_len, next_cur)) {
                         throw ProtocolError("Invalid MPSC negative reservation length");
                     }
                     if (snap.header.producer_state == ProducerState::CLOSED) {
-                        cur += skip_len;
+                        cur = next_cur;
                         total_drained += skip_len;
                         continue;
                     }
                     break;
                 }
-                if (raw_len < static_cast<int32_t>(FRAME_HEADER_SIZE) ||
-                    static_cast<uint32_t>(raw_len) > ld.max_frame_size) {
+                if (raw_len < static_cast<int32_t>(FRAME_HEADER_SIZE)) {
                     throw ProtocolError("Invalid MPSC frame_len");
                 }
-                uint8_t codec_id = data[off + 4];
-                uint8_t signal_kind = data[off + 5];
+                std::array<uint8_t, 4> hdr_tail{};
+                copy_from_shm_relaxed(data, static_cast<size_t>(cap), off + 4, hdr_tail.data(), 4);
+                uint8_t codec_id = hdr_tail[0];
+                uint8_t signal_kind = hdr_tail[1];
+                uint16_t frame_flags = get_u16_le(hdr_tail.data() + 2);
+                if (frame_flags != 0) {
+                    throw ProtocolError("Non-zero MPSC frame_flags");
+                }
                 if (codec_id == CodecId::WRAP_PADDING) {
                     uint64_t pad_len = static_cast<uint64_t>(raw_len);
-                    if ((pad_len % 8) != 0 || off + pad_len > cap ||
-                        pad_len > (cap - total_drained)) {
+                    uint64_t next_cur = 0;
+                    if ((pad_len % 8) != 0 || off + pad_len != cap ||
+                        pad_len > (cap - total_drained) ||
+                        !checked_add_u64(cur, pad_len, next_cur)) {
                         throw ProtocolError("Invalid MPSC WRAP_PADDING length");
                     }
-                    cur += pad_len;
+                    cur = next_cur;
                     total_drained += pad_len;
                     continue;
                 }
+                if (static_cast<uint32_t>(raw_len) > ld.max_frame_size) {
+                    throw ProtocolError("Invalid MPSC frame_len");
+                }
                 uint64_t aligned_len = align_up_checked(static_cast<uint64_t>(raw_len), 8);
+                uint64_t next_cur = 0;
                 if (aligned_len > ld.max_frame_size || off + aligned_len > cap ||
-                    aligned_len > (cap - total_drained)) {
+                    aligned_len > (cap - total_drained) ||
+                    !checked_add_u64(cur, aligned_len, next_cur)) {
                     throw ProtocolError("MPSC frame extends past shard boundary");
                 }
+                // Snapshot payload bytes ONCE into private `raw_frame` and derive `payload`
+                // from `raw_frame` so there is zero double-read TOCTOU.
                 DrainedFrame df;
                 df.codec_id = codec_id;
                 df.signal_kind = signal_kind;
-                df.raw_frame.assign(data + off, data + off + aligned_len);
-                df.payload.assign(data + off + FRAME_HEADER_SIZE, data + off + raw_len);
+                df.raw_frame.resize(static_cast<size_t>(aligned_len));
+                put_i32_le(df.raw_frame.data(), raw_len);
+                std::memcpy(df.raw_frame.data() + 4, hdr_tail.data(), 4);
+                if (aligned_len > FRAME_HEADER_SIZE) {
+                    copy_from_shm_relaxed(data, static_cast<size_t>(cap), off + FRAME_HEADER_SIZE,
+                                          df.raw_frame.data() + FRAME_HEADER_SIZE,
+                                          static_cast<size_t>(aligned_len) - FRAME_HEADER_SIZE);
+                }
+                df.payload.assign(df.raw_frame.begin() + FRAME_HEADER_SIZE,
+                                  df.raw_frame.begin() + raw_len);
                 frames.push_back(std::move(df));
-                cur += aligned_len;
+                cur = next_cur;
                 total_drained += aligned_len;
             }
 

@@ -950,6 +950,9 @@ class MmapWriter {
             static_cast<uint64_t>(st.st_size) > std::numeric_limits<size_t>::max()) {
             throw ProtocolError("Attached mmap file size invalid or too small");
         }
+        if (static_cast<uint64_t>(st.st_size) > MAX_FILE_SIZE) {
+            throw ProtocolError("Attached mmap file exceeds MAX_FILE_SIZE (256 MiB)");
+        }
         mapped_len_ = static_cast<size_t>(st.st_size);
         void* ptr = ::mmap(nullptr, mapped_len_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
         if (ptr == MAP_FAILED) {
@@ -957,17 +960,25 @@ class MmapWriter {
         }
         base_ = static_cast<uint8_t*>(ptr);
 
-        // Wait for INIT -> ACTIVE transition (bounded)
+        // Wait for INIT -> ACTIVE transition (bounded) with Acquire ordering BEFORE snapshotting
+        // header & lane directory bytes (OTLP_MMAP_SPEC.md §3.1 step 4).
         for (int attempt = 0; attempt < 200; ++attempt) {
-            if (std::memcmp(base_, MAGIC, 8) == 0 &&
-                atomic_u32_at(base_, 72).load(std::memory_order_acquire) >=
-                    ProducerState::ACTIVE) {
-                break;
+            uint32_t state = atomic_u32_at(base_, 72).load(std::memory_order_acquire);
+            if (state >= ProducerState::ACTIVE) {
+                uint8_t magic_snap[8]{};
+                copy_from_shm_relaxed(base_, mapped_len_, 0, magic_snap, 8);
+                if (std::memcmp(magic_snap, MAGIC, 8) == 0) {
+                    break;
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
-        auto hdr = decode_file_header(base_, mapped_len_);
+        // Snapshot [0 .. FIRST_LANE_OFFSET) atomically into private stack memory to prevent TOCTOU.
+        std::array<uint8_t, FIRST_LANE_OFFSET> hdr_snap{};
+        copy_from_shm_relaxed(base_, mapped_len_, 0, hdr_snap.data(), hdr_snap.size());
+
+        auto hdr = decode_file_header(hdr_snap.data(), hdr_snap.size());
         if (hdr.producer_state == ProducerState::INIT) {
             throw ProtocolError("Attached file remained in INIT state");
         }
@@ -980,11 +991,11 @@ class MmapWriter {
 
         std::array<LaneDescriptorData, NUM_LANES> descs{};
         for (size_t i = 0; i < NUM_LANES; ++i) {
-            descs[i] = decode_lane_descriptor(base_ + LANE_DIR_OFFSET + i * LANE_DESC_SIZE,
-                                              LANE_DESC_SIZE);
+            descs[i] = decode_lane_descriptor(
+                hdr_snap.data() + LANE_DIR_OFFSET + i * LANE_DESC_SIZE, LANE_DESC_SIZE);
         }
 
-        // Validate overflow-safe region bounds and non-overlap before any dereference
+        // Validate overflow-safe region bounds, hard ceilings, and non-overlap before any dereference.
         validate_file_layout(hdr, descs, static_cast<uint64_t>(mapped_len_));
 
         for (size_t i = 0; i < NUM_LANES; ++i) {
@@ -1001,6 +1012,21 @@ class MmapWriter {
                     throw ProtocolError("SPSC shard stride overflow during attach");
                 }
                 lanes_[i].spsc_shard_stride = align_up_checked(raw_stride, 64);
+
+                // Validate 8-byte alignment of every SPSC shard's head and tail cursors on attach
+                // so wraparound padding can never write 4 bytes OOB when remaining < 8.
+                for (uint32_t s = 0; s < d.num_spsc_shards; ++s) {
+                    size_t sh_off = static_cast<size_t>(
+                        d.spsc_base_offset +
+                        static_cast<uint64_t>(s) * lanes_[i].spsc_shard_stride);
+                    uint64_t sh_head =
+                        atomic_u64_at(base_, sh_off + 0).load(std::memory_order_acquire);
+                    uint64_t sh_tail =
+                        atomic_u64_at(base_, sh_off + 64).load(std::memory_order_acquire);
+                    if ((sh_head % 8) != 0 || (sh_tail % 8) != 0) {
+                        throw ProtocolError("Unaligned SPSC head or tail cursor on attach");
+                    }
+                }
             } else {
                 lanes_[i].spsc_shard_stride = 0;
             }
@@ -1008,6 +1034,17 @@ class MmapWriter {
             lanes_[i].mpsc_capacity = d.mpsc_capacity;
             lanes_[i].max_frame_size = d.max_frame_size;
             lanes_[i].default_codec = d.default_codec;
+
+            // Validate 8-byte alignment of MPSC head and tail cursors on attach so wraparound
+            // padding can never write OOB and `atomic_i32_at(data, off)` is strictly aligned.
+            uint64_t mpsc_head =
+                atomic_u64_at(base_, d.mpsc_offset + 64).load(std::memory_order_acquire);
+            uint64_t mpsc_tail =
+                atomic_u64_at(base_, d.mpsc_offset + 128).load(std::memory_order_acquire);
+            if ((mpsc_head % 8) != 0 || (mpsc_tail % 8) != 0) {
+                throw ProtocolError("Unaligned MPSC head or tail cursor on attach");
+            }
+            lanes_[i].mpsc_cached_head = mpsc_head;
         }
     }
 
@@ -1049,9 +1086,13 @@ class MmapWriter {
                                     static_cast<uint64_t>(candidate) * lane.spsc_shard_stride;
                     atomic_u64_at(base_, sh_off + 72).store(tid, std::memory_order_relaxed);
                     lane.spsc_local_tail =
-                        atomic_u64_at(base_, sh_off + 64).load(std::memory_order_relaxed);
+                        atomic_u64_at(base_, sh_off + 64).load(std::memory_order_acquire);
                     lane.spsc_cached_head =
                         atomic_u64_at(base_, sh_off + 0).load(std::memory_order_acquire);
+                    if ((lane.spsc_local_tail % 8) != 0 || (lane.spsc_cached_head % 8) != 0) {
+                        release_spsc_shards_locked();
+                        throw ProtocolError("Unaligned SPSC head or tail cursor on shard lease");
+                    }
                     break;
                 }
             }
@@ -1285,7 +1326,8 @@ class MmapWriter {
         uint64_t t = atomic_u64_at(base_, lane.mpsc_offset + 128).load(std::memory_order_relaxed);
         uint64_t h = atomic_u64_at(base_, lane.mpsc_offset + 64).load(std::memory_order_acquire);
         if (t <= h) return false;
-        return ((t - h) * 100ULL) / cap >= wm;
+        uint64_t used = std::min<uint64_t>(t - h, cap);
+        return (used * 100ULL) / cap >= wm;
     }
 
     bool is_collector_alive_locked() noexcept {
@@ -1306,17 +1348,26 @@ class MmapWriter {
     }
 
     bool lane_has_space_locked(LaneRuntime& lane, size_t aligned_len) noexcept {
-        if (lane.leased_shard >= 0) {
+        if (lane.leased_shard >= 0 && (lane.spsc_local_tail % 8) == 0) {
             uint64_t cap = lane.spsc_shard_capacity;
             size_t sh_off = lane.spsc_base_offset +
                             static_cast<uint64_t>(lane.leased_shard) * lane.spsc_shard_stride;
             uint64_t h = atomic_u64_at(base_, sh_off + 0).load(std::memory_order_acquire);
-            if (lane.spsc_local_tail + aligned_len <= h + cap) return true;
+            size_t off = static_cast<size_t>(lane.spsc_local_tail & (cap - 1));
+            size_t remaining = static_cast<size_t>(cap) - off;
+            uint64_t needed = (aligned_len <= remaining) ? aligned_len : (remaining + aligned_len);
+            uint64_t next_tail = 0;
+            if (ring_can_advance(lane.spsc_local_tail, needed, h, cap, next_tail)) return true;
         }
         uint64_t cap = lane.mpsc_capacity;
         uint64_t t = atomic_u64_at(base_, lane.mpsc_offset + 128).load(std::memory_order_relaxed);
+        if ((t % 8) != 0) return false;
         uint64_t h = atomic_u64_at(base_, lane.mpsc_offset + 64).load(std::memory_order_acquire);
-        return t + aligned_len <= h + cap;
+        size_t off = static_cast<size_t>(t & (cap - 1));
+        size_t remaining = static_cast<size_t>(cap) - off;
+        uint64_t needed = (aligned_len <= remaining) ? aligned_len : (remaining + aligned_len);
+        uint64_t next_tail = 0;
+        return ring_can_advance(t, needed, h, cap, next_tail);
     }
 
     WriteStatus write_frame(size_t lane_idx, uint8_t codec_id, uint8_t signal_kind,
@@ -1435,6 +1486,10 @@ class MmapWriter {
         uint8_t* data = base_ + sh_off + SPSC_HEADER_SIZE;
 
         uint64_t local_tail = lane.spsc_local_tail;
+        // SAFETY: Enforce 8-byte tail alignment so `off % 8 == 0`, `remaining % 8 == 0`, and any
+        // wraparound padding frame has `pad_bytes >= 8` (eliminating 4-byte OOB write at cap-4).
+        if ((local_tail % 8) != 0) return false;
+
         size_t off = static_cast<size_t>(local_tail & mask);
         size_t remaining = static_cast<size_t>(cap) - off;
 
@@ -1447,15 +1502,20 @@ class MmapWriter {
             needed = pad_bytes + aligned_len;
         }
 
-        // Overflow-safe capacity check
-        if (local_tail + needed > lane.spsc_cached_head + cap) {
+        // Overflow- and underflow-safe capacity check (`local_tail + needed <= cached_head + cap`).
+        uint64_t new_tail = 0;
+        if (!ring_can_advance(local_tail, needed, lane.spsc_cached_head, cap, new_tail)) {
             lane.spsc_cached_head =
                 atomic_u64_at(base_, sh_off + 0).load(std::memory_order_acquire);
-            if (local_tail + needed > lane.spsc_cached_head + cap) {
+            if (!ring_can_advance(local_tail, needed, lane.spsc_cached_head, cap, new_tail)) {
                 return false;
             }
         }
 
+        // SAFETY: This writer holds exclusive single-producer ownership of `lane.leased_shard`
+        // (acquired via `claimed_spsc_mask` AcqRel CAS), and `[local_tail .. new_tail)` is
+        // disjoint from the consumer's active read range `[head .. local_tail)`. Non-atomic
+        // payload/header writes below are published strictly before `SPSC_TAIL.store(Release)`.
         if (pad_bytes > 0) {
             put_i32_le(data + off + 0, static_cast<int32_t>(pad_bytes));
             data[off + 4] = CodecId::WRAP_PADDING;
@@ -1474,12 +1534,11 @@ class MmapWriter {
             std::memset(data + write_off + frame_len, 0, aligned_len - frame_len);
         }
 
-        uint64_t new_tail = local_tail + needed;
         atomic_u64_at(base_, sh_off + 64).store(new_tail, std::memory_order_release);
         lane.spsc_local_tail = new_tail;
 
-        // Empty-transition wakeup guard
-        if (force_wake || (new_tail <= lane.spsc_cached_head + needed)) {
+        // Empty-transition wakeup guard (overflow-safe: `local_tail <= cached_head`).
+        if (force_wake || (local_tail <= lane.spsc_cached_head)) {
             notify_collector_locked();
         }
         return true;
@@ -1501,8 +1560,15 @@ class MmapWriter {
         size_t pad_bytes = 0;
         size_t write_off = 0;
         uint64_t needed = 0;
+        uint64_t next_tail = 0;
 
         for (;;) {
+            // SAFETY: Enforce 8-byte alignment of `cur` so `off % 8 == 0`, `write_off % 8 == 0`,
+            // and `pad_bytes == 0 || pad_bytes >= 8`. This guarantees `atomic_i32_at(data, ...)`
+            // meets `alignof(int32_t)` (preventing `std::atomic_ref` UB) and prevents 4-byte OOB
+            // wrap-padding writes past `cap`.
+            if ((cur % 8) != 0) return false;
+
             off = static_cast<size_t>(cur & mask);
             size_t remaining = static_cast<size_t>(cap) - off;
             if (aligned_len <= remaining) {
@@ -1515,20 +1581,23 @@ class MmapWriter {
                 needed = pad_bytes + aligned_len;
             }
 
-            // Overflow-safe capacity check (MUST NOT subtract cur - cached_head!)
-            if (cur + needed > lane.mpsc_cached_head + cap) {
+            // Overflow- and underflow-safe capacity check (`cur + needed <= cached_head + cap`).
+            if (!ring_can_advance(cur, needed, lane.mpsc_cached_head, cap, next_tail)) {
                 lane.mpsc_cached_head = head_ref.load(std::memory_order_acquire);
-                if (cur + needed > lane.mpsc_cached_head + cap) {
+                if (!ring_can_advance(cur, needed, lane.mpsc_cached_head, cap, next_tail)) {
                     return false;
                 }
             }
 
-            if (tail_ref.compare_exchange_weak(cur, cur + needed, std::memory_order_acq_rel,
+            if (tail_ref.compare_exchange_weak(cur, next_tail, std::memory_order_acq_rel,
                                                std::memory_order_relaxed)) {
                 break;
             }
         }
 
+        // SAFETY: The `tail_ref` AcqRel CAS above grants this producer exclusive ownership of
+        // `[cur .. next_tail)` (already zeroed by the consumer before `MPSC_HEAD` Release).
+        // Both `write_off` and `off` are 8-byte aligned and in `[0 .. cap - 8]`.
         // Phase 1: Negative-length reservation (crash-recovery fence)
         atomic_i32_at(data, write_off)
             .store(-static_cast<int32_t>(aligned_len), std::memory_order_release);
@@ -1541,7 +1610,7 @@ class MmapWriter {
                 .store(static_cast<int32_t>(pad_bytes), std::memory_order_release);
         }
 
-        // Payload write
+        // Payload write (strictly before Phase-2 Release commit of positive `frame_len`).
         data[write_off + 4] = codec_id;
         data[write_off + 5] = signal_kind;
         put_u16_le(data + write_off + 6, 0);

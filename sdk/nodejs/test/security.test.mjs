@@ -7,6 +7,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1125,6 +1126,183 @@ describe('Security Regression Suite (N-01 .. N-11)', () => {
             `encode_js_tlv_attr_direct (log attr) mismatch at ${i}`,
           );
         }
+      }));
+  });
+
+  // ==========================================================================
+  // Ring alignment, u64 wraparound, reader atomic snapshots & hard bounds
+  // ==========================================================================
+  describe('Ring alignment, u64 wraparound, mmap_reader bounds & ctor new.target', () => {
+    it('rejects invoking MmapWriter without new without creating any file', () =>
+      withTempDir((dir) => {
+        const file = join(dir, 'no-new.otlp');
+        assert.throws(
+          () => native.MmapWriter({ path: file, preset: 'minimal' }),
+          { name: 'TypeError', message: /without 'new'/ },
+        );
+        assert.equal(readdirSync(dir).length, 0);
+      }));
+
+    it('rejects unaligned SPSC and MPSC tails on attach (prevents 4-byte OOB wrap-pad & atomic_ref UB)', () =>
+      withTempDir((dir) => {
+        // 1. MPSC unaligned tails: 4092 (cap - 4, 4-byte OOB wrap-pad vector) and 3 (atomic_ref UB)
+        const baseFile = createMinimalFile(dir, 'mpsc-base.otlp');
+        const orig = readFileSync(baseFile);
+        const mpscOff = Number(orig.readBigUInt64LE(256 + 24));
+
+        for (const badTail of [4092n, 3n, 1n]) {
+          const f = join(dir, `mpsc-bad-tail-${badTail}.otlp`);
+          const b = Buffer.from(orig);
+          b.writeBigUInt64LE(badTail, mpscOff + 128);
+          writeFileSync(f, b);
+          assert.throws(
+            () => new native.MmapWriter({ path: f, attach: true }),
+            /Unaligned MPSC/,
+          );
+        }
+
+        // 2. SPSC unaligned tail: 4092 and 5
+        const spscFile = join(dir, 'spsc-base.otlp');
+        const sw = new native.MmapWriter({
+          path: spscFile,
+          lanes: [
+            { numSpscShards: 1, spscShardCapacity: 4096, mpscCapacity: 4096, maxFrameSize: 512, defaultCodec: 1 },
+            { numSpscShards: 0, mpscCapacity: 4096, maxFrameSize: 512, defaultCodec: 1 },
+            { numSpscShards: 0, mpscCapacity: 4096, maxFrameSize: 512, defaultCodec: 1 },
+          ],
+        });
+        sw.shutdown();
+        const spscOrig = readFileSync(spscFile);
+        const spscBase = Number(spscOrig.readBigUInt64LE(256 + 8));
+
+        for (const badTail of [4092n, 5n]) {
+          const f = join(dir, `spsc-bad-tail-${badTail}.otlp`);
+          const b = Buffer.from(spscOrig);
+          b.writeBigUInt64LE(badTail, spscBase + 64);
+          writeFileSync(f, b);
+          assert.throws(
+            () => new native.MmapWriter({ path: f, attach: true }),
+            /Unaligned SPSC/,
+          );
+        }
+      }));
+
+    it('rejects non-zero frame_flags, non-exact WRAP_PADDING, and SPSC tail regression in drainMmapFile', () =>
+      withTempDir((dir) => {
+        const spscFile = join(dir, 'reader-checks.otlp');
+        const sw = new native.MmapWriter({
+          path: spscFile,
+          lanes: [
+            { numSpscShards: 1, spscShardCapacity: 4096, mpscCapacity: 4096, maxFrameSize: 512, defaultCodec: 1 },
+            { numSpscShards: 0, mpscCapacity: 4096, maxFrameSize: 512, defaultCodec: 1 },
+            { numSpscShards: 0, mpscCapacity: 4096, maxFrameSize: 512, defaultCodec: 1 },
+          ],
+        });
+        sw.shutdown();
+        const orig = readFileSync(spscFile);
+        const spscOff = Number(orig.readBigUInt64LE(256 + 8));
+        const spscData = spscOff + 128;
+        const mpscOff = Number(orig.readBigUInt64LE(256 + 24));
+        const mpscData = mpscOff + 192;
+
+        // 1. SPSC non-zero frame_flags
+        {
+          const f = join(dir, 'spsc-flags.otlp');
+          const b = Buffer.from(orig);
+          b.writeInt32LE(16, spscData);
+          b[spscData + 4] = CodecId.COMPACT_BINARY;
+          b[spscData + 5] = SignalKind.METRICS;
+          b.writeUInt16LE(1, spscData + 6);
+          b.writeBigUInt64LE(16n, spscOff + 64);
+          writeFileSync(f, b);
+          assert.throws(() => native.drainMmapFile(f, false), /Non-zero SPSC frame_flags/);
+        }
+
+        // 2. MPSC non-zero frame_flags
+        {
+          const f = join(dir, 'mpsc-flags.otlp');
+          const b = Buffer.from(orig);
+          b.writeInt32LE(16, mpscData);
+          b[mpscData + 4] = CodecId.COMPACT_BINARY;
+          b[mpscData + 5] = SignalKind.METRICS;
+          b.writeUInt16LE(0x00ff, mpscData + 6);
+          writeFileSync(f, b);
+          assert.throws(() => native.drainMmapFile(f, false), /Non-zero MPSC frame_flags/);
+        }
+
+        // 3. Aligned WRAP_PADDING that does NOT reach exact cap (off=0, pad_len=64 != 4096)
+        {
+          const f = join(dir, 'spsc-short-pad.otlp');
+          const b = Buffer.from(orig);
+          b.writeInt32LE(64, spscData);
+          b[spscData + 4] = CodecId.WRAP_PADDING;
+          b[spscData + 5] = SignalKind.PADDING;
+          b.writeUInt16LE(0, spscData + 6);
+          b.writeBigUInt64LE(64n, spscOff + 64);
+          writeFileSync(f, b);
+          assert.throws(() => native.drainMmapFile(f, false), /Invalid SPSC WRAP_PADDING/);
+        }
+        {
+          const f = join(dir, 'mpsc-short-pad.otlp');
+          const b = Buffer.from(orig);
+          b.writeInt32LE(64, mpscData);
+          b[mpscData + 4] = CodecId.WRAP_PADDING;
+          b[mpscData + 5] = SignalKind.PADDING;
+          b.writeUInt16LE(0, mpscData + 6);
+          writeFileSync(f, b);
+          assert.throws(() => native.drainMmapFile(f, false), /Invalid MPSC WRAP_PADDING/);
+        }
+
+        // 4. SPSC avail_tail < start_head regression
+        {
+          const f = join(dir, 'spsc-regress.otlp');
+          const b = Buffer.from(orig);
+          b.writeBigUInt64LE(128n, spscOff + 0);  // head = 128
+          b.writeBigUInt64LE(64n, spscOff + 64);  // tail = 64 < head!
+          writeFileSync(f, b);
+          assert.throws(() => native.drainMmapFile(f, false), /regressed below head/);
+        }
+      }));
+
+    it('enforces MAX_FILE_SIZE (256 MiB), MAX_DICT_ENTRY_BYTES (64 KiB), and u64::MAX cursor wraparound', () =>
+      withTempDir((dir) => {
+        const baseFile = createMinimalFile(dir, 'bounds-base.otlp');
+        const orig = readFileSync(baseFile);
+
+        // 1. Oversized sparse file (> 256 MiB) rejected before mmap
+        const bigFile = join(dir, 'too-big.otlp');
+        writeFileSync(bigFile, orig);
+        truncateSync(bigFile, 256 * 1024 * 1024 + 4096);
+        assert.throws(() => native.drainMmapFile(bigFile, false), /MAX_FILE_SIZE/);
+        assert.throws(() => new native.MmapWriter({ path: bigFile, attach: true }), /MAX_FILE_SIZE/);
+
+        // 2. Oversized dictionary entry (> 64 KiB) rejected by drainMmapFile
+        const bigDictFile = join(dir, 'big-dict-entry.otlp');
+        const dictOff = Number(orig.readBigUInt64LE(32));
+        const bigDictBuf = Buffer.alloc(dictOff + 128 * 1024, 0);
+        orig.copy(bigDictBuf, 0, 0, orig.length);
+        const hugeEntryLen = 64 * 1024 + 8;
+        bigDictBuf.writeBigUInt64LE(BigInt(64 + hugeEntryLen), dictOff + 0); // dict_end
+        bigDictBuf.writeBigUInt64LE(1n, dictOff + 8);                        // num_entries
+        bigDictBuf.writeBigUInt64LE(BigInt(128 * 1024), dictOff + 16);       // dict_cap
+        bigDictBuf.writeUInt32LE(hugeEntryLen, dictOff + 64);                // entry_len > 64 KiB
+        bigDictBuf[dictOff + 64 + 4] = DictKind.STRING;
+        writeFileSync(bigDictFile, bigDictBuf);
+        assert.throws(() => native.drainMmapFile(bigDictFile, false), /Corrupt dictionary entry_len/);
+
+        // 3. Near-UINT64_MAX aligned MPSC cursor (0xFFFF_FFFF_FFFF_FFF8n) must not wrap u64
+        const wrapFile = join(dir, 'u64-wrap.otlp');
+        const bWrap = Buffer.from(orig);
+        const mpscOff = Number(orig.readBigUInt64LE(256 + 24));
+        const nearMax = 0xffff_ffff_ffff_fff8n;
+        bWrap.writeBigUInt64LE(nearMax, mpscOff + 64);  // head
+        bWrap.writeBigUInt64LE(nearMax, mpscOff + 128); // tail
+        writeFileSync(wrapFile, bWrap);
+
+        const w = new native.MmapWriter({ path: wrapFile, attach: true });
+        const st = w.writeRawPayload(0, CodecId.COMPACT_BINARY, SignalKind.METRICS, Buffer.from([1, 2, 3, 4]));
+        assert.equal(st, WriteStatus.Full, 'near-UINT64_MAX cursor must return Full without wrapping');
+        w.shutdown();
       }));
   });
 });

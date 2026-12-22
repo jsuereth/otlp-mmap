@@ -451,14 +451,14 @@ inline AnyValue js_to_any_value(napi_env env, napi_value v, MmapWriter* writer, 
     }
     if (t == napi_object) {
         bool is_buf = false;
-        napi_is_buffer(env, v, &is_buf);
+        check_napi(env, napi_is_buffer(env, v, &is_buf), "is_buffer failed");
         bool is_ta = false;
-        napi_is_typedarray(env, v, &is_ta);
+        check_napi(env, napi_is_typedarray(env, v, &is_ta), "is_typedarray failed");
         if (is_buf || is_ta) {
             return AnyValue::make_bytes(to_bytes(env, v));
         }
         bool is_arr = false;
-        napi_is_array(env, v, &is_arr);
+        check_napi(env, napi_is_array(env, v, &is_arr), "is_array failed");
         if (is_arr) {
             if (depth >= MAX_TLV_DEPTH) {
                 throw ProtocolError("TLV recursion depth exceeds 64");
@@ -584,7 +584,7 @@ inline std::vector<TlvAttr> js_to_attrs(napi_env env, napi_value v, MmapWriter* 
     std::vector<TlvAttr> out;
     if (is_null_or_undef(env, v)) return out;
     bool is_arr = false;
-    napi_is_array(env, v, &is_arr);
+    check_napi(env, napi_is_array(env, v, &is_arr), "is_array failed");
     if (is_arr) {
         uint32_t n = 0;
         check_napi(env, napi_get_array_length(env, v, &n), "get_array_length failed");
@@ -865,7 +865,7 @@ inline uint16_t encode_js_attrs_direct(ByteWriter& w, napi_env env, napi_value v
         return 0;
     }
     bool is_arr = false;
-    napi_is_array(env, v, &is_arr);
+    check_napi(env, napi_is_array(env, v, &is_arr), "is_array failed");
     if (is_arr) {
         uint32_t n = 0;
         check_napi(env, napi_get_array_length(env, v, &n), "get_array_length failed");
@@ -1103,7 +1103,10 @@ inline napi_value dict_entry_to_js(napi_env env, const DictEntry& de) {
             napi_value arr = nullptr;
             check_napi(env, napi_create_array_with_length(env, m.boundaries.size(), &arr), "arr");
             for (size_t i = 0; i < m.boundaries.size(); ++i) {
-                napi_set_element(env, arr, static_cast<uint32_t>(i), make_f64(env, m.boundaries[i]));
+                check_napi(env,
+                           napi_set_element(env, arr, static_cast<uint32_t>(i),
+                                            make_f64(env, m.boundaries[i])),
+                           "set_element failed");
             }
             set_prop(env, obj, "boundaries", arr);
         } else if (m.agg_kind == AggKind::EXPONENTIAL_HISTOGRAM) {
@@ -1114,7 +1117,10 @@ inline napi_value dict_entry_to_js(napi_env env, const DictEntry& de) {
             napi_value arr = nullptr;
             check_napi(env, napi_create_array_with_length(env, m.quantiles.size(), &arr), "arr");
             for (size_t i = 0; i < m.quantiles.size(); ++i) {
-                napi_set_element(env, arr, static_cast<uint32_t>(i), make_f64(env, m.quantiles[i]));
+                check_napi(env,
+                           napi_set_element(env, arr, static_cast<uint32_t>(i),
+                                            make_f64(env, m.quantiles[i])),
+                           "set_element failed");
             }
             set_prop(env, obj, "quantiles", arr);
         }
@@ -1176,7 +1182,7 @@ inline MetricRefEntry js_to_metric_ref(napi_env env, napi_value obj, MmapWriter*
         m.boundaries.reserve(n);
         for (uint32_t i = 0; i < n; ++i) {
             napi_value el = nullptr;
-            napi_get_element(env, arr, i, &el);
+            check_napi(env, napi_get_element(env, arr, i, &el), "boundaries get_element failed");
             m.boundaries.push_back(to_f64(env, el));
         }
     }
@@ -1196,7 +1202,7 @@ inline MetricRefEntry js_to_metric_ref(napi_env env, napi_value obj, MmapWriter*
         m.quantiles.reserve(n);
         for (uint32_t i = 0; i < n; ++i) {
             napi_value el = nullptr;
-            napi_get_element(env, arr, i, &el);
+            check_napi(env, napi_get_element(env, arr, i, &el), "quantiles get_element failed");
             m.quantiles.push_back(to_f64(env, el));
         }
     }
@@ -1207,7 +1213,8 @@ inline MetricRefEntry js_to_metric_ref(napi_env env, napi_value obj, MmapWriter*
         m.allowed_attr_key_refs.reserve(n);
         for (uint32_t i = 0; i < n; ++i) {
             napi_value el = nullptr;
-            napi_get_element(env, arr, i, &el);
+            check_napi(env, napi_get_element(env, arr, i, &el),
+                       "allowedAttrKeyRefs get_element failed");
             m.allowed_attr_key_refs.push_back(to_u32(env, el));
         }
     }
@@ -1322,7 +1329,7 @@ inline SpanEventData js_to_span_event(napi_env env, napi_value obj, MmapWriter* 
         ev.links.reserve(n);
         for (uint32_t i = 0; i < n; ++i) {
             napi_value el = nullptr;
-            napi_get_element(env, arr, i, &el);
+            check_napi(env, napi_get_element(env, arr, i, &el), "links get_element failed");
             LinkRecordData lk;
             lk.trace_id = to_fixed_bytes<16>(env, get_prop(env, el, "traceId"));
             lk.span_id = to_fixed_bytes<8>(env, get_prop(env, el, "spanId"));
@@ -1581,6 +1588,13 @@ void apply_preset(WriterConfig& cfg, std::string_view preset) {
 
 napi_value js_writer_ctor(napi_env env, napi_callback_info info) {
     try {
+        napi_value new_target = nullptr;
+        check_napi(env, napi_get_new_target(env, info, &new_target), "napi_get_new_target failed");
+        if (!new_target) {
+            napi_throw_type_error(env, nullptr,
+                                  "Class constructor MmapWriter cannot be invoked without 'new'");
+            return nullptr;
+        }
         size_t argc = 1;
         napi_value argv[1] = {nullptr};
         napi_value this_arg = nullptr;
@@ -1634,7 +1648,7 @@ napi_value js_writer_ctor(napi_env env, napi_callback_info info) {
             if (n != NUM_LANES) throw ProtocolError("lanes must have exactly 3 entries");
             for (uint32_t i = 0; i < NUM_LANES; ++i) {
                 napi_value lo = nullptr;
-                napi_get_element(env, larr, i, &lo);
+                check_napi(env, napi_get_element(env, larr, i, &lo), "lanes get_element failed");
                 if (has_prop(env, lo, "numSpscShards")) {
                     cfg.lanes[i].num_spsc_shards = to_u32(env, get_prop(env, lo, "numSpscShards"));
                 }
@@ -3160,8 +3174,10 @@ napi_value js_drain_mmap_file(napi_env env, napi_callback_info info) {
     napi_value lanes_arr = nullptr;
     check_napi(env, napi_create_array_with_length(env, NUM_LANES, &lanes_arr), "lanes");
     for (size_t i = 0; i < NUM_LANES; ++i) {
-        napi_set_element(env, lanes_arr, static_cast<uint32_t>(i),
-                         lane_desc_to_js(env, snap.lanes[i]));
+        check_napi(env,
+                   napi_set_element(env, lanes_arr, static_cast<uint32_t>(i),
+                                    lane_desc_to_js(env, snap.lanes[i])),
+                   "set_element lanes");
     }
     set_prop(env, out, "lanes", lanes_arr);
 
@@ -3170,7 +3186,8 @@ napi_value js_drain_mmap_file(napi_env env, napi_callback_info info) {
     for (size_t i = 0; i < snap.dict_entries.size(); ++i) {
         napi_value de_obj = dict_entry_to_js(env, snap.dict_entries[i].entry);
         set_prop(env, de_obj, "ref", make_u32(env, snap.dict_entries[i].ref));
-        napi_set_element(env, dict_arr, static_cast<uint32_t>(i), de_obj);
+        check_napi(env, napi_set_element(env, dict_arr, static_cast<uint32_t>(i), de_obj),
+                   "set_element dict");
     }
     set_prop(env, out, "dictEntries", dict_arr);
 
@@ -3188,7 +3205,8 @@ napi_value js_drain_mmap_file(napi_env env, napi_callback_info info) {
                      make_buffer(env, frames[i].raw_frame.data(), frames[i].raw_frame.size()));
             set_prop(env, fo, "payload",
                      make_buffer(env, frames[i].payload.data(), frames[i].payload.size()));
-            napi_set_element(env, farr, static_cast<uint32_t>(i), fo);
+            check_napi(env, napi_set_element(env, farr, static_cast<uint32_t>(i), fo),
+                       "set_element frame");
         }
         set_prop(env, out, lane_names[l], farr);
     }
