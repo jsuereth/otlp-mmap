@@ -25,8 +25,8 @@ pub use compiled::{
     MAX_SAFE_ATTR_VALUE_BYTES, MAX_SAFE_BATCH_SIZE, MAX_SAFE_EVENTS_PER_SPAN,
     MAX_SAFE_LINKS_PER_SPAN, MAX_SAFE_QUEUE_CAP, MAX_SAFE_SERIES_PER_METRIC, RedactedHeaders,
     ResolvedLoggerConfig, ResolvedMetricStream, ResourceMergeMode, SignalExporterSpec, SpanLimits,
-    TemporalityPreference, TraceSamplerPolicy, ViewAggregationOverride, deterministic_trace_keep,
-    truncate_utf8,
+    StsAuthConfig, StsGrantType, TemporalityPreference, TraceSamplerPolicy,
+    ViewAggregationOverride, deterministic_trace_keep, truncate_utf8,
 };
 pub use glob::GlobPattern;
 

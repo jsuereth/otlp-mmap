@@ -577,6 +577,6 @@ helm upgrade --install otlp-mmap deploy/helm/otlp-mmap-collector \
 
 > **Startup validation and secret redaction**: `otlp-mmap-collector` (including `--validate-config`) eagerly validates PEM formatting, file readability, size bounds, mTLS certificate/key pairing, and `https://` vs. `tls.insecure` consistency before starting export workers. Header values are percent-decoded per the OpenTelemetry/W3C Baggage specification (`+` is preserved literally for Base64 tokens) and redacted from startup logs, validation summaries, debug output, and error messages.
 
-For short-lived or externally rotated credentials (Kubernetes projected ServiceAccount tokens, Secrets Store CSI mounts, Vault Agent, SPIRE, or cron-refreshed token files), see [Collector Downstream Authentication](collector-authentication.md).
+For short-lived or externally rotated credentials (reloadable bearer token files from Kubernetes projected ServiceAccount tokens, Secrets Store CSI, Vault Agent, SPIRE, or cron jobs, and OAuth 2.0 / RFC 8693 STS token exchange), see [Collector Downstream Authentication](collector-authentication.md).
 
 For buffer sizing, overflow tuning, named policies, Entity-aware resource merging, and production security settings, see [Configuration & Tuning](configuration-and-tuning.md) and [Tuning & Load-Shedding](tuning-and-load-shedding.md).

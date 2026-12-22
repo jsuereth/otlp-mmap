@@ -20,8 +20,8 @@ pub use auth::{AuthProvider, CachedAuthHeader};
 pub use compact::{CompactLogsBatch, CompactTracesBatch};
 pub use config::{
     BearerTokenFileAuthConfig, DEFAULT_CONFIG_YAML, ExporterAuthConfig, GrpcTlsConfig,
-    RedactedHeaders, SignalExporterSpec, load_config_from_path, load_default_config,
-    parse_config_str,
+    RedactedHeaders, SignalExporterSpec, StsAuthConfig, StsGrantType, load_config_from_path,
+    load_default_config, parse_config_str,
 };
 pub use exporter::{ExportProtocol, OtlpCompression, OtlpGrpcExporter, TelemetryExporter};
 pub use logs::EventCollector;

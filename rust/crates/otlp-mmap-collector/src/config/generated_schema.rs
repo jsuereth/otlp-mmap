@@ -1539,7 +1539,7 @@ pub struct OpenCensusMetricProducer {}
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtapGrpcExporter {
-    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).
     /// Overrides distribution.otlp_mmap.export.default_auth when specified.
     #[serde(default)]
     pub auth: Option<OtlpMmapExporterAuth>,
@@ -1578,7 +1578,7 @@ pub struct OtapGrpcExporter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtapGrpcMetricExporter {
-    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).
     /// Overrides distribution.otlp_mmap.export.default_auth when specified.
     #[serde(default)]
     pub auth: Option<OtlpMmapExporterAuth>,
@@ -1624,7 +1624,7 @@ pub struct OtapGrpcMetricExporter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpGrpcExporter {
-    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).
     /// Overrides distribution.otlp_mmap.export.default_auth when specified.
     #[serde(default)]
     pub auth: Option<OtlpMmapExporterAuth>,
@@ -1665,7 +1665,7 @@ pub struct OtlpGrpcExporter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpGrpcMetricExporter {
-    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Configure dynamic downstream authentication (reloadable bearer token files or OAuth 2.0 / RFC 8693 STS token exchange).
     /// Overrides distribution.otlp_mmap.export.default_auth when specified.
     #[serde(default)]
     pub auth: Option<OtlpMmapExporterAuth>,
@@ -1952,13 +1952,16 @@ pub struct OtlpMmapExport {
 }
 
 /// Dynamic authentication settings for a downstream OTLP/gRPC or OTAP/gRPC exporter.
-/// Exactly one authentication mechanism must be configured.
+/// Exactly one authentication mechanism (`bearer_token_file` or `sts`) must be configured.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpMmapExporterAuth {
     /// Authenticate using a periodically reloaded token file on disk.
     #[serde(default)]
     pub bearer_token_file: Option<OtlpMmapBearerTokenFileAuth>,
+    /// Authenticate using OAuth 2.0 / RFC 8693 Security Token Service (STS) token exchange or client credentials.
+    #[serde(default)]
+    pub sts: Option<OtlpMmapStsAuth>,
 }
 
 /// Shared-memory mmap file/directory discovery and policy-matching configuration.
@@ -2091,6 +2094,73 @@ pub struct OtlpMmapPolicyRule {
     /// Prefix match against the immediate pod subdirectory name.
     #[serde(default)]
     pub subdir_starts_with: Option<String>,
+}
+
+/// General OAuth 2.0 / RFC 8693 Security Token Service (STS) token exchange and client credentials authentication (including RFC 7523 JWT client assertions and optional token impersonation).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpMmapStsAuth {
+    /// Optional target audience parameter sent in the token request.
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// Optional path to a file containing an RFC 7523 JWT client assertion (re-read on each exchange; mutually exclusive with client_secret_file).
+    #[serde(default)]
+    pub client_assertion_file: Option<String>,
+    /// Optional RFC 7523 client_assertion_type URI.
+    /// If omitted or null when client_assertion_file is set, "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" is used.
+    #[serde(default)]
+    pub client_assertion_type: Option<String>,
+    /// Optional OAuth 2.0 client_id.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Optional path to a file containing the OAuth 2.0 client_secret (re-read on each exchange; mutually exclusive with client_assertion_file).
+    #[serde(default)]
+    pub client_secret_file: Option<String>,
+    /// OAuth 2.0 grant type: "urn:ietf:params:oauth:grant-type:token-exchange" (RFC 8693, default) or "client_credentials" (RFC 6749 / RFC 7523).
+    #[serde(default)]
+    pub grant_type: Option<String>,
+    /// Target HTTP/2 gRPC metadata header name (case-insensitive, normalized to lowercase).
+    /// If omitted or null, "authorization" is used.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// Optional secondary HTTPS endpoint URL to exchange the STS access token for an impersonated short-lived access token (http:// is rejected unless tls.insecure is explicitly true).
+    #[serde(default)]
+    pub impersonation_url: Option<String>,
+    /// Seconds before token expiration to proactively refresh the access token.
+    /// If omitted or null, 60 is used.
+    #[serde(default)]
+    pub refresh_margin_secs: Option<u64>,
+    /// Optional RFC 8693 requested_token_type URI (for example, "urn:ietf:params:oauth:token-type:access_token").
+    #[serde(default)]
+    pub requested_token_type: Option<String>,
+    /// Optional RFC 8707 / RFC 8693 target resource URI.
+    #[serde(default)]
+    pub resource: Option<String>,
+    /// Optional authentication scheme prefix prepended before the access token (e.g., "Bearer").
+    /// Set to "" to send the raw token without a scheme prefix.
+    /// If omitted or null, "Bearer" is used.
+    #[serde(default)]
+    pub scheme: Option<String>,
+    /// Optional space-delimited OAuth 2.0 scope string sent in the token request (and impersonation request when impersonation_url is set).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Path to the subject token file re-read on each exchange (required for RFC 8693 token-exchange; follows symlinks such as Kubernetes projected ServiceAccount tokens).
+    #[serde(default)]
+    pub subject_token_file: Option<String>,
+    /// RFC 8693 subject_token_type URI.
+    /// If omitted or null, "urn:ietf:params:oauth:token-type:jwt" is used.
+    #[serde(default)]
+    pub subject_token_type: Option<String>,
+    /// Timeout (in milliseconds) for each STS / impersonation HTTP request (minimum 100).
+    /// If omitted or null, 10000 is used.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Optional TLS/mTLS configuration (custom CA, client cert/key, server_name, or explicit insecure opt-in) for token_url and impersonation_url.
+    #[serde(default)]
+    pub tls: Option<GrpcTls>,
+    /// HTTPS token endpoint URL (http:// is rejected unless tls.insecure is explicitly true).
+    /// Property is required and must be non-null.
+    pub token_url: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

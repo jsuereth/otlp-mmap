@@ -5,6 +5,11 @@
 //! `--validate-config` offline checks, reactive `UNAUTHENTICATED` reload with zero dropped
 //! batches, and proactive OTAP stream rotation.
 
+use http::{Request as HttpRequest, Response as HttpResponse, StatusCode as HttpStatus};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
     logs_service_server::{LogsService, LogsServiceServer},
@@ -35,12 +40,17 @@ use otlp_mmap_collector::otap::{
 };
 use otlp_mmap_collector::{TelemetryExporter, parse_config_str};
 use parking_lot::{Mutex, RwLock};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codec::CompressionEncoding;
@@ -750,4 +760,614 @@ tracer_provider:
 
     otap.shutdown().await.unwrap();
     server_handle.abort();
+}
+
+struct EphemeralStsPki {
+    _dir: TempDir,
+    ca_cert_path: PathBuf,
+    server_cert_path: PathBuf,
+    server_key_path: PathBuf,
+}
+
+fn run_openssl(args: &[&str]) {
+    let output = Command::new("openssl")
+        .args(args)
+        .output()
+        .expect("openssl CLI must be installed to run HTTPS STS integration tests");
+    assert!(
+        output.status.success(),
+        "openssl {:?} failed:\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn generate_sts_pki() -> EphemeralStsPki {
+    let dir = tempdir().unwrap();
+    let p = |name: &str| dir.path().join(name);
+
+    let ca_key = p("ca.key");
+    let ca_cert = p("ca.crt");
+    let srv_key = p("sts.key");
+    let srv_csr = p("sts.csr");
+    let srv_cert = p("sts.crt");
+    let srv_ext = p("sts.ext");
+
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "2",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_cert.to_str().unwrap(),
+        "-subj",
+        "/CN=OTLP-MMAP STS Test Root CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+
+    std::fs::write(
+        &srv_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:sts.test.local,DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=sts.test.local",
+    ]);
+
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_cert.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        srv_cert.to_str().unwrap(),
+        "-days",
+        "2",
+        "-extfile",
+        srv_ext.to_str().unwrap(),
+    ]);
+
+    EphemeralStsPki {
+        _dir: dir,
+        ca_cert_path: ca_cert,
+        server_cert_path: srv_cert,
+        server_key_path: srv_key,
+    }
+}
+
+struct MockStsState {
+    token_calls: AtomicUsize,
+    impersonation_calls: AtomicUsize,
+    expires_in_secs: u64,
+    recorded_forms: Mutex<Vec<HashMap<String, String>>>,
+    recorded_impersonation_auth: Mutex<Vec<String>>,
+    recorded_impersonation_bodies: Mutex<Vec<serde_json::Value>>,
+}
+
+impl MockStsState {
+    fn new(expires_in_secs: u64) -> Arc<Self> {
+        Arc::new(Self {
+            token_calls: AtomicUsize::new(0),
+            impersonation_calls: AtomicUsize::new(0),
+            expires_in_secs,
+            recorded_forms: Mutex::new(Vec::new()),
+            recorded_impersonation_auth: Mutex::new(Vec::new()),
+            recorded_impersonation_bodies: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+async fn spawn_https_mock_sts(
+    pki: &EphemeralStsPki,
+    sts_state: Arc<MockStsState>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let cert_bytes = std::fs::read(&pki.server_cert_path).unwrap();
+    let key_bytes = std::fs::read(&pki.server_key_path).unwrap();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&key_bytes).unwrap();
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let state = Arc::clone(&sts_state);
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let svc = service_fn(move |req: HttpRequest<Incoming>| {
+                    let state = Arc::clone(&state);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let auth_hdr = req
+                            .headers()
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+
+                        if path == "/token" {
+                            let form: HashMap<String, String> =
+                                form_urlencoded::parse(&body_bytes).into_owned().collect();
+                            state.recorded_forms.lock().push(form);
+                            let idx = state.token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let payload = serde_json::json!({
+                                "access_token": format!("sts-tok-{idx}"),
+                                "token_type": "Bearer",
+                                "expires_in": state.expires_in_secs,
+                            });
+                            Ok::<_, hyper::Error>(
+                                HttpResponse::builder()
+                                    .status(HttpStatus::OK)
+                                    .header(http::header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(
+                                        serde_json::to_vec(&payload).unwrap(),
+                                    )))
+                                    .unwrap(),
+                            )
+                        } else if path == "/impersonate" {
+                            if let Some(a) = auth_hdr {
+                                state.recorded_impersonation_auth.lock().push(a);
+                            }
+                            let json_body: serde_json::Value =
+                                serde_json::from_slice(&body_bytes).unwrap();
+                            state.recorded_impersonation_bodies.lock().push(json_body);
+                            let idx = state.impersonation_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let payload = serde_json::json!({
+                                "accessToken": format!("impersonated-tok-{idx}"),
+                                "expireTime": "2099-01-01T00:00:00Z",
+                            });
+                            Ok::<_, hyper::Error>(
+                                HttpResponse::builder()
+                                    .status(HttpStatus::OK)
+                                    .header(http::header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(
+                                        serde_json::to_vec(&payload).unwrap(),
+                                    )))
+                                    .unwrap(),
+                            )
+                        } else {
+                            Ok::<_, hyper::Error>(
+                                HttpResponse::builder()
+                                    .status(HttpStatus::NOT_FOUND)
+                                    .body(Full::new(Bytes::from_static(b"not found")))
+                                    .unwrap(),
+                            )
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls_stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    (format!("https://{addr}"), handle)
+}
+
+#[test]
+fn sts_declarative_config_validation_https_enforcement_and_offline_cli_validate() {
+    let pki = generate_sts_pki();
+    let dir = tempdir().unwrap();
+    let subj = dir.path().join("subject.jwt");
+    let secret = dir.path().join("client.secret");
+    let assertion = dir.path().join("assertion.jwt");
+    std::fs::write(&subj, "super-secret-subject-jwt\n").unwrap();
+    std::fs::write(&secret, "super-secret-client-secret\n").unwrap();
+    std::fs::write(&assertion, "super-secret-assertion-jwt\n").unwrap();
+
+    // 1. Plaintext http:// token_url rejected unless tls.insecure: true
+    let http_err = parse_config_str(&format!(
+        r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    export:
+      default_auth:
+        sts:
+          token_url: http://127.0.0.1:8080/token
+          subject_token_file: {}
+"#,
+        subj.display()
+    ))
+    .unwrap_err();
+    assert!(http_err.to_string().contains("plaintext http://"));
+
+    // 2. Plaintext http:// impersonation_url rejected
+    let imp_http_err = parse_config_str(&format!(
+        r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    export:
+      default_auth:
+        sts:
+          token_url: https://sts.example.com/token
+          subject_token_file: {}
+          impersonation_url: http://127.0.0.1:8080/impersonate
+"#,
+        subj.display()
+    ))
+    .unwrap_err();
+    assert!(imp_http_err.to_string().contains("plaintext http://"));
+
+    // 3. Mutual exclusion between bearer_token_file and sts
+    let both_err = parse_config_str(&format!(
+        r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    export:
+      default_auth:
+        bearer_token_file:
+          path: {p}
+        sts:
+          token_url: https://sts.example.com/token
+          subject_token_file: {p}
+"#,
+        p = subj.display()
+    ))
+    .unwrap_err();
+    assert!(both_err.to_string().contains("not both"));
+
+    // 4. Mutual exclusion between client_secret_file and client_assertion_file
+    let dup_client_auth = parse_config_str(&format!(
+        r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    export:
+      default_auth:
+        sts:
+          token_url: https://sts.example.com/token
+          grant_type: client_credentials
+          client_secret_file: {}
+          client_assertion_file: {}
+"#,
+        secret.display(),
+        assertion.display()
+    ))
+    .unwrap_err();
+    assert!(dup_client_auth.to_string().contains("mutually exclusive"));
+
+    // 5. Token exchange requires subject_token_file
+    assert!(
+        parse_config_str(
+            r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    export:
+      default_auth:
+        sts:
+          token_url: https://sts.example.com/token
+"#
+        )
+        .is_err()
+    );
+
+    // 6. --validate-config succeeds OFFLINE against an unreachable https://127.0.0.1:1/token URL
+    //    (proving zero outbound network calls) while validating local files and redacting secrets!
+    let valid_sts_yaml = format!(
+        r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    export:
+      default_endpoint: http://127.0.0.1:4317
+      default_auth:
+        sts:
+          token_url: https://127.0.0.1:1/token
+          subject_token_file: {}
+          audience: //iam.example.com/pools/p1
+          tls:
+            ca_file: {}
+            server_name: sts.test.local
+"#,
+        subj.display(),
+        pki.ca_cert_path.display()
+    );
+    let cfg_path = dir.path().join("sts-offline.yaml");
+    std::fs::write(&cfg_path, &valid_sts_yaml).unwrap();
+    let bin = env!("CARGO_BIN_EXE_otlp-mmap-collector");
+    let out = Command::new(bin)
+        .args(["--validate-config", "--config", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected offline --validate-config success:\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("auth: sts(grant_type=token-exchange, header=authorization)"));
+    assert!(!stdout.contains("super-secret-subject-jwt"));
+}
+
+#[tokio::test]
+async fn sts_https_rfc8693_token_exchange_proactive_and_reactive_refresh_otlp_and_otap() {
+    let pki = generate_sts_pki();
+    let dir = tempdir().unwrap();
+    let subj_path = dir.path().join("sa.jwt");
+    std::fs::write(&subj_path, "k8s-sa-jwt-v1\n").unwrap();
+
+    // 2s TTL with default 60s margin -> proactive refresh fires at 80% = 1.6s!
+    let sts_state = MockStsState::new(2);
+    let (sts_base, sts_handle) = spawn_https_mock_sts(&pki, Arc::clone(&sts_state)).await;
+
+    let grpc_state = AuthMockState::new("Bearer sts-tok-1");
+    let (grpc_endpoint, grpc_handle) = spawn_auth_mock_server(Arc::clone(&grpc_state)).await;
+
+    let yaml = format!(
+        r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    export:
+      default_auth:
+        sts:
+          token_url: {sts_base}/token
+          subject_token_file: {subj}
+          subject_token_type: urn:ietf:params:oauth:token-type:jwt
+          requested_token_type: urn:ietf:params:oauth:token-type:access_token
+          audience: //iam.example.com/pools/test/providers/k8s
+          scope: https://example.com/auth/telemetry.write
+          tls:
+            ca_file: {ca}
+            server_name: sts.test.local
+meter_provider:
+  readers:
+    - periodic:
+        exporter:
+          otlp_grpc:
+            endpoint: {grpc_endpoint}
+tracer_provider:
+  processors:
+    - batch:
+        exporter:
+          otap_grpc:
+            endpoint: {grpc_endpoint}
+"#,
+        subj = subj_path.display(),
+        ca = pki.ca_cert_path.display(),
+    );
+    let cfg = parse_config_str(&yaml).unwrap();
+    // Share ONE AuthProvider across OTLP & OTAP (just like run_collector does!)
+    let shared_auth = Arc::new(
+        otlp_mmap_collector::AuthProvider::from_config(cfg.metrics_exporter.auth.clone().unwrap())
+            .unwrap(),
+    );
+    let otlp = TelemetryExporter::from_spec_with_auth(
+        &cfg.metrics_exporter,
+        0,
+        Some(Arc::clone(&shared_auth)),
+    )
+    .unwrap();
+    let otap = TelemetryExporter::from_spec_with_auth(
+        &cfg.traces_exporter,
+        0,
+        Some(Arc::clone(&shared_auth)),
+    )
+    .unwrap();
+
+    // Phase 1: Initial RFC 8693 exchange -> both OTLP and OTAP share sts-tok-1
+    otlp.export_metrics(sample_metrics_req("sts_m1"))
+        .await
+        .unwrap();
+    otap.export_traces(sample_traces_req("sts_s1"))
+        .await
+        .unwrap();
+    assert_eq!(sts_state.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(grpc_state.otlp_metrics.lock().len(), 1);
+    assert_eq!(grpc_state.otap_traces.lock().len(), 1);
+    {
+        let forms = sts_state.recorded_forms.lock();
+        assert_eq!(
+            forms[0].get("grant_type").map(String::as_str),
+            Some("urn:ietf:params:oauth:grant-type:token-exchange")
+        );
+        assert_eq!(
+            forms[0].get("subject_token").map(String::as_str),
+            Some("k8s-sa-jwt-v1")
+        );
+        assert_eq!(
+            forms[0].get("audience").map(String::as_str),
+            Some("//iam.example.com/pools/test/providers/k8s")
+        );
+    }
+
+    // Phase 2: Proactive expiry refresh before 2s TTL expires (at ~1.6s)
+    grpc_state.set_accepted(vec![
+        "Bearer sts-tok-1".to_owned(),
+        "Bearer sts-tok-2".to_owned(),
+    ]);
+    let opens_before = grpc_state.otap_stream_opens.load(Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(1750)).await;
+
+    otlp.export_metrics(sample_metrics_req("sts_m2"))
+        .await
+        .unwrap();
+    otap.export_traces(sample_traces_req("sts_s2"))
+        .await
+        .unwrap();
+    assert_eq!(sts_state.token_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        grpc_state
+            .unauthenticated_rejections
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(
+        grpc_state.otap_stream_opens.load(Ordering::Relaxed) > opens_before,
+        "expected OTAP to proactively rotate stream onto sts-tok-2"
+    );
+    assert!(
+        grpc_state
+            .seen_auth_headers
+            .lock()
+            .iter()
+            .any(|h| h == "Bearer sts-tok-2")
+    );
+
+    // Phase 3: Rotate subject_token_file on disk + force reactive UNAUTHENTICATED refresh!
+    let tmp_subj = dir.path().join("sa.jwt.tmp");
+    std::fs::write(&tmp_subj, "k8s-sa-jwt-v2\n").unwrap();
+    std::fs::rename(&tmp_subj, &subj_path).unwrap();
+    grpc_state.set_accepted(vec!["Bearer sts-tok-3".to_owned()]);
+
+    otlp.export_metrics(sample_metrics_req("sts_m3"))
+        .await
+        .unwrap();
+    otap.export_traces(sample_traces_req("sts_s3"))
+        .await
+        .unwrap();
+
+    assert_eq!(sts_state.token_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(grpc_state.otlp_metrics.lock().len(), 3);
+    assert_eq!(grpc_state.otap_traces.lock().len(), 3);
+    assert!(
+        grpc_state
+            .unauthenticated_rejections
+            .load(Ordering::Relaxed)
+            >= 1
+    );
+    {
+        let forms = sts_state.recorded_forms.lock();
+        assert_eq!(
+            forms[2].get("subject_token").map(String::as_str),
+            Some("k8s-sa-jwt-v2"),
+            "reactive STS exchange must re-read rotated subject_token_file from disk"
+        );
+    }
+
+    otap.shutdown().await.unwrap();
+    grpc_handle.abort();
+    sts_handle.abort();
+}
+
+#[tokio::test]
+async fn sts_https_rfc7523_client_assertion_and_impersonation_e2e() {
+    let pki = generate_sts_pki();
+    let dir = tempdir().unwrap();
+    let assertion_path = dir.path().join("client-assertion.jwt");
+    std::fs::write(&assertion_path, "eyJ.rfc7523-client-assertion.sig\n").unwrap();
+
+    let sts_state = MockStsState::new(3600);
+    let (sts_base, sts_handle) = spawn_https_mock_sts(&pki, Arc::clone(&sts_state)).await;
+
+    let grpc_state = AuthMockState::new("Bearer impersonated-tok-1");
+    let (grpc_endpoint, grpc_handle) = spawn_auth_mock_server(Arc::clone(&grpc_state)).await;
+
+    let yaml = format!(
+        r#"
+file_format: "1.0"
+meter_provider:
+  readers:
+    - periodic:
+        exporter:
+          otlp_grpc:
+            endpoint: {grpc_endpoint}
+            auth:
+              sts:
+                token_url: {sts_base}/token
+                grant_type: client_credentials
+                client_id: collector-workload
+                client_assertion_file: {assertion}
+                scope: https://example.com/scope.a https://example.com/scope.b
+                impersonation_url: {sts_base}/impersonate
+                tls:
+                  ca_file: {ca}
+                  server_name: sts.test.local
+"#,
+        assertion = assertion_path.display(),
+        ca = pki.ca_cert_path.display(),
+    );
+    let cfg = parse_config_str(&yaml).unwrap();
+    let otlp = TelemetryExporter::from_spec(&cfg.metrics_exporter, 0).unwrap();
+
+    otlp.export_metrics(sample_metrics_req("imp_m1"))
+        .await
+        .unwrap();
+
+    assert_eq!(sts_state.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sts_state.impersonation_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(grpc_state.otlp_metrics.lock().len(), 1);
+    {
+        let forms = sts_state.recorded_forms.lock();
+        assert_eq!(
+            forms[0].get("grant_type").map(String::as_str),
+            Some("client_credentials")
+        );
+        assert_eq!(
+            forms[0].get("client_id").map(String::as_str),
+            Some("collector-workload")
+        );
+        assert_eq!(
+            forms[0].get("client_assertion_type").map(String::as_str),
+            Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+        );
+        assert_eq!(
+            forms[0].get("client_assertion").map(String::as_str),
+            Some("eyJ.rfc7523-client-assertion.sig")
+        );
+    }
+    {
+        let imp_auth = sts_state.recorded_impersonation_auth.lock();
+        assert_eq!(imp_auth.as_slice(), &["Bearer sts-tok-1"]);
+        let imp_bodies = sts_state.recorded_impersonation_bodies.lock();
+        assert_eq!(
+            imp_bodies[0],
+            serde_json::json!({
+                "scope": [
+                    "https://example.com/scope.a",
+                    "https://example.com/scope.b"
+                ]
+            })
+        );
+    }
+
+    grpc_handle.abort();
+    sts_handle.abort();
 }

@@ -135,10 +135,61 @@ pub struct BearerTokenFileAuthConfig {
     pub refresh_interval: Duration,
 }
 
+/// Supported OAuth 2.0 / RFC 8693 STS grant types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StsGrantType {
+    /// RFC 8693 OAuth 2.0 Token Exchange (`urn:ietf:params:oauth:grant-type:token-exchange`).
+    TokenExchange,
+    /// RFC 6749 / RFC 7523 OAuth 2.0 Client Credentials (`client_credentials`).
+    ClientCredentials,
+}
+
+impl StsGrantType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TokenExchange => "urn:ietf:params:oauth:grant-type:token-exchange",
+            Self::ClientCredentials => "client_credentials",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::TokenExchange => "token-exchange",
+            Self::ClientCredentials => "client_credentials",
+        }
+    }
+}
+
+/// Compiled OAuth 2.0 / RFC 8693 STS token exchange authentication configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StsAuthConfig {
+    pub token_url: String,
+    pub grant_type: StsGrantType,
+    pub subject_token_file: Option<PathBuf>,
+    pub subject_token_type: String,
+    pub requested_token_type: Option<String>,
+    pub audience: Option<String>,
+    pub scope: Option<String>,
+    pub resource: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret_file: Option<PathBuf>,
+    pub client_assertion_file: Option<PathBuf>,
+    pub client_assertion_type: Option<String>,
+    pub impersonation_url: Option<String>,
+    pub tls: GrpcTlsConfig,
+    pub scheme: String,
+    pub header: String,
+    pub timeout: Duration,
+    pub refresh_margin: Duration,
+}
+
 /// Compiled dynamic authentication configuration for a downstream exporter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExporterAuthConfig {
     BearerTokenFile(BearerTokenFileAuthConfig),
+    Sts(Box<StsAuthConfig>),
 }
 
 impl ExporterAuthConfig {
@@ -147,6 +198,7 @@ impl ExporterAuthConfig {
     pub fn header_name(&self) -> &str {
         match self {
             Self::BearerTokenFile(cfg) => &cfg.header,
+            Self::Sts(cfg) => &cfg.header,
         }
     }
 }
@@ -156,6 +208,14 @@ impl fmt::Display for ExporterAuthConfig {
         match self {
             Self::BearerTokenFile(cfg) => {
                 write!(f, "bearer_token_file(header={})", cfg.header)
+            }
+            Self::Sts(cfg) => {
+                write!(
+                    f,
+                    "sts(grant_type={}, header={})",
+                    cfg.grant_type.short_label(),
+                    cfg.header
+                )
             }
         }
     }
@@ -2027,43 +2087,190 @@ fn compile_grpc_tls(
     Ok(cfg)
 }
 
+fn validate_sts_endpoint_url(
+    field_path: &str,
+    raw_url: &str,
+    tls: &GrpcTlsConfig,
+) -> Result<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        bail!("{field_path}: URL must not be empty");
+    }
+    let parsed = url::Url::parse(trimmed)
+        .with_context(|| format!("{field_path}: invalid URL {trimmed:?}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        bail!(
+            "{field_path}: unsupported URL scheme {scheme:?} in {trimmed:?} (expected \"https\" or explicit insecure \"http\")"
+        );
+    }
+    if parsed.host_str().is_none() {
+        bail!("{field_path}: URL {trimmed:?} must include a host");
+    }
+    if scheme == "http" && tls.insecure != Some(true) {
+        bail!(
+            "{field_path}: plaintext http:// URL {trimmed:?} is rejected by default; use https:// or set `tls.insecure: true` explicitly"
+        );
+    }
+    if scheme == "https" && tls.insecure == Some(true) {
+        bail!("{field_path}: `tls.insecure: true` conflicts with https:// URL {trimmed:?}");
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn compile_exporter_auth(
     path: &str,
     auth: schema::OtlpMmapExporterAuth,
 ) -> Result<ExporterAuthConfig> {
-    let Some(btf) = auth.bearer_token_file else {
-        bail!("{path}: must specify a supported authentication mechanism (`bearer_token_file`)");
-    };
-    let token_path = btf.path.trim();
-    if token_path.is_empty() {
-        bail!("{path}.bearer_token_file.path: path must not be empty");
+    match (auth.bearer_token_file, auth.sts) {
+        (Some(_), Some(_)) => {
+            bail!("{path}: specify either `bearer_token_file` or `sts`, not both");
+        }
+        (None, None) => {
+            bail!(
+                "{path}: must specify a supported authentication mechanism (`bearer_token_file` or `sts`)"
+            );
+        }
+        (Some(btf), None) => {
+            let token_path = btf.path.trim();
+            if token_path.is_empty() {
+                bail!("{path}.bearer_token_file.path: path must not be empty");
+            }
+            let header = match btf.header.as_deref() {
+                Some(raw) => crate::auth::validate_auth_header_name(
+                    raw,
+                    &format!("{path}.bearer_token_file.header"),
+                )?,
+                None => "authorization".to_owned(),
+            };
+            let scheme = crate::auth::validate_auth_scheme(
+                btf.scheme,
+                &format!("{path}.bearer_token_file.scheme"),
+            )?;
+            let refresh_ms = btf
+                .refresh_interval_ms
+                .unwrap_or(crate::auth::DEFAULT_BEARER_REFRESH_INTERVAL.as_millis() as u64);
+            if refresh_ms < crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis() as u64 {
+                bail!(
+                    "{path}.bearer_token_file.refresh_interval_ms: must be at least {} ms, got {refresh_ms}",
+                    crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis()
+                );
+            }
+            Ok(ExporterAuthConfig::BearerTokenFile(
+                BearerTokenFileAuthConfig {
+                    path: PathBuf::from(token_path),
+                    scheme,
+                    header,
+                    refresh_interval: Duration::from_millis(refresh_ms),
+                },
+            ))
+        }
+        (None, Some(sts)) => {
+            let trim_opt = |v: Option<String>| -> Option<String> {
+                v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+            };
+            let token_url_raw = sts.token_url.trim().to_owned();
+            let tls = compile_grpc_tls(&format!("{path}.sts"), &token_url_raw, None, sts.tls)?;
+            let token_url =
+                validate_sts_endpoint_url(&format!("{path}.sts.token_url"), &token_url_raw, &tls)?;
+            let impersonation_url = match trim_opt(sts.impersonation_url) {
+                Some(raw) => Some(validate_sts_endpoint_url(
+                    &format!("{path}.sts.impersonation_url"),
+                    &raw,
+                    &tls,
+                )?),
+                None => None,
+            };
+
+            let grant_type = match trim_opt(sts.grant_type).as_deref() {
+                None | Some("urn:ietf:params:oauth:grant-type:token-exchange") => {
+                    StsGrantType::TokenExchange
+                }
+                Some("client_credentials") => StsGrantType::ClientCredentials,
+                Some(other) => bail!(
+                    "{path}.sts.grant_type: unsupported grant_type {other:?} (expected \"urn:ietf:params:oauth:grant-type:token-exchange\" or \"client_credentials\")"
+                ),
+            };
+
+            let subject_token_file = trim_opt(sts.subject_token_file).map(PathBuf::from);
+            let client_secret_file = trim_opt(sts.client_secret_file).map(PathBuf::from);
+            let client_assertion_file = trim_opt(sts.client_assertion_file).map(PathBuf::from);
+
+            if client_secret_file.is_some() && client_assertion_file.is_some() {
+                bail!(
+                    "{path}.sts: `client_secret_file` and `client_assertion_file` are mutually exclusive"
+                );
+            }
+
+            match grant_type {
+                StsGrantType::TokenExchange => {
+                    if subject_token_file.is_none() {
+                        bail!(
+                            "{path}.sts.subject_token_file: required for RFC 8693 token-exchange grant_type"
+                        );
+                    }
+                }
+                StsGrantType::ClientCredentials => {
+                    if client_secret_file.is_none()
+                        && client_assertion_file.is_none()
+                        && !tls.is_mtls()
+                    {
+                        bail!(
+                            "{path}.sts: `client_credentials` grant_type requires `client_secret_file`, `client_assertion_file`, or mTLS (`tls.cert_file` + `tls.key_file`)"
+                        );
+                    }
+                }
+            }
+
+            let subject_token_type = trim_opt(sts.subject_token_type)
+                .unwrap_or_else(|| "urn:ietf:params:oauth:token-type:jwt".to_owned());
+            let client_assertion_type = if client_assertion_file.is_some() {
+                Some(trim_opt(sts.client_assertion_type).unwrap_or_else(|| {
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_owned()
+                }))
+            } else {
+                trim_opt(sts.client_assertion_type)
+            };
+
+            let header = match sts.header.as_deref() {
+                Some(raw) => {
+                    crate::auth::validate_auth_header_name(raw, &format!("{path}.sts.header"))?
+                }
+                None => "authorization".to_owned(),
+            };
+            let scheme =
+                crate::auth::validate_auth_scheme(sts.scheme, &format!("{path}.sts.scheme"))?;
+
+            let timeout_ms = sts.timeout_ms.unwrap_or(10_000);
+            if timeout_ms < 100 {
+                bail!("{path}.sts.timeout_ms: must be at least 100 ms, got {timeout_ms}");
+            }
+            let timeout = Duration::from_millis(timeout_ms.min(120_000));
+            let refresh_margin =
+                Duration::from_secs(sts.refresh_margin_secs.unwrap_or(60).min(86_400));
+
+            Ok(ExporterAuthConfig::Sts(Box::new(StsAuthConfig {
+                token_url,
+                grant_type,
+                subject_token_file,
+                subject_token_type,
+                requested_token_type: trim_opt(sts.requested_token_type),
+                audience: trim_opt(sts.audience),
+                scope: trim_opt(sts.scope),
+                resource: trim_opt(sts.resource),
+                client_id: trim_opt(sts.client_id),
+                client_secret_file,
+                client_assertion_file,
+                client_assertion_type,
+                impersonation_url,
+                tls,
+                scheme,
+                header,
+                timeout,
+                refresh_margin,
+            })))
+        }
     }
-    let header = match btf.header.as_deref() {
-        Some(raw) => crate::auth::validate_auth_header_name(
-            raw,
-            &format!("{path}.bearer_token_file.header"),
-        )?,
-        None => "authorization".to_owned(),
-    };
-    let scheme =
-        crate::auth::validate_auth_scheme(btf.scheme, &format!("{path}.bearer_token_file.scheme"))?;
-    let refresh_ms = btf
-        .refresh_interval_ms
-        .unwrap_or(crate::auth::DEFAULT_BEARER_REFRESH_INTERVAL.as_millis() as u64);
-    if refresh_ms < crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis() as u64 {
-        bail!(
-            "{path}.bearer_token_file.refresh_interval_ms: must be at least {} ms, got {refresh_ms}",
-            crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis()
-        );
-    }
-    Ok(ExporterAuthConfig::BearerTokenFile(
-        BearerTokenFileAuthConfig {
-            path: PathBuf::from(token_path),
-            scheme,
-            header,
-            refresh_interval: Duration::from_millis(refresh_ms),
-        },
-    ))
 }
 
 fn validate_auth_header_conflict(
