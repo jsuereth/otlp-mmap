@@ -827,3 +827,149 @@ fn r04_sigbus_guard_concurrent_register_unregister_and_fault_stress() {
         0x1234_5678_9ABC_DEF0
     );
 }
+
+#[test]
+fn shm_mapping_rejects_unaligned_offset_and_ring_handles_u64_wrap_and_atomic_writes() {
+    use otlp_mmap_core::error::RingWriteError;
+    use otlp_mmap_core::ring::{MpscProducer, SpscProducer};
+    use otlp_mmap_core::shm::ShmReadOnlyMapping;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Non-page-aligned offset MUST be rejected by both ShmMapping and ShmReadOnlyMapping.
+    let raw_path = dir.path().join("page_align.bin");
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&raw_path)
+        .unwrap();
+    f.set_len(16384).unwrap();
+    for bad_off in [1u64, 4, 8, 64, 512, 4095] {
+        let err_rw = ShmMapping::map_mut_range(&f, bad_off, 4096)
+            .err()
+            .expect("must reject unaligned offset");
+        assert_eq!(err_rw.kind(), std::io::ErrorKind::InvalidInput);
+        let err_ro = ShmReadOnlyMapping::map_range(&f, bad_off, 4096)
+            .err()
+            .expect("must reject unaligned offset");
+        assert_eq!(err_ro.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    // 2. Concurrent `&ShmMapping` writes, zeros, and reads across all alignments (data-race free).
+    let shm = Arc::new(ShmMapping::map_mut_range(&f, 0, 8192).unwrap());
+    let pattern: Vec<u8> = (0u8..96).collect();
+    for off_delta in 0..16usize {
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64] {
+            shm.try_write_bytes(128 + off_delta, &pattern[..len])
+                .unwrap();
+            let mut got = vec![0xEEu8; len];
+            shm.copy_from_shm_relaxed(128 + off_delta, &mut got)
+                .unwrap();
+            assert_eq!(&got[..], &pattern[..len]);
+            shm.try_zero_bytes(128 + off_delta, len).unwrap();
+            shm.copy_from_shm_relaxed(128 + off_delta, &mut got)
+                .unwrap();
+            assert!(got.iter().all(|&b| b == 0));
+        }
+    }
+    assert!(shm.try_write_bytes(8190, &[1, 2, 3, 4]).is_err());
+    assert!(shm.try_write_bytes(usize::MAX, &[1]).is_err());
+
+    let s1 = Arc::clone(&shm);
+    let s2 = Arc::clone(&shm);
+    let t1 = std::thread::spawn(move || {
+        for i in 0..200u8 {
+            s1.write_bytes(256, &[i; 64]);
+            s1.write_u8(255, i);
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        for _ in 0..200 {
+            s2.try_zero_bytes(256, 64).unwrap();
+            s2.copy_from_shm_relaxed(256, &mut buf).unwrap();
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    // 3. Producer u64::MAX wraparound & unaligned tail safety (no panic, no silent wraparound).
+    let ring_path = dir.path().join("u64_wrap_producer.otlp");
+    let writer = MmapWriter::create(&ring_path, spsc_test_config(false)).unwrap();
+    let rf = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&ring_path)
+        .unwrap();
+    let ring_shm = ShmMapping::map_mut_range(&rf, 0, writer.header().dict_offset as usize).unwrap();
+    let spsc_off = writer.lanes()[0].spsc_base_offset as usize;
+    let mpsc_off = writer.lanes()[0].mpsc_offset as usize;
+    let cap = writer.lanes()[0].mpsc_capacity;
+    let mfs = writer.lanes()[0].max_frame_size;
+
+    // Near u64::MAX (8-byte aligned): checked_add must return Full, not panic or wrap.
+    let near_max = u64::MAX - 7;
+    ring_shm
+        .atomic_u64(spsc_off)
+        .store(near_max, Ordering::Release);
+    ring_shm
+        .atomic_u64(spsc_off + 64)
+        .store(near_max, Ordering::Release);
+    let mut spsc_prod = SpscProducer::attach(&ring_shm, spsc_off, cap, mfs, false);
+    assert!(!spsc_prod.has_space_for(&ring_shm, 16));
+    assert_eq!(
+        spsc_prod
+            .try_write(
+                &ring_shm,
+                CodecId::CompactBinary,
+                SignalKind::Metrics,
+                b"hi"
+            )
+            .unwrap_err(),
+        RingWriteError::Full
+    );
+
+    ring_shm
+        .atomic_u64(mpsc_off + 64)
+        .store(near_max, Ordering::Release);
+    ring_shm
+        .atomic_u64(mpsc_off + 128)
+        .store(near_max, Ordering::Release);
+    let mut mpsc_prod = MpscProducer::attach(&ring_shm, mpsc_off, cap, mfs);
+    assert!(!mpsc_prod.has_space_for(&ring_shm, 16));
+    assert_eq!(
+        mpsc_prod
+            .try_write(
+                &ring_shm,
+                CodecId::CompactBinary,
+                SignalKind::Metrics,
+                b"hi"
+            )
+            .unwrap_err(),
+        RingWriteError::Full
+    );
+
+    // Unaligned tail (tail = 4) must also return Full rather than panicking or writing OOB.
+    ring_shm
+        .atomic_u64(mpsc_off + 64)
+        .store(0, Ordering::Release);
+    ring_shm
+        .atomic_u64(mpsc_off + 128)
+        .store(4, Ordering::Release);
+    assert!(!mpsc_prod.has_space_for(&ring_shm, 16));
+    assert_eq!(
+        mpsc_prod
+            .try_write(
+                &ring_shm,
+                CodecId::CompactBinary,
+                SignalKind::Metrics,
+                b"hi"
+            )
+            .unwrap_err(),
+        RingWriteError::Full
+    );
+    drop(writer);
+}

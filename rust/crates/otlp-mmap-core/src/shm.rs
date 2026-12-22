@@ -446,6 +446,25 @@ impl Drop for GuardHandle {
     }
 }
 
+/// Returns the runtime OS page size (guaranteed positive power of two on Unix).
+fn os_page_size() -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no memory preconditions.
+        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sz <= 0 {
+            return Err(io::Error::other(
+                "sysconf(_SC_PAGESIZE) returned non-positive page size",
+            ));
+        }
+        Ok(sz as usize)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(4096)
+    }
+}
+
 /// Atomically copies `dst.len()` bytes from `[off .. off + dst.len())` of a page-aligned
 /// `MAP_SHARED` mapping into consumer-private memory using relaxed `AtomicU64` + `AtomicU8` loads.
 ///
@@ -508,9 +527,131 @@ unsafe fn copy_from_raw_shm_relaxed(
     Ok(())
 }
 
+/// Atomically writes `src` into `[off .. off + src.len())` of a page-aligned writable
+/// `MAP_SHARED` mapping using relaxed `AtomicU64` + `AtomicU8` stores.
+///
+/// Using atomic stores instead of `ptr::copy_nonoverlapping` ensures that even under concurrent
+/// `&self` calls or adversarial cross-process `MAP_SHARED` mutation, no Rust/LLVM data-race UB
+/// can occur (unsynchronized callers can only observe torn bytes, never UB).
+///
+/// # Safety
+/// `base` must point to a live, writable, page-aligned (`>= 8`-byte aligned) mapping of at least
+/// `map_len` bytes for the duration of this call.
+#[inline]
+unsafe fn write_to_raw_shm_relaxed(
+    base: *mut u8,
+    map_len: usize,
+    off: usize,
+    src: &[u8],
+) -> Result<(), ProtocolError> {
+    let len = src.len();
+    let end = off
+        .checked_add(len)
+        .ok_or(ProtocolError::InvalidLayout("shm write offset overflow"))?;
+    if end > map_len {
+        return Err(ProtocolError::BufferTooShort {
+            expected: end,
+            actual: map_len,
+        });
+    }
+    if len == 0 {
+        return Ok(());
+    }
+
+    let mut i = 0usize;
+    while i < len && !(off + i).is_multiple_of(8) {
+        // SAFETY: `off + i < end <= map_len` and `AtomicU8` has alignment 1.
+        let atom = unsafe { &*(base.add(off + i) as *const AtomicU8) };
+        atom.store(src[i], Ordering::Relaxed);
+        i += 1;
+    }
+
+    while i + 8 <= len {
+        // SAFETY: `off + i` is 8-byte aligned (and `base` is page-aligned), and
+        // `off + i + 8 <= end <= map_len`.
+        let word = u64::from_ne_bytes([
+            src[i],
+            src[i + 1],
+            src[i + 2],
+            src[i + 3],
+            src[i + 4],
+            src[i + 5],
+            src[i + 6],
+            src[i + 7],
+        ]);
+        let atom = unsafe { &*(base.add(off + i) as *const AtomicU64) };
+        atom.store(word, Ordering::Relaxed);
+        i += 8;
+    }
+
+    while i < len {
+        // SAFETY: `off + i < end <= map_len` and `AtomicU8` has alignment 1.
+        let atom = unsafe { &*(base.add(off + i) as *const AtomicU8) };
+        atom.store(src[i], Ordering::Relaxed);
+        i += 1;
+    }
+
+    Ok(())
+}
+
+/// Atomically zeros `[off .. off + len)` of a page-aligned writable `MAP_SHARED` mapping using
+/// relaxed `AtomicU64` + `AtomicU8` stores.
+///
+/// Using atomic stores instead of `ptr::write_bytes` prevents data-race UB in `MpscConsumer::drain`
+/// even if an adversarial producer mutates `MAP_SHARED` bytes concurrently (`R-01`), while hitting
+/// pure 8-byte word stores on aligned ring frames with zero heap allocations.
+///
+/// # Safety
+/// `base` must point to a live, writable, page-aligned (`>= 8`-byte aligned) mapping of at least
+/// `map_len` bytes for the duration of this call.
+#[inline]
+unsafe fn zero_raw_shm_relaxed(
+    base: *mut u8,
+    map_len: usize,
+    off: usize,
+    len: usize,
+) -> Result<(), ProtocolError> {
+    let end = off
+        .checked_add(len)
+        .ok_or(ProtocolError::InvalidLayout("zero_bytes offset overflow"))?;
+    if end > map_len {
+        return Err(ProtocolError::BufferTooShort {
+            expected: end,
+            actual: map_len,
+        });
+    }
+    if len == 0 {
+        return Ok(());
+    }
+
+    let mut i = 0usize;
+    while i < len && !(off + i).is_multiple_of(8) {
+        // SAFETY: `off + i < end <= map_len` and `AtomicU8` has alignment 1.
+        let atom = unsafe { &*(base.add(off + i) as *const AtomicU8) };
+        atom.store(0, Ordering::Relaxed);
+        i += 1;
+    }
+
+    while i + 8 <= len {
+        // SAFETY: `off + i` is 8-byte aligned (and `base` is page-aligned), and
+        // `off + i + 8 <= end <= map_len`.
+        let atom = unsafe { &*(base.add(off + i) as *const AtomicU64) };
+        atom.store(0, Ordering::Relaxed);
+        i += 8;
+    }
+
+    while i < len {
+        // SAFETY: `off + i < end <= map_len` and `AtomicU8` has alignment 1.
+        let atom = unsafe { &*(base.add(off + i) as *const AtomicU8) };
+        atom.store(0, Ordering::Relaxed);
+        i += 1;
+    }
+
+    Ok(())
+}
+
 /// Shared writable memory-mapped region supporting concurrent cross-thread and
-/// cross-process atomic and disjoint byte-range operations without creating
-/// aliasing `&mut [u8]` references.
+/// cross-process atomic operations without creating aliasing `&[u8]` / `&mut [u8]` references.
 pub struct ShmMapping {
     // Field drop order is declaration order: `_guard` MUST be dropped BEFORE `_mmap`
     // so the SIGBUS guard table entry is cleared before `munmap` frees the virtual range.
@@ -521,21 +662,55 @@ pub struct ShmMapping {
     len: usize,
 }
 
-// SAFETY: `ShmMapping` owns an OS `MAP_SHARED` mapping whose base address and
-// length are immutable for the lifetime of `ShmMapping`. All accesses go through
-// explicit atomic primitives or protocol-synchronized disjoint byte offsets.
+// SAFETY:
+// 1. `ShmMapping` owns an OS `MAP_SHARED` mapping whose `base` pointer (verified page-aligned and
+//    >= 8-byte aligned at construction) and `len` are immutable for the lifetime of `ShmMapping`.
+//    `_guard` is dropped before `_mmap`, serializing any in-flight `SIGBUS` `MAP_FIXED` against
+//    `munmap`.
+// 2. Sharing `&ShmMapping` across threads (`Sync`) is sound because no `&[u8]` or `&mut [u8]`
+//    reference over `MAP_SHARED` memory is ever constructed, and EVERY read, write, and zeroing
+//    method uses atomic operations (`AtomicU64`/`AtomicU32`/`AtomicI32`/`AtomicU8`, relaxed or
+//    stronger). Thus concurrent `&self` calls or adversarial cross-process writes can NEVER cause
+//    Rust/LLVM data-race UB.
+// 3. Known error scenario: callers that invoke relaxed write methods (`write_bytes`, `write_*`,
+//    `zero_bytes`) on overlapping byte ranges without protocol synchronization can produce torn
+//    bytes (a logic error, never memory-safety UB). Within `otlp-mmap-core`, every protocol writer
+//    guards payload/header writes with explicit atomic ownership:
+//      - `SpscProducer`: single-producer `claimed_spsc_mask` CAS lease + `SPSC_TAIL` `Release`.
+//      - `MpscProducer`: `MPSC_TAIL` `AcqRel` CAS reservation + Phase-1/2 `frame_len` `Release`.
+//      - `MpscConsumer::drain`: zeros drained slots strictly before `MPSC_HEAD` `Release`.
+//      - `DictionaryWriter`: cross-process `DICT_WRITE_LOCK` CAS + `entry_len`/`DICT_END` `Release`.
+//      - `MmapWriter::create`: private temp file exclusively owned prior to atomic `rename()`.
 unsafe impl Send for ShmMapping {}
 unsafe impl Sync for ShmMapping {}
 
 impl ShmMapping {
     /// Maps `[offset .. offset + len)` of `file` as writable `MAP_SHARED`.
+    ///
+    /// `offset` MUST be a multiple of the OS page size (`sysconf(_SC_PAGESIZE)` on Unix) so that
+    /// `base` is strictly page-aligned (and therefore >= 8-byte aligned) for both atomic word
+    /// accessors and `sigbus_handler`'s `MAP_FIXED` VMA replacement.
     pub fn map_mut_range(file: &File, offset: u64, len: usize) -> io::Result<Self> {
+        let page_size = os_page_size()?;
+        if !offset.is_multiple_of(page_size as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mmap offset {offset} is not a multiple of OS page size {page_size}"),
+            ));
+        }
         // SAFETY: The caller provides a valid open `File` whose length is at least `offset + len`.
-        // The mapping is shared across processes per the OTLP-MMAP protocol; concurrent reads/writes
-        // are synchronized by atomic head/tail/entry_len/state words.
+        // `offset` is verified page-aligned above. All subsequent accesses go strictly through
+        // atomic primitives (`AtomicU64`/`AtomicU32`/`AtomicI32`/`AtomicU8`) without creating any
+        // `&[u8]`/`&mut [u8]` aliases over shared memory.
         let mut mmap = unsafe { MmapOptions::new().offset(offset).len(len).map_mut(file)? };
         let base = mmap.as_mut_ptr();
         let actual_len = mmap.len();
+        if actual_len > 0 && !(base as usize).is_multiple_of(page_size.max(8)) {
+            return Err(io::Error::other(format!(
+                "OS mmap returned unaligned base address {:#x} (page_size={page_size})",
+                base as usize
+            )));
+        }
         let _guard = GuardHandle::register(base as usize, actual_len, true)?;
         Ok(Self {
             _guard,
@@ -651,33 +826,32 @@ impl ShmMapping {
             .expect("atomic_u64 out of bounds or misaligned")
     }
 
-    /// Copies `src` into `[off .. off + src.len())` of the mapping.
+    /// Checked, non-panicking atomic write of `src` into `[off .. off + src.len())` using relaxed
+    /// `AtomicU64` + `AtomicU8` stores (zero data-race UB even under concurrent `&self` access).
     ///
-    /// Caller must ensure no concurrent writer mutates the same byte range.
+    /// Protocol callers must still synchronize writes with an atomic guard (CAS reservation, SPSC
+    /// lease, or `Release`/`Acquire` publish) to prevent torn logical frames.
+    #[inline]
+    pub fn try_write_bytes(&self, off: usize, src: &[u8]) -> Result<(), ProtocolError> {
+        // SAFETY: `self.base` is verified page-aligned (>= 8-byte aligned) and live for `self.len`
+        // writable bytes. All writes execute via relaxed `AtomicU64`/`AtomicU8` stores.
+        unsafe { write_to_raw_shm_relaxed(self.base, self.len, off, src) }
+    }
+
+    /// Copies `src` into `[off .. off + src.len())` of the mapping via relaxed atomic stores.
+    ///
+    /// Panics if `[off .. off + src.len())` overflows or exceeds `self.len()`.
     #[inline]
     pub fn write_bytes(&self, off: usize, src: &[u8]) {
-        let end = off.checked_add(src.len()).expect("write_bytes overflow");
-        assert!(
-            end <= self.len,
-            "write_bytes out of bounds: off={off}, src_len={}, len={}",
-            src.len(),
-            self.len
-        );
-        if src.is_empty() {
-            return;
-        }
-        // SAFETY: `[off .. off + src.len())` is bounds-checked within the live mapping,
-        // and `src` is a separate Rust slice (non-overlapping with `self.base`).
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(off), src.len());
-        }
+        self.try_write_bytes(off, src)
+            .expect("write_bytes out of bounds or overflow");
     }
 
     /// Atomically snapshots `[off .. off + dst.len())` from shared memory into `dst`
     /// using relaxed `AtomicU64` + `AtomicU8` loads (zero UB even under concurrent mutation).
     #[inline]
     pub fn copy_from_shm_relaxed(&self, off: usize, dst: &mut [u8]) -> Result<(), ProtocolError> {
-        // SAFETY: `self.base` is page-aligned and valid for `self.len` bytes.
+        // SAFETY: `self.base` is verified page-aligned (>= 8-byte aligned) and valid for `self.len` bytes.
         unsafe { copy_from_raw_shm_relaxed(self.base as *const u8, self.len, off, dst) }
     }
 
@@ -688,30 +862,17 @@ impl ShmMapping {
             .expect("read_bytes out of bounds");
     }
 
-    /// Checked, non-panicking zeroing of `[off .. off + len)`.
+    /// Checked, non-panicking atomic zeroing of `[off .. off + len)` via relaxed `AtomicU64` +
+    /// `AtomicU8` stores (zero data-race UB even under concurrent adversarial `MAP_SHARED` writes).
     #[inline]
     pub fn try_zero_bytes(&self, off: usize, len: usize) -> Result<(), ProtocolError> {
-        let end = off
-            .checked_add(len)
-            .ok_or(ProtocolError::InvalidLayout("zero_bytes offset overflow"))?;
-        if end > self.len {
-            return Err(ProtocolError::BufferTooShort {
-                expected: end,
-                actual: self.len,
-            });
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        // SAFETY: `[off .. off + len)` is within the live mapping and exclusively owned by
-        // the calling producer/consumer per the ring protocol.
-        unsafe {
-            std::ptr::write_bytes(self.base.add(off), 0, len);
-        }
-        Ok(())
+        // SAFETY: `self.base` is verified page-aligned (>= 8-byte aligned) and live for `self.len`
+        // writable bytes. All stores execute via relaxed `AtomicU64`/`AtomicU8`.
+        unsafe { zero_raw_shm_relaxed(self.base, self.len, off, len) }
     }
 
-    /// Zeros `[off .. off + len)` in place (used for padding and MPSC L1-hot batch zeroing).
+    /// Zeros `[off .. off + len)` in place via relaxed atomic stores (used for padding and MPSC
+    /// L1-hot batch zeroing).
     #[inline]
     pub fn zero_bytes(&self, off: usize, len: usize) {
         self.try_zero_bytes(off, len)
@@ -721,10 +882,10 @@ impl ShmMapping {
     #[inline]
     pub fn write_u8(&self, off: usize, v: u8) {
         assert!(off < self.len, "write_u8 out of bounds");
-        // SAFETY: `off < self.len`.
-        unsafe {
-            self.base.add(off).write(v);
-        }
+        // SAFETY: `off < self.len`, `self.base` is writable for `self.len` bytes, and `AtomicU8`
+        // has alignment 1. Using a relaxed atomic store avoids data-race UB under `&self`.
+        let atom = unsafe { &*(self.base.add(off) as *const AtomicU8) };
+        atom.store(v, Ordering::Relaxed);
     }
 
     #[inline]
@@ -827,19 +988,37 @@ pub struct ShmReadOnlyMapping {
     len: usize,
 }
 
-// SAFETY: `ShmReadOnlyMapping` owns a read-only `MAP_SHARED` mapping whose address and
-// length are immutable for its lifetime.
+// SAFETY: `ShmReadOnlyMapping` owns a read-only `MAP_SHARED` mapping whose `base` (verified
+// page-aligned and >= 8-byte aligned at construction) and `len` are immutable for its lifetime.
+// `_guard` drops before `_mmap`, and all reads use atomic primitives (`AtomicU64`/`AtomicU32`/
+// `AtomicU8`), preventing aliasing and data-race UB even under concurrent cross-process writers.
 unsafe impl Send for ShmReadOnlyMapping {}
 unsafe impl Sync for ShmReadOnlyMapping {}
 
 impl ShmReadOnlyMapping {
     /// Maps `[offset .. offset + len)` of `file` read-only.
+    ///
+    /// `offset` MUST be a multiple of the OS page size (`sysconf(_SC_PAGESIZE)` on Unix) so that
+    /// `base` is strictly page-aligned (>= 8-byte aligned) for atomic loads and `SIGBUS` `MAP_FIXED`.
     pub fn map_range(file: &File, offset: u64, len: usize) -> io::Result<Self> {
-        // SAFETY: File length is verified >= offset + len by caller; all consumer reads use
-        // atomic snapshot copies into private memory.
+        let page_size = os_page_size()?;
+        if !offset.is_multiple_of(page_size as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mmap offset {offset} is not a multiple of OS page size {page_size}"),
+            ));
+        }
+        // SAFETY: File length is verified >= offset + len by caller, and `offset` is verified
+        // page-aligned above. All consumer reads use atomic loads into private memory.
         let mmap = unsafe { MmapOptions::new().offset(offset).len(len).map(file)? };
         let base = mmap.as_ptr();
         let actual_len = mmap.len();
+        if actual_len > 0 && !(base as usize).is_multiple_of(page_size.max(8)) {
+            return Err(io::Error::other(format!(
+                "OS mmap returned unaligned base address {:#x} (page_size={page_size})",
+                base as usize
+            )));
+        }
         let _guard = GuardHandle::register(base as usize, actual_len, false)?;
         Ok(Self {
             _guard,
