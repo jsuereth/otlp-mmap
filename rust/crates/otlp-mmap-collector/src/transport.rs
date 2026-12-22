@@ -443,7 +443,7 @@ pub(crate) fn apply_redacted_headers<T>(req: &mut tonic::Request<T>, headers: &R
 }
 
 /// Decodes RFC 3986 `%XX` percent-escapes into UTF-8 without turning `+` into space.
-fn percent_decode_utf8(input: &str) -> std::result::Result<String, &'static str> {
+pub(crate) fn percent_decode_utf8(input: &str) -> std::result::Result<String, &'static str> {
     let bytes = input.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;

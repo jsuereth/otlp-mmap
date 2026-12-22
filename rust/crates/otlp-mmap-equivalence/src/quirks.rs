@@ -425,10 +425,6 @@ mod tests {
             !manifest.quirks.is_empty(),
             "expected quirks in conformance.yaml"
         );
-        assert!(
-            !manifest.pending.is_empty(),
-            "expected pending items in conformance.yaml"
-        );
 
         for p in &manifest.pending {
             assert!(

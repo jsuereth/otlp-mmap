@@ -3218,18 +3218,32 @@ fn compile_resource_merger(
         });
     };
 
-    let mut attributes = Vec::new();
+    let mut attributes: Vec<CompactAttr> = Vec::new();
     // `attributes_list` has lower precedence than `attributes`.
     if let Some(list) = res.attributes_list {
         for pair in list.split(',') {
             let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
             if let Some((k, v)) = pair.split_once('=') {
                 let key = k.trim();
                 if !key.is_empty() {
-                    attributes.push(CompactAttr {
-                        key: Arc::new(key.to_owned()),
-                        value: CompactAnyValue::String(v.trim().to_owned()),
-                    });
+                    let decoded = crate::transport::percent_decode_utf8(v.trim()).map_err(
+                        |reason| {
+                            anyhow::anyhow!(
+                                "invalid percent-encoding in resource.attributes_list value for key {key:?}: {reason}"
+                            )
+                        },
+                    )?;
+                    if let Some(existing) = attributes.iter_mut().find(|a| a.key.as_str() == key) {
+                        existing.value = CompactAnyValue::String(decoded);
+                    } else {
+                        attributes.push(CompactAttr {
+                            key: Arc::new(key.to_owned()),
+                            value: CompactAnyValue::String(decoded),
+                        });
+                    }
                 }
             }
         }
@@ -3905,6 +3919,97 @@ meter_provider:
                     meta.is_async
                 ),
                 *expected_temp
+            );
+        }
+    }
+
+    fn resource_attr_map(cfg: &CollectorConfig) -> HashMap<&str, &CompactAnyValue> {
+        cfg.resource_merger
+            .attributes
+            .iter()
+            .map(|a| (a.key.as_str(), &a.value))
+            .collect()
+    }
+
+    #[test]
+    fn resource_attributes_list_percent_decodes_values_and_preserves_precedence() {
+        let yaml = r#"
+file_format: "1.0"
+resource:
+  attributes:
+    - name: deployment.environment.name
+      value: staging
+    - name: service.name
+      value: yaml-svc
+  attributes_list: " deployment.environment.name = from_list , cloud.region = us%20east%2C1 , expr = a%3Db+c%20%25%20d , padded = %20edge%20 , utf8.label = %E6%97%A5%E6%9C%AC%E8%AA%9E%20%F0%9F%9A%80 , dup.key = first , dup.key = second%2Cfinal , , "
+"#;
+        let cfg = parse_config_str(yaml).unwrap();
+        let attrs = resource_attr_map(&cfg);
+
+        // `resource.attributes` takes precedence over `resource.attributes_list`.
+        assert_eq!(
+            attrs.get("deployment.environment.name"),
+            Some(&&CompactAnyValue::String("staging".to_owned()))
+        );
+        assert_eq!(
+            attrs.get("service.name"),
+            Some(&&CompactAnyValue::String("yaml-svc".to_owned()))
+        );
+        // Spaces (%20) and commas (%2C) decoded.
+        assert_eq!(
+            attrs.get("cloud.region"),
+            Some(&&CompactAnyValue::String("us east,1".to_owned()))
+        );
+        // Equals (%3D), literal '+', spaces (%20), and literal percent (%25) decoded properly.
+        assert_eq!(
+            attrs.get("expr"),
+            Some(&&CompactAnyValue::String("a=b+c % d".to_owned()))
+        );
+        // OWS around '=' and ',' is trimmed before decoding, preserving percent-encoded spaces.
+        assert_eq!(
+            attrs.get("padded"),
+            Some(&&CompactAnyValue::String(" edge ".to_owned()))
+        );
+        // Multi-byte UTF-8 percent-encoded sequences decoded.
+        assert_eq!(
+            attrs.get("utf8.label"),
+            Some(&&CompactAnyValue::String("日本語 🚀".to_owned()))
+        );
+        // Duplicate keys within attributes_list resolve last-write-wins without duplicates.
+        assert_eq!(
+            attrs.get("dup.key"),
+            Some(&&CompactAnyValue::String("second,final".to_owned()))
+        );
+        assert_eq!(
+            cfg.resource_merger
+                .attributes
+                .iter()
+                .filter(|a| a.key.as_str() == "dup.key")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn resource_attributes_list_rejects_invalid_percent_escapes() {
+        for bad_list in [
+            "bad.truncated=abc%",
+            "bad.short=abc%2",
+            "bad.hex=abc%ZZ",
+            "bad.utf8=%FF%FE",
+        ] {
+            let yaml = format!(
+                r#"
+file_format: "1.0"
+resource:
+  attributes_list: "{bad_list}"
+"#
+            );
+            let err = parse_config_str(&yaml).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("invalid percent-encoding in resource.attributes_list"),
+                "expected clear percent-encoding error for {bad_list:?}, got: {msg}"
             );
         }
     }

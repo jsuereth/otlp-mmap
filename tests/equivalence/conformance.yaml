@@ -19,16 +19,7 @@
 
 schema_version: 1
 
-pending:
-  - scenario: A3_fill_missing
-    title: Declarative Config Resource Enrichment (fill_missing)
-    reason: Percent-decoding of resource.attributes_list values is not yet implemented in otlp-mmap-collector.
-    issue_url: https://github.com/jsuereth/otlp-mmap/issues/168
-
-  - scenario: A3_override
-    title: Declarative Config Resource Enrichment (override)
-    reason: Percent-decoding of resource.attributes_list values is not yet implemented in otlp-mmap-collector.
-    issue_url: https://github.com/jsuereth/otlp-mmap/issues/168
+pending: []
 
 quirks:
   # ===========================================================================
