@@ -52,18 +52,16 @@ def scenario_f2(tp: Any, mp: Any, _lp: Any, _flush: FlushFunc) -> None:
 
     reqs = meter.create_counter("f2.http.requests")
 
-    span = tracer.start_span("f2.req.span")
-    span_ctx = trace.set_span_in_context(span, Context())
-    reqs.add(
-        1,
-        attributes={
-            "http.method": "POST",
-            "request.id": "req-042",
-            "user.tier": "enterprise",
-        },
-        context=span_ctx,
-    )
-    span.end()
+    # Exercise ambient active span context capture (no explicit context= kwarg).
+    with tracer.start_as_current_span("f2.req.span"):
+        reqs.add(
+            1,
+            attributes={
+                "http.method": "POST",
+                "request.id": "req-042",
+                "user.tier": "enterprise",
+            },
+        )
 
 
 def scenario_f3(tp: Any, mp: Any, _lp: Any, _flush: FlushFunc) -> None:
