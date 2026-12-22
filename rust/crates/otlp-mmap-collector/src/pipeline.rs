@@ -777,6 +777,7 @@ impl CollectorConfig {
             otap_grpc_compression: self.otap_grpc_compression,
             headers: spec.headers.clone(),
             tls: spec.tls.clone(),
+            auth: spec.auth.clone(),
         }
     }
 
@@ -1394,6 +1395,7 @@ fn specs_equal(a: &SignalExporterSpec, b: &SignalExporterSpec) -> bool {
         && a.otap_grpc_compression == b.otap_grpc_compression
         && a.headers == b.headers
         && a.tls == b.tls
+        && a.auth == b.auth
 }
 
 /// Runs the full collector daemon until `shutdown` is set to `true`.
@@ -1429,12 +1431,46 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
     let same_specs =
         specs_equal(&metrics_spec, &traces_spec) && specs_equal(&metrics_spec, &logs_spec);
 
+    let metrics_auth = match &metrics_spec.auth {
+        Some(cfg) => Some(Arc::new(crate::auth::AuthProvider::from_config(
+            cfg.clone(),
+        )?)),
+        None => None,
+    };
+    let traces_auth = if traces_spec.auth == metrics_spec.auth {
+        metrics_auth.clone()
+    } else {
+        match &traces_spec.auth {
+            Some(cfg) => Some(Arc::new(crate::auth::AuthProvider::from_config(
+                cfg.clone(),
+            )?)),
+            None => None,
+        }
+    };
+    let logs_auth = if logs_spec.auth == metrics_spec.auth {
+        metrics_auth.clone()
+    } else if logs_spec.auth == traces_spec.auth {
+        traces_auth.clone()
+    } else {
+        match &logs_spec.auth {
+            Some(cfg) => Some(Arc::new(crate::auth::AuthProvider::from_config(
+                cfg.clone(),
+            )?)),
+            None => None,
+        }
+    };
+
     let mut metrics_exporters = Vec::with_capacity(export_connections);
     let mut traces_exporters = Vec::with_capacity(export_connections);
     let mut logs_exporters = Vec::with_capacity(export_connections);
     for _ in 0..export_connections {
         let m_exp = Arc::new(
-            TelemetryExporter::from_spec(&metrics_spec, cfg.max_retries)?.with_shutdown(
+            TelemetryExporter::from_spec_with_auth(
+                &metrics_spec,
+                cfg.max_retries,
+                metrics_auth.clone(),
+            )?
+            .with_shutdown(
                 Arc::clone(&worker_shutdown),
                 Arc::clone(&export_shutdown_notify),
             ),
@@ -1445,13 +1481,23 @@ pub async fn run_collector(cfg: CollectorConfig, shutdown: Arc<AtomicBool>) -> R
             metrics_exporters.push(m_exp);
         } else {
             let t_exp = Arc::new(
-                TelemetryExporter::from_spec(&traces_spec, cfg.max_retries)?.with_shutdown(
+                TelemetryExporter::from_spec_with_auth(
+                    &traces_spec,
+                    cfg.max_retries,
+                    traces_auth.clone(),
+                )?
+                .with_shutdown(
                     Arc::clone(&worker_shutdown),
                     Arc::clone(&export_shutdown_notify),
                 ),
             );
             let l_exp = Arc::new(
-                TelemetryExporter::from_spec(&logs_spec, cfg.max_retries)?.with_shutdown(
+                TelemetryExporter::from_spec_with_auth(
+                    &logs_spec,
+                    cfg.max_retries,
+                    logs_auth.clone(),
+                )?
+                .with_shutdown(
                     Arc::clone(&worker_shutdown),
                     Arc::clone(&export_shutdown_notify),
                 ),

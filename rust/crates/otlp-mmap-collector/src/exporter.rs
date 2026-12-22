@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+use crate::auth::{AuthProvider, CachedAuthHeader};
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
 use crate::config::{GrpcTlsConfig, RedactedHeaders, SignalExporterSpec};
 use crate::otap::{IpcCompression, OtapGrpcExporter};
@@ -151,7 +152,21 @@ pub enum TelemetryExporter {
 impl TelemetryExporter {
     /// Creates a lazy-connecting exporter from a declarative [`SignalExporterSpec`].
     pub fn from_spec(spec: &SignalExporterSpec, max_retries: usize) -> Result<Self> {
-        let exp = Self::new_with_tls(
+        let auth = match &spec.auth {
+            Some(cfg) => Some(Arc::new(AuthProvider::from_config(cfg.clone())?)),
+            None => None,
+        };
+        Self::from_spec_with_auth(spec, max_retries, auth)
+    }
+
+    /// Creates a lazy-connecting exporter from a [`SignalExporterSpec`] using a pre-built shared
+    /// [`AuthProvider`] (avoiding redundant token reloads across pooled HTTP/2 connections).
+    pub fn from_spec_with_auth(
+        spec: &SignalExporterSpec,
+        max_retries: usize,
+        auth: Option<Arc<AuthProvider>>,
+    ) -> Result<Self> {
+        let mut exp = Self::new_with_tls(
             spec.protocol,
             &spec.endpoint,
             max_retries,
@@ -162,6 +177,9 @@ impl TelemetryExporter {
         .with_otap_grpc_compression(spec.otap_grpc_compression)
         .with_timeout(spec.timeout)
         .with_headers(spec.headers.clone());
+        if let Some(provider) = auth {
+            exp = exp.with_auth(provider);
+        }
         Ok(exp)
     }
 
@@ -219,6 +237,15 @@ impl TelemetryExporter {
         match self {
             Self::Otlp(e) => Self::Otlp(e.with_headers(headers)),
             Self::Otap(e) => Self::Otap(Box::new(e.with_headers(headers))),
+        }
+    }
+
+    /// Configures a dynamic [`AuthProvider`] attached to outgoing requests / streams.
+    #[must_use]
+    pub fn with_auth(self, auth: Arc<AuthProvider>) -> Self {
+        match self {
+            Self::Otlp(e) => Self::Otlp(e.with_auth(auth)),
+            Self::Otap(e) => Self::Otap(Box::new(e.with_auth(auth))),
         }
     }
 
@@ -320,6 +347,7 @@ pub struct OtlpGrpcExporter {
     compression: OtlpCompression,
     timeout: Duration,
     headers: RedactedHeaders,
+    auth: Option<Arc<AuthProvider>>,
     max_retries: usize,
     initial_backoff: Duration,
     shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
@@ -351,6 +379,7 @@ impl OtlpGrpcExporter {
             compression: OtlpCompression::None,
             timeout: Duration::from_secs(10),
             headers: RedactedHeaders::default(),
+            auth: None,
             max_retries,
             initial_backoff: Duration::from_millis(50),
             shutdown: None,
@@ -371,10 +400,21 @@ impl OtlpGrpcExporter {
         self
     }
 
-    fn build_request<T>(&self, payload: T) -> Request<T> {
+    /// Configures a dynamic [`AuthProvider`] attached to every export RPC.
+    #[must_use]
+    pub fn with_auth(mut self, auth: Arc<AuthProvider>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    fn build_request<T>(&self, payload: T, auth_header: Option<&CachedAuthHeader>) -> Request<T> {
         let mut req = Request::new(payload);
         req.set_timeout(self.timeout);
         apply_redacted_headers(&mut req, &self.headers);
+        if let Some(hdr) = auth_header {
+            req.metadata_mut()
+                .insert(hdr.key.clone(), hdr.value.clone());
+        }
         req
     }
 
@@ -419,39 +459,76 @@ impl OtlpGrpcExporter {
         if let Some(enc) = self.compression.to_tonic_encoding() {
             client = client.send_compressed(enc).accept_compressed(enc);
         }
+        let mut auth_header = match &self.auth {
+            Some(provider) => Some(provider.current_header().await?),
+            None => None,
+        };
+        let mut auth_refreshed = false;
         let mut backoff = self.initial_backoff;
-        for attempt in 0..=self.max_retries {
-            if attempt == self.max_retries {
-                // Zero-clone move on final attempt (or when max_retries == 0)!
-                let resp = client
-                    .export(self.build_request(req))
+        let mut attempt = 0usize;
+        loop {
+            let can_move_zero_clone =
+                attempt == self.max_retries && (self.auth.is_none() || auth_refreshed);
+            let res = if can_move_zero_clone {
+                // Zero-clone move on final attempt when no auth-refresh retry remains!
+                return match client
+                    .export(self.build_request(req, auth_header.as_ref()))
                     .await
-                    .map_err(|e| anyhow::anyhow!("OTLP metrics export failed: {e}"))?;
-                log_metrics_partial_success(&self.endpoint, resp.into_inner().partial_success);
-                return Ok(());
-            }
-            match client.export(self.build_request(req.clone())).await {
+                {
+                    Ok(resp) => {
+                        log_metrics_partial_success(
+                            &self.endpoint,
+                            resp.into_inner().partial_success,
+                        );
+                        Ok(())
+                    }
+                    Err(e) => Err(anyhow::anyhow!("OTLP metrics export failed: {e}")),
+                };
+            } else {
+                client
+                    .export(self.build_request(req.clone(), auth_header.as_ref()))
+                    .await
+            };
+            match res {
                 Ok(resp) => {
                     log_metrics_partial_success(&self.endpoint, resp.into_inner().partial_success);
                     return Ok(());
                 }
-                Err(status) => match classify_grpc_status(&status) {
-                    RetryDecision::Retry { retry_delay } => {
-                        let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
-                        if self.sleep_or_cancelled(delay).await {
-                            return Err(anyhow::anyhow!(
-                                "OTLP metrics export cancelled during shutdown: {status}"
-                            ));
+                Err(status) => {
+                    if status.code() == tonic::Code::Unauthenticated
+                        && !auth_refreshed
+                        && let Some(provider) = &self.auth
+                    {
+                        let failed_gen = auth_header.as_ref().map_or(0, |h| h.generation);
+                        if let Ok(Some(fresh)) =
+                            provider.refresh_on_unauthenticated(failed_gen).await
+                        {
+                            auth_header = Some(fresh);
+                            auth_refreshed = true;
+                            continue;
                         }
-                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                     }
-                    RetryDecision::DoNotRetry => {
+                    if attempt == self.max_retries {
                         return Err(anyhow::anyhow!("OTLP metrics export failed: {status}"));
                     }
-                },
+                    match classify_grpc_status(&status) {
+                        RetryDecision::Retry { retry_delay } => {
+                            let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                            if self.sleep_or_cancelled(delay).await {
+                                return Err(anyhow::anyhow!(
+                                    "OTLP metrics export cancelled during shutdown: {status}"
+                                ));
+                            }
+                            backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                            attempt += 1;
+                        }
+                        RetryDecision::DoNotRetry => {
+                            return Err(anyhow::anyhow!("OTLP metrics export failed: {status}"));
+                        }
+                    }
+                }
             }
         }
-        Ok(())
     }
 
     pub async fn export_traces(&self, req: ExportTraceServiceRequest) -> Result<()> {
@@ -459,39 +536,76 @@ impl OtlpGrpcExporter {
         if let Some(enc) = self.compression.to_tonic_encoding() {
             client = client.send_compressed(enc).accept_compressed(enc);
         }
+        let mut auth_header = match &self.auth {
+            Some(provider) => Some(provider.current_header().await?),
+            None => None,
+        };
+        let mut auth_refreshed = false;
         let mut backoff = self.initial_backoff;
-        for attempt in 0..=self.max_retries {
-            if attempt == self.max_retries {
-                // Zero-clone move on final attempt (or when max_retries == 0)!
-                let resp = client
-                    .export(self.build_request(req))
+        let mut attempt = 0usize;
+        loop {
+            let can_move_zero_clone =
+                attempt == self.max_retries && (self.auth.is_none() || auth_refreshed);
+            let res = if can_move_zero_clone {
+                // Zero-clone move on final attempt when no auth-refresh retry remains!
+                return match client
+                    .export(self.build_request(req, auth_header.as_ref()))
                     .await
-                    .map_err(|e| anyhow::anyhow!("OTLP traces export failed: {e}"))?;
-                log_traces_partial_success(&self.endpoint, resp.into_inner().partial_success);
-                return Ok(());
-            }
-            match client.export(self.build_request(req.clone())).await {
+                {
+                    Ok(resp) => {
+                        log_traces_partial_success(
+                            &self.endpoint,
+                            resp.into_inner().partial_success,
+                        );
+                        Ok(())
+                    }
+                    Err(e) => Err(anyhow::anyhow!("OTLP traces export failed: {e}")),
+                };
+            } else {
+                client
+                    .export(self.build_request(req.clone(), auth_header.as_ref()))
+                    .await
+            };
+            match res {
                 Ok(resp) => {
                     log_traces_partial_success(&self.endpoint, resp.into_inner().partial_success);
                     return Ok(());
                 }
-                Err(status) => match classify_grpc_status(&status) {
-                    RetryDecision::Retry { retry_delay } => {
-                        let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
-                        if self.sleep_or_cancelled(delay).await {
-                            return Err(anyhow::anyhow!(
-                                "OTLP traces export cancelled during shutdown: {status}"
-                            ));
+                Err(status) => {
+                    if status.code() == tonic::Code::Unauthenticated
+                        && !auth_refreshed
+                        && let Some(provider) = &self.auth
+                    {
+                        let failed_gen = auth_header.as_ref().map_or(0, |h| h.generation);
+                        if let Ok(Some(fresh)) =
+                            provider.refresh_on_unauthenticated(failed_gen).await
+                        {
+                            auth_header = Some(fresh);
+                            auth_refreshed = true;
+                            continue;
                         }
-                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                     }
-                    RetryDecision::DoNotRetry => {
+                    if attempt == self.max_retries {
                         return Err(anyhow::anyhow!("OTLP traces export failed: {status}"));
                     }
-                },
+                    match classify_grpc_status(&status) {
+                        RetryDecision::Retry { retry_delay } => {
+                            let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                            if self.sleep_or_cancelled(delay).await {
+                                return Err(anyhow::anyhow!(
+                                    "OTLP traces export cancelled during shutdown: {status}"
+                                ));
+                            }
+                            backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                            attempt += 1;
+                        }
+                        RetryDecision::DoNotRetry => {
+                            return Err(anyhow::anyhow!("OTLP traces export failed: {status}"));
+                        }
+                    }
+                }
             }
         }
-        Ok(())
     }
 
     pub async fn export_logs(&self, req: ExportLogsServiceRequest) -> Result<()> {
@@ -499,39 +613,73 @@ impl OtlpGrpcExporter {
         if let Some(enc) = self.compression.to_tonic_encoding() {
             client = client.send_compressed(enc).accept_compressed(enc);
         }
+        let mut auth_header = match &self.auth {
+            Some(provider) => Some(provider.current_header().await?),
+            None => None,
+        };
+        let mut auth_refreshed = false;
         let mut backoff = self.initial_backoff;
-        for attempt in 0..=self.max_retries {
-            if attempt == self.max_retries {
-                // Zero-clone move on final attempt (or when max_retries == 0)!
-                let resp = client
-                    .export(self.build_request(req))
+        let mut attempt = 0usize;
+        loop {
+            let can_move_zero_clone =
+                attempt == self.max_retries && (self.auth.is_none() || auth_refreshed);
+            let res = if can_move_zero_clone {
+                // Zero-clone move on final attempt when no auth-refresh retry remains!
+                return match client
+                    .export(self.build_request(req, auth_header.as_ref()))
                     .await
-                    .map_err(|e| anyhow::anyhow!("OTLP logs export failed: {e}"))?;
-                log_logs_partial_success(&self.endpoint, resp.into_inner().partial_success);
-                return Ok(());
-            }
-            match client.export(self.build_request(req.clone())).await {
+                {
+                    Ok(resp) => {
+                        log_logs_partial_success(&self.endpoint, resp.into_inner().partial_success);
+                        Ok(())
+                    }
+                    Err(e) => Err(anyhow::anyhow!("OTLP logs export failed: {e}")),
+                };
+            } else {
+                client
+                    .export(self.build_request(req.clone(), auth_header.as_ref()))
+                    .await
+            };
+            match res {
                 Ok(resp) => {
                     log_logs_partial_success(&self.endpoint, resp.into_inner().partial_success);
                     return Ok(());
                 }
-                Err(status) => match classify_grpc_status(&status) {
-                    RetryDecision::Retry { retry_delay } => {
-                        let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
-                        if self.sleep_or_cancelled(delay).await {
-                            return Err(anyhow::anyhow!(
-                                "OTLP logs export cancelled during shutdown: {status}"
-                            ));
+                Err(status) => {
+                    if status.code() == tonic::Code::Unauthenticated
+                        && !auth_refreshed
+                        && let Some(provider) = &self.auth
+                    {
+                        let failed_gen = auth_header.as_ref().map_or(0, |h| h.generation);
+                        if let Ok(Some(fresh)) =
+                            provider.refresh_on_unauthenticated(failed_gen).await
+                        {
+                            auth_header = Some(fresh);
+                            auth_refreshed = true;
+                            continue;
                         }
-                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                     }
-                    RetryDecision::DoNotRetry => {
+                    if attempt == self.max_retries {
                         return Err(anyhow::anyhow!("OTLP logs export failed: {status}"));
                     }
-                },
+                    match classify_grpc_status(&status) {
+                        RetryDecision::Retry { retry_delay } => {
+                            let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                            if self.sleep_or_cancelled(delay).await {
+                                return Err(anyhow::anyhow!(
+                                    "OTLP logs export cancelled during shutdown: {status}"
+                                ));
+                            }
+                            backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                            attempt += 1;
+                        }
+                        RetryDecision::DoNotRetry => {
+                            return Err(anyhow::anyhow!("OTLP logs export failed: {status}"));
+                        }
+                    }
+                }
             }
         }
-        Ok(())
     }
 }
 

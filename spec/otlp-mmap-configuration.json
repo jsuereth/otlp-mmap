@@ -123,6 +123,10 @@
         "tls": {
           "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
           "description": "Configure gRPC TLS/mTLS settings.\n"
+        },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (such as reloadable bearer token files).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
         }
       }
     },
@@ -181,6 +185,10 @@
           "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
           "description": "Configure gRPC TLS/mTLS settings.\n"
         },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (such as reloadable bearer token files).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
+        },
         "temporality_preference": {
           "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/ExporterTemporalityPreference",
           "description": "Configure metric aggregation temporality preference.\nIf omitted, SDK-declared temporality (defaulting to cumulative) is preserved.\n"
@@ -203,6 +211,10 @@
             "null"
           ],
           "description": "Compatibility alias alongside tls.insecure for disabling transport security.\nValidated for conflicts with tls.insecure.\n"
+        },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (such as reloadable bearer token files).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
         }
       }
     },
@@ -218,8 +230,51 @@
             "null"
           ],
           "description": "Compatibility alias alongside tls.insecure for disabling transport security.\nValidated for conflicts with tls.insecure.\n"
+        },
+        "auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Configure dynamic downstream authentication (such as reloadable bearer token files).\nOverrides distribution.otlp_mmap.export.default_auth when specified.\n"
         }
       }
+    },
+    "OtlpMmapBearerTokenFileAuth": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Reloadable bearer token file authentication (e.g., Kubernetes Secrets Store CSI, projected ServiceAccount tokens, Vault Agent, SPIRE, or cron-refreshed token files).\n",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to the file containing the authentication token (follows symlinks such as Kubernetes ..data/ mounts; max 64 KiB).\nProperty is required and must be non-null.\n"
+        },
+        "scheme": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional authentication scheme prefix prepended before the token (e.g., \"Bearer\").\nSet to an empty string (\"\") to send the raw token without a scheme prefix.\nIf omitted or null, \"Bearer\" is used.\n"
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Target HTTP/2 gRPC metadata header name (case-insensitive, normalized to lowercase).\nIf omitted or null, \"authorization\" is used.\n"
+        },
+        "refresh_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1000,
+          "description": "Interval (in milliseconds) to re-check the token file for rotations (minimum 1000).\nIf omitted or null, 60000 is used.\n"
+        }
+      },
+      "required": [
+        "path"
+      ]
     },
     "OtlpMmapDistribution": {
       "type": [
@@ -318,6 +373,10 @@
           "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/GrpcTls",
           "description": "Default gRPC TLS/mTLS settings when a reader/processor omits an explicit exporter.\nIf omitted or null, system trust roots are used for https:// endpoints.\n"
         },
+        "default_auth": {
+          "$ref": "#/$defs/OtlpMmapExporterAuth",
+          "description": "Default dynamic downstream authentication applied to signal exporters unless overridden by an exporter's own auth block.\nIf omitted or null, no dynamic authentication is used.\n"
+        },
         "otap_ipc_compression": {
           "type": [
             "string",
@@ -362,6 +421,20 @@
           ],
           "minimum": 0,
           "description": "Maximum export retry attempts per batch (clamped to 0..=32).\nIf omitted or null, 3 is used.\n"
+        }
+      }
+    },
+    "OtlpMmapExporterAuth": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Dynamic authentication settings for a downstream OTLP/gRPC or OTAP/gRPC exporter.\nExactly one authentication mechanism must be configured.\n",
+      "properties": {
+        "bearer_token_file": {
+          "$ref": "#/$defs/OtlpMmapBearerTokenFileAuth",
+          "description": "Authenticate using a periodically reloaded token file on disk.\n"
         }
       }
     },

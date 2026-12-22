@@ -1539,6 +1539,10 @@ pub struct OpenCensusMetricProducer {}
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtapGrpcExporter {
+    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Overrides distribution.otlp_mmap.export.default_auth when specified.
+    #[serde(default)]
+    pub auth: Option<OtlpMmapExporterAuth>,
     /// Configure endpoint, including scheme, host, and port.
     /// If omitted or null, http://127.0.0.1:4317 is used.
     #[serde(default)]
@@ -1574,6 +1578,10 @@ pub struct OtapGrpcExporter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtapGrpcMetricExporter {
+    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Overrides distribution.otlp_mmap.export.default_auth when specified.
+    #[serde(default)]
+    pub auth: Option<OtlpMmapExporterAuth>,
     /// Configure default histogram aggregation.
     /// If omitted, explicit_bucket_histogram is used.
     #[serde(default)]
@@ -1616,6 +1624,10 @@ pub struct OtapGrpcMetricExporter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpGrpcExporter {
+    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Overrides distribution.otlp_mmap.export.default_auth when specified.
+    #[serde(default)]
+    pub auth: Option<OtlpMmapExporterAuth>,
     /// Configure compression.
     /// Known values include: gzip, none. Implementations may support other compression algorithms.
     /// If omitted or null, none is used.
@@ -1653,6 +1665,10 @@ pub struct OtlpGrpcExporter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpGrpcMetricExporter {
+    /// Configure dynamic downstream authentication (such as reloadable bearer token files).
+    /// Overrides distribution.otlp_mmap.export.default_auth when specified.
+    #[serde(default)]
+    pub auth: Option<OtlpMmapExporterAuth>,
     /// Configure compression.
     /// Known values include: gzip, none. Implementations may support other compression algorithms.
     /// If omitted or null, none is used.
@@ -1822,6 +1838,28 @@ pub struct OtlpHttpMetricExporter {
     pub tls: Option<HttpTls>,
 }
 
+/// Reloadable bearer token file authentication (e.g., Kubernetes Secrets Store CSI, projected ServiceAccount tokens, Vault Agent, SPIRE, or cron-refreshed token files).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpMmapBearerTokenFileAuth {
+    /// Target HTTP/2 gRPC metadata header name (case-insensitive, normalized to lowercase).
+    /// If omitted or null, "authorization" is used.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// Path to the file containing the authentication token (follows symlinks such as Kubernetes ..data/ mounts; max 64 KiB).
+    /// Property is required and must be non-null.
+    pub path: String,
+    /// Interval (in milliseconds) to re-check the token file for rotations (minimum 1000).
+    /// If omitted or null, 60000 is used.
+    #[serde(default)]
+    pub refresh_interval_ms: Option<u64>,
+    /// Optional authentication scheme prefix prepended before the token (e.g., "Bearer").
+    /// Set to an empty string ("") to send the raw token without a scheme prefix.
+    /// If omitted or null, "Bearer" is used.
+    #[serde(default)]
+    pub scheme: Option<String>,
+}
+
 /// Root otlp-mmap collector distribution configuration under distribution.otlp_mmap.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1870,6 +1908,10 @@ pub struct OtlpMmapExport {
     /// If omitted or null, 0 is used.
     #[serde(default)]
     pub connections: Option<u64>,
+    /// Default dynamic downstream authentication applied to signal exporters unless overridden by an exporter's own auth block.
+    /// If omitted or null, no dynamic authentication is used.
+    #[serde(default)]
+    pub default_auth: Option<OtlpMmapExporterAuth>,
     /// Default OTLP/gRPC compression (none, gzip, zstd).
     /// If omitted or null, none is used.
     #[serde(default)]
@@ -1907,6 +1949,16 @@ pub struct OtlpMmapExport {
     /// If omitted or null, zstd is used.
     #[serde(default)]
     pub otap_ipc_compression: Option<String>,
+}
+
+/// Dynamic authentication settings for a downstream OTLP/gRPC or OTAP/gRPC exporter.
+/// Exactly one authentication mechanism must be configured.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpMmapExporterAuth {
+    /// Authenticate using a periodically reloaded token file on disk.
+    #[serde(default)]
+    pub bearer_token_file: Option<OtlpMmapBearerTokenFileAuth>,
 }
 
 /// Shared-memory mmap file/directory discovery and policy-matching configuration.

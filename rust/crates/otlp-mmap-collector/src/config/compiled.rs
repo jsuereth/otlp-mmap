@@ -126,6 +126,41 @@ impl GrpcTlsConfig {
     }
 }
 
+/// Compiled reloadable bearer token file authentication configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BearerTokenFileAuthConfig {
+    pub path: PathBuf,
+    pub scheme: String,
+    pub header: String,
+    pub refresh_interval: Duration,
+}
+
+/// Compiled dynamic authentication configuration for a downstream exporter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExporterAuthConfig {
+    BearerTokenFile(BearerTokenFileAuthConfig),
+}
+
+impl ExporterAuthConfig {
+    /// Returns the normalized lowercase HTTP/2 metadata header name managed by this auth provider.
+    #[must_use]
+    pub fn header_name(&self) -> &str {
+        match self {
+            Self::BearerTokenFile(cfg) => &cfg.header,
+        }
+    }
+}
+
+impl fmt::Display for ExporterAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BearerTokenFile(cfg) => {
+                write!(f, "bearer_token_file(header={})", cfg.header)
+            }
+        }
+    }
+}
+
 /// Per-signal resolved exporter specification (`otlp_grpc` or `otap_grpc`).
 #[derive(Debug, Clone)]
 pub struct SignalExporterSpec {
@@ -137,6 +172,7 @@ pub struct SignalExporterSpec {
     pub otap_grpc_compression: OtlpCompression,
     pub headers: RedactedHeaders,
     pub tls: GrpcTlsConfig,
+    pub auth: Option<ExporterAuthConfig>,
 }
 
 impl Default for SignalExporterSpec {
@@ -150,6 +186,7 @@ impl Default for SignalExporterSpec {
             otap_grpc_compression: OtlpCompression::Zstd,
             headers: RedactedHeaders::default(),
             tls: GrpcTlsConfig::default(),
+            auth: None,
         }
     }
 }
@@ -1355,6 +1392,18 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         exp_dist.default_tls,
     )?;
     let default_headers = compile_headers(Vec::new(), exp_dist.default_headers_list)?;
+    let default_auth = match exp_dist.default_auth {
+        Some(a) => Some(compile_exporter_auth(
+            "distribution.otlp_mmap.export.default_auth",
+            a,
+        )?),
+        None => None,
+    };
+    validate_auth_header_conflict(
+        "distribution.otlp_mmap.export",
+        &default_headers,
+        default_auth.as_ref(),
+    )?;
     let default_otlp_compression = parse_otlp_compression(
         exp_dist.default_compression.as_deref(),
         OtlpCompression::None,
@@ -1368,6 +1417,7 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         otap_grpc_compression: default_otap_grpc,
         headers: default_headers,
         tls: default_tls,
+        auth: default_auth,
     };
     let export_concurrency = exp_dist
         .concurrency
@@ -1470,6 +1520,7 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
                 let (spec, temp_pref, hist_pref) = compile_push_metric_exporter(
                     "meter_provider.readers[0].periodic.exporter",
                     exporter_union,
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     reader_timeout,
@@ -1976,10 +2027,67 @@ fn compile_grpc_tls(
     Ok(cfg)
 }
 
+fn compile_exporter_auth(
+    path: &str,
+    auth: schema::OtlpMmapExporterAuth,
+) -> Result<ExporterAuthConfig> {
+    let Some(btf) = auth.bearer_token_file else {
+        bail!("{path}: must specify a supported authentication mechanism (`bearer_token_file`)");
+    };
+    let token_path = btf.path.trim();
+    if token_path.is_empty() {
+        bail!("{path}.bearer_token_file.path: path must not be empty");
+    }
+    let header = match btf.header.as_deref() {
+        Some(raw) => crate::auth::validate_auth_header_name(
+            raw,
+            &format!("{path}.bearer_token_file.header"),
+        )?,
+        None => "authorization".to_owned(),
+    };
+    let scheme =
+        crate::auth::validate_auth_scheme(btf.scheme, &format!("{path}.bearer_token_file.scheme"))?;
+    let refresh_ms = btf
+        .refresh_interval_ms
+        .unwrap_or(crate::auth::DEFAULT_BEARER_REFRESH_INTERVAL.as_millis() as u64);
+    if refresh_ms < crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis() as u64 {
+        bail!(
+            "{path}.bearer_token_file.refresh_interval_ms: must be at least {} ms, got {refresh_ms}",
+            crate::auth::MIN_BEARER_REFRESH_INTERVAL.as_millis()
+        );
+    }
+    Ok(ExporterAuthConfig::BearerTokenFile(
+        BearerTokenFileAuthConfig {
+            path: PathBuf::from(token_path),
+            scheme,
+            header,
+            refresh_interval: Duration::from_millis(refresh_ms),
+        },
+    ))
+}
+
+fn validate_auth_header_conflict(
+    path: &str,
+    headers: &RedactedHeaders,
+    auth: Option<&ExporterAuthConfig>,
+) -> Result<()> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    let target = auth.header_name();
+    if headers.entries().iter().any(|(k, _)| k == target) {
+        bail!(
+            "{path}: conflicting authentication configuration: static header {target:?} in `headers`/`headers_list` cannot be combined with dynamic `auth` targeting the same header"
+        );
+    }
+    Ok(())
+}
+
 struct OtlpGrpcCommon {
     endpoint: Option<String>,
     insecure: Option<bool>,
     tls: Option<schema::GrpcTls>,
+    auth: Option<schema::OtlpMmapExporterAuth>,
     timeout: Option<u64>,
     compression: Option<String>,
     headers: Vec<schema::NameStringValuePair>,
@@ -1989,6 +2097,7 @@ struct OtlpGrpcCommon {
 fn compile_otlp_grpc_parts(
     path: &str,
     otlp: OtlpGrpcCommon,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -2010,6 +2119,11 @@ fn compile_otlp_grpc_parts(
         .unwrap_or_else(|| Duration::from_secs(10));
     let compression = parse_otlp_compression(otlp.compression.as_deref(), OtlpCompression::None)?;
     let headers = compile_headers(otlp.headers, otlp.headers_list)?;
+    let auth = match otlp.auth {
+        Some(a) => Some(compile_exporter_auth(&format!("{path}.otlp_grpc.auth"), a)?),
+        None => default_auth.cloned(),
+    };
+    validate_auth_header_conflict(&format!("{path}.otlp_grpc"), &headers, auth.as_ref())?;
     Ok(SignalExporterSpec {
         protocol: ExportProtocol::Otlp,
         endpoint,
@@ -2019,6 +2133,7 @@ fn compile_otlp_grpc_parts(
         otap_grpc_compression: default_otap_grpc,
         headers,
         tls,
+        auth,
     })
 }
 
@@ -2030,11 +2145,13 @@ struct OtapGrpcCommon {
     headers: Vec<schema::NameStringValuePair>,
     headers_list: Option<String>,
     tls: Option<schema::GrpcTls>,
+    auth: Option<schema::OtlpMmapExporterAuth>,
 }
 
 fn compile_otap_grpc_parts(
     path: &str,
     otap: OtapGrpcCommon,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -2053,6 +2170,11 @@ fn compile_otap_grpc_parts(
     let grpc_compression =
         parse_otlp_compression(otap.grpc_compression.as_deref(), default_otap_grpc)?;
     let headers = compile_headers(otap.headers, otap.headers_list)?;
+    let auth = match otap.auth {
+        Some(a) => Some(compile_exporter_auth(&format!("{path}.otap_grpc.auth"), a)?),
+        None => default_auth.cloned(),
+    };
+    validate_auth_header_conflict(&format!("{path}.otap_grpc"), &headers, auth.as_ref())?;
     Ok(SignalExporterSpec {
         protocol: ExportProtocol::Otap,
         endpoint,
@@ -2062,6 +2184,7 @@ fn compile_otap_grpc_parts(
         otap_grpc_compression: grpc_compression,
         headers,
         tls,
+        auth,
     })
 }
 
@@ -2097,6 +2220,7 @@ fn reject_unsupported_exporters(
 fn compile_push_metric_exporter(
     path: &str,
     union: schema::PushMetricExporter,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -2124,11 +2248,13 @@ fn compile_push_metric_exporter(
                     endpoint: otlp.endpoint,
                     insecure: otlp.insecure,
                     tls: otlp.tls,
+                    auth: otlp.auth,
                     timeout: otlp.timeout,
                     compression: otlp.compression,
                     headers: otlp.headers,
                     headers_list: otlp.headers_list,
                 },
+                default_auth,
                 default_otap_ipc,
                 default_otap_grpc,
                 fallback_timeout,
@@ -2148,7 +2274,9 @@ fn compile_push_metric_exporter(
                     headers: otap.headers,
                     headers_list: otap.headers_list,
                     tls: otap.tls,
+                    auth: otap.auth,
                 },
+                default_auth,
                 default_otap_ipc,
                 default_otap_grpc,
                 fallback_timeout,
@@ -2170,6 +2298,7 @@ struct SignalExporterParts {
 fn compile_signal_exporter(
     path: &str,
     parts: SignalExporterParts,
+    default_auth: Option<&ExporterAuthConfig>,
     default_otap_ipc: IpcCompression,
     default_otap_grpc: OtlpCompression,
     fallback_timeout: Option<Duration>,
@@ -2190,11 +2319,13 @@ fn compile_signal_exporter(
                 endpoint: otlp.endpoint,
                 insecure: otlp.insecure,
                 tls: otlp.tls,
+                auth: otlp.auth,
                 timeout: otlp.timeout,
                 compression: otlp.compression,
                 headers: otlp.headers,
                 headers_list: otlp.headers_list,
             },
+            default_auth,
             default_otap_ipc,
             default_otap_grpc,
             fallback_timeout,
@@ -2209,7 +2340,9 @@ fn compile_signal_exporter(
                 headers: otap.headers,
                 headers_list: otap.headers_list,
                 tls: otap.tls,
+                auth: otap.auth,
             },
+            default_auth,
             default_otap_ipc,
             default_otap_grpc,
             fallback_timeout,
@@ -2276,6 +2409,7 @@ fn compile_span_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     timeout,
@@ -2301,6 +2435,7 @@ fn compile_span_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     None,
@@ -2372,6 +2507,7 @@ fn compile_log_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     timeout,
@@ -2397,6 +2533,7 @@ fn compile_log_processor(
                         has_otlp_file: exp_union.otlp_file_development.is_some(),
                         additional_properties: exp_union.additional_properties,
                     },
+                    default_exporter_spec.auth.as_ref(),
                     default_otap_ipc,
                     default_otap_grpc,
                     None,
