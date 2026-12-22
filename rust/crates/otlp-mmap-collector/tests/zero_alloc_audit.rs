@@ -743,4 +743,82 @@ logger_provider:
         (0, 0),
         "CollectorMetrics lock-free updates must perform 0 heap allocations"
     );
+
+    // 10. Verify 0.00 allocs under `exemplar_filter: always_on` for warm traceless (`span_context: None`)
+    //     measurements on cached `attr_set_ref` (with filtered attrs) and unfiltered inline attrs.
+    let cfg_ao = parse_config_str(
+        r#"
+file_format: "1.0"
+meter_provider:
+  exemplar_filter: always_on
+"#,
+    )
+    .unwrap();
+    let mut buf_filtered_aset_none = [0u8; 256];
+    let len_filtered_aset_none = encode_measurement(
+        &mut buf_filtered_aset_none,
+        &MeasurementWrite {
+            metric_ref: filtered_sum_ref,
+            time_unix_nano: 1_700_000_003_000_000_000,
+            value: MetricValue::Int(1),
+            no_recorded_value: false,
+            attr_set_ref: Some(aset_ref_2),
+            span_context: None,
+            attrs: &[],
+        },
+    )
+    .unwrap();
+    let mut buf_unfiltered_inline_none = [0u8; 256];
+    let len_unfiltered_inline_none = encode_measurement(
+        &mut buf_unfiltered_inline_none,
+        &MeasurementWrite {
+            metric_ref: unfiltered_sum_ref,
+            time_unix_nano: 1_700_000_003_000_000_000,
+            value: MetricValue::Int(1),
+            no_recorded_value: false,
+            attr_set_ref: None,
+            span_context: None,
+            attrs: inline_attrs,
+        },
+    )
+    .unwrap();
+
+    let mut st_ao = MetricStorage::with_policies(
+        1_700_000_000_000_000_000,
+        None,
+        Arc::clone(&cfg_ao.views),
+        cfg_ao.exemplar_filter,
+        cfg_ao.temporality_preference,
+        cfg_ao.default_histogram_aggregation,
+        cfg_ao.cardinality_limits,
+        Arc::clone(&cfg_ao.resource_merger),
+    );
+    // Warm cold series + lazy reservoir Box/bucket_exemplars Vec allocation once
+    st_ao.record_measurement_view(
+        &decode_measurement(&buf_filtered_aset_none[..len_filtered_aset_none]).unwrap(),
+        dict,
+    );
+    st_ao.record_measurement_view(
+        &decode_measurement(&buf_unfiltered_inline_none[..len_unfiltered_inline_none]).unwrap(),
+        dict,
+    );
+    st_ao.record_measurement_view(&decode_measurement(buf_inline).unwrap(), dict);
+
+    reset_allocs();
+    for _ in 0..5_000 {
+        st_ao.record_measurement_view(
+            &decode_measurement(&buf_filtered_aset_none[..len_filtered_aset_none]).unwrap(),
+            dict,
+        );
+        st_ao.record_measurement_view(
+            &decode_measurement(&buf_unfiltered_inline_none[..len_unfiltered_inline_none]).unwrap(),
+            dict,
+        );
+        st_ao.record_measurement_view(&decode_measurement(buf_inline).unwrap(), dict);
+    }
+    assert_eq!(
+        read_allocs(),
+        (0, 0),
+        "Warm ExemplarFilter::AlwaysOn traceless exemplar paths must perform 0 heap allocations"
+    );
 }

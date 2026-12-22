@@ -385,7 +385,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
             return ms.toSpanContextData();
         }
         var sc = span.getSpanContext();
-        if (!sc.isValid() || !sc.isSampled()) {
+        if (!sc.isValid()) {
             return null;
         }
         return OtelConverters.toSpanContextData(sc);

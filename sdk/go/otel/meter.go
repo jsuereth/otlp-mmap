@@ -224,7 +224,7 @@ func (p *Provider) recordInt64(ctx context.Context, metricRef uint32, val int64,
 		}
 	}
 	if ctx != nil {
-		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsSampled() {
+		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
 			meas.HasSpanContext = true
 			meas.SpanContext = spanContextToWire(sc)
 		}
@@ -253,7 +253,7 @@ func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val floa
 		}
 	}
 	if ctx != nil {
-		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsSampled() {
+		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
 			meas.HasSpanContext = true
 			meas.SpanContext = spanContextToWire(sc)
 		}

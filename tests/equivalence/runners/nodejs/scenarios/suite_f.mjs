@@ -107,8 +107,6 @@ export const suiteFScenarios = [
     id: 'F1_always_on',
     suite: 'F',
     title: 'ExemplarFilter Mode (always_on)',
-    pendingReason:
-      'PENDING(P1-M-12): ExemplarFilter::AlwaysOn drops measurements without a SpanContext',
     run: scenarioF1,
   },
   {

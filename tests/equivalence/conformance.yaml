@@ -30,11 +30,6 @@ pending:
     reason: Percent-decoding of resource.attributes_list values is not yet implemented in otlp-mmap-collector.
     issue_url: https://github.com/jsuereth/otlp-mmap/issues/168
 
-  - scenario: F1_always_on
-    title: ExemplarFilter Mode (always_on)
-    reason: Collector always_on exemplar filtering currently requires an active span context and drops traceless measurements.
-    issue_url: https://github.com/jsuereth/otlp-mmap/issues/169
-
 quirks:
   # ===========================================================================
   # Go OTel SDK v1.48.0
@@ -396,6 +391,23 @@ quirks:
       path_suffixes: [".exemplars.len"]
       baseline_equals: "0"
       candidate_must_be_positive_uint: true
+
+  - id: nodejs-f1-always-on-exemplars
+    language: nodejs
+    classification: spec_optional_or_should
+    scenarios: ["F1_always_on"]
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (AlwaysOn filter)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
+    explanation: >-
+      @opentelemetry/sdk-metrics omits exemplars (0 exemplars on sampled, unsampled, and traceless
+      series), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1 exemplar per series under
+      exemplar_filter: always_on (including traceless exemplars with empty trace_id/span_id).
+    match:
+      categories: [exemplar_mismatch]
+      path_contains: "metric[f1.exemplar.counter].dp["
+      path_suffixes: [".exemplars.len"]
+      baseline_equals: "0"
+      candidate_equals: "1"
 
   - id: nodejs-f2-default-exemplars
     language: nodejs
@@ -1092,6 +1104,23 @@ quirks:
       path_suffixes: [".exemplars.len"]
       baseline_equals: "0"
       candidate_must_be_positive_uint: true
+
+  - id: rust-f1-always-on-no-exemplars
+    language: rust
+    classification: spec_optional_or_should
+    scenarios: ["F1_always_on"]
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (AlwaysOn filter)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
+    explanation: >-
+      opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (hardcoding
+      exemplars: vec![]), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1 exemplar per series
+      under exemplar_filter: always_on (sampled, unsampled, and traceless).
+    match:
+      categories: [exemplar_mismatch]
+      path_contains: "metric[f1.exemplar.counter].dp["
+      path_suffixes: [".exemplars.len"]
+      baseline_equals: "0"
+      candidate_equals: "1"
 
   - id: rust-f2-no-exemplars
     language: rust
