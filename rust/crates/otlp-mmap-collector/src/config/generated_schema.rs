@@ -1838,6 +1838,29 @@ pub struct OtlpHttpMetricExporter {
     pub tls: Option<HttpTls>,
 }
 
+/// Configure the optional HTTP/1.1 admin server for Kubernetes health probes (/healthz, /readyz) and Prometheus self-observability (/metrics).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpMmapAdmin {
+    /// Dedicated bind address serving /healthz and /readyz (e.g. 0.0.0.0:13133 for Kubernetes probes).
+    /// If omitted, null, empty, none, or disabled, falls back to listen_addr.
+    #[serde(default)]
+    pub health_addr: Option<String>,
+    /// Unified bind address serving /healthz, /readyz, and /metrics on one listener (e.g. 127.0.0.1:13133).
+    /// Overridden per role when health_addr or metrics_addr is set.
+    /// If omitted, null, empty, none, or disabled, no unified admin listener is bound.
+    #[serde(default)]
+    pub listen_addr: Option<String>,
+    /// Maximum time (in milliseconds) the collector supervisor loop may go without ticking before /healthz reports 503 (minimum effective value 50).
+    /// If omitted or null, 10000 is used.
+    #[serde(default)]
+    pub liveness_timeout_ms: Option<u64>,
+    /// Dedicated bind address serving Prometheus /metrics (e.g. 0.0.0.0:8888).
+    /// If omitted, null, empty, none, or disabled, falls back to listen_addr.
+    #[serde(default)]
+    pub metrics_addr: Option<String>,
+}
+
 /// Reloadable bearer token file authentication (e.g., Kubernetes Secrets Store CSI, projected ServiceAccount tokens, Vault Agent, SPIRE, or cron-refreshed token files).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1864,6 +1887,9 @@ pub struct OtlpMmapBearerTokenFileAuth {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpMmapDistribution {
+    /// Configure optional HTTP/1.1 health probes (/healthz, /readyz) and Prometheus /metrics admin endpoints.
+    #[serde(default)]
+    pub admin: Option<OtlpMmapAdmin>,
     /// Enable opt-in deterministic collector-side trace_id post-sampling.
     /// If omitted or null, false is used.
     #[serde(default)]

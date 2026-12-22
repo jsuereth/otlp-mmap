@@ -116,6 +116,12 @@ async fn main() -> Result<()> {
             cfg.shutdown_drain_grace.as_millis()
         );
         println!(
+            "  admin: health_addr={:?}, metrics_addr={:?}, liveness_timeout_ms={}",
+            cfg.health_addr,
+            cfg.metrics_addr,
+            cfg.liveness_timeout.as_millis()
+        );
+        println!(
             "  metrics_exporter: {} -> {} (tls: {}, mtls: {}, headers: {}, auth: {}, interval_ms: {}, views: {})",
             m_exp.protocol,
             m_exp.endpoint,
@@ -172,6 +178,8 @@ async fn main() -> Result<()> {
         export_connections = cfg.effective_export_connections(),
         file_priority_scope = %cfg.file_priority_scope,
         sigbus_guard = cfg.enable_sigbus_guard,
+        health_addr = ?cfg.health_addr,
+        metrics_addr = ?cfg.metrics_addr,
         metrics_endpoint = %m_exp.endpoint,
         metrics_protocol = %m_exp.protocol,
         metrics_tls = m_exp.tls.uses_tls(&m_exp.endpoint),

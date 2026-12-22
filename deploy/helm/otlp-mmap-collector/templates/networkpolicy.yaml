@@ -13,8 +13,31 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  # No ingress ports needed: telemetry enters solely via node-local isolated shared memory.
+  {{- if and .Values.collector.metrics.enabled .Values.networkPolicy.metricsIngress.enabled }}
+  # Scoped opt-in ingress strictly for Prometheus scraping on the dedicated metrics port.
+  # Health probes (/healthz, /readyz on port 13133) remain unexposed to other pods.
+  ingress:
+    - from:
+        - podSelector:
+            {{- if .Values.networkPolicy.metricsIngress.podSelector }}
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.metricsIngress.podSelector | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+          {{- if .Values.networkPolicy.metricsIngress.namespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.metricsIngress.namespace | quote }}
+          {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.collector.metrics.port }}
+  {{- else }}
+  # No cluster ingress ports needed: telemetry enters solely via node-local isolated shared memory,
+  # and node-local kubelet HTTP probes (/healthz, /readyz) work via Pod IP without opening ingress.
   ingress: []
+  {{- end }}
   egress:
     # Allow OTLP/OTAP export strictly to the downstream collector target
     - to:

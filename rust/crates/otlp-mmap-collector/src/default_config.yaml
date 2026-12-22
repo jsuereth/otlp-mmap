@@ -41,6 +41,11 @@ distribution:
   otlp_mmap:
     resource_merge_mode: fill_missing
     shutdown_drain_grace_ms: ${OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS:-0}
+    admin:
+      listen_addr: ${OTLP_MMAP_ADMIN_LISTEN_ADDR:-}
+      health_addr: ${OTLP_MMAP_HEALTH_ADDR:-}
+      metrics_addr: ${OTLP_MMAP_METRICS_ADDR:-}
+      liveness_timeout_ms: 10000
     input:
       file: ${OTLP_MMAP_FILE:-}
       dir: ${OTLP_MMAP_DIR:-/otlp/export}

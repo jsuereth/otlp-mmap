@@ -1,0 +1,8 @@
+# Weaver Forge template configuration for static HTML telemetry documentation
+# suitable for publishing under `/telemetry/` on GitHub Pages.
+
+templates:
+  - template: index.html.j2
+    filter: "."
+    application_mode: single
+    file_name: index.html

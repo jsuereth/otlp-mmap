@@ -118,6 +118,36 @@ collector:
       priority_signals:
         - logs
         - traces
+  # Lightweight HTTP health probes (`/healthz`, `/readyz`) for Kubelet.
+  # Configured under `distribution.otlp_mmap.admin` in the generated ConfigMap.
+  # NetworkPolicy stays `ingress: []` by default: kubelet probes the Pod IP locally without
+  # exposing port 13133 to other pods or a ClusterIP Service.
+  health:
+    enabled: true
+    port: 13133
+    bindAddress: "0.0.0.0:13133"
+    livenessTimeoutMs: 10000
+    livenessProbe:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 2
+      failureThreshold: 3
+    readinessProbe:
+      initialDelaySeconds: 2
+      periodSeconds: 5
+      timeoutSeconds: 2
+      failureThreshold: 3
+  # Opt-in Prometheus `/metrics` endpoint (disabled by default to keep attack surface minimal).
+  # When enabling in clusters with NetworkPolicy, also enable `networkPolicy.metricsIngress`.
+  # Each DaemonSet Pod is scraped independently (never routed through a ClusterIP Service).
+  metrics:
+    enabled: false
+    port: 8888
+    bindAddress: "0.0.0.0:8888"
+    # Adds standard `prometheus.io/scrape`, `prometheus.io/port`, `prometheus.io/path` Pod
+    # annotations when `metrics.enabled` is true. Set to `false` if using a CRD scraper
+    # (`PodMonitor` / `PodMonitoring`) to avoid double-scraping.
+    podAnnotations: true
   # Optional full OpenTelemetry `1.0` Declarative Configuration override as a structured YAML map.
   # When non-empty (and `configYaml` is empty), replaces the generated `config.yaml` in full.
   config: {}
@@ -154,3 +184,10 @@ networkPolicy:
   dnsNamespace: kube-system
   dnsPodSelector:
     k8s-app: kube-dns
+  # Optional scoped ingress rule allowing Prometheus to scrape `collector.metrics.port` when
+  # `collector.metrics.enabled: true`. Disabled by default (`ingress: []`).
+  metricsIngress:
+    enabled: false
+    namespace: monitoring
+    podSelector:
+      app.kubernetes.io/name: prometheus

@@ -24,6 +24,7 @@ Stick with a standard OTLP/gRPC or OTLP/HTTP exporter if you cannot run a local 
 - [Getting Started](getting-started.md) — Run the local demo and wire OTLP-MMAP into a service.
 - [Deploying the Collector](deploying-the-collector.md) — Run `otlp-mmap-collector` in Kubernetes, Docker Compose, or on a Linux host.
 - [Collector Downstream Authentication](collector-authentication.md) — Choose and configure mTLS, static headers, reloadable bearer token files, and OAuth 2.0 / RFC 8693 STS token exchange for downstream OTLP/OTAP export.
+- [Collector Self-Observability Metrics](telemetry/otlp-mmap/metrics.md) — Prometheus metrics and attribute reference generated from the OpenTelemetry semantic convention registry (also published as a [live interactive HTML reference](https://jsuereth.github.io/otlp-mmap/telemetry/)).
 - [Kubernetes Deployment Guide](kubernetes-deployment.md) — Compare and deploy **Native Sidecars** vs. **Per-Node DaemonSet + CSI Ephemeral Shared Memory** (Helm & Kustomize).
 - [Configuration & Tuning](configuration-and-tuning.md) — Choose a buffer preset, size shared memory volumes, configure SDK environment variables, and apply production security settings.
 - [Tuning & Load-Shedding](tuning-and-load-shedding.md) — Recommended production profiles, overflow and load-shedding policies (`drop`, `shed`, `block_timeout`, `block`), and collector backpressure tuning.

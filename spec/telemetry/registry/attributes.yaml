@@ -1,0 +1,69 @@
+file_format: definition/2
+
+attributes:
+  - key: otlp_mmap.signal
+    type:
+      members:
+        - id: metrics
+          value: metrics
+          stability: development
+          brief: OpenTelemetry metrics signal.
+        - id: traces
+          value: traces
+          stability: development
+          brief: OpenTelemetry traces signal.
+        - id: logs
+          value: logs
+          stability: development
+          brief: OpenTelemetry logs signal.
+    stability: development
+    brief: OpenTelemetry telemetry signal processed or exported by the collector.
+    note: >
+      Identifies which per-signal shared-memory ring lane or downstream export
+      pipeline produced the observation.
+    examples: ["metrics", "traces", "logs"]
+
+  - key: otlp_mmap.export.protocol
+    type:
+      members:
+        - id: otlp
+          value: otlp
+          stability: development
+          brief: Standard OTLP over gRPC.
+        - id: otap
+          value: otap
+          stability: development
+          brief: OpenTelemetry with Apache Arrow (OTAP) over gRPC streaming.
+    stability: development
+    brief: Downstream wire protocol used by the collector exporter.
+    examples: ["otlp", "otap"]
+
+  - key: otlp_mmap.export.status
+    type:
+      members:
+        - id: ok
+          value: ok
+          stability: development
+          brief: Export batch succeeded.
+        - id: error
+          value: error
+          stability: development
+          brief: Export batch failed after exhausting retries or hitting a permanent error.
+    stability: development
+    brief: Outcome of a downstream telemetry export batch attempt.
+    examples: ["ok", "error"]
+
+  - key: otlp_mmap.quarantine.reason
+    type:
+      members:
+        - id: sigbus
+          value: sigbus
+          stability: development
+          brief: Concurrent file truncation caught by the POSIX SIGBUS fault-isolation guard.
+        - id: corrupt
+          value: corrupt
+          stability: development
+          brief: Malformed header, invalid memory layout, unopenable file, or fatal ring wire error.
+    stability: development
+    brief: Reason an .otlp shared-memory file generation was quarantined by the collector.
+    examples: ["sigbus", "corrupt"]

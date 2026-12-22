@@ -12,6 +12,7 @@ use super::loader::YamlNode;
 use super::schema;
 use crate::compact::{CompactAnyValue, CompactAttr, CompactEntityRef, CompactResource, CompactStr};
 use crate::exporter::{ExportProtocol, OtlpCompression};
+use crate::observability::{DEFAULT_LIVENESS_TIMEOUT, parse_optional_socket_addr};
 use crate::otap::IpcCompression;
 use crate::pipeline::{
     CollectorConfig, DEFAULT_MAX_ACTIVE_FILES, DEFAULT_MAX_FILES_PER_SUBDIR,
@@ -1399,6 +1400,20 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         }
     }
 
+    let admin_cfg = dist.admin.unwrap_or_default();
+    let unified_admin_addr = parse_optional_socket_addr(admin_cfg.listen_addr.as_deref())
+        .context("invalid distribution.otlp_mmap.admin.listen_addr")?;
+    let health_addr = parse_optional_socket_addr(admin_cfg.health_addr.as_deref())
+        .context("invalid distribution.otlp_mmap.admin.health_addr")?
+        .or(unified_admin_addr);
+    let metrics_addr = parse_optional_socket_addr(admin_cfg.metrics_addr.as_deref())
+        .context("invalid distribution.otlp_mmap.admin.metrics_addr")?
+        .or(unified_admin_addr);
+    let liveness_timeout = admin_cfg
+        .liveness_timeout_ms
+        .map(|ms| Duration::from_millis(ms.max(50)))
+        .unwrap_or(DEFAULT_LIVENESS_TIMEOUT);
+
     if schema.disabled == Some(true) {
         tracing::warn!("config sets disabled: true; collector will not ingest or export telemetry");
     }
@@ -1846,6 +1861,9 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         file_priority_scope,
         enable_sigbus_guard,
         shutdown_drain_grace,
+        health_addr,
+        metrics_addr,
+        liveness_timeout,
         disabled: schema.disabled.unwrap_or(false),
         log_level,
         resource_merger: Arc::new(resource_merger),

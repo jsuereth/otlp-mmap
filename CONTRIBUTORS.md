@@ -53,6 +53,7 @@ kubectl kustomize deploy/k8s/ >/dev/null
 kubectl kustomize deploy/e2e/k8s/ >/dev/null
 python3 scripts/bump_version.py --check
 ./scripts/sync_otel_config_schema.sh --check
+./scripts/sync_telemetry_schema.sh --check
 ```
 
 To upgrade the pinned upstream `open-telemetry/opentelemetry-configuration` JSON Schema or regenerate `rust/crates/otlp-mmap-collector/src/config/generated_schema.rs` after editing `spec/otlp-mmap-configuration.json`:
@@ -63,6 +64,19 @@ To upgrade the pinned upstream `open-telemetry/opentelemetry-configuration` JSON
 
 # Sync a new pinned upstream tag and regenerate
 ./scripts/sync_otel_config_schema.sh --tag v1.0.0
+```
+
+To update collector self-observability metrics or attributes in `spec/telemetry/registry/` (OpenTelemetry Weaver v2 schema), regenerate `rust/crates/otlp-mmap-collector/src/observability_generated.rs` and `docs/telemetry/`, or preview the HTML reference page:
+
+```bash
+# Validate Weaver v2 policies and regenerate Rust code + Markdown docs
+./scripts/sync_telemetry_schema.sh
+
+# Verify zero drift (uses local `weaver` or falls back to `otel/weaver` Docker image)
+./scripts/sync_telemetry_schema.sh --check
+
+# Render the static HTML telemetry reference site locally
+./scripts/sync_telemetry_schema.sh --html-out /tmp/otlp-mmap-telemetry-html
 ```
 
 ### End-to-End Verification Suites

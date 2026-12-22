@@ -43,6 +43,7 @@ jobs:
           bash -n deploy/e2e/test_docker_e2e.sh
           bash -n deploy/e2e/test_k8s_e2e.sh
           bash -n scripts/sync_otel_config_schema.sh
+          bash -n scripts/sync_telemetry_schema.sh
           bash -n tests/equivalence/run_all.sh
           python3 -m py_compile demos/vs-pure-sdk/generate_charts.py
           python3 -m py_compile demos/node-daemon/generate_charts.py
@@ -64,6 +65,7 @@ jobs:
                   + glob.glob("demos/**/*.yml", recursive=True)
                   + glob.glob("deploy/**/*.yaml", recursive=True)
                   + glob.glob("deploy/**/*.yml", recursive=True)
+                  + glob.glob("spec/telemetry/**/*.yaml", recursive=True)
                   + glob.glob("tests/equivalence/**/*.yaml", recursive=True)
                   + glob.glob(".github/workflows/*.yml")
                   + glob.glob(".github/actions/**/*.yml", recursive=True)
@@ -103,6 +105,31 @@ jobs:
         run: |
           kubectl kustomize deploy/k8s/ >/dev/null
           kubectl kustomize deploy/e2e/k8s/ >/dev/null
+
+  telemetry-schema:
+    name: Weaver Telemetry Schema, Codegen & Docs Drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up OpenTelemetry Weaver
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@b53b64a67a6e6f452046471ccfc117d8f6db416b # v0.29.0
+        with:
+          version: "v0.29.0"
+
+      - name: Check Weaver policies, generated Rust code & Markdown docs drift, and build HTML docs
+        run: ./scripts/sync_telemetry_schema.sh --check --html-out _telemetry_site
+
+      - name: Upload telemetry HTML docs preview artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: telemetry-docs-html
+          path: _telemetry_site
+          retention-days: 14
 
   rust-tests:
     name: Rust Core, Collector & SDK
@@ -241,7 +268,7 @@ jobs:
     name: Docker Polyglot & Chaos E2E
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [infra-lint, rust-tests, java-tests, go-tests, python-tests, nodejs-tests]
+    needs: [infra-lint, telemetry-schema, rust-tests, java-tests, go-tests, python-tests, nodejs-tests]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -263,7 +290,7 @@ jobs:
     name: Kubernetes Native-Sidecar E2E (kind)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [infra-lint, rust-tests, java-tests, go-tests, python-tests, nodejs-tests]
+    needs: [infra-lint, telemetry-schema, rust-tests, java-tests, go-tests, python-tests, nodejs-tests]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

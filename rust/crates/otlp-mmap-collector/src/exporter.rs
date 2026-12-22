@@ -3,6 +3,7 @@
 use crate::auth::{AuthProvider, CachedAuthHeader};
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
 use crate::config::{GrpcTlsConfig, RedactedHeaders, SignalExporterSpec};
+use crate::observability::{CollectorMetrics, OtlpMmapExportProtocol, OtlpMmapSignal};
 use crate::otap::{IpcCompression, OtapGrpcExporter};
 use crate::transport::{apply_redacted_headers, build_tonic_endpoint};
 use anyhow::Result;
@@ -276,6 +277,15 @@ impl TelemetryExporter {
         }
     }
 
+    /// Attaches a lock-free self-observability registry for recording export retries.
+    #[must_use]
+    pub fn with_metrics(self, metrics: Arc<CollectorMetrics>) -> Self {
+        match self {
+            Self::Otlp(e) => Self::Otlp(e.with_metrics(metrics)),
+            Self::Otap(e) => Self::Otap(Box::new(e.with_metrics(metrics))),
+        }
+    }
+
     #[must_use]
     pub const fn protocol(&self) -> ExportProtocol {
         match self {
@@ -351,6 +361,7 @@ pub struct OtlpGrpcExporter {
     max_retries: usize,
     initial_backoff: Duration,
     shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
+    metrics: Option<Arc<CollectorMetrics>>,
 }
 
 impl OtlpGrpcExporter {
@@ -383,6 +394,7 @@ impl OtlpGrpcExporter {
             max_retries,
             initial_backoff: Duration::from_millis(50),
             shutdown: None,
+            metrics: None,
         })
     }
 
@@ -429,6 +441,13 @@ impl OtlpGrpcExporter {
     /// on graceful shutdown (`R-12`).
     pub fn with_shutdown(mut self, flag: Arc<AtomicBool>, notify: Arc<Notify>) -> Self {
         self.shutdown = Some((flag, notify));
+        self
+    }
+
+    /// Attaches a lock-free self-observability registry for recording retry attempts.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<CollectorMetrics>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -519,6 +538,10 @@ impl OtlpGrpcExporter {
                                     "OTLP metrics export cancelled during shutdown: {status}"
                                 ));
                             }
+                            if let Some(ref m) = self.metrics {
+                                m.export_retries
+                                    .inc(OtlpMmapExportProtocol::Otlp, OtlpMmapSignal::Metrics);
+                            }
                             backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                             attempt += 1;
                         }
@@ -596,6 +619,10 @@ impl OtlpGrpcExporter {
                                     "OTLP traces export cancelled during shutdown: {status}"
                                 ));
                             }
+                            if let Some(ref m) = self.metrics {
+                                m.export_retries
+                                    .inc(OtlpMmapExportProtocol::Otlp, OtlpMmapSignal::Traces);
+                            }
                             backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                             attempt += 1;
                         }
@@ -669,6 +696,10 @@ impl OtlpGrpcExporter {
                                 return Err(anyhow::anyhow!(
                                     "OTLP logs export cancelled during shutdown: {status}"
                                 ));
+                            }
+                            if let Some(ref m) = self.metrics {
+                                m.export_retries
+                                    .inc(OtlpMmapExportProtocol::Otlp, OtlpMmapSignal::Logs);
                             }
                             backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                             attempt += 1;

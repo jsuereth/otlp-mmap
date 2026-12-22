@@ -2,15 +2,16 @@
 """Builds the static GitHub Pages package index for OTLP-MMAP.
 
 Generates a 100% GitHub-hosted, zero-auth static site containing:
-  - /index.html                   Landing page with copy-pasteable install snippets & conformance link
+  - /index.html                   Landing page with install snippets, conformance & telemetry links
   - /pypi/simple/...              PEP 503 Simple Repository for pip (--extra-index-url)
   - /maven/com/github/jsuereth/   Static Maven repository (POM, JAR, sources, javadoc, metadata)
   - /conformance/...              Interactive OpenTelemetry SDK equivalence diff reports
+  - /telemetry/...                Weaver-generated collector self-observability telemetry reference
 
 Durable release binaries live on GitHub Releases; this script merges the current
 release staging directory with any previously published GitHub Releases so older
-versions remain installable across releases, while preserving /conformance/ reports
-between release and conformance workflow deploys.
+versions remain installable across releases, while preserving /conformance/ and
+/telemetry/ pages between release, conformance, and telemetry-docs workflow deploys.
 """
 
 from __future__ import annotations
@@ -42,6 +43,8 @@ CONFORMANCE_STATIC_FILES = (
     "nodejs.html",
     "rust.html",
 )
+
+TELEMETRY_STATIC_FILES = ("index.html",)
 
 PYPI_PACKAGES = {
     "otlp-mmap-sdk": re.compile(r"^otlp_mmap_sdk-.*\.(whl|tar\.gz)$"),
@@ -197,11 +200,36 @@ def preserve_live_conformance(out_dir: pathlib.Path, repo: str) -> list[str]:
     return copied
 
 
+def preserve_live_telemetry(out_dir: pathlib.Path, repo: str) -> list[str]:
+    """Best-effort download of existing /telemetry/ HTML docs from live GitHub Pages."""
+    owner, name = repo.split("/", 1)
+    base_url = f"https://{owner}.github.io/{name}/telemetry"
+    tel_dir = out_dir / "telemetry"
+    copied: list[str] = []
+    for filename in TELEMETRY_STATIC_FILES:
+        url = f"{base_url}/{filename}"
+        try:
+            data = download_bytes(url, token=None)
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                continue
+            print(f"Warning: could not fetch {url} (HTTP {err.code}); skipping")
+            continue
+        except Exception as err:
+            print(f"Warning: could not fetch {url} ({err}); skipping")
+            continue
+        tel_dir.mkdir(parents=True, exist_ok=True)
+        (tel_dir / filename).write_bytes(data)
+        copied.append(filename)
+    return copied
+
+
 def write_landing_page(
     out_dir: pathlib.Path,
     repo: str,
     latest_version: str,
     has_conformance: bool = False,
+    has_telemetry: bool = False,
 ) -> None:
     owner, name = repo.split("/", 1)
     pages_base = f"https://{owner}.github.io/{name}"
@@ -210,6 +238,11 @@ def write_landing_page(
     conformance_nav = (
         ' &middot;\n     <a href="./conformance/">SDK Conformance Reports</a>'
         if has_conformance
+        else ""
+    )
+    telemetry_nav = (
+        ' &middot;\n     <a href="./telemetry/">Collector Self-Observability Telemetry</a>'
+        if has_telemetry
         else ""
     )
     conformance_section = (
@@ -221,11 +254,20 @@ def write_landing_page(
         if has_conformance
         else ""
     )
+    telemetry_section = (
+        f"""
+  <h2>Collector Self-Observability Telemetry</h2>
+  <p>Browse all <code>otlp-mmap-collector</code> Prometheus self-observability metrics, units, histogram buckets, and typed attribute enums generated from the OpenTelemetry Weaver v2 registry:</p>
+  <p><a href="./telemetry/"><strong>Open Collector Self-Observability Telemetry Reference &rarr;</strong></a></p>
+"""
+        if has_telemetry
+        else ""
+    )
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>OTLP-MMAP Packages &amp; Conformance</title>
+  <title>OTLP-MMAP Packages, Conformance &amp; Telemetry</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }}
     pre {{ background: #f4f6f8; padding: 0.9rem 1rem; border-radius: 6px; overflow-x: auto; }}
@@ -236,8 +278,8 @@ def write_landing_page(
   <h1>OTLP-MMAP GitHub Package Index</h1>
   <p>Latest release: <strong>{html.escape(tag)}</strong> &middot;
      <a href="https://github.com/{html.escape(repo)}">Source Repository</a> &middot;
-     <a href="https://github.com/{html.escape(repo)}/releases">Releases</a>{conformance_nav}</p>
-{conformance_section}
+     <a href="https://github.com/{html.escape(repo)}/releases">Releases</a>{conformance_nav}{telemetry_nav}</p>
+{conformance_section}{telemetry_section}
   <h2>Collector (Docker / GHCR)</h2>
   <pre><code>docker pull ghcr.io/{html.escape(owner)}/otlp-mmap-collector:{html.escape(tag)}</code></pre>
 
@@ -274,7 +316,9 @@ def write_landing_page(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build GitHub Pages Maven + PEP 503 + Conformance site")
+    parser = argparse.ArgumentParser(
+        description="Build GitHub Pages Maven + PEP 503 + Conformance + Telemetry site"
+    )
     parser.add_argument("--repo", required=True, help="GitHub owner/repo, e.g. jsuereth/otlp-mmap")
     parser.add_argument(
         "--version",
@@ -300,6 +344,18 @@ def main() -> None:
         "--preserve-live-conformance",
         action="store_true",
         help="When --conformance-dir is not provided, fetch existing /conformance/ files from live Pages to avoid clobbering",
+    )
+    parser.add_argument(
+        "--telemetry-dir",
+        required=False,
+        default=None,
+        type=pathlib.Path,
+        help="Optional directory containing Weaver-generated HTML telemetry docs to publish under /telemetry/",
+    )
+    parser.add_argument(
+        "--preserve-live-telemetry",
+        action="store_true",
+        help="When --telemetry-dir is not provided, fetch existing /telemetry/ files from live Pages to avoid clobbering",
     )
     parser.add_argument("--out-dir", required=True, type=pathlib.Path, help="Output Pages directory")
     parser.add_argument("--offline", action="store_true", help="Skip GitHub Releases API query (local test)")
@@ -384,6 +440,14 @@ def main() -> None:
     elif args.preserve_live_conformance and not args.offline:
         conformance_files = preserve_live_conformance(out_dir, args.repo)
 
+    telemetry_files: list[str] = []
+    if args.telemetry_dir is not None and args.telemetry_dir.exists():
+        tel_out = out_dir / "telemetry"
+        shutil.copytree(args.telemetry_dir, tel_out, dirs_exist_ok=True)
+        telemetry_files = sorted(p.name for p in tel_out.iterdir() if p.is_file())
+    elif args.preserve_live_telemetry and not args.offline:
+        telemetry_files = preserve_live_telemetry(out_dir, args.repo)
+
     resolved_version = args.version
     if not resolved_version:
         if detected_tags:
@@ -400,13 +464,15 @@ def main() -> None:
         args.repo,
         resolved_version,
         has_conformance=bool(conformance_files),
+        has_telemetry=bool(telemetry_files),
     )
     print(
         f"Built GitHub Pages index in {out_dir}: "
         f"version={resolved_version}, "
         f"maven_versions={sorted(set(maven_versions))}, "
         f"pypi_assets={ {k: len(v) for k, v in pkg_links.items()} }, "
-        f"conformance_files={conformance_files}"
+        f"conformance_files={conformance_files}, "
+        f"telemetry_files={telemetry_files}"
     )
 
 

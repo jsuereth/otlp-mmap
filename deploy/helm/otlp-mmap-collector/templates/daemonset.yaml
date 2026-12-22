@@ -13,6 +13,11 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.collector.metrics.enabled .Values.collector.metrics.podAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ printf "%.0f" (float64 .Values.collector.metrics.port) | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -45,6 +50,37 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ .Values.collector.headersSecretName | quote }}
+          {{- end }}
+          {{- if or .Values.collector.health.enabled .Values.collector.metrics.enabled }}
+          ports:
+            {{- if .Values.collector.health.enabled }}
+            - name: health
+              containerPort: {{ .Values.collector.health.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.collector.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.collector.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          {{- end }}
+          {{- if .Values.collector.health.enabled }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: {{ .Values.collector.health.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.collector.health.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.collector.health.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.collector.health.livenessProbe.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: {{ .Values.collector.health.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.collector.health.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.collector.health.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.collector.health.readinessProbe.failureThreshold }}
           {{- end }}
           resources:
             {{- toYaml .Values.collector.resources | nindent 12 }}
