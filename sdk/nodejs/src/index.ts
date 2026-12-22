@@ -1,4 +1,12 @@
 export { OtlpMmapClient, type ObservableCollectorFn } from './client.js';
+export {
+  TELEMETRY_SDK_NAME,
+  TELEMETRY_SDK_LANGUAGE,
+  TELEMETRY_SDK_VERSION,
+  defaultServiceName,
+  parseOtelResourceAttributes,
+  resolveResourceAttributes,
+} from './resource.js';
 export { MmapTracerProvider, MmapTracer, MmapSpan } from './trace.js';
 export { MmapMeterProvider, MmapMeter } from './metrics.js';
 export {

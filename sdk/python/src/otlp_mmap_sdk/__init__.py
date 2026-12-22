@@ -32,6 +32,15 @@ from otlp_mmap_sdk.metrics import (
     MmapObservableUpDownCounter,
     MmapUpDownCounter,
 )
+from otlp_mmap_sdk._version import __version__
+from otlp_mmap_sdk.resource import (
+    TELEMETRY_SDK_LANGUAGE,
+    TELEMETRY_SDK_NAME,
+    default_service_name,
+    parse_otel_resource_attributes,
+    resolve_resource_attributes,
+    sdk_version,
+)
 from otlp_mmap_sdk.trace import MmapSpan, MmapTracer, MmapTracerProvider
 
 
@@ -41,7 +50,7 @@ class OtlpMmapSdk:
     def __init__(
         self,
         path: str,
-        service_name: str = "unknown_service",
+        service_name: str | None = None,
         *,
         preset: str = "standard",
         resource_attributes: Mapping[str, Any] | None = None,
@@ -131,6 +140,7 @@ class OtlpMmapSdk:
 
 
 __all__ = [
+    "__version__",
     "BoundAttributeSet",
     "DEFAULT_HISTOGRAM_BOUNDARIES",
     "HAS_PUBLIC_LOGS_API",
@@ -152,8 +162,14 @@ __all__ = [
     "OtlpMmapClient",
     "OtlpMmapSdk",
     "SeverityNumber",
+    "TELEMETRY_SDK_LANGUAGE",
+    "TELEMETRY_SDK_NAME",
     "VALID_FORK_STRATEGIES",
+    "default_service_name",
     "derive_worker_path",
     "gunicorn",
     "otel_logs",
+    "parse_otel_resource_attributes",
+    "resolve_resource_attributes",
+    "sdk_version",
 ]

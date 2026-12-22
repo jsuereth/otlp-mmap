@@ -174,13 +174,10 @@ impl OtlpMmapProviderBuilder {
             d.intern_string(&self.resource_schema_url)?
         };
 
-        let mut raw_res_attrs = self.resource_attributes;
-        let has_service_name = raw_res_attrs
-            .iter()
-            .any(|kv| kv.key.as_str() == "service.name");
-        if !has_service_name && let Some(svc) = self.service_name {
-            raw_res_attrs.insert(0, KeyValue::new("service.name", svc));
-        }
+        let raw_res_attrs = crate::resource::resolve_otel_resource_attributes(
+            self.service_name.as_deref(),
+            self.resource_attributes,
+        );
 
         let (res_attrs, dropped_res_attrs) = convert_kvs_with_drops(d, raw_res_attrs.iter());
 

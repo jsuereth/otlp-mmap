@@ -6,7 +6,7 @@ See [`design/PUBLISHING_PLAN.md`](design/PUBLISHING_PLAN.md) for the packaging l
 
 ## Single-Source-of-Truth Version Bump
 
-The canonical release version lives in the root [`VERSION`](VERSION) file and is enforced in CI (`python3 scripts/bump_version.py --check`) and before every release (`.github/scripts/verify_release_version.py`) across all 29 tracked manifests, equivalence runners, telemetry schema files, Helm charts, Kustomize manifests, and documentation files.
+The canonical release version lives in the root [`VERSION`](VERSION) file and is enforced in CI (`python3 scripts/bump_version.py --check`) and before every release (`.github/scripts/verify_release_version.py`) across all tracked manifests, equivalence runners, telemetry schema files, Helm charts, Kustomize manifests, and documentation files.
 
 ### Option 1: One-Click Release Prep PR (Recommended)
 
@@ -32,7 +32,8 @@ python3 scripts/bump_version.py --check
 Files kept in sync automatically by [`scripts/bump_version.py`](scripts/bump_version.py):
 - Root [`VERSION`](VERSION)
 - Rust: [`rust/Cargo.toml`](rust/Cargo.toml), [`tests/equivalence/runners/rust/Cargo.toml`](tests/equivalence/runners/rust/Cargo.toml), [`rust/crates/otlp-mmap-pybindings/pyproject.toml`](rust/crates/otlp-mmap-pybindings/pyproject.toml)
-- Python: [`sdk/python/pyproject.toml`](sdk/python/pyproject.toml) (version + `otlp-mmap-pybindings>=X.Y.Z`)
+- Python: [`sdk/python/src/otlp_mmap_sdk/_version.py`](sdk/python/src/otlp_mmap_sdk/_version.py) (single-source-of-truth `__version__` read dynamically by `setuptools`) and [`sdk/python/pyproject.toml`](sdk/python/pyproject.toml) (`otlp-mmap-pybindings>=X.Y.Z`)
+- Go: [`sdk/go/otel/resource.go`](sdk/go/otel/resource.go) (`Version` fallback when `runtime/debug.ReadBuildInfo()` reports `(devel)`)
 - Node.js: [`sdk/nodejs/package.json`](sdk/nodejs/package.json), [`sdk/nodejs/package-lock.json`](sdk/nodejs/package-lock.json), [`demos/vs-pure-sdk/nodejs-server/package.json`](demos/vs-pure-sdk/nodejs-server/package.json), [`demos/vs-pure-sdk/nodejs-server/package-lock.json`](demos/vs-pure-sdk/nodejs-server/package-lock.json), [`tests/equivalence/runners/nodejs/package.json`](tests/equivalence/runners/nodejs/package.json), [`tests/equivalence/runners/nodejs/package-lock.json`](tests/equivalence/runners/nodejs/package-lock.json)
 - Java: [`sdk/java/pom.xml`](sdk/java/pom.xml), [`demos/vs-pure-sdk/java-server/pom.xml`](demos/vs-pure-sdk/java-server/pom.xml), and [`tests/equivalence/runners/java/pom.xml`](tests/equivalence/runners/java/pom.xml) (`X.Y.Z-SNAPSHOT`; release workflow strips `-SNAPSHOT`)
 - Kubernetes: [`deploy/helm/otlp-mmap-collector/Chart.yaml`](deploy/helm/otlp-mmap-collector/Chart.yaml), [`deploy/helm/otlp-mmap-collector/values.yaml`](deploy/helm/otlp-mmap-collector/values.yaml), [`deploy/k8s/daemonset.yaml`](deploy/k8s/daemonset.yaml)

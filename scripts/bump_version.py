@@ -308,13 +308,21 @@ def sync_all(
         _regex_sync(
             "sdk/python/pyproject.toml",
             [
-                (rf'^(version\s*=\s*"){ANY_VER}(")', rf"\g<1>{version}\g<2>", 1),
                 (
                     rf'("otlp-mmap-pybindings>=){ANY_VER}(")',
                     rf"\g<1>{version}\g<2>",
                     1,
                 ),
             ],
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
+    results.append(
+        _regex_sync(
+            "sdk/python/src/otlp_mmap_sdk/_version.py",
+            [(rf'^(__version__\s*=\s*"){ANY_VER}(")', rf"\g<1>{version}\g<2>", 1)],
             root=root,
             apply=apply,
             dry_run=dry_run,
@@ -408,6 +416,17 @@ def sync_all(
             "tests/equivalence/runners/java/pom.xml",
             version,
             also_update_sdk_dep=True,
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
+
+    # 4b. Go SDK fallback Version constant (Rust/Java/Python/Node.js derive version from their manifests)
+    results.append(
+        _regex_sync(
+            "sdk/go/otel/resource.go",
+            [(rf'^(\s*Version\s*=\s*"){ANY_VER}(")', rf"\g<1>{version}\g<2>", 1)],
             root=root,
             apply=apply,
             dry_run=dry_run,

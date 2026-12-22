@@ -4,6 +4,7 @@ package otel
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -121,7 +122,8 @@ func NewProvider(path string, opts ...Option) (*Provider, error) {
 		_ = w.Close()
 		return nil, err
 	}
-	resAttrs, err := convertKeyValues(dict, o.resourceAttrs)
+	resolvedAttrs := resolveResourceAttributes(o.resourceAttrs, os.LookupEnv, defaultServiceName())
+	resAttrs, err := convertKeyValues(dict, resolvedAttrs)
 	if err != nil {
 		_ = w.Close()
 		return nil, err

@@ -839,3 +839,105 @@ async fn otel_w3c_trace_flags_random_root_and_parent_propagation() {
     assert_eq!(flags_by_name.get("child.local.0x00"), Some(&0x100));
     assert_eq!(flags_by_name.get("child.remote.0x02"), Some(&0x302));
 }
+
+#[test]
+fn otel_provider_writes_default_sdk_resource_attributes_to_dictionary() {
+    use otlp_mmap_core::tlv::OwnedAnyValue;
+
+    let read_res_attrs =
+        |path: &std::path::Path, provider: &OtlpMmapProvider| -> HashMap<String, OwnedAnyValue> {
+            let file_bytes = std::fs::read(path).unwrap();
+            let dict_base = provider.writer().header().dict_offset as usize;
+            let dict_end = dict_base + provider.writer().dict().current_end() as usize;
+            let mut strings: HashMap<u32, String> = HashMap::new();
+            let mut resource_entry = None;
+            let mut rel_off = DICT_HEADER_SIZE;
+            while dict_base + rel_off < dict_end {
+                let (entry, consumed) =
+                    decode_dict_entry(&file_bytes[dict_base + rel_off..dict_end]).unwrap();
+                match entry {
+                    DictEntry::String(s) => {
+                        strings.insert(rel_off as u32, s);
+                    }
+                    DictEntry::Resource(r) => {
+                        resource_entry = Some(r);
+                    }
+                    _ => {}
+                }
+                rel_off += consumed;
+            }
+            let res = resource_entry.expect("ResourceEntry must be present in Dictionary v2");
+            let mut map = HashMap::new();
+            for attr in res.attributes {
+                let key = strings
+                    .get(&(attr.key_ref as u32))
+                    .expect("key_ref must exist in string table")
+                    .clone();
+                assert!(
+                    map.insert(key.clone(), attr.value).is_none(),
+                    "duplicate resource attribute key '{key}'"
+                );
+            }
+            map
+        };
+
+    let dir = tempdir().unwrap();
+
+    // 1. Default provider with no explicit service_name
+    let p1 = dir.path().join("res_defaults.otlp");
+    let prov1 = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_observable_interval(Duration::ZERO)
+        .build(&p1)
+        .unwrap();
+    let m1 = read_res_attrs(&p1, &prov1);
+    prov1.shutdown();
+
+    assert_eq!(
+        m1.get("telemetry.sdk.name"),
+        Some(&OwnedAnyValue::String("otlp-mmap".to_owned()))
+    );
+    assert_eq!(
+        m1.get("telemetry.sdk.language"),
+        Some(&OwnedAnyValue::String("rust".to_owned()))
+    );
+    assert_eq!(
+        m1.get("telemetry.sdk.version"),
+        Some(&OwnedAnyValue::String(
+            otlp_mmap_sdk::TELEMETRY_SDK_VERSION.to_owned()
+        ))
+    );
+    assert!(
+        matches!(m1.get("service.name"), Some(OwnedAnyValue::String(s)) if !s.is_empty()),
+        "service.name must be populated by default, got {:?}",
+        m1.get("service.name")
+    );
+
+    // 2. Explicit service_name & resource_attribute override defaults without duplicate keys
+    let p2 = dir.path().join("res_override.otlp");
+    let prov2 = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_service_name("rust-explicit-svc")
+        .with_resource_attribute(KeyValue::new("custom.env", "staging"))
+        .with_observable_interval(Duration::ZERO)
+        .build(&p2)
+        .unwrap();
+    let m2 = read_res_attrs(&p2, &prov2);
+    prov2.shutdown();
+    assert_eq!(
+        m2.get("service.name"),
+        Some(&OwnedAnyValue::String("rust-explicit-svc".to_owned()))
+    );
+    assert_eq!(
+        m2.get("custom.env"),
+        Some(&OwnedAnyValue::String("staging".to_owned()))
+    );
+    assert_eq!(
+        m2.get("telemetry.sdk.name"),
+        Some(&OwnedAnyValue::String("otlp-mmap".to_owned()))
+    );
+    assert_eq!(
+        m2.get("telemetry.sdk.language"),
+        Some(&OwnedAnyValue::String("rust".to_owned()))
+    );
+}
