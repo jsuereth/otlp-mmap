@@ -87,8 +87,23 @@ pub struct ScenarioDef {
     pub use_otap: bool,
     /// Whether to skip Baseline A (for collector-only extension scenarios verified via normative assertions).
     pub skip_reference_baseline: bool,
-    /// Optional reason string when this scenario tracks an unfixed P1 spec discrepancy.
-    pub pending_reason: Option<&'static str>,
+}
+
+impl ScenarioDef {
+    /// Returns the pending feature entry from `tests/equivalence/conformance.yaml`, if tracked.
+    pub fn pending(&self) -> Option<&'static crate::quirks::PendingSpec> {
+        crate::quirks::find_pending_spec(self.id)
+    }
+
+    /// Returns the human-readable pending reason from `tests/equivalence/conformance.yaml`, if any.
+    pub fn pending_reason(&self) -> Option<&'static str> {
+        self.pending().map(|p| p.reason.as_str())
+    }
+
+    /// Returns the GitHub issue URL from `tests/equivalence/conformance.yaml`, if any.
+    pub fn pending_issue_url(&self) -> Option<&'static str> {
+        self.pending().and_then(|p| p.issue_url.as_deref())
+    }
 }
 
 const A5_EXTRA_ENV: &[(&str, &str)] = &[
@@ -112,7 +127,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "A2",
@@ -124,7 +138,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "A3_fill_missing",
@@ -136,9 +149,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: Some(
-            "PENDING(P1-R-01): resource.attributes_list percent-decoding not yet implemented in collector",
-        ),
     },
     ScenarioDef {
         id: "A3_override",
@@ -150,9 +160,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: Some(
-            "PENDING(P1-R-01): resource.attributes_list percent-decoding not yet implemented in collector",
-        ),
     },
     ScenarioDef {
         id: "A3_sdk_only",
@@ -164,7 +171,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "A4",
@@ -176,7 +182,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "A5",
@@ -188,7 +193,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     // --- Suite B: Traces API & SDK Semantics ---
     ScenarioDef {
@@ -201,7 +205,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B2",
@@ -213,7 +216,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B3",
@@ -225,7 +227,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B4",
@@ -237,7 +238,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B5",
@@ -249,7 +249,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B6_shared_sdk",
@@ -261,7 +260,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B6_post_sample_off",
@@ -273,7 +271,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B6_post_sample_on",
@@ -285,7 +282,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "B7",
@@ -297,7 +293,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     // --- Suite C: Metrics Instruments & Aggregations ---
     ScenarioDef {
@@ -310,7 +305,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "C2",
@@ -322,7 +316,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "C3",
@@ -334,7 +327,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "C4",
@@ -346,7 +338,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "C5",
@@ -358,7 +349,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "C6",
@@ -370,7 +360,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "C7",
@@ -382,7 +371,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "C8",
@@ -394,7 +382,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     // --- Suite D: Metric Temporalities & Multi-Cycle Lifecycle ---
     ScenarioDef {
@@ -407,7 +394,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "D2",
@@ -419,7 +405,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "D3",
@@ -431,7 +416,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     // --- Suite E: Metric Views & Cardinality Protection ---
     ScenarioDef {
@@ -444,7 +428,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "E2",
@@ -456,7 +439,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "E3",
@@ -468,7 +450,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "E4",
@@ -480,7 +461,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "E5",
@@ -492,7 +472,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     // --- Suite F: Exemplars ---
     ScenarioDef {
@@ -505,7 +484,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "F1_always_off",
@@ -517,7 +495,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "F1_always_on",
@@ -529,9 +506,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: Some(
-            "PENDING(P1-M-12): ExemplarFilter::AlwaysOn drops measurements without a SpanContext",
-        ),
     },
     ScenarioDef {
         id: "F2",
@@ -543,7 +517,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "F3",
@@ -555,7 +528,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "F4",
@@ -567,7 +539,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     // --- Suite G: Logs API, SDK & LoggerConfigurator ---
     ScenarioDef {
@@ -580,7 +551,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "G2",
@@ -592,7 +562,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "G3",
@@ -604,7 +573,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "G4",
@@ -616,7 +584,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     // --- Suite H: Collector Config Extensions & Transport Parity ---
     ScenarioDef {
@@ -629,7 +596,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "H1_otap",
@@ -641,7 +607,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: false,
         use_otap: true,
         skip_reference_baseline: false,
-        pending_reason: None,
     },
     ScenarioDef {
         id: "H2",
@@ -653,7 +618,6 @@ const SCENARIOS: &[ScenarioDef] = &[
         use_dir_mode: true,
         use_otap: false,
         skip_reference_baseline: true,
-        pending_reason: None,
     },
 ];
 

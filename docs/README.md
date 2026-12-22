@@ -26,6 +26,7 @@ Stick with a standard OTLP/gRPC or OTLP/HTTP exporter if you cannot run a local 
 - [Kubernetes Deployment Guide](kubernetes-deployment.md) — Compare and deploy **Native Sidecars** vs. **Per-Node DaemonSet + CSI Ephemeral Shared Memory** (Helm & Kustomize).
 - [Configuration & Tuning](configuration-and-tuning.md) — Choose a buffer preset, size shared memory volumes, configure SDK environment variables, and apply production security settings.
 - [Tuning & Load-Shedding](tuning-and-load-shedding.md) — Recommended production profiles, overflow and load-shedding policies (`drop`, `shed`, `block_timeout`, `block`), and collector backpressure tuning.
+- [SDK Conformance](sdk-conformance.md) — Cross-language OpenTelemetry specification conformance matrix, upstream reference SDK quirks, and links to interactive diff reports.
 - Language SDKs:
   - [Rust](sdks/rust.md)
   - [Java](sdks/java.md)

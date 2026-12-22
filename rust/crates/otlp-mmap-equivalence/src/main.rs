@@ -4,6 +4,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use otlp_mmap_equivalence::aggregate::{
+    AggregateOptions, DEFAULT_PAGES_BASE_URL, DEFAULT_SVG_REL_PATH, render_json_summary,
+    run_aggregate,
+};
 use otlp_mmap_equivalence::report::{render_html, render_markdown};
 use otlp_mmap_equivalence::runner::{RunOptions, run_suite};
 use otlp_mmap_equivalence::scenarios::{Suite, all_scenarios};
@@ -48,6 +52,10 @@ enum Commands {
         #[arg(long = "report-html")]
         report_html: Option<PathBuf>,
 
+        /// Optional output path for the machine-readable JSON summary report.
+        #[arg(long = "report-json")]
+        report_json: Option<PathBuf>,
+
         /// Filter to one or more suites (`A`..`H`). Repeatable.
         #[arg(long = "suite")]
         suites: Vec<String>,
@@ -74,6 +82,38 @@ enum Commands {
         /// Emit scenario registry as JSON.
         #[arg(long = "json", default_value_t = false)]
         json: bool,
+    },
+
+    /// Aggregate per-language JSON + HTML reports into user docs, SVG scorecard, and HTML dashboard.
+    Aggregate {
+        /// Directory containing per-language JSON summary reports (and optional sibling HTML reports).
+        #[arg(long = "inputs")]
+        inputs: PathBuf,
+
+        /// Optional output path for the user-facing Markdown conformance guide (e.g., `docs/sdk-conformance.md`).
+        #[arg(long = "out-md")]
+        out_md: Option<PathBuf>,
+
+        /// Optional output path for the visual SVG conformance matrix (e.g., `docs/images/sdk-conformance-matrix.svg`).
+        #[arg(long = "out-svg")]
+        out_svg: Option<PathBuf>,
+
+        /// Optional output path for the combined HTML landing page (e.g., `site/conformance/index.html`).
+        /// Sibling per-language `.html` reports found in `--inputs` are copied alongside it.
+        #[arg(long = "out-html")]
+        out_html: Option<PathBuf>,
+
+        /// Optional output path for a concise CI step summary Markdown report (`$GITHUB_STEP_SUMMARY`).
+        #[arg(long = "out-summary-md")]
+        out_summary_md: Option<PathBuf>,
+
+        /// Base URL for published interactive HTML conformance reports on GitHub Pages.
+        #[arg(long = "pages-base-url", default_value = DEFAULT_PAGES_BASE_URL)]
+        pages_base_url: String,
+
+        /// Relative path to the embedded SVG scorecard used inside `--out-md`.
+        #[arg(long = "svg-rel-path", default_value = DEFAULT_SVG_REL_PATH)]
+        svg_rel_path: String,
     },
 }
 
@@ -117,7 +157,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             "use_dir_mode": s.use_dir_mode,
                             "use_otap": s.use_otap,
                             "skip_reference_baseline": s.skip_reference_baseline,
-                            "pending_reason": s.pending_reason,
+                            "pending_reason": s.pending_reason(),
+                            "pending_issue_url": s.pending_issue_url(),
                         })
                     })
                     .collect();
@@ -149,6 +190,54 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Aggregate {
+            inputs,
+            out_md,
+            out_svg,
+            out_html,
+            out_summary_md,
+            pages_base_url,
+            svg_rel_path,
+        } => {
+            if out_md.is_none()
+                && out_svg.is_none()
+                && out_html.is_none()
+                && out_summary_md.is_none()
+            {
+                bail!(
+                    "at least one output flag (--out-md, --out-svg, --out-html, or --out-summary-md) must be specified"
+                );
+            }
+            let opts = AggregateOptions {
+                inputs_dir: inputs,
+                out_md: out_md.clone(),
+                out_svg: out_svg.clone(),
+                out_html: out_html.clone(),
+                out_summary_md: out_summary_md.clone(),
+                pages_base_url,
+                svg_rel_path,
+            };
+            let loaded = run_aggregate(&opts)?;
+            let langs: Vec<&str> = loaded.iter().map(|l| l.summary.language.as_str()).collect();
+            println!(
+                "Aggregated {} language conformance report(s): {}",
+                loaded.len(),
+                langs.join(", ")
+            );
+            if let Some(p) = out_md {
+                println!("Wrote user Markdown guide: {}", p.display());
+            }
+            if let Some(p) = out_svg {
+                println!("Wrote SVG matrix: {}", p.display());
+            }
+            if let Some(p) = out_html {
+                println!("Wrote HTML dashboard: {}", p.display());
+            }
+            if let Some(p) = out_summary_md {
+                println!("Wrote CI step summary: {}", p.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Run {
             runner,
             collector,
@@ -156,6 +245,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             language,
             report_md,
             report_html,
+            report_json,
             suites,
             scenarios,
             exclude_pending,
@@ -202,6 +292,21 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     format!("failed to write HTML report '{}'", html_path.display())
                 })?;
                 println!("Wrote HTML report: {}", html_path.display());
+            }
+
+            if let Some(ref json_path) = report_json {
+                if let Some(parent) = json_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create directory '{}'", parent.display())
+                    })?;
+                }
+                let json = render_json_summary(&report)?;
+                std::fs::write(json_path, json).with_context(|| {
+                    format!("failed to write JSON report '{}'", json_path.display())
+                })?;
+                println!("Wrote JSON report: {}", json_path.display());
             }
 
             println!(

@@ -150,7 +150,7 @@ docker run --rm \
 | **Python** | Python 3.13 / 3.14 (Linux `x86_64`, `aarch64`) | `pip install --extra-index-url https://jsuereth.github.io/otlp-mmap/pypi/simple/ otlp-mmap-sdk==0.2.0` | [docs/sdks/python.md](docs/sdks/python.md) |
 | **Node.js** | Node.js 24 (Linux `x86_64` tarball; source build for ARM64/macOS) | `npm install https://github.com/jsuereth/otlp-mmap/releases/download/v0.2.0/jsuereth-otlp-mmap-0.2.0.tgz` | [docs/sdks/nodejs.md](docs/sdks/nodejs.md) |
 
-Each SDK guide includes complete drop-in provider initialization code, attribute interning tips, and shutdown hooks. See [Getting Started](docs/getting-started.md) for an end-to-end adoption checklist.
+Each SDK guide includes complete drop-in provider initialization code, attribute interning tips, and shutdown hooks. See [Getting Started](docs/getting-started.md) for an end-to-end adoption checklist and [SDK Conformance](docs/sdk-conformance.md) (plus the [live interactive diff dashboard](https://jsuereth.github.io/otlp-mmap/conformance/)) for cross-language OpenTelemetry specification equivalence results.
 
 ### 3. Try the Local Demos & Verification Suites
 
@@ -171,6 +171,9 @@ docker compose -f demos/docker-compose.yml up --build
 
 # Automated Kubernetes native-sidecar E2E (kind or ephemeral k3s)
 ./deploy/e2e/test_k8s_e2e.sh
+
+# Multi-language OpenTelemetry SDK differential equivalence suite (Go, Java, Python, Node.js, Rust)
+./tests/equivalence/run_all.sh
 ```
 
 See [`demos/README.md`](demos/README.md), [`demos/node-daemon/README.md`](demos/node-daemon/README.md), and [`demos/vs-pure-sdk/README.md`](demos/vs-pure-sdk/README.md) for details.
@@ -295,7 +298,7 @@ Engineering specifications, protocol conformance vectors, and architectural deci
 
 | Document | Summary |
 | :--- | :--- |
-| **[User Guide (`docs/README.md`)](docs/README.md)** | Adoption guides: [Getting Started](docs/getting-started.md), [Deploying the Collector](docs/deploying-the-collector.md), [Kubernetes Deployment](docs/kubernetes-deployment.md), [Configuration & Tuning](docs/configuration-and-tuning.md), [Tuning & Load-Shedding](docs/tuning-and-load-shedding.md), and all 5 [SDK guides](docs/sdks/). |
+| **[User Guide (`docs/README.md`)](docs/README.md)** | Adoption guides: [Getting Started](docs/getting-started.md), [Deploying the Collector](docs/deploying-the-collector.md), [Kubernetes Deployment](docs/kubernetes-deployment.md), [Configuration & Tuning](docs/configuration-and-tuning.md), [Tuning & Load-Shedding](docs/tuning-and-load-shedding.md), [SDK Conformance](docs/sdk-conformance.md), and all 5 [SDK guides](docs/sdks/). |
 | **[Protocol Specification (`spec/OTLP_MMAP_SPEC.md`)](spec/OTLP_MMAP_SPEC.md)** | Normative RFC-2119 binary wire specification: layout, memory ordering, SPSC/MPSC rings, record encodings, dictionary format, and wakeup/backpressure protocol. |
 | **[Binary Conformance Vectors (`spec/CONFORMANCE_VECTORS.md`)](spec/CONFORMANCE_VECTORS.md)** | Byte-exact hex test vectors verified across all five SDKs. |
 | **[System Requirements (`design/REQUIREMENTS.md`)](design/REQUIREMENTS.md)** | Functional and non-functional requirements and verification gates. |
@@ -332,7 +335,7 @@ Engineering specifications, protocol conformance vectors, and architectural deci
 | [`deploy/e2e/`](deploy/e2e/) | Automated Docker chaos E2E ([`test_docker_e2e.sh`](deploy/e2e/test_docker_e2e.sh)), Kubernetes native-sidecar E2E ([`test_k8s_e2e.sh`](deploy/e2e/test_k8s_e2e.sh), [`deploy/e2e/k8s/`](deploy/e2e/k8s/)), and OTLP JSON verifier. |
 | [`demos/`](demos/) | 5-language Docker Compose demo ([`demos/README.md`](demos/README.md)), single-service benchmark ([`demos/vs-pure-sdk/`](demos/vs-pure-sdk/)), and 4-pod node-daemon flood/isolation benchmark ([`demos/node-daemon/`](demos/node-daemon/)). |
 | [`docs/`](docs/) | User-facing adoption, deployment, tuning, and language SDK guides. |
-| [`.github/workflows/`](.github/workflows/) | CI + `kind` E2E ([`ci.yml`](.github/workflows/ci.yml)), container publishing ([`docker-build.yml`](.github/workflows/docker-build.yml)), one-click releases ([`release.yml`](.github/workflows/release.yml)), version bumping ([`bump-version.yml`](.github/workflows/bump-version.yml)), and security audits ([`security-audit.yml`](.github/workflows/security-audit.yml)). |
+| [`.github/workflows/`](.github/workflows/) | CI + `kind` E2E ([`ci.yml`](.github/workflows/ci.yml)), multi-language SDK conformance & Pages publishing ([`conformance.yml`](.github/workflows/conformance.yml)), container publishing ([`docker-build.yml`](.github/workflows/docker-build.yml)), one-click releases ([`release.yml`](.github/workflows/release.yml)), version bumping ([`bump-version.yml`](.github/workflows/bump-version.yml)), and security audits ([`security-audit.yml`](.github/workflows/security-audit.yml)). |
 
 ---
 

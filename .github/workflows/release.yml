@@ -392,6 +392,7 @@ jobs:
             --repo "${REPO}" \
             --version "${RELEASE_TAG}" \
             --maven-stage dist-maven \
+            --preserve-live-conformance \
             --out-dir _site
 
       - name: Upload Pages artifact

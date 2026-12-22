@@ -2839,6 +2839,7 @@ dependencies = [
  "otlp-mmap-collector",
  "parking_lot",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "tempfile",
  "tokio",

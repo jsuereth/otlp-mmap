@@ -976,14 +976,96 @@ fn normalize_metric(m: &Metric, ids: &mut IdRelabeler) -> NormalizedMetric {
     }
 }
 
+fn merge_single_cycle_metric(
+    prev: NormalizedMetric,
+    mut next: NormalizedMetric,
+) -> NormalizedMetric {
+    // When a single-cycle scenario spans a periodic metric flush followed by a shutdown flush of
+    // unchanged cumulative state, the collector's unconditional exemplar reset leaves the second
+    // batch with empty exemplars. Preserve the earlier non-empty exemplars per matching series so
+    // single-cycle comparisons do not lose the exemplars exported on the first flush.
+    // (Multi-cycle scenarios like F4 normalize each batch independently via `metric_cycles`.)
+    match (&prev.data, &mut next.data) {
+        (
+            NormalizedMetricData::Sum {
+                data_points: prev_dps,
+                ..
+            },
+            NormalizedMetricData::Sum {
+                data_points: next_dps,
+                ..
+            },
+        )
+        | (
+            NormalizedMetricData::Gauge {
+                data_points: prev_dps,
+            },
+            NormalizedMetricData::Gauge {
+                data_points: next_dps,
+            },
+        ) => {
+            for ndp in next_dps.iter_mut() {
+                if ndp.exemplars.is_empty()
+                    && let Some(pdp) = prev_dps.iter().find(|p| p.attributes == ndp.attributes)
+                    && !pdp.exemplars.is_empty()
+                {
+                    ndp.exemplars = pdp.exemplars.clone();
+                }
+            }
+        }
+        (
+            NormalizedMetricData::Histogram {
+                data_points: prev_dps,
+                ..
+            },
+            NormalizedMetricData::Histogram {
+                data_points: next_dps,
+                ..
+            },
+        ) => {
+            for ndp in next_dps.iter_mut() {
+                if ndp.exemplars.is_empty()
+                    && let Some(pdp) = prev_dps.iter().find(|p| p.attributes == ndp.attributes)
+                    && !pdp.exemplars.is_empty()
+                {
+                    ndp.exemplars = pdp.exemplars.clone();
+                }
+            }
+        }
+        (
+            NormalizedMetricData::ExponentialHistogram {
+                data_points: prev_dps,
+                ..
+            },
+            NormalizedMetricData::ExponentialHistogram {
+                data_points: next_dps,
+                ..
+            },
+        ) => {
+            for ndp in next_dps.iter_mut() {
+                if ndp.exemplars.is_empty()
+                    && let Some(pdp) = prev_dps.iter().find(|p| p.attributes == ndp.attributes)
+                    && !pdp.exemplars.is_empty()
+                {
+                    ndp.exemplars = pdp.exemplars.clone();
+                }
+            }
+        }
+        _ => {}
+    }
+    next
+}
+
 fn normalize_metrics_slice(
     reqs: &[ExportMetricsServiceRequest],
     ids: &mut IdRelabeler,
     had_sdk_attrs: &mut bool,
+    preserve_exemplars: bool,
 ) -> Vec<NormalizedResourceMetrics> {
     // Merge by (Resource identity, Scope identity).
     // If the same metric appears in multiple batches in a single-cycle scenario (e.g., periodic flush
-    // followed by shutdown flush of cumulative state), keep the latest batch snapshot per metric name.
+    // followed by shutdown flush of cumulative state), keep the latest batch snapshot per metric name,
+    // preserving earlier non-empty exemplars when `preserve_exemplars` is true (single-cycle mode).
     let mut by_res: ResourceGroupMap<BTreeMap<String, NormalizedMetric>> = BTreeMap::new();
 
     for req in reqs {
@@ -1004,7 +1086,12 @@ fn normalize_metrics_slice(
                     .or_insert_with(|| (nscope, BTreeMap::new()));
                 for m in &sm.metrics {
                     let nm = normalize_metric(m, ids);
-                    metrics_map.insert(nm.name.clone(), nm);
+                    let name = nm.name.clone();
+                    if preserve_exemplars && let Some(prev) = metrics_map.remove(&name) {
+                        metrics_map.insert(name, merge_single_cycle_metric(prev, nm));
+                    } else {
+                        metrics_map.insert(name, nm);
+                    }
                 }
             }
         }
@@ -1107,7 +1194,12 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
         .collect();
 
     // 2. Metrics: merged view + optional ordered per-cycle snapshots.
-    let metrics = normalize_metrics_slice(&captured.metrics, &mut ids, &mut had_sdk_resource_attrs);
+    let metrics = normalize_metrics_slice(
+        &captured.metrics,
+        &mut ids,
+        &mut had_sdk_resource_attrs,
+        !multi_cycle,
+    );
     let metric_cycles = if multi_cycle {
         captured
             .metrics
@@ -1117,6 +1209,7 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
                     std::slice::from_ref(req),
                     &mut ids,
                     &mut had_sdk_resource_attrs,
+                    false,
                 )
             })
             .filter(|cycle| !cycle.is_empty())
@@ -1419,5 +1512,83 @@ mod tests {
             NormalizedAnyValue::String("<non-empty stacktrace: Error: disk full>".to_owned())
         );
         assert_eq!(st_ref, st_mmap);
+    }
+
+    #[test]
+    fn normalizer_preserves_exemplars_across_single_cycle_flushes_but_not_multi_cycle() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, exemplar::Value as ExVal,
+            number_data_point::Value as NumVal,
+        };
+
+        let make_batch = |with_exemplar: bool| ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "conformance-svc")],
+                    ..Default::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        name: "conformance.f2".to_owned(),
+                        ..Default::default()
+                    }),
+                    metrics: vec![Metric {
+                        name: "f2.http.requests".to_owned(),
+                        description: String::new(),
+                        unit: String::new(),
+                        metadata: vec![],
+                        data: Some(MetricData::Sum(Sum {
+                            aggregation_temporality: 2,
+                            is_monotonic: true,
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![kv_str("http.method", "POST")],
+                                start_time_unix_nano: 1_700_000_000_000_000_000,
+                                time_unix_nano: 1_700_000_000_100_000_000,
+                                value: Some(NumVal::AsInt(1)),
+                                exemplars: if with_exemplar {
+                                    vec![Exemplar {
+                                        filtered_attributes: vec![kv_str("request.id", "req-042")],
+                                        time_unix_nano: 1_700_000_000_050_000_000,
+                                        span_id: vec![2; 8],
+                                        trace_id: vec![1; 16],
+                                        value: Some(ExVal::AsInt(1)),
+                                    }]
+                                } else {
+                                    vec![]
+                                },
+                                flags: 0,
+                            }],
+                        })),
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+
+        let captured = CapturedTelemetry {
+            traces: vec![],
+            metrics: vec![make_batch(true), make_batch(false)],
+            logs: vec![],
+        };
+
+        // Single-cycle mode (e.g. F2): preserves Cycle 1 exemplar when shutdown flush has [].
+        let single = normalize(&captured, false);
+        let NormalizedMetricData::Sum { data_points, .. } =
+            &single.metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!("expected Sum");
+        };
+        assert_eq!(data_points[0].exemplars.len(), 1);
+
+        // Multi-cycle mode (e.g. F4): final snapshot and Cycle 2 retain empty exemplars.
+        let multi = normalize(&captured, true);
+        let NormalizedMetricData::Sum { data_points, .. } =
+            &multi.metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!("expected Sum");
+        };
+        assert!(data_points[0].exemplars.is_empty());
+        assert_eq!(multi.metric_cycles.len(), 2);
     }
 }
