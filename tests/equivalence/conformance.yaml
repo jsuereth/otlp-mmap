@@ -2,14 +2,17 @@
 #
 # Single source of truth for:
 #   1. `pending`: Tracked OpenTelemetry specification features not yet implemented in
-#      `otlp-mmap-collector`. Each item should reference an open GitHub issue.
+#      `otlp-mmap-collector`. Each item must reference an open GitHub issue.
 #   2. `quirks`: Verified divergences where an upstream reference OpenTelemetry SDK
 #      either violates a normative OTel MUST requirement (`upstream_sdk_spec_violation`)
-#      or selects an alternative implementation-defined / SHOULD behavior
+#      or selects an alternative implementation-defined / SHOULD / MAY behavior
 #      (`spec_optional_or_should`) while `otlp-mmap` satisfies 100% of normative assertions.
+#      Every quirk MUST include a direct `spec_url` to the upstream specification section
+#      defining the MUST / SHOULD / MAY behavior.
 #
 # Safety invariants enforced by `otlp-mmap-equivalence`:
 #   - Quirks NEVER match `normative_violation` or `runtime_error`.
+#   - Every quirk MUST have a valid `https://` `spec_url`.
 #   - Every scenario ID referenced below is validated against the scenario registry in tests.
 #   - This file directly drives both test evaluation and the generated GitHub Pages tables
 #     at https://jsuereth.github.io/otlp-mmap/conformance/.
@@ -38,12 +41,14 @@ quirks:
   # ===========================================================================
   - id: go-c1-nan-sum
     language: go
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C1"]
-    spec_reference: "OTel Metrics SDK — Sum Aggregation (NaN handling)"
+    spec_reference: "OTel Metrics SDK — Numerical limits handling (NaN in Sum)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: >-
-      OTel Metrics SDK specifies NaN measurements MUST be ignored; Go OTel SDK v1.48.0 allows NaN
-      to poison Float64Counter sums (Double(NaN)), whereas otlp-mmap-collector ignores NaN.
+      OTel Metrics SDK leaves how SDKs handle IEEE 754 NaN/Inf inputs unspecified and states SDKs
+      MAY follow language runtime behavior; Go OTel SDK v1.48.0 allows NaN to poison Float64Counter
+      sums (Double(NaN)), whereas otlp-mmap-collector ignores NaN measurements.
     match:
       categories: [value_mismatch]
       path_contains: "metric[c1.float.counter]"
@@ -54,12 +59,15 @@ quirks:
 
   - id: go-c2-nan-updown
     language: go
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C2"]
-    spec_reference: "OTel Metrics SDK — Sum Aggregation (NaN handling)"
+    spec_reference: "OTel Metrics SDK — Numerical limits handling (NaN in UpDownCounter)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: >-
-      OTel Metrics SDK specifies NaN measurements MUST be ignored; Go OTel SDK v1.48.0 allows NaN
-      to poison Float64UpDownCounter sums (Double(NaN)), whereas otlp-mmap-collector ignores NaN.
+      OTel Metrics SDK leaves how SDKs handle IEEE 754 NaN/Inf inputs unspecified and states SDKs
+      MAY follow language runtime behavior; Go OTel SDK v1.48.0 allows NaN to poison
+      Float64UpDownCounter sums (Double(NaN)), whereas otlp-mmap-collector ignores NaN
+      measurements.
     match:
       categories: [value_mismatch]
       path_contains: "metric[c2.float.updown]"
@@ -70,13 +78,15 @@ quirks:
 
   - id: go-c4-non-finite-hist
     language: go
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C4"]
-    spec_reference: "OTel Metrics SDK — Explicit Bucket Histogram (Non-finite values)"
+    spec_reference: "OTel Metrics SDK — Numerical limits handling (Non-finite Histogram values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: >-
-      OTel Metrics SDK specifies non-finite (NaN/±Inf) histogram measurements MUST be ignored;
-      Go OTel SDK v1.48.0 includes NaN/±Inf in ExplicitBucketHistogram count/sum/min/max/buckets,
-      whereas otlp-mmap-collector ignores non-finite values.
+      OTel Metrics SDK leaves how SDKs handle IEEE 754 NaN/±Inf inputs unspecified and states SDKs
+      MAY follow language runtime behavior; Go OTel SDK v1.48.0 includes NaN/±Inf in
+      ExplicitBucketHistogram count/sum/min/max/buckets, whereas otlp-mmap-collector ignores
+      non-finite values.
     match:
       categories: [value_mismatch]
       path_contains: "metric[c4.float.hist.advisory].hist["
@@ -86,13 +96,14 @@ quirks:
 
   - id: go-c4-negative-hist-sum
     language: go
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C4"]
-    spec_reference: "OTel Metrics SDK — HistogramDataPoint.sum (Negative values)"
+    spec_reference: "OTel Metrics SDK & OTLP Proto — HistogramDataPoint.sum (Negative values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#histogram-aggregations"
     explanation: >-
-      OTel Metrics SDK specifies Histogram sum MUST NOT be populated when negative values are
-      recorded; Go OTel SDK v1.48.0 emits sum on negative histograms, whereas otlp-mmap-collector
-      omits sum (None).
+      OTel Metrics SDK (and OTLP metrics.proto) states Histogram sum SHOULD NOT be collected when
+      negative values are recorded; Go OTel SDK v1.48.0 emits sum on negative histograms, whereas
+      otlp-mmap-collector omits sum (None).
     match:
       categories: [value_mismatch]
       path_contains: "metric[c4.float.hist.negative].hist["
@@ -102,13 +113,14 @@ quirks:
 
   - id: go-c5-non-finite-exp-hist
     language: go
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C5"]
-    spec_reference: "OTel Metrics SDK — Base2 Exponential Bucket Histogram (Non-finite values)"
+    spec_reference: "OTel Metrics SDK — Base2 Exponential Bucket Histogram (Non-normal values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#handle-all-normal-values"
     explanation: >-
-      OTel Metrics SDK specifies non-finite (NaN/±Inf) histogram measurements MUST be ignored;
-      Go OTel SDK v1.48.0 includes NaN/±Inf in ExponentialHistogram fields, whereas
-      otlp-mmap-collector ignores non-finite values.
+      OTel Metrics SDK states ExponentialHistogram implementations SHOULD NOT incorporate
+      non-normal values (NaN/±Inf) into sum, min, and max; Go OTel SDK v1.48.0 includes NaN/±Inf in
+      ExponentialHistogram fields, whereas otlp-mmap-collector ignores non-finite values.
     match:
       categories: [value_mismatch]
       path_contains: "metric[exp.latency].exp_hist["
@@ -127,13 +139,14 @@ quirks:
 
   - id: go-c5-negative-exp-hist-sum
     language: go
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C5"]
-    spec_reference: "OTel Metrics SDK — ExponentialHistogramDataPoint.sum (Negative values)"
+    spec_reference: "OTel Metrics SDK & OTLP Proto — ExponentialHistogramDataPoint.sum (Negative values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#histogram-aggregations"
     explanation: >-
-      OTel Metrics SDK specifies ExponentialHistogram sum MUST NOT be populated when negative
-      values are recorded; Go OTel SDK v1.48.0 emits sum on negative histograms, whereas
-      otlp-mmap-collector omits sum (None).
+      OTel Metrics SDK (and OTLP metrics.proto) states Histogram sum SHOULD NOT be collected when
+      negative values are recorded; Go OTel SDK v1.48.0 emits sum on negative exponential
+      histograms, whereas otlp-mmap-collector omits sum (None).
     match:
       categories: [value_mismatch]
       path_contains: "metric[exp.latency.negative].exp_hist["
@@ -143,13 +156,16 @@ quirks:
 
   - id: go-b5-event-attr-len-limit
     language: go
-    classification: spec_optional_or_should
+    classification: upstream_sdk_spec_violation
     scenarios: ["B5"]
     spec_reference: "OTel Common — Attribute Limits (attribute_value_length_limit on Events)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-limits"
     explanation: >-
-      OTel Attribute Limits specify attribute_value_length_limit applies to event attributes;
-      otlp-mmap-collector enforces truncation to 8 chars whereas Go OTel SDK v1.48.0 leaves event
-      attribute values untruncated.
+      OTel Attribute Limits specify that if an SDK provides an attribute value length limit option,
+      it MUST truncate strings exceeding the limit across span, event, and link attribute
+      collections; Go OTel SDK v1.48.0 provides WithAttributeValueLengthLimit and enforces it on
+      span attributes but leaves event attribute values untruncated, whereas otlp-mmap-collector
+      truncates to 8 chars.
     match:
       categories: [value_mismatch]
       path_contains: ".events["
@@ -159,13 +175,16 @@ quirks:
 
   - id: go-b5-link-attr-len-limit
     language: go
-    classification: spec_optional_or_should
+    classification: upstream_sdk_spec_violation
     scenarios: ["B5"]
     spec_reference: "OTel Common — Attribute Limits (attribute_value_length_limit on Links)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-limits"
     explanation: >-
-      OTel Attribute Limits specify attribute_value_length_limit applies to link attributes;
-      otlp-mmap-collector enforces truncation to 8 chars whereas Go OTel SDK v1.48.0 leaves link
-      attribute values untruncated.
+      OTel Attribute Limits specify that if an SDK provides an attribute value length limit option,
+      it MUST truncate strings exceeding the limit across span, event, and link attribute
+      collections; Go OTel SDK v1.48.0 provides WithAttributeValueLengthLimit and enforces it on
+      span attributes but leaves link attribute values untruncated, whereas otlp-mmap-collector
+      truncates to 8 chars.
     match:
       categories: [value_mismatch]
       path_contains: ".links["
@@ -178,9 +197,10 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Trace SDK — Span Limits (Event eviction order)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#span-limits"
     explanation: >-
-      OTel Trace SDK leaves event eviction order implementation-defined when event_count_limit is
-      exceeded; Go OTel SDK v1.48.0 retains the newest events (FIFO drop), whereas
+      OTel Trace SDK says spans MAY discard events beyond event_count_limit and leaves eviction
+      order unspecified; Go OTel SDK v1.48.0 retains the newest events (FIFO drop), whereas
       otlp-mmap-collector retains the earliest events (drop excess).
     match:
       categories: [value_mismatch, timestamp_invariant]
@@ -192,9 +212,10 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Trace SDK — Span Limits (Link eviction order)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#span-limits"
     explanation: >-
-      OTel Trace SDK leaves link eviction order implementation-defined when link_count_limit is
-      exceeded; Go OTel SDK v1.48.0 retains the newest links (FIFO drop), whereas
+      OTel Trace SDK says spans MAY discard links beyond link_count_limit and leaves eviction order
+      unspecified; Go OTel SDK v1.48.0 retains the newest links (FIFO drop), whereas
       otlp-mmap-collector retains the earliest links (drop excess).
     match:
       categories: [value_mismatch]
@@ -205,11 +226,13 @@ quirks:
     language: go
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity
-      implementation-defined; Go OTel SDK v1.48.0 sizes Sum reservoirs to runtime.NumCPU(),
-      whereas otlp-mmap-collector uses bounded capacity 2.
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Go OTel SDK v1.48.0 sizes Sum reservoirs
+      to runtime.NumCPU(), whereas otlp-mmap-collector currently chooses a fixed bounded capacity
+      of 2.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.counter].dp["
@@ -221,11 +244,13 @@ quirks:
     language: go
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity
-      implementation-defined; Go OTel SDK v1.48.0 sizes Gauge reservoirs to runtime.NumCPU(),
-      whereas otlp-mmap-collector uses bounded capacity 2.
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Go OTel SDK v1.48.0 sizes Gauge reservoirs
+      to runtime.NumCPU(), whereas otlp-mmap-collector currently chooses a fixed bounded capacity
+      of 2.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.gauge].dp["
@@ -237,11 +262,12 @@ quirks:
     language: go
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (ExponentialHistogram reservoir size)"
+    spec_reference: "OTel Metrics SDK — Exemplar defaults (ExponentialHistogram reservoir size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplar-defaults"
     explanation: >-
-      OTel Metrics SDK leaves Base2ExponentialBucketHistogram reservoir default capacity
-      implementation-defined; Go OTel SDK v1.48.0 sizes ExponentialHistogram reservoirs to
-      min(max_size, 20), whereas otlp-mmap-collector uses bounded capacity 8.
+      OTel Metrics SDK specifies Base2 Exponential Histogram Aggregation SHOULD use a
+      SimpleFixedSizeExemplarReservoir of size min(20, max_buckets); Go OTel SDK v1.48.0 uses
+      min(max_size, 20), whereas otlp-mmap-collector currently chooses a bounded capacity of 8.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.exp_hist].exp_hist["
@@ -251,14 +277,15 @@ quirks:
 
   - id: go-f4-cumulative-exemplar-reset
     language: go
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["F4"]
-    spec_reference: "OTel Metrics SDK — ExemplarReservoir.Collect (Unconditional reset on export)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Collection cycle reset)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      OTel Metrics SDK specifies ExemplarReservoir.Collect resets stored exemplars on every export
-      (including Cumulative); Go OTel SDK v1.48.0 FixedSizeReservoir.Collect preserves previously
-      stored exemplars across Cumulative cycles when no new observations arrive, whereas
-      otlp-mmap-collector resets exemplars to 0.
+      OTel Metrics SDK states stateful sampling computation SHOULD be reset every collection cycle
+      (and ExemplarReservoir.Collect SHOULD report exemplars within the point's window); Go OTel
+      SDK v1.48.0 preserves previously stored exemplars across Cumulative cycles when no new
+      observations arrive, whereas otlp-mmap-collector resets exemplars to 0.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f4.counter].dp["
@@ -270,13 +297,14 @@ quirks:
   # ===========================================================================
   - id: nodejs-c1-nan-sum
     language: nodejs
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C1"]
-    spec_reference: "OTel Metrics SDK — Sum Aggregation (NaN handling)"
+    spec_reference: "OTel Metrics SDK — Numerical limits handling (NaN in Sum)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: >-
-      OTel Metrics SDK specifies NaN measurements MUST be ignored; @opentelemetry/sdk-metrics
-      allows NaN to poison Float64Counter sums (Double(NaN)), whereas otlp-mmap-collector ignores
-      NaN.
+      OTel Metrics SDK leaves how SDKs handle IEEE 754 NaN/Inf inputs unspecified and states SDKs
+      MAY follow language runtime behavior; @opentelemetry/sdk-metrics allows NaN to poison
+      Float64Counter sums (Double(NaN)), whereas otlp-mmap-collector ignores NaN measurements.
     match:
       categories: [value_mismatch]
       path_contains: "metric[c1.float.counter]"
@@ -287,13 +315,15 @@ quirks:
 
   - id: nodejs-c2-nan-updown
     language: nodejs
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C2"]
-    spec_reference: "OTel Metrics SDK — Sum Aggregation (NaN handling)"
+    spec_reference: "OTel Metrics SDK — Numerical limits handling (NaN in UpDownCounter)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: >-
-      OTel Metrics SDK specifies NaN measurements MUST be ignored; @opentelemetry/sdk-metrics
-      allows NaN to poison Float64UpDownCounter sums (Double(NaN)), whereas otlp-mmap-collector
-      ignores NaN.
+      OTel Metrics SDK leaves how SDKs handle IEEE 754 NaN/Inf inputs unspecified and states SDKs
+      MAY follow language runtime behavior; @opentelemetry/sdk-metrics allows NaN to poison
+      Float64UpDownCounter sums (Double(NaN)), whereas otlp-mmap-collector ignores NaN
+      measurements.
     match:
       categories: [value_mismatch]
       path_contains: "metric[c2.float.updown]"
@@ -304,13 +334,15 @@ quirks:
 
   - id: nodejs-c4-non-finite-hist
     language: nodejs
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C4"]
-    spec_reference: "OTel Metrics SDK — Explicit Bucket Histogram (Non-finite values)"
+    spec_reference: "OTel Metrics SDK — Numerical limits handling (Non-finite Histogram values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: >-
-      OTel Metrics SDK specifies non-finite (NaN/±Inf) histogram measurements MUST be ignored;
-      @opentelemetry/sdk-metrics includes +Inf in ExplicitBucketHistogram count/sum/max/buckets,
-      whereas otlp-mmap-collector ignores non-finite values.
+      OTel Metrics SDK leaves how SDKs handle IEEE 754 NaN/±Inf inputs unspecified and states SDKs
+      MAY follow language runtime behavior; @opentelemetry/sdk-metrics includes +Inf in
+      ExplicitBucketHistogram count/sum/max/buckets, whereas otlp-mmap-collector ignores non-finite
+      values.
     match:
       categories: [value_mismatch]
       path_contains: "metric[c4.float.hist.advisory].hist["
@@ -323,9 +355,10 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Trace SDK — Span Limits (Event eviction order)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#span-limits"
     explanation: >-
-      OTel Trace SDK leaves event eviction order implementation-defined when event_count_limit is
-      exceeded; @opentelemetry/sdk-trace-base retains newest events (b5.ev.3/4), whereas
+      OTel Trace SDK says spans MAY discard events beyond event_count_limit and leaves eviction
+      order unspecified; @opentelemetry/sdk-trace-base retains newest events (b5.ev.3/4), whereas
       otlp-mmap-collector retains earliest events (b5.ev.1/2).
     match:
       categories: [value_mismatch, timestamp_invariant]
@@ -337,9 +370,10 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Trace SDK — Span Limits (Link eviction order)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#span-limits"
     explanation: >-
-      OTel Trace SDK leaves link eviction order implementation-defined when link_count_limit is
-      exceeded; @opentelemetry/sdk-trace-base retains newest links, whereas otlp-mmap-collector
+      OTel Trace SDK says spans MAY discard links beyond link_count_limit and leaves eviction order
+      unspecified; @opentelemetry/sdk-trace-base retains newest links, whereas otlp-mmap-collector
       retains earliest links.
     match:
       categories: [value_mismatch]
@@ -350,10 +384,12 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["F1_trace_based"]
-    spec_reference: "OTel Metrics SDK — Exemplars (Default trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (Default TraceBased filter)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
     explanation: >-
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased;
       @opentelemetry/sdk-metrics omits exemplars by default unless explicitly enabled, whereas
-      otlp-mmap-collector enables trace_based exemplars per OTel 1.0 default config.
+      otlp-mmap-collector enables trace_based exemplars.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metrics["
@@ -365,11 +401,13 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["F2"]
-    spec_reference: "OTel Metrics SDK — Exemplars (Default trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — ExemplarReservoir (filtered_attributes retention)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarreservoir"
     explanation: >-
-      @opentelemetry/sdk-metrics omits exemplars by default unless explicitly configured, whereas
-      otlp-mmap-collector enables trace_based exemplars and populates filtered_attributes per
-      OTel 1.0 config.
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased and collected
+      Exemplars MUST retain filtered_attributes; @opentelemetry/sdk-metrics omits exemplars by
+      default unless explicitly configured, whereas otlp-mmap-collector enables trace_based
+      exemplars and populates filtered_attributes.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f2.http.requests].dp["
@@ -382,10 +420,13 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — Exemplars (Default trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default TraceBased Sum exemplars)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector populates
-      the bounded Sum reservoir (capacity 2) per OTel 1.0 config.
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased and
+      SimpleFixedSizeExemplarReservoir MAY size to NumCPU or SHOULD default to 1;
+      @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector currently
+      populates its bounded Sum reservoir (capacity 2).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.counter].dp["
@@ -398,10 +439,13 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — Exemplars (Default trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default TraceBased Gauge exemplars)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector populates
-      the bounded Gauge reservoir (capacity 2) per OTel 1.0 config.
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased and
+      SimpleFixedSizeExemplarReservoir MAY size to NumCPU or SHOULD default to 1;
+      @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector currently
+      populates its bounded Gauge reservoir (capacity 2).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.gauge].dp["
@@ -414,8 +458,11 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — Exemplars (Default trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — AlignedHistogramBucketExemplarReservoir"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#alignedhistogrambucketexemplarreservoir"
     explanation: >-
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased and multi-bucket
+      ExplicitBucketHistogram SHOULD use AlignedHistogramBucketExemplarReservoir;
       @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector populates
       1 exemplar per hit ExplicitBucketHistogram bucket (4 hit buckets).
     match:
@@ -430,10 +477,13 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — Exemplars (Default trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — Exemplar defaults (ExponentialHistogram reservoir)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplar-defaults"
     explanation: >-
-      @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector populates
-      the bounded ExponentialHistogram reservoir (capacity 8) per OTel 1.0 config.
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased and Base2 Exponential
+      Histogram SHOULD use a SimpleFixedSizeExemplarReservoir of min(20, max_buckets);
+      @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector currently
+      populates its bounded ExponentialHistogram reservoir (capacity 8).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.exp_hist].exp_hist["
@@ -446,8 +496,10 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["H1_otap"]
-    spec_reference: "OTel Metrics SDK — Exemplars (Default trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (Default TraceBased exemplars over OTAP)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
     explanation: >-
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased;
       @opentelemetry/sdk-metrics omits exemplars by default, whereas otlp-mmap-collector exports
       trace_based exemplars over OTAP/gRPC.
     match:
@@ -465,9 +517,12 @@ quirks:
     classification: upstream_sdk_spec_violation
     scenarios: ["*"]
     spec_reference: "OTLP Trace Proto — Span.flags (W3C SAMPLED bit 0x01)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto"
     explanation: >-
-      opentelemetry-sdk 1.46.1 emits Span.flags = 256 (HAS_IS_REMOTE without W3C SAMPLED bit
-      0x01), whereas OTLP specifies 257 (HAS_IS_REMOTE | SAMPLED) for sampled local/root spans.
+      OTLP Span.flags encodes the 8-bit W3C Trace Context trace-flags in bits 0-7 (SAMPLED bit 0x01
+      for sampled spans); opentelemetry-sdk 1.46.1 emits Span.flags = 256 (HAS_IS_REMOTE without
+      W3C SAMPLED bit 0x01), whereas OTLP specifies 257 (HAS_IS_REMOTE | SAMPLED) for sampled
+      local/root spans.
     match:
       categories: [value_mismatch]
       path_contains: "traces["
@@ -480,9 +535,12 @@ quirks:
     classification: upstream_sdk_spec_violation
     scenarios: ["*"]
     spec_reference: "OTLP Trace Proto — Span.flags (W3C SAMPLED bit 0x01 with remote parent)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto"
     explanation: >-
-      opentelemetry-sdk 1.46.1 emits Span.flags = 768 (HAS_IS_REMOTE | IS_REMOTE without W3C
-      SAMPLED bit 0x01), whereas OTLP specifies 769 (HAS_IS_REMOTE | IS_REMOTE | SAMPLED).
+      OTLP Span.flags encodes the 8-bit W3C Trace Context trace-flags in bits 0-7 (SAMPLED bit 0x01
+      for sampled spans); opentelemetry-sdk 1.46.1 emits Span.flags = 768 (HAS_IS_REMOTE |
+      IS_REMOTE without W3C SAMPLED bit 0x01), whereas OTLP specifies 769 (HAS_IS_REMOTE |
+      IS_REMOTE | SAMPLED).
     match:
       categories: [value_mismatch]
       path_contains: "traces["
@@ -494,10 +552,12 @@ quirks:
     language: python
     classification: spec_optional_or_should
     scenarios: ["*"]
-    spec_reference: "W3C Trace Context Level 2 — trace-flags RANDOM bit (0x02)"
+    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
     explanation: >-
-      Python OTel SDK 1.46.1 sets the optional W3C TraceContext Level 2 RANDOM trace-flag bit
-      (0x02 -> flags=3) on LogRecord.flags, whereas otlp-mmap preserves W3C SAMPLED (flags=1).
+      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
+      trace-flag bit (0x02); Python OTel SDK 1.46.1 propagates RANDOM onto LogRecord.flags
+      (flags=3), whereas otlp-mmap currently emits W3C SAMPLED only (flags=1).
     match:
       categories: [value_mismatch]
       path_contains: "logs["
@@ -509,10 +569,12 @@ quirks:
     language: python
     classification: upstream_sdk_spec_violation
     scenarios: ["B2"]
-    spec_reference: "OTel Trace SDK — Span.Link TraceState preservation"
+    spec_reference: "OTel Trace API — Span.Link SpanContext & TraceState preservation"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/api.md#link"
     explanation: >-
-      opentelemetry-sdk 1.46.1 drops link.trace_state when exporting OTLP Span links (emitting
-      ""), whereas otlp-mmap preserves "linkvendor=lv1".
+      OTel Trace API defines Link as preserving the linked SpanContext (including TraceState);
+      opentelemetry-sdk 1.46.1 drops link.trace_state when exporting OTLP Span links (emitting ""),
+      whereas otlp-mmap preserves "linkvendor=lv1".
     match:
       categories: [value_mismatch]
       path_contains: ".links["
@@ -524,10 +586,13 @@ quirks:
     language: python
     classification: spec_optional_or_should
     scenarios: ["B3"]
-    spec_reference: "OTel Trace API — Span.SetStatus Error description overwrite"
+    spec_reference: "OTel Trace API — Span.SetStatus (Repeated Error description overwrite)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/api.md#set-status"
     explanation: >-
-      Python OTel SDK 1.46.1 retains the first Error status description ("db timeout") on repeated
-      Error calls, whereas otlp-mmap applies last-write-wins ("retry failed").
+      OTel Trace API defines status precedence Ok > Error > Unset but leaves repeated
+      Error-to-Error description overwrite behavior unspecified; Python OTel SDK 1.46.1 retains the
+      first Error description ("db timeout"), whereas otlp-mmap applies last-write-wins ("retry
+      failed").
     match:
       categories: [value_mismatch]
       path_contains: "spans["
@@ -540,9 +605,10 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Trace SDK — Span Limits (Event eviction order)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#span-limits"
     explanation: >-
-      OTel Trace SDK leaves event eviction order implementation-defined when event_count_limit is
-      exceeded; Python OTel SDK 1.46.1 retains newest events (b5.ev.3/4), whereas
+      OTel Trace SDK says spans MAY discard events beyond event_count_limit and leaves eviction
+      order unspecified; Python OTel SDK 1.46.1 retains newest events (b5.ev.3/4), whereas
       otlp-mmap-collector retains earliest events (b5.ev.1/2).
     match:
       categories: [value_mismatch, timestamp_invariant]
@@ -554,9 +620,10 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Trace SDK — Span Limits (Link eviction order)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#span-limits"
     explanation: >-
-      OTel Trace SDK leaves link eviction order implementation-defined when link_count_limit is
-      exceeded; Python OTel SDK 1.46.1 retains newest links, whereas otlp-mmap-collector retains
+      OTel Trace SDK says spans MAY discard links beyond link_count_limit and leaves eviction order
+      unspecified; Python OTel SDK 1.46.1 retains newest links, whereas otlp-mmap-collector retains
       earliest links.
     match:
       categories: [value_mismatch]
@@ -568,10 +635,11 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["C5"]
     spec_reference: "OTLP Metrics Proto — ExponentialHistogramDataPoint.Buckets trailing zeros"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/metrics/v1/metrics.proto"
     explanation: >-
-      Python OTel SDK 1.46.1 pads positive ExponentialHistogram bucket_counts with trailing zeros
-      to max_size, whereas otlp-mmap-collector trims trailing zero buckets (semantically equivalent
-      bucket distribution).
+      OTLP ExponentialHistogramDataPoint.Buckets allows equivalent contiguous bucket_counts
+      encodings with or without trailing zeros; Python OTel SDK 1.46.1 pads positive bucket_counts
+      with trailing zeros to max_size, whereas otlp-mmap-collector trims trailing zero buckets.
     match:
       categories: [value_mismatch]
       path_contains: "metric[exp.latency].exp_hist["
@@ -584,10 +652,11 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["*"]
     spec_reference: "OTLP Metrics Proto — ExponentialHistogramDataPoint empty Buckets encoding"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/metrics/v1/metrics.proto"
     explanation: >-
-      Python OTel SDK 1.46.1 serializes empty negative ExponentialHistogram buckets as
-      { offset: 0, bucket_counts: [0] } instead of { offset: 0, bucket_counts: [] } (semantically
-      identical zero-count buckets).
+      OTLP ExponentialHistogramDataPoint.Buckets allows empty or zero-count bucket arrays for
+      unused ranges; Python OTel SDK 1.46.1 serializes empty negative buckets as { offset: 0,
+      bucket_counts: [0] }, whereas otlp-mmap-collector emits { offset: 0, bucket_counts: [] }.
     match:
       categories: [value_mismatch]
       path_contains: ".exp_hist["
@@ -600,10 +669,11 @@ quirks:
     classification: upstream_sdk_spec_violation
     scenarios: ["E4"]
     spec_reference: "OTel Metrics SDK — Sum Aggregation monotonicity on Histogram View override"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#sum-aggregation"
     explanation: >-
-      Python OTel SDK 1.46.1 sets is_monotonic=false when overriding a Histogram with Sum
-      aggregation, whereas OTel Metrics SDK specifies monotonic Sum (is_monotonic=true) for
-      Histogram instruments.
+      OTel Metrics SDK Sum Aggregation table specifies Histogram instruments map to Monotonic
+      SumType (is_monotonic=true); Python OTel SDK 1.46.1 sets is_monotonic=false when overriding a
+      Histogram with Sum aggregation, whereas otlp-mmap-collector emits is_monotonic=true.
     match:
       categories: [value_mismatch]
       path_contains: "metric[e4.hist.as_sum]"
@@ -615,11 +685,12 @@ quirks:
     language: python
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity
-      implementation-defined; Python OTel SDK 1.46.1 uses size 1 for Sum reservoirs, whereas
-      otlp-mmap-collector uses bounded capacity 2.
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Python OTel SDK 1.46.1 uses size 1 for Sum
+      reservoirs, whereas otlp-mmap-collector currently chooses a fixed bounded capacity of 2.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.counter].dp["
@@ -632,11 +703,12 @@ quirks:
     language: python
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity
-      implementation-defined; Python OTel SDK 1.46.1 uses size 1 for Gauge reservoirs, whereas
-      otlp-mmap-collector uses bounded capacity 2.
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Python OTel SDK 1.46.1 uses size 1 for
+      Gauge reservoirs, whereas otlp-mmap-collector currently chooses a fixed bounded capacity of 2.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.gauge].dp["
@@ -649,11 +721,12 @@ quirks:
     language: python
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (ExponentialHistogram reservoir size)"
+    spec_reference: "OTel Metrics SDK — Exemplar defaults (ExponentialHistogram reservoir size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplar-defaults"
     explanation: >-
-      OTel Metrics SDK leaves Base2ExponentialBucketHistogram reservoir default capacity
-      implementation-defined; Python OTel SDK 1.46.1 uses size min(max_size, 20) (20), whereas
-      otlp-mmap-collector uses bounded capacity 8.
+      OTel Metrics SDK specifies Base2 Exponential Histogram Aggregation SHOULD use a
+      SimpleFixedSizeExemplarReservoir of size min(20, max_buckets); Python OTel SDK 1.46.1 uses
+      min(max_size, 20) (20), whereas otlp-mmap-collector currently chooses a bounded capacity of 8.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.exp_hist].exp_hist["
@@ -669,11 +742,12 @@ quirks:
     language: java
     classification: spec_optional_or_should
     scenarios: ["*"]
-    spec_reference: "W3C Trace Context Level 2 — trace-flags RANDOM bit (0x02)"
+    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
     explanation: >-
-      Java OTel SDK 1.67.0 sets the optional W3C TraceContext Level 2 RANDOM trace-flag bit
-      (0x02 -> flags=259) on locally sampled spans, whereas otlp-mmap emits 257
-      (HAS_IS_REMOTE | SAMPLED).
+      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
+      trace-flag bit (0x02); Java OTel SDK 1.67.0 sets RANDOM on locally sampled spans (flags=259),
+      whereas otlp-mmap currently emits 257 (HAS_IS_REMOTE | SAMPLED).
     match:
       categories: [value_mismatch]
       path_contains: "traces["
@@ -685,11 +759,12 @@ quirks:
     language: java
     classification: spec_optional_or_should
     scenarios: ["*"]
-    spec_reference: "W3C Trace Context Level 2 — trace-flags RANDOM bit (0x02 with remote parent)"
+    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02 with remote parent)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
     explanation: >-
-      Java OTel SDK 1.67.0 sets the optional W3C TraceContext Level 2 RANDOM trace-flag bit
-      (0x02 -> flags=771) on remote-parent spans, whereas otlp-mmap emits 769
-      (HAS_IS_REMOTE | IS_REMOTE | SAMPLED).
+      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
+      trace-flag bit (0x02); Java OTel SDK 1.67.0 propagates RANDOM on remote-parent spans
+      (flags=771), whereas otlp-mmap currently emits 769 (HAS_IS_REMOTE | IS_REMOTE | SAMPLED).
     match:
       categories: [value_mismatch]
       path_contains: "traces["
@@ -701,10 +776,12 @@ quirks:
     language: java
     classification: spec_optional_or_should
     scenarios: ["*"]
-    spec_reference: "W3C Trace Context Level 2 — trace-flags RANDOM bit (0x02)"
+    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
     explanation: >-
-      Java OTel SDK 1.67.0 sets the optional W3C TraceContext Level 2 RANDOM trace-flag bit
-      (0x02 -> flags=3) on LogRecord.flags, whereas otlp-mmap emits W3C SAMPLED (flags=1).
+      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
+      trace-flag bit (0x02); Java OTel SDK 1.67.0 propagates RANDOM onto LogRecord.flags (flags=3),
+      whereas otlp-mmap currently emits W3C SAMPLED only (flags=1).
     match:
       categories: [value_mismatch]
       path_contains: "logs["
@@ -714,13 +791,15 @@ quirks:
 
   - id: java-c4-non-finite-hist
     language: java
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C4"]
-    spec_reference: "OTel Metrics SDK — Explicit Bucket Histogram (Non-finite values)"
+    spec_reference: "OTel Metrics SDK — Numerical limits handling (Non-finite Histogram values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: >-
-      OTel Metrics SDK specifies non-finite (NaN/±Inf) histogram measurements MUST be ignored;
-      Java OTel SDK 1.67.0 includes +Inf in ExplicitBucketHistogram (count=8, sum=inf, max=inf),
-      whereas otlp-mmap-collector ignores non-finite values.
+      OTel Metrics SDK leaves how SDKs handle IEEE 754 NaN/±Inf inputs unspecified and states SDKs
+      MAY follow language runtime behavior; Java OTel SDK 1.67.0 includes +Inf in
+      ExplicitBucketHistogram (count=8, sum=inf, max=inf), whereas otlp-mmap-collector ignores
+      non-finite values.
     match:
       categories: [value_mismatch]
       path_contains: "metric[c4.float.hist.advisory].hist["
@@ -732,11 +811,14 @@ quirks:
     language: java
     classification: upstream_sdk_spec_violation
     scenarios: ["E1"]
-    spec_reference: "OTel 1.0 Declarative Config — View Selector case-insensitive instrument_name glob"
+    spec_reference: "OTel Metrics API & SDK — Case-insensitive Instrument name View selection"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#instrument-selection-criteria"
     explanation: >-
-      Java OTel SDK 1.67.0 InstrumentSelector globbing is case-sensitive and fails to rename
-      HTTP.Server.Duration under "http.server.*", whereas otlp-mmap-collector applies
-      case-insensitive glob matching per OTel 1.0 spec.
+      OTel Metrics API (metrics/api.md#instrument-name-syntax) defines instrument names as
+      case-insensitive ASCII strings, while metrics/sdk.md states View selectors MAY support
+      wildcard globbing; Java OTel SDK 1.67.0 implements wildcard globbing case-sensitively and
+      fails to match/rename HTTP.Server.Duration under "http.server.*", whereas otlp-mmap-collector
+      matches case-insensitively.
     match:
       categories: [missing_in_candidate]
       path_contains: "metric[HTTP.Server.Duration]"
@@ -747,10 +829,14 @@ quirks:
     language: java
     classification: upstream_sdk_spec_violation
     scenarios: ["E1"]
-    spec_reference: "OTel 1.0 Declarative Config — View Selector case-insensitive instrument_name glob"
+    spec_reference: "OTel Metrics API & SDK — Case-insensitive Instrument name View selection"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#instrument-selection-criteria"
     explanation: >-
-      otlp-mmap-collector properly renames HTTP.Server.Duration to http.server.renamed via
-      case-insensitive glob matching, whereas Java OTel SDK 1.67.0 leaves it unrenamed.
+      OTel Metrics API (metrics/api.md#instrument-name-syntax) defines instrument names as
+      case-insensitive ASCII strings, while metrics/sdk.md states View selectors MAY support
+      wildcard globbing; otlp-mmap-collector matches case-insensitively and renames
+      HTTP.Server.Duration to http.server.renamed, whereas Java OTel SDK 1.67.0 leaves it
+      unrenamed.
     match:
       categories: [extra_in_candidate]
       path_contains: "metric[http.server.renamed]"
@@ -761,11 +847,13 @@ quirks:
     language: java
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity
-      implementation-defined; Java OTel SDK 1.67.0 sizes Sum reservoirs to availableProcessors(),
-      whereas otlp-mmap-collector uses bounded capacity 2.
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Java OTel SDK 1.67.0 sizes Sum reservoirs
+      to availableProcessors(), whereas otlp-mmap-collector currently chooses a fixed bounded
+      capacity of 2.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.counter].dp["
@@ -777,11 +865,13 @@ quirks:
     language: java
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default reservoir size)"
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      OTel Metrics SDK leaves SimpleFixedSizeExemplarReservoir default capacity
-      implementation-defined; Java OTel SDK 1.67.0 sizes Gauge reservoirs to availableProcessors(),
-      whereas otlp-mmap-collector uses bounded capacity 2.
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Java OTel SDK 1.67.0 sizes Gauge
+      reservoirs to availableProcessors(), whereas otlp-mmap-collector currently chooses a fixed
+      bounded capacity of 2.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.gauge].dp["
@@ -793,11 +883,13 @@ quirks:
     language: java
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (ExponentialHistogram reservoir size)"
+    spec_reference: "OTel Metrics SDK — Exemplar defaults (ExponentialHistogram reservoir size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplar-defaults"
     explanation: >-
-      OTel Metrics SDK leaves Base2ExponentialBucketHistogram reservoir default capacity
-      implementation-defined; Java OTel SDK 1.67.0 sizes ExponentialHistogram reservoirs to
-      availableProcessors(), whereas otlp-mmap-collector uses bounded capacity 8.
+      OTel Metrics SDK specifies Base2 Exponential Histogram Aggregation SHOULD use a
+      SimpleFixedSizeExemplarReservoir of size min(20, max_buckets); Java OTel SDK 1.67.0 sizes
+      ExponentialHistogram reservoirs to availableProcessors(), whereas otlp-mmap-collector
+      currently chooses a bounded capacity of 8.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.exp_hist].exp_hist["
@@ -810,13 +902,15 @@ quirks:
   # ===========================================================================
   - id: rust-b2-exception-type
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["B2"]
-    spec_reference: "OTel Trace Semantic Conventions — Exception Event (exception.type)"
+    spec_reference: "OTel Semantic Conventions — Exception event (exception.type Recommended)"
+    spec_url: "https://github.com/open-telemetry/semantic-conventions/blob/main/docs/exceptions/exceptions-spans.md#exception-event"
     explanation: >-
-      opentelemetry 0.33.1 default Span::record_error (used by opentelemetry_sdk 0.33.1) emits
-      only exception.message and omits required exception.type, whereas otlp-mmap-sdk emits both
-      exception.type and exception.message.
+      OTel Semantic Conventions specify exception.type is Conditionally Required only when
+      exception.message is absent, and Recommended (SHOULD) otherwise; opentelemetry 0.33.1
+      Span::record_error emits exception.message without exception.type, whereas otlp-mmap-sdk
+      emits both.
     match:
       categories: [extra_in_candidate]
       path_contains: ".events["
@@ -826,12 +920,15 @@ quirks:
 
   - id: rust-b5-span-attr-len-limit
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Common — Attribute Limits (attribute_value_length_limit on Spans)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit, leaving
-      span string attributes untruncated, whereas otlp-mmap-collector truncates to 8 chars.
+      OTel Attribute Limits state an SDK SHOULD apply truncation by default (with truncation MUST
+      applying only if the SDK provides the option); opentelemetry_sdk 0.33.1 SpanLimits does not
+      provide attribute_value_length_limit, whereas otlp-mmap-collector truncates span strings to
+      8 chars.
     match:
       categories: [value_mismatch]
       path_contains: "spans["
@@ -841,12 +938,15 @@ quirks:
 
   - id: rust-b5-array-attr-len-limit
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Common — Attribute Limits (attribute_value_length_limit on String Arrays)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit on
-      string array elements, whereas otlp-mmap-collector truncates each element to 8 chars.
+      OTel Attribute Limits state an SDK SHOULD apply truncation by default (with per-element array
+      truncation MUST applying only if the SDK provides the option); opentelemetry_sdk 0.33.1
+      SpanLimits does not provide attribute_value_length_limit, whereas otlp-mmap-collector
+      truncates each array element to 8 chars.
     match:
       categories: [value_mismatch]
       path_contains: "spans["
@@ -856,12 +956,15 @@ quirks:
 
   - id: rust-b5-event-attr-len-limit
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Common — Attribute Limits (attribute_value_length_limit on Events)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit on event
-      attributes, whereas otlp-mmap-collector truncates to 8 chars.
+      OTel Attribute Limits state an SDK SHOULD apply truncation by default (with truncation MUST
+      applying only if the SDK provides the option); opentelemetry_sdk 0.33.1 SpanLimits does not
+      provide attribute_value_length_limit on event attributes, whereas otlp-mmap-collector
+      truncates to 8 chars.
     match:
       categories: [value_mismatch]
       path_contains: ".events["
@@ -871,12 +974,15 @@ quirks:
 
   - id: rust-b5-link-attr-len-limit
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["B5"]
     spec_reference: "OTel Common — Attribute Limits (attribute_value_length_limit on Links)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SpanLimits does not implement attribute_value_length_limit on link
-      attributes, whereas otlp-mmap-collector truncates to 8 chars.
+      OTel Attribute Limits state an SDK SHOULD apply truncation by default (with truncation MUST
+      applying only if the SDK provides the option); opentelemetry_sdk 0.33.1 SpanLimits does not
+      provide attribute_value_length_limit on link attributes, whereas otlp-mmap-collector
+      truncates to 8 chars.
     match:
       categories: [value_mismatch]
       path_contains: ".links["
@@ -886,13 +992,14 @@ quirks:
 
   - id: rust-c4-negative-hist-sum
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C4"]
-    spec_reference: "OTel Metrics SDK — HistogramDataPoint.sum (Negative values)"
+    spec_reference: "OTel Metrics SDK & OTLP Proto — HistogramDataPoint.sum (Negative values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#histogram-aggregations"
     explanation: >-
-      OTel Metrics SDK specifies Histogram sum MUST NOT be populated when negative values are
-      recorded; opentelemetry_sdk 0.33.1 emits sum on negative histograms, whereas
-      otlp-mmap-collector omits sum (None).
+      OTel Metrics SDK (and OTLP metrics.proto) states Histogram sum SHOULD NOT be collected when
+      negative values are recorded; opentelemetry_sdk 0.33.1 emits sum on negative histograms,
+      whereas otlp-mmap-collector omits sum (None).
     match:
       categories: [value_mismatch]
       path_contains: "metric[c4.float.hist.negative].hist["
@@ -902,13 +1009,14 @@ quirks:
 
   - id: rust-c5-negative-exp-hist-sum
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C5"]
-    spec_reference: "OTel Metrics SDK — ExponentialHistogramDataPoint.sum (Negative values)"
+    spec_reference: "OTel Metrics SDK & OTLP Proto — ExponentialHistogramDataPoint.sum (Negative values)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#histogram-aggregations"
     explanation: >-
-      OTel Metrics SDK specifies ExponentialHistogram sum MUST NOT be populated when negative
-      values are recorded; opentelemetry_sdk 0.33.1 emits sum on negative exponential histograms,
-      whereas otlp-mmap-collector omits sum (None).
+      OTel Metrics SDK (and OTLP metrics.proto) states Histogram sum SHOULD NOT be collected when
+      negative values are recorded; opentelemetry_sdk 0.33.1 emits sum on negative exponential
+      histograms, whereas otlp-mmap-collector omits sum (None).
     match:
       categories: [value_mismatch]
       path_contains: "metric[exp.latency.negative].exp_hist["
@@ -920,12 +1028,14 @@ quirks:
     language: rust
     classification: upstream_sdk_spec_violation
     scenarios: ["C8"]
-    spec_reference: "OTel Metrics SDK — Attribute Set Duplicate Key Deduplication (last-write-wins)"
+    spec_reference: "OTel Common — Attribute Collections (Unique keys & overwrite)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-collections"
     explanation: >-
-      opentelemetry_sdk 0.33.1 sort_and_dedup uses Vec::dedup_by (keeping k=first instead of
-      last-write-wins k=second) and inserts both raw [k=first, k=second] and deduped [k=first] keys
-      into a HashMap, exporting one of them as a separate Int(2) series, whereas otlp-mmap-sdk
-      applies last-write-wins deduplication into k=second.
+      OTel Attribute Collections specify implementations MUST by default enforce unique keys and
+      SHOULD overwrite duplicate keys (last-write-wins); opentelemetry_sdk 0.33.1 sort_and_dedup
+      uses Vec::dedup_by (keeping k=first) and retains both raw and deduped keys, exporting a
+      separate Int(2) series, whereas otlp-mmap-sdk applies last-write-wins deduplication into
+      k=second.
     match:
       categories: [missing_in_candidate]
       path_contains: 'metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"first"}}'
@@ -936,10 +1046,12 @@ quirks:
     language: rust
     classification: upstream_sdk_spec_violation
     scenarios: ["C8"]
-    spec_reference: "OTel Metrics SDK — Attribute Set Duplicate Key Deduplication"
+    spec_reference: "OTel Common — Attribute Collections (Unique keys & overwrite)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-collections"
     explanation: >-
-      Because otlp-mmap-sdk deduplicates [k=first, k=second] into k=second, the merged series
-      equals 2 + 3 = Int(5), whereas opentelemetry_sdk 0.33.1 leaves it split at Int(3).
+      OTel Attribute Collections specify implementations MUST by default enforce unique keys and
+      SHOULD overwrite duplicate keys (last-write-wins); otlp-mmap-sdk merges [k=first, k=second]
+      into k=second (2 + 3 = Int(5)), whereas opentelemetry_sdk 0.33.1 leaves it split at Int(3).
     match:
       categories: [value_mismatch]
       path_contains: 'metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"second"}}]]'
@@ -952,9 +1064,10 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["E4"]
     spec_reference: "OTLP Metrics Proto — HistogramDataPoint.bucket_counts with empty explicit_bounds"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/metrics/v1/metrics.proto"
     explanation: >-
-      OTLP allows either empty bucket_counts ([]) or len(explicit_bounds)+1 ([2]) when
-      explicit_bounds is []; opentelemetry_sdk 0.33.1 omits bucket_counts ([]), whereas
+      OTLP HistogramDataPoint allows either empty bucket_counts ([]) or len(explicit_bounds)+1
+      ([2]) when explicit_bounds is []; opentelemetry_sdk 0.33.1 omits bucket_counts ([]), whereas
       otlp-mmap-collector and Go OTel SDK emit the single catch-all bucket [2].
     match:
       categories: [value_mismatch]
@@ -967,10 +1080,12 @@ quirks:
     language: rust
     classification: spec_optional_or_should
     scenarios: ["F1_trace_based"]
-    spec_reference: "OTel Metrics SDK — Exemplars (trace_based exemplar collection)"
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (Default TraceBased exemplar collection)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
     explanation: >-
-      opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (hardcoding
-      exemplars: vec![]), whereas otlp-mmap-sdk + otlp-mmap-collector record trace_based exemplars.
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased; opentelemetry_sdk
+      0.33.1 has not yet implemented metric exemplar recording (hardcoding exemplars: vec![]),
+      whereas otlp-mmap-sdk + otlp-mmap-collector record trace_based exemplars.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metrics["
@@ -982,11 +1097,13 @@ quirks:
     language: rust
     classification: spec_optional_or_should
     scenarios: ["F2"]
-    spec_reference: "OTel Metrics SDK — Exemplars (filtered_attributes population)"
+    spec_reference: "OTel Metrics SDK — ExemplarReservoir (filtered_attributes population)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarreservoir"
     explanation: >-
-      opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (hardcoding
-      exemplars: vec![]), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1 exemplar with
-      View-dropped filtered_attributes.
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased and collected
+      Exemplars MUST retain filtered_attributes; opentelemetry_sdk 0.33.1 hardcodes exemplars:
+      vec![], whereas otlp-mmap-sdk + otlp-mmap-collector emit 1 exemplar with View-dropped
+      filtered_attributes.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f2.http.requests].dp["
@@ -999,10 +1116,11 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["F3"]
     spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Sum reservoir)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas
-      otlp-mmap-collector populates its bounded SimpleFixedSizeExemplarReservoir (2 exemplars for
-      Sum).
+      OTel Metrics SDK states SimpleFixedSizeExemplarReservoir MAY size to NumCPU or SHOULD default
+      to 1; opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas
+      otlp-mmap-collector currently populates its bounded Sum reservoir (capacity 2).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.counter].dp["
@@ -1015,10 +1133,11 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["F3"]
     spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Gauge reservoir)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
     explanation: >-
-      opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas
-      otlp-mmap-collector populates its bounded SimpleFixedSizeExemplarReservoir (2 exemplars for
-      Gauge).
+      OTel Metrics SDK states SimpleFixedSizeExemplarReservoir MAY size to NumCPU or SHOULD default
+      to 1; opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas
+      otlp-mmap-collector currently populates its bounded Gauge reservoir (capacity 2).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.gauge].dp["
@@ -1031,9 +1150,12 @@ quirks:
     classification: spec_optional_or_should
     scenarios: ["F3"]
     spec_reference: "OTel Metrics SDK — AlignedHistogramBucketExemplarReservoir"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#alignedhistogrambucketexemplarreservoir"
     explanation: >-
-      opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas
-      otlp-mmap-collector emits 1 exemplar per hit ExplicitBucketHistogram bucket (4 exemplars).
+      OTel Metrics SDK states multi-bucket ExplicitBucketHistogram SHOULD use
+      AlignedHistogramBucketExemplarReservoir; opentelemetry_sdk 0.33.1 hardcodes exemplars:
+      vec![] (0 exemplars), whereas otlp-mmap-collector emits 1 exemplar per hit
+      ExplicitBucketHistogram bucket (4 exemplars).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.explicit_hist].hist["
@@ -1045,11 +1167,13 @@ quirks:
     language: rust
     classification: spec_optional_or_should
     scenarios: ["F3"]
-    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (ExponentialHistogram reservoir)"
+    spec_reference: "OTel Metrics SDK — Exemplar defaults (ExponentialHistogram reservoir)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplar-defaults"
     explanation: >-
-      opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars), whereas
-      otlp-mmap-collector populates its bounded SimpleFixedSizeExemplarReservoir (8 exemplars for
-      ExponentialHistogram).
+      OTel Metrics SDK states Base2 Exponential Histogram SHOULD use a
+      SimpleFixedSizeExemplarReservoir of min(20, max_buckets); opentelemetry_sdk 0.33.1 hardcodes
+      exemplars: vec![] (0 exemplars), whereas otlp-mmap-collector currently populates its bounded
+      ExponentialHistogram reservoir (capacity 8).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f3.exp_hist].exp_hist["
@@ -1059,13 +1183,15 @@ quirks:
 
   - id: rust-g4-log-attr-len-k1
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["G4"]
-    spec_reference: "OTel Logs SDK — LogRecordLimits (attribute_value_length_limit)"
+    spec_reference: "OTel Logs SDK & Common — LogRecord Limits (attribute_value_length_limit)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/sdk.md#logrecord-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord
-      attribute_value_length_limit, whereas otlp-mmap-collector truncates string attributes to 8
-      chars while keeping body exempt.
+      OTel Logs SDK defers to Common Attribute Limits, which state an SDK SHOULD apply truncation
+      by default (with truncation MUST applying only if the SDK provides the option);
+      opentelemetry_sdk 0.33.1 SdkLoggerProvider does not provide attribute_value_length_limit,
+      whereas otlp-mmap-collector truncates string attributes to 8 chars while keeping body exempt.
     match:
       categories: [value_mismatch]
       path_contains: "logs[0].scope[conformance.g4@]"
@@ -1075,13 +1201,15 @@ quirks:
 
   - id: rust-g4-log-attr-len-k2
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["G4"]
-    spec_reference: "OTel Logs SDK — LogRecordLimits (attribute_value_length_limit)"
+    spec_reference: "OTel Logs SDK & Common — LogRecord Limits (attribute_value_length_limit)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/sdk.md#logrecord-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord
-      attribute_value_length_limit, whereas otlp-mmap-collector truncates string attributes to 8
-      chars while keeping body exempt.
+      OTel Logs SDK defers to Common Attribute Limits, which state an SDK SHOULD apply truncation
+      by default (with truncation MUST applying only if the SDK provides the option);
+      opentelemetry_sdk 0.33.1 SdkLoggerProvider does not provide attribute_value_length_limit,
+      whereas otlp-mmap-collector truncates string attributes to 8 chars while keeping body exempt.
     match:
       categories: [value_mismatch]
       path_contains: "logs[0].scope[conformance.g4@]"
@@ -1091,13 +1219,15 @@ quirks:
 
   - id: rust-g4-log-attr-count-limit
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["G4"]
-    spec_reference: "OTel Logs SDK — LogRecordLimits (attribute_count_limit)"
+    spec_reference: "OTel Logs SDK & Common — LogRecord Limits (attribute_count_limit)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/sdk.md#logrecord-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord
-      attribute_count_limit, exporting all 5 attributes, whereas otlp-mmap-collector caps
-      attributes at 2.
+      OTel Logs SDK defers to Common Attribute Limits, which state an SDK SHOULD apply truncation
+      by default (with count-limit discarding MUST applying only if the SDK provides the option);
+      opentelemetry_sdk 0.33.1 SdkLoggerProvider does not provide attribute_count_limit and exports
+      all 5 attributes, whereas otlp-mmap-collector caps attributes at 2.
     match:
       categories: [missing_in_candidate]
       path_contains: "logs[0].scope[conformance.g4@]"
@@ -1109,13 +1239,15 @@ quirks:
 
   - id: rust-g4-log-dropped-attrs-count
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["G4"]
-    spec_reference: "OTel Logs SDK — LogRecordLimits (dropped_attributes_count)"
+    spec_reference: "OTel Logs SDK & Common — LogRecord Limits (dropped_attributes_count)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/sdk.md#logrecord-limits"
     explanation: >-
-      opentelemetry_sdk 0.33.1 SdkLoggerProvider does not implement LogRecord
-      attribute_count_limit (dropped_attributes_count=0), whereas otlp-mmap-collector enforces
-      limit=2 and reports dropped_attributes_count=3.
+      OTel Logs SDK defers to Common Attribute Limits, which state an SDK SHOULD apply truncation
+      by default (conditional MUST only if the SDK provides the option); opentelemetry_sdk 0.33.1
+      SdkLoggerProvider does not provide attribute_count_limit (dropped_attributes_count=0),
+      whereas otlp-mmap-collector enforces limit=2 and reports dropped_attributes_count=3.
     match:
       categories: [count_mismatch]
       path_contains: "logs[0].scope[conformance.g4@]"
@@ -1127,10 +1259,12 @@ quirks:
     language: rust
     classification: spec_optional_or_should
     scenarios: ["H1_otap"]
-    spec_reference: "OTel Metrics SDK — Exemplars (trace_based exemplar collection over OTAP)"
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (Default TraceBased exemplars over OTAP)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
     explanation: >-
-      opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (0 exemplars),
-      whereas otlp-mmap-sdk + otlp-mmap-collector preserve trace_based exemplars across OTAP/gRPC.
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased; opentelemetry_sdk
+      0.33.1 has not yet implemented metric exemplar recording (0 exemplars), whereas otlp-mmap-sdk
+      + otlp-mmap-collector preserve trace_based exemplars across OTAP/gRPC.
     match:
       categories: [exemplar_mismatch]
       path_contains: "metrics["

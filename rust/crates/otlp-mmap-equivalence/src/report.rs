@@ -106,12 +106,13 @@ pub fn render_markdown(report: &EquivalenceReport) -> String {
         );
         let _ = writeln!(out, "| :---: | :--- | :--- | :--- | :--- | :--- |");
         for (r, q) in quirk_rows {
+            let spec_cell = format_spec_link_md(&q.spec_ref, &q.spec_url);
             let _ = writeln!(
                 out,
                 "| `{}` | **{}** | {} | `{}` | `{}` | {} (`{}`) |",
                 r.id,
                 q.kind.label(),
-                escape_md_cell(&q.spec_ref),
+                spec_cell,
                 escape_md_cell(&truncate_str(&q.baseline, 100)),
                 escape_md_cell(&truncate_str(&q.candidate, 100)),
                 escape_md_cell(&q.explanation),
@@ -310,7 +311,8 @@ details.scenario > summary:hover {{ background: rgba(255,255,255,0.03); }}
 .diff-item {{ background: var(--surface2); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }}
 .quirk-item {{ background: rgba(56,189,248,0.06); border: 1px solid rgba(56,189,248,0.35); border-radius: 6px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }}
 .quirk-header {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-family: ui-sans-serif, system-ui, sans-serif; margin-bottom: 6px; }}
-.quirk-spec {{ color: #e2e8f0; font-weight: 600; font-size: 0.84rem; }}
+.quirk-spec {{ color: #93c5fd; font-weight: 600; font-size: 0.84rem; text-decoration: none; }}
+a.quirk-spec:hover {{ text-decoration: underline; }}
 .diff-path {{ color: #c4b5fd; font-weight: 600; margin-bottom: 4px; }}
 .diff-base {{ color: #fca5a5; white-space: pre-wrap; word-break: break-word; }}
 .diff-cand {{ color: #86efac; white-space: pre-wrap; word-break: break-word; }}
@@ -416,17 +418,17 @@ pre {{ margin: 0; max-height: 360px; overflow: auto; font-size: 0.78rem; white-s
                     QuirkKind::UpstreamSdkSpecViolation => "q-violation",
                     QuirkKind::SpecOptionalOrShould => "q-optional",
                 };
+                let spec_html = format_spec_link_html(&q.spec_ref, &q.spec_url);
                 let _ = writeln!(
                     out,
                     r#"      <div class="quirk-item">
-        <div class="quirk-header"><span class="q-kind {kind_cls}">{}</span><span class="quirk-spec">{}</span></div>
+        <div class="quirk-header"><span class="q-kind {kind_cls}">{}</span>{spec_html}</div>
         <div class="diff-path">{} [{}]</div>
         <div class="diff-base">- Baseline A (Reference SDK): {}</div>
         <div class="diff-cand">+ Candidate B (otlp-mmap): {}</div>
         <div class="diff-note">{}</div>
       </div>"#,
                     html_escape(q.kind.label()),
-                    html_escape(&q.spec_ref),
                     html_escape(&q.path),
                     html_escape(&q.category.to_string()),
                     html_escape(&q.baseline),
@@ -508,6 +510,29 @@ fn escape_md_cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
 }
 
+fn format_spec_link_md(spec_ref: &str, spec_url: &str) -> String {
+    let label = escape_md_cell(spec_ref);
+    let url = spec_url.trim();
+    if url.is_empty() {
+        label
+    } else {
+        format!("[{label}]({url})")
+    }
+}
+
+fn format_spec_link_html(spec_ref: &str, spec_url: &str) -> String {
+    let label = html_escape(spec_ref);
+    let url = spec_url.trim();
+    if url.is_empty() {
+        format!(r#"<span class="quirk-spec">{label}</span>"#)
+    } else {
+        format!(
+            r#"<a class="quirk-spec" href="{}" target="_blank" rel="noopener">{label}</a>"#,
+            html_escape(url)
+        )
+    }
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_owned();
@@ -574,8 +599,11 @@ mod tests {
                         category: DiffCategory::ValueMismatch,
                         baseline: "Double(NaN)".to_owned(),
                         candidate: "Double(3.75)".to_owned(),
-                        kind: QuirkKind::UpstreamSdkSpecViolation,
-                        spec_ref: "OTel Metrics SDK — NaN handling".to_owned(),
+                        kind: QuirkKind::SpecOptionalOrShould,
+                        spec_ref: "OTel Metrics SDK — Numerical limits handling (NaN in Sum)"
+                            .to_owned(),
+                        spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
+                            .to_owned(),
                         explanation: "Go SDK allows NaN poisoning".to_owned(),
                     }],
                     baseline_json: Some("{}".to_owned()),
@@ -626,7 +654,8 @@ mod tests {
         assert!(md.contains("| **FAIL** | 1 |"));
         assert!(md.contains("| **PENDING_PASS** | 1 |"));
         assert!(md.contains("## Baseline SDK Quirks & OTel Spec Divergences"));
-        assert!(md.contains("Upstream SDK Spec Violation"));
+        assert!(md.contains("Spec SHOULD / Optional"));
+        assert!(md.contains("https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"));
         assert!(md.contains("traces[0].status.code"));
         assert!(md.contains("## Pending Scenarios Now Passing"));
 
@@ -637,7 +666,8 @@ mod tests {
         assert!(html.contains("filterStatus('FAIL'"));
         assert!(html.contains("filterStatus('QUIRK'"));
         assert!(html.contains("PASS (SDK Quirk)"));
-        assert!(html.contains("Upstream SDK Spec Violation"));
+        assert!(html.contains("Spec SHOULD / Optional"));
+        assert!(html.contains(r#"<a class="quirk-spec" href="https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling""#));
         assert!(html.contains("STATUS_CODE_OK"));
     }
 }

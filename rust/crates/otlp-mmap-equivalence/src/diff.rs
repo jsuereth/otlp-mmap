@@ -2333,23 +2333,59 @@ fn run_normative_assertions(
             }
         }
         "F3" => {
-            let check_ex = |name: &str, expected: usize, diffs: &mut Vec<DiffItem>| {
-                if let Some(m) = find_metric(cand, name) {
-                    let actual = count_metric_exemplars(m);
-                    assert_norm(
-                        diffs,
-                        actual == expected,
-                        &format!("normative.F3.{name}.exemplars"),
-                        expected.to_string(),
-                        actual.to_string(),
-                        "reservoir size must match OTel aggregation reservoir capacity",
-                    );
-                }
-            };
-            check_ex("f3.counter", 2, diffs);
-            check_ex("f3.gauge", 2, diffs);
-            check_ex("f3.explicit_hist", 4, diffs);
-            check_ex("f3.exp_hist", 8, diffs);
+            // Genuine OTel Metrics SDK reservoir invariants (metrics/sdk.md#exemplar-defaults,
+            // #simplefixedsizeexemplarreservoir, #alignedhistogrambucketexemplarreservoir).
+            // Exact otlp-mmap reservoir capacities (2 for Sum/Gauge, 8 for ExpHist) are guarded
+            // separately in tests/equivalence/conformance.yaml rather than asserted as normative
+            // OTel MUSTs.
+            const F3_MEASUREMENTS: usize = 30;
+            const F3_EXP_HIST_MAX_BUCKETS: usize = 20;
+
+            if let Some(m) = find_metric(cand, "f3.counter") {
+                let actual = count_metric_exemplars(m);
+                assert_norm(
+                    diffs,
+                    (1..=F3_MEASUREMENTS).contains(&actual),
+                    "normative.F3.f3.counter.exemplars",
+                    format!("1..={F3_MEASUREMENTS}"),
+                    actual.to_string(),
+                    "SimpleFixedSizeExemplarReservoir must retain >= 1 bounded exemplar for Sum",
+                );
+            }
+            if let Some(m) = find_metric(cand, "f3.gauge") {
+                let actual = count_metric_exemplars(m);
+                assert_norm(
+                    diffs,
+                    (1..=F3_MEASUREMENTS).contains(&actual),
+                    "normative.F3.f3.gauge.exemplars",
+                    format!("1..={F3_MEASUREMENTS}"),
+                    actual.to_string(),
+                    "SimpleFixedSizeExemplarReservoir must retain >= 1 bounded exemplar for Gauge",
+                );
+            }
+            if let Some(m) = find_metric(cand, "f3.explicit_hist") {
+                let actual = count_metric_exemplars(m);
+                assert_norm(
+                    diffs,
+                    actual == 4,
+                    "normative.F3.f3.explicit_hist.exemplars",
+                    "4",
+                    actual.to_string(),
+                    "AlignedHistogramBucketExemplarReservoir must retain 1 exemplar per hit ExplicitBucketHistogram bucket (4 hit buckets)",
+                );
+            }
+            if let Some(m) = find_metric(cand, "f3.exp_hist") {
+                let actual = count_metric_exemplars(m);
+                let upper = F3_EXP_HIST_MAX_BUCKETS.min(20);
+                assert_norm(
+                    diffs,
+                    (1..=upper).contains(&actual),
+                    "normative.F3.f3.exp_hist.exemplars",
+                    format!("1..={upper}"),
+                    actual.to_string(),
+                    "ExponentialHistogram reservoir must retain 1..=min(20, max_buckets) exemplars",
+                );
+            }
         }
         "F4" => {
             assert_norm(
@@ -2639,5 +2675,124 @@ mod tests {
         let out = compare_scenario(sc, None, &non_empty);
         assert_eq!(out.diffs.len(), 1);
         assert_eq!(out.diffs[0].category, DiffCategory::NormativeViolation);
+    }
+
+    #[test]
+    fn normative_f3_checks_otel_spec_reservoir_invariants_not_hardcoded_collector_sizes() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
+            HistogramDataPoint,
+        };
+
+        let make_exemplars = |n: usize| -> Vec<Exemplar> {
+            (0..n)
+                .map(|i| Exemplar {
+                    time_unix_nano: 1_000 + i as u64,
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        let make_f3 =
+            |sum_n: usize, gauge_n: usize, hist_n: usize, exp_n: usize| CapturedTelemetry {
+                traces: vec![],
+                logs: vec![],
+                metrics: vec![ExportMetricsServiceRequest {
+                    resource_metrics: vec![ResourceMetrics {
+                        resource: Some(Resource::default()),
+                        scope_metrics: vec![ScopeMetrics {
+                            scope: Some(InstrumentationScope {
+                                name: "conformance.f3".to_owned(),
+                                ..Default::default()
+                            }),
+                            metrics: vec![
+                                Metric {
+                                    name: "f3.counter".to_owned(),
+                                    data: Some(MetricData::Sum(Sum {
+                                        aggregation_temporality: AggregationTemporality::Cumulative
+                                            as i32,
+                                        is_monotonic: true,
+                                        data_points: vec![NumberDataPoint {
+                                            value: Some(NumberVal::AsInt(465)),
+                                            exemplars: make_exemplars(sum_n),
+                                            ..Default::default()
+                                        }],
+                                    })),
+                                    ..Default::default()
+                                },
+                                Metric {
+                                    name: "f3.gauge".to_owned(),
+                                    data: Some(MetricData::Gauge(Gauge {
+                                        data_points: vec![NumberDataPoint {
+                                            value: Some(NumberVal::AsDouble(30.0)),
+                                            exemplars: make_exemplars(gauge_n),
+                                            ..Default::default()
+                                        }],
+                                    })),
+                                    ..Default::default()
+                                },
+                                Metric {
+                                    name: "f3.explicit_hist".to_owned(),
+                                    data: Some(MetricData::Histogram(Histogram {
+                                        aggregation_temporality: AggregationTemporality::Cumulative
+                                            as i32,
+                                        data_points: vec![HistogramDataPoint {
+                                            count: 30,
+                                            explicit_bounds: vec![10.0, 50.0, 100.0],
+                                            bucket_counts: vec![8, 8, 7, 7],
+                                            exemplars: make_exemplars(hist_n),
+                                            ..Default::default()
+                                        }],
+                                    })),
+                                    ..Default::default()
+                                },
+                                Metric {
+                                    name: "f3.exp_hist".to_owned(),
+                                    data: Some(MetricData::ExponentialHistogram(
+                                        ExponentialHistogram {
+                                            aggregation_temporality:
+                                                AggregationTemporality::Cumulative as i32,
+                                            data_points: vec![ExponentialHistogramDataPoint {
+                                                count: 30,
+                                                exemplars: make_exemplars(exp_n),
+                                                ..Default::default()
+                                            }],
+                                        },
+                                    )),
+                                    ..Default::default()
+                                },
+                            ],
+                            schema_url: String::new(),
+                        }],
+                        schema_url: String::new(),
+                    }],
+                }],
+            };
+
+        let sc = find_scenario("F3").unwrap();
+
+        // Both otlp-mmap capacities (2, 2, 4, 8) and spec-default capacities (1, 1, 4, 20) satisfy normative invariants.
+        let out_mmap = compare_scenario(sc, None, &make_f3(2, 2, 4, 8));
+        assert!(
+            out_mmap.diffs.is_empty(),
+            "unexpected diffs for mmap capacities: {:?}",
+            out_mmap.diffs
+        );
+        let out_spec = compare_scenario(sc, None, &make_f3(1, 16, 4, 20));
+        assert!(
+            out_spec.diffs.is_empty(),
+            "unexpected diffs for spec capacities: {:?}",
+            out_spec.diffs
+        );
+
+        // Zero exemplars, wrong explicit bucket count, or exceeding min(20, max_buckets) MUST fail normatively.
+        let out_bad = compare_scenario(sc, None, &make_f3(0, 31, 3, 21));
+        assert_eq!(out_bad.diffs.len(), 4);
+        assert!(
+            out_bad
+                .diffs
+                .iter()
+                .all(|d| d.category == DiffCategory::NormativeViolation)
+        );
     }
 }

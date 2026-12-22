@@ -100,6 +100,8 @@ pub struct QuirkSummary {
     pub suite: Suite,
     pub kind: QuirkKind,
     pub spec_ref: String,
+    #[serde(default)]
+    pub spec_url: String,
     pub path: String,
     pub baseline: String,
     pub candidate: String,
@@ -180,6 +182,7 @@ pub fn build_json_summary(report: &EquivalenceReport) -> JsonSummaryReport {
                 suite: r.suite,
                 kind: q.kind,
                 spec_ref: q.spec_ref.clone(),
+                spec_url: q.spec_url.clone(),
                 path: q.path.clone(),
                 baseline: q.baseline.clone(),
                 candidate: q.candidate.clone(),
@@ -536,13 +539,14 @@ pub fn render_user_markdown(
         let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
         for g in &grouped_quirks {
             let sc_list = format_scenario_list(&g.scenarios);
+            let spec_cell = format_spec_link_md(&g.spec_ref, &g.spec_url);
             let _ = writeln!(
                 out,
                 "| **{}** | {} | {} | {} | {} |",
                 language_display_name(&g.language),
                 g.kind.label(),
                 sc_list,
-                escape_md_cell(&g.spec_ref),
+                spec_cell,
                 escape_md_cell(&g.explanation)
             );
         }
@@ -1429,14 +1433,14 @@ tr:last-child td {{ border-bottom: none; }}
             } else {
                 q.scenarios.join(", ")
             };
+            let spec_link = format_spec_link_html(&q.spec_reference, &q.spec_url);
             let _ = writeln!(
                 out,
-                r#"<tr data-lang="{}" data-kind="{kind_key}"><td><strong>{}</strong></td><td><span class="pill {kind_cls}">{}</span></td><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>"#,
+                r#"<tr data-lang="{}" data-kind="{kind_key}"><td><strong>{}</strong></td><td><span class="pill {kind_cls}">{}</span></td><td><code>{}</code></td><td>{spec_link}</td><td>{}</td><td><code>{}</code></td></tr>"#,
                 html_escape(&q.language.to_ascii_lowercase()),
                 html_escape(language_display_name(&q.language)),
                 html_escape(q.classification.label()),
                 html_escape(&sc_label),
-                html_escape(&q.spec_reference),
                 html_escape(&q.explanation),
                 html_escape(&q.id)
             );
@@ -1529,6 +1533,7 @@ struct GroupedQuirk {
     language: String,
     kind: QuirkKind,
     spec_ref: String,
+    spec_url: String,
     explanation: String,
     scenarios: Vec<String>,
 }
@@ -1548,6 +1553,7 @@ fn group_quirks(reports: &[JsonSummaryReport]) -> Vec<GroupedQuirk> {
                 language: r.language.clone(),
                 kind: q.kind,
                 spec_ref: q.spec_ref.clone(),
+                spec_url: q.spec_url.clone(),
                 explanation: q.explanation.clone(),
                 scenarios: Vec::new(),
             });
@@ -1611,6 +1617,29 @@ fn format_issue_link_html(url: &str) -> String {
 fn format_issue_link_md(url: &str) -> String {
     let label = issue_label_from_url(url);
     format!("[{label}]({})", url.trim())
+}
+
+fn format_spec_link_md(spec_ref: &str, spec_url: &str) -> String {
+    let label = escape_md_cell(spec_ref);
+    let url = spec_url.trim();
+    if url.is_empty() {
+        label
+    } else {
+        format!("[{label}]({url})")
+    }
+}
+
+fn format_spec_link_html(spec_ref: &str, spec_url: &str) -> String {
+    let label = html_escape(spec_ref);
+    let url = spec_url.trim();
+    if url.is_empty() {
+        label
+    } else {
+        format!(
+            r#"<a href="{}" target="_blank" rel="noopener">{label}</a>"#,
+            html_escape(url)
+        )
+    }
 }
 
 fn collect_scenario_catalog(reports: &[JsonSummaryReport]) -> Vec<(String, Suite, String)> {
@@ -1869,8 +1898,10 @@ mod tests {
                             category: DiffCategory::ValueMismatch,
                             baseline: "Double(NaN)".to_owned(),
                             candidate: "Double(3.75)".to_owned(),
-                            kind: QuirkKind::UpstreamSdkSpecViolation,
-                            spec_ref: "OTel Metrics SDK — Sum Aggregation (NaN handling)"
+                            kind: QuirkKind::SpecOptionalOrShould,
+                            spec_ref: "OTel Metrics SDK — Numerical limits handling (NaN in Sum)"
+                                .to_owned(),
+                            spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
                                 .to_owned(),
                             explanation: "Upstream SDK allows NaN poisoning.".to_owned(),
                         },
@@ -1879,8 +1910,10 @@ mod tests {
                             category: DiffCategory::ValueMismatch,
                             baseline: "Double(NaN)".to_owned(),
                             candidate: "Double(4.25)".to_owned(),
-                            kind: QuirkKind::UpstreamSdkSpecViolation,
-                            spec_ref: "OTel Metrics SDK — Sum Aggregation (NaN handling)"
+                            kind: QuirkKind::SpecOptionalOrShould,
+                            spec_ref: "OTel Metrics SDK — Numerical limits handling (NaN in Sum)"
+                                .to_owned(),
+                            spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
                                 .to_owned(),
                             explanation: "Upstream SDK allows NaN poisoning.".to_owned(),
                         },
@@ -1976,7 +2009,7 @@ mod tests {
         assert!(!md.contains("ADR-"));
         // Grouped quirks should deduplicate the 2 identical C1 NaN matches per language into 1 row per language
         assert_eq!(
-            md.matches("OTel Metrics SDK — Sum Aggregation (NaN handling)")
+            md.matches("[OTel Metrics SDK — Numerical limits handling (NaN in Sum)](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling)")
                 .count(),
             3
         );
@@ -2000,6 +2033,7 @@ mod tests {
         assert!(html.contains("setQuirkKind("));
         assert!(html.contains("tests/equivalence/conformance.yaml"));
         assert!(html.contains("go-c1-nan-sum"));
+        assert!(html.contains(r#"<a href="https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling" target="_blank" rel="noopener">"#));
         assert!(html.contains("A3_fill_missing"));
         assert!(html.contains("https://github.com/jsuereth/otlp-mmap/issues/168"));
         assert!(html.contains(">#168</a>"));
