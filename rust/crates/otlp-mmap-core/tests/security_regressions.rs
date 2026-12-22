@@ -706,3 +706,124 @@ fn r04_sigbus_quarantine_guard_survives_ftruncate_and_isolates_sibling() {
     assert!(!healthy_reader.is_poisoned());
     assert_eq!(payloads, vec![b"healthy-1".to_vec(), b"healthy-2".to_vec()]);
 }
+
+#[cfg(unix)]
+#[test]
+fn r04_sigbus_guard_concurrent_register_unregister_and_fault_stress() {
+    use otlp_mmap_core::shm::{SIGBUS_GUARD_MAX_SLOTS, ShmReadOnlyMapping};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    // Guard table must comfortably exceed collector MAX_SAFE_ACTIVE_FILES (1024) * 3 mappings.
+    const { assert!(SIGBUS_GUARD_MAX_SLOTS >= 4096) };
+
+    // Concurrent idempotent install via std::sync::Once.
+    let installers: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                otlp_mmap_core::shm::install_sigbus_guard().expect("install must succeed");
+                assert!(otlp_mmap_core::shm::is_sigbus_guard_installed());
+            })
+        })
+        .collect();
+    for h in installers {
+        h.join().unwrap();
+    }
+
+    let dir = tempdir().unwrap();
+
+    // Long-lived healthy mapping that must NEVER be poisoned or clobbered during slot churn + faults.
+    let healthy_path = dir.path().join("healthy_stress.bin");
+    let healthy_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&healthy_path)
+        .unwrap();
+    healthy_file.set_len(8192).unwrap();
+    let healthy_map = ShmMapping::map_mut_range(&healthy_file, 0, 8192).unwrap();
+    healthy_map.write_u64_le(0, 0xCAFE_BABE_DEAD_BEEF);
+    healthy_map.write_u64_le(4096, 0x1234_5678_9ABC_DEF0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut churn_handles = Vec::new();
+
+    // 4 churn threads rapidly registering/unregistering mappings (recycling guard slots & bumping generations).
+    for tid in 0..4usize {
+        let stop_flag = Arc::clone(&stop);
+        let churn_path = dir.path().join(format!("churn_{tid}.bin"));
+        let churn_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&churn_path)
+            .unwrap();
+        churn_file.set_len(8192).unwrap();
+        churn_handles.push(std::thread::spawn(move || {
+            let mut iters = 0usize;
+            while !stop_flag.load(Ordering::Relaxed) || iters < 64 {
+                let m1 = ShmMapping::map_mut_range(&churn_file, 0, 4096).unwrap();
+                let m2 = ShmReadOnlyMapping::map_range(&churn_file, 4096, 4096).unwrap();
+                assert!(!m1.is_poisoned());
+                assert!(!m2.is_poisoned());
+                let _ = m1.try_read_u64_le(0).unwrap();
+                let mut buf = [0u8; 8];
+                m2.copy_from_shm_relaxed(0, &mut buf).unwrap();
+                drop(m2);
+                drop(m1);
+                iters += 1;
+            }
+        }));
+    }
+
+    // 2 faulting threads repeatedly map, truncate to 0, and trigger SIGBUS while churn threads run.
+    let mut fault_handles = Vec::new();
+    for tid in 0..2usize {
+        let dir_path = dir.path().to_path_buf();
+        fault_handles.push(std::thread::spawn(move || {
+            for round in 0..16usize {
+                let p = dir_path.join(format!("fault_{tid}_{round}.bin"));
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&p)
+                    .unwrap();
+                f.set_len(8192).unwrap();
+                let map = ShmMapping::map_mut_range(&f, 0, 8192).unwrap();
+                // Write a sentinel to fault in the page first, then truncate to 0.
+                map.write_u64_le(4096, 0xABCD_EF01_2345_6789);
+                f.set_len(0).unwrap();
+
+                // Accessing page 1 triggers SIGBUS; guard replaces VMA with anonymous zero pages.
+                let val = map.try_read_u64_le(4096).unwrap();
+                assert_eq!(val, 0, "poisoned mapping must read as demand-paged zeros");
+                assert!(map.is_poisoned(), "faulted mapping must be marked poisoned");
+                drop(map);
+                let _ = std::fs::remove_file(&p);
+            }
+        }));
+    }
+
+    for h in fault_handles {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    for h in churn_handles {
+        h.join().unwrap();
+    }
+
+    // Healthy sibling mapping must be completely untouched and unpoisoned.
+    assert!(!healthy_map.is_poisoned());
+    assert_eq!(
+        healthy_map.try_read_u64_le(0).unwrap(),
+        0xCAFE_BABE_DEAD_BEEF
+    );
+    assert_eq!(
+        healthy_map.try_read_u64_le(4096).unwrap(),
+        0x1234_5678_9ABC_DEF0
+    );
+}

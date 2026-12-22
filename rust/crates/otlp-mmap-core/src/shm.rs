@@ -34,58 +34,105 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 mod sigbus_guard {
     use std::io;
-    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-    const MAX_SLOTS: usize = 512;
+    /// Maximum concurrently tracked shared-memory mappings.
+    ///
+    /// Sized to comfortably exceed `otlp-mmap-collector`'s `MAX_SAFE_ACTIVE_FILES` (1024)
+    /// multiplied by up to 3 active mappings per file (`ShmMapping` + `ShmReadOnlyMapping` +
+    /// temporary remap during dictionary growth), with headroom for concurrent churn.
+    pub const MAX_SLOTS: usize = 4096;
 
-    const SLOT_EMPTY: u8 = 0;
-    const SLOT_INIT: u8 = 1;
-    const SLOT_ACTIVE: u8 = 2;
-    const SLOT_FAULTING: u8 = 3;
-    const SLOT_POISONED: u8 = 4;
+    // Low 3 bits of `GuardSlot::state` encode the slot lifecycle status; the upper 61 bits
+    // encode a monotonically increasing per-slot generation counter (`GEN_STEP = 1 << 3`).
+    //
+    // Packing `(generation, status)` into a single `AtomicU64` eliminates both ABA races and
+    // torn `(base, len)` reads in `sigbus_handler`:
+    //   - `register()` bumps `generation` whenever transitioning `EMPTY -> INIT`, writes
+    //     `base`/`len`/`prot`, and publishes `gen | ACTIVE` with `Release`.
+    //   - `sigbus_handler()` snapshots `st1 = state.load(Acquire)`, loads `base`/`len` with
+    //     `Acquire`, and re-checks `st2 = state.load(Acquire)` with the exact same `gen`.
+    //     Because `base`/`len`/`prot` are immutable for the entire lifetime of `gen`, matching
+    //     generations guarantee a consistent, untorn `(base, len)` pair.
+    //   - `sigbus_handler()` then performs a generation-pinned CAS
+    //     `(gen | ACTIVE) -> (gen | FAULTING)` with `AcqRel`, so a recycled slot (which has a
+    //     strictly higher generation) can NEVER match and trigger `MAP_FIXED` over unrelated VMAs.
+    //   - `unregister()` spins while `status == FAULTING` before transitioning to `gen | EMPTY`
+    //     and allowing `Drop` to invoke `munmap()`, ensuring `MAP_FIXED` and `munmap()` are
+    //     strictly serialized for the same mapping.
+    const STATE_MASK: u64 = 0x7;
+    const GEN_STEP: u64 = 1 << 3;
+
+    const STATUS_EMPTY: u64 = 0;
+    const STATUS_INIT: u64 = 1;
+    const STATUS_ACTIVE: u64 = 2;
+    const STATUS_FAULTING: u64 = 3;
+    const STATUS_POISONED: u64 = 4;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct SlotToken {
+        idx: usize,
+        gen_bits: u64,
+    }
 
     struct GuardSlot {
-        state: AtomicU8,
+        state: AtomicU64,
         base: AtomicUsize,
         len: AtomicUsize,
         prot: AtomicU32,
-        poisoned: AtomicBool,
     }
 
     impl GuardSlot {
         const fn new() -> Self {
             Self {
-                state: AtomicU8::new(SLOT_EMPTY),
+                state: AtomicU64::new(STATUS_EMPTY),
                 base: AtomicUsize::new(0),
                 len: AtomicUsize::new(0),
                 prot: AtomicU32::new(0),
-                poisoned: AtomicBool::new(false),
             }
         }
     }
 
     static SLOTS: [GuardSlot; MAX_SLOTS] = [const { GuardSlot::new() }; MAX_SLOTS];
+    static NEXT_SLOT_HINT: AtomicUsize = AtomicUsize::new(0);
+    static INSTALL_ONCE: Once = Once::new();
+    static INSTALL_ERRNO: AtomicI32 = AtomicI32::new(0);
     static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-    /// Installs the process-wide `SA_SIGINFO` `SIGBUS` quarantine handler (idempotent).
+    /// Installs the process-wide `SA_SIGINFO` `SIGBUS` quarantine handler (idempotent and
+    /// thread-safe via `std::sync::Once`).
     ///
     /// Unrelated `SIGBUS` faults outside registered shared-memory ranges restore
     /// `SIG_DFL` and re-raise `SIGBUS` so genuine bugs still crash with a core dump.
     pub fn install() -> io::Result<()> {
-        if INSTALLED.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        unsafe {
-            let mut act: libc::sigaction = std::mem::zeroed();
-            act.sa_sigaction = sigbus_handler as *const () as usize;
-            act.sa_flags = libc::SA_SIGINFO;
-            libc::sigemptyset(&mut act.sa_mask);
-            if libc::sigaction(libc::SIGBUS, &act, std::ptr::null_mut()) != 0 {
-                return Err(io::Error::last_os_error());
+        INSTALL_ONCE.call_once(|| {
+            // SAFETY: `sigbus_handler` is an `extern "C"` `SA_SIGINFO` handler that invokes only
+            // async-signal-safe operations (atomic loads/CAS/stores, `spin_loop`, `libc::mmap`,
+            // `libc::sigemptyset`, `libc::sigaction`, `libc::raise`). `INSTALL_ONCE` ensures
+            // `libc::sigaction` is executed at most once across concurrent callers.
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = sigbus_handler as *const () as usize;
+                act.sa_flags = libc::SA_SIGINFO;
+                libc::sigemptyset(&mut act.sa_mask);
+                if libc::sigaction(libc::SIGBUS, &act, std::ptr::null_mut()) == 0 {
+                    INSTALLED.store(true, Ordering::Release);
+                } else {
+                    let err = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EINVAL);
+                    INSTALL_ERRNO.store(err, Ordering::Release);
+                }
             }
+        });
+        if INSTALLED.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(
+                INSTALL_ERRNO.load(Ordering::Acquire),
+            ))
         }
-        INSTALLED.store(true, Ordering::Release);
-        Ok(())
     }
 
     /// Returns `true` if `install()` has succeeded in this process.
@@ -95,55 +142,87 @@ mod sigbus_guard {
     }
 
     /// Registers a live mapping range in the lock-free `SIGBUS` guard table.
-    pub fn register(base: usize, len: usize, writable: bool) -> Option<usize> {
+    ///
+    /// Returns `Ok(None)` for empty (`len == 0`) ranges or when the table is full while the
+    /// `SIGBUS` guard has not been installed; returns `Err` if the guard IS installed and the
+    /// table is exhausted so a protected collector never silently leaves a mapping unguarded.
+    pub fn register(base: usize, len: usize, writable: bool) -> io::Result<Option<SlotToken>> {
         if len == 0 {
-            return None;
+            return Ok(None);
         }
         let prot = if writable {
             (libc::PROT_READ | libc::PROT_WRITE) as u32
         } else {
             libc::PROT_READ as u32
         };
-        for (idx, slot) in SLOTS.iter().enumerate() {
+        let start = NEXT_SLOT_HINT.fetch_add(1, Ordering::Relaxed) % MAX_SLOTS;
+        for step in 0..MAX_SLOTS {
+            let idx = (start + step) % MAX_SLOTS;
+            let slot = &SLOTS[idx];
+            let cur = slot.state.load(Ordering::Acquire);
+            if (cur & STATE_MASK) != STATUS_EMPTY {
+                continue;
+            }
+            let next_gen = (cur & !STATE_MASK).wrapping_add(GEN_STEP);
+            let init_state = next_gen | STATUS_INIT;
             if slot
                 .state
-                .compare_exchange(SLOT_EMPTY, SLOT_INIT, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(cur, init_state, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                slot.base.store(base, Ordering::Relaxed);
-                slot.len.store(len, Ordering::Relaxed);
-                slot.prot.store(prot, Ordering::Relaxed);
-                slot.poisoned.store(false, Ordering::Relaxed);
-                slot.state.store(SLOT_ACTIVE, Ordering::Release);
-                return Some(idx);
+                // Exclusive ownership of `slot` in `STATUS_INIT` with `next_gen`.
+                // `base`, `len`, and `prot` are published before `next_gen | STATUS_ACTIVE`
+                // and remain strictly immutable until `unregister()` transitions to `STATUS_EMPTY`.
+                slot.base.store(base, Ordering::Release);
+                slot.len.store(len, Ordering::Release);
+                slot.prot.store(prot, Ordering::Release);
+                slot.state
+                    .store(next_gen | STATUS_ACTIVE, Ordering::Release);
+                return Ok(Some(SlotToken {
+                    idx,
+                    gen_bits: next_gen,
+                }));
             }
         }
-        None
+        if is_installed() {
+            return Err(io::Error::other(format!(
+                "SIGBUS guard table exhausted ({MAX_SLOTS} active mappings); refusing unguarded mapping"
+            )));
+        }
+        Ok(None)
     }
 
     /// Returns `true` iff a `SIGBUS` truncation fault was caught for this mapping slot.
     #[inline]
-    pub fn is_poisoned(slot_idx: Option<usize>) -> bool {
-        let Some(idx) = slot_idx else {
+    pub fn is_poisoned(token: Option<SlotToken>) -> bool {
+        let Some(tok) = token else {
             return false;
         };
-        SLOTS[idx].poisoned.load(Ordering::Acquire)
+        let st = SLOTS[tok.idx].state.load(Ordering::Acquire);
+        (st & !STATE_MASK) == tok.gen_bits
+            && matches!(st & STATE_MASK, STATUS_FAULTING | STATUS_POISONED)
     }
 
     /// Unregisters a mapping slot BEFORE `munmap` runs, spinning past any concurrent
     /// `SIGBUS` handler transition so `MAP_FIXED` can never race with `munmap`.
-    pub fn unregister(slot_idx: Option<usize>) {
-        let Some(idx) = slot_idx else {
+    pub fn unregister(token: Option<SlotToken>) {
+        let Some(tok) = token else {
             return;
         };
-        let slot = &SLOTS[idx];
+        let slot = &SLOTS[tok.idx];
         loop {
-            match slot.state.load(Ordering::Acquire) {
-                SLOT_FAULTING => std::hint::spin_loop(),
-                cur @ (SLOT_ACTIVE | SLOT_POISONED) => {
+            let cur = slot.state.load(Ordering::Acquire);
+            if (cur & !STATE_MASK) != tok.gen_bits {
+                // Defensive: slot no longer belongs to this generation.
+                break;
+            }
+            match cur & STATE_MASK {
+                STATUS_FAULTING => std::hint::spin_loop(),
+                STATUS_ACTIVE | STATUS_POISONED => {
+                    let empty_state = tok.gen_bits | STATUS_EMPTY;
                     if slot
                         .state
-                        .compare_exchange(cur, SLOT_EMPTY, Ordering::AcqRel, Ordering::Acquire)
+                        .compare_exchange(cur, empty_state, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
                         break;
@@ -160,74 +239,132 @@ mod sigbus_guard {
         _ucontext: *mut libc::c_void,
     ) {
         if !info.is_null() {
-            // SAFETY: Kernel delivers a valid `siginfo_t` for `SA_SIGINFO` handlers.
+            // SAFETY: The kernel delivers a valid `siginfo_t` pointer for `SA_SIGINFO` handlers.
             let fault_addr = unsafe { (*info).si_addr() } as usize;
             for slot in &SLOTS {
-                let st = slot.state.load(Ordering::Acquire);
-                if st != SLOT_ACTIVE && st != SLOT_FAULTING && st != SLOT_POISONED {
+                // Step 1: Read generation + status with Acquire ordering.
+                let st1 = slot.state.load(Ordering::Acquire);
+                let status1 = st1 & STATE_MASK;
+                if status1 != STATUS_ACTIVE
+                    && status1 != STATUS_FAULTING
+                    && status1 != STATUS_POISONED
+                {
                     continue;
                 }
-                let base = slot.base.load(Ordering::Relaxed);
-                let len = slot.len.load(Ordering::Relaxed);
+                let gen_bits = st1 & !STATE_MASK;
+
+                // Step 2: Snapshot `(base, len)` with Acquire loads, then re-read `state` after
+                // an Acquire fence to verify the slot stayed in the exact same generation.
+                // Any concurrent `unregister()` + `register()` bumps `gen_bits`, invalidating a
+                // torn read. Moreover, the mapping that caused *this* synchronous `SIGBUS` was
+                // already registered before the fault and remains live on this thread, so a slot
+                // whose generation changed during the scan cannot be the faulting mapping.
+                let base = slot.base.load(Ordering::Acquire);
+                let len = slot.len.load(Ordering::Acquire);
+                std::sync::atomic::fence(Ordering::Acquire);
+                let st2 = slot.state.load(Ordering::Acquire);
+                let status2 = st2 & STATE_MASK;
+                if (st2 & !STATE_MASK) != gen_bits
+                    || status2 == STATUS_EMPTY
+                    || status2 == STATUS_INIT
+                {
+                    continue;
+                }
                 if fault_addr < base || fault_addr.wrapping_sub(base) >= len {
                     continue;
                 }
 
-                // Matched a tracked OTLP-MMAP shared mapping.
-                if st == SLOT_POISONED {
+                // Matched an untorn `(gen_bits, base, len)` entry covering `fault_addr`.
+                if status2 == STATUS_POISONED {
                     return;
                 }
-                if st == SLOT_FAULTING {
-                    while slot.state.load(Ordering::Acquire) == SLOT_FAULTING {
+                if status2 == STATUS_FAULTING {
+                    while slot.state.load(Ordering::Acquire) == (gen_bits | STATUS_FAULTING) {
                         std::hint::spin_loop();
                     }
-                    return;
+                    if slot.state.load(Ordering::Acquire) == (gen_bits | STATUS_POISONED) {
+                        return;
+                    }
+                    continue;
                 }
 
-                if slot
-                    .state
-                    .compare_exchange(
-                        SLOT_ACTIVE,
-                        SLOT_FAULTING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    let prot = slot.prot.load(Ordering::Relaxed) as libc::c_int;
-                    // SAFETY: `base` and `len` identify an active page-aligned `ShmMapping`
-                    // VMA owned by a live Rust reference on this thread. Replacing it with
-                    // `MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED` is a single kernel syscall
-                    // that swaps out the truncated file pages for demand-paged zero pages.
-                    let mapped = unsafe {
-                        libc::mmap(
-                            base as *mut libc::c_void,
-                            len,
-                            prot,
-                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                            -1,
-                            0,
-                        )
-                    };
-                    slot.poisoned.store(true, Ordering::Release);
-                    slot.state.store(SLOT_POISONED, Ordering::Release);
-                    if mapped != libc::MAP_FAILED {
-                        return;
+                // Step 3: Generation-pinned CAS `(gen_bits | ACTIVE) -> (gen_bits | FAULTING)`.
+                // Because `gen_bits` is included in the CAS expected value, ABA reuse of this slot
+                // for a different mapping can NEVER satisfy this CAS.
+                match slot.state.compare_exchange(
+                    gen_bits | STATUS_ACTIVE,
+                    gen_bits | STATUS_FAULTING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        // Defense-in-depth: re-verify `base`/`len` while holding `STATUS_FAULTING`
+                        // (which blocks `unregister()` from calling `munmap()` on this range).
+                        let checked_base = slot.base.load(Ordering::Acquire);
+                        let checked_len = slot.len.load(Ordering::Acquire);
+                        let prot = slot.prot.load(Ordering::Acquire) as libc::c_int;
+                        if checked_base != base
+                            || checked_len != len
+                            || fault_addr < checked_base
+                            || fault_addr.wrapping_sub(checked_base) >= checked_len
+                        {
+                            slot.state
+                                .store(gen_bits | STATUS_ACTIVE, Ordering::Release);
+                            continue;
+                        }
+
+                        // SAFETY:
+                        // 1. `checked_base` is page-aligned and `checked_len` is the live length of
+                        //    an active `ShmMapping`/`ShmReadOnlyMapping` VMA registered under
+                        //    `gen_bits`.
+                        // 2. Holding `gen_bits | STATUS_FAULTING` prevents `GuardHandle::drop`
+                        //    (via `unregister()`) from completing `munmap()` until we store
+                        //    `gen_bits | STATUS_POISONED`, so `MAP_FIXED` strictly targets only
+                        //    this mapping's VMA and can never overwrite unrelated virtual memory.
+                        // 3. `libc::mmap` is async-signal-safe per POSIX / Linux syscall semantics
+                        //    and atomically replaces the truncated file-backed VMA with private
+                        //    demand-paged zero pages at the exact same virtual address.
+                        let mapped = unsafe {
+                            libc::mmap(
+                                checked_base as *mut libc::c_void,
+                                checked_len,
+                                prot,
+                                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                                -1,
+                                0,
+                            )
+                        };
+                        slot.state
+                            .store(gen_bits | STATUS_POISONED, Ordering::Release);
+                        if mapped != libc::MAP_FAILED {
+                            return;
+                        }
+                        // On catastrophic `mmap` failure (OOM), fall through to default `SIGBUS`.
+                        break;
                     }
-                    // On catastrophic `mmap` failure (OOM), fall through to default `SIGBUS`.
-                    break;
-                } else {
-                    while slot.state.load(Ordering::Acquire) == SLOT_FAULTING {
-                        std::hint::spin_loop();
-                    }
-                    if slot.state.load(Ordering::Acquire) == SLOT_POISONED {
-                        return;
+                    Err(actual) => {
+                        if (actual & !STATE_MASK) != gen_bits {
+                            // Slot was unregistered and reused by a different mapping; keep scanning.
+                            continue;
+                        }
+                        if actual == (gen_bits | STATUS_FAULTING) {
+                            while slot.state.load(Ordering::Acquire) == (gen_bits | STATUS_FAULTING)
+                            {
+                                std::hint::spin_loop();
+                            }
+                            if slot.state.load(Ordering::Acquire) == (gen_bits | STATUS_POISONED) {
+                                return;
+                            }
+                        } else if actual == (gen_bits | STATUS_POISONED) {
+                            return;
+                        }
                     }
                 }
             }
         }
 
         // Unrelated SIGBUS: restore default handler and re-raise immediately.
+        // SAFETY: `sigemptyset`, `sigaction`, and `raise` are async-signal-safe POSIX functions.
         unsafe {
             let mut dfl: libc::sigaction = std::mem::zeroed();
             dfl.sa_sigaction = libc::SIG_DFL;
@@ -237,6 +374,10 @@ mod sigbus_guard {
         }
     }
 }
+
+/// Maximum number of concurrent mappings tracked by the POSIX `SIGBUS` quarantine guard.
+#[cfg(unix)]
+pub const SIGBUS_GUARD_MAX_SLOTS: usize = sigbus_guard::MAX_SLOTS;
 
 /// Installs the process-wide POSIX `SIGBUS` quarantine guard (`R-04`).
 ///
@@ -268,20 +409,20 @@ pub fn is_sigbus_guard_installed() -> bool {
 /// RAII handle that unregisters a guarded mapping BEFORE `_mmap` is unmapped on drop.
 struct GuardHandle {
     #[cfg(unix)]
-    slot: Option<usize>,
+    slot: Option<sigbus_guard::SlotToken>,
 }
 
 impl GuardHandle {
-    fn register(_base: usize, _len: usize, _writable: bool) -> Self {
+    fn register(_base: usize, _len: usize, _writable: bool) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            Self {
-                slot: sigbus_guard::register(_base, _len, _writable),
-            }
+            Ok(Self {
+                slot: sigbus_guard::register(_base, _len, _writable)?,
+            })
         }
         #[cfg(not(unix))]
         {
-            Self {}
+            Ok(Self {})
         }
     }
 
@@ -395,7 +536,7 @@ impl ShmMapping {
         let mut mmap = unsafe { MmapOptions::new().offset(offset).len(len).map_mut(file)? };
         let base = mmap.as_mut_ptr();
         let actual_len = mmap.len();
-        let _guard = GuardHandle::register(base as usize, actual_len, true);
+        let _guard = GuardHandle::register(base as usize, actual_len, true)?;
         Ok(Self {
             _guard,
             _mmap: mmap,
@@ -699,7 +840,7 @@ impl ShmReadOnlyMapping {
         let mmap = unsafe { MmapOptions::new().offset(offset).len(len).map(file)? };
         let base = mmap.as_ptr();
         let actual_len = mmap.len();
-        let _guard = GuardHandle::register(base as usize, actual_len, false);
+        let _guard = GuardHandle::register(base as usize, actual_len, false)?;
         Ok(Self {
             _guard,
             _mmap: mmap,
