@@ -591,6 +591,122 @@ async fn otel_logs_anyvalue_bodies_and_trace_correlation_8bit_flags() {
     assert!(l2.trace_id.is_empty());
     assert!(l2.span_id.is_empty());
     assert_eq!(l2.flags, 0);
+    assert!(
+        l2.time_unix_nano > 0,
+        "unspecified timestamp must be populated with current time"
+    );
+    assert_eq!(
+        l2.time_unix_nano, l2.observed_time_unix_nano,
+        "when both timestamps are unspecified, Timestamp must equal ObservedTimestamp"
+    );
+}
+
+#[tokio::test]
+async fn otel_logs_timestamps_consistent_all_four_combinations() {
+    let (addr, mock, server) = start_mock_server().await;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("otel_log_timestamps.otlp");
+
+    let cfg = CollectorConfig {
+        mmap_file: Some(path.clone()),
+        mmap_dir: None,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(50),
+        metric_interval: Duration::from_millis(50),
+        ..CollectorConfig::default()
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let c_sd = Arc::clone(&shutdown);
+    let collector = tokio::spawn(async move {
+        run_collector(cfg, c_sd).await.unwrap();
+    });
+
+    let provider = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_service_name("otel-log-ts-test")
+        .with_observable_interval(Duration::ZERO)
+        .build(&path)
+        .unwrap();
+
+    let logger = provider.logger("test.log.ts");
+    let explicit_ts_ns: u64 = 1_700_000_000_111_000_000;
+    let explicit_obs_ns: u64 = 1_700_000_000_222_000_000;
+
+    let before = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+
+    // 1. Neither specified -> both populated with the same current timestamp
+    let mut r_neither = logger.create_log_record();
+    r_neither.set_event_name("ts.neither");
+    r_neither.set_body(AnyValue::String("neither".into()));
+    logger.emit(r_neither);
+
+    // 2. Timestamp only -> preserve Timestamp, set ObservedTimestamp = now
+    let mut r_ts_only = logger.create_log_record();
+    r_ts_only.set_event_name("ts.only");
+    r_ts_only.set_timestamp(UNIX_EPOCH + Duration::from_nanos(explicit_ts_ns));
+    r_ts_only.set_body(AnyValue::String("ts-only".into()));
+    logger.emit(r_ts_only);
+
+    // 3. ObservedTimestamp only -> set Timestamp = now, preserve ObservedTimestamp
+    let mut r_obs_only = logger.create_log_record();
+    r_obs_only.set_event_name("obs.only");
+    r_obs_only.set_observed_timestamp(UNIX_EPOCH + Duration::from_nanos(explicit_obs_ns));
+    r_obs_only.set_body(AnyValue::String("obs-only".into()));
+    logger.emit(r_obs_only);
+
+    // 4. Both specified -> preserve both untouched
+    let mut r_both = logger.create_log_record();
+    r_both.set_event_name("ts.both");
+    r_both.set_timestamp(UNIX_EPOCH + Duration::from_nanos(explicit_ts_ns));
+    r_both.set_observed_timestamp(UNIX_EPOCH + Duration::from_nanos(explicit_obs_ns));
+    r_both.set_body(AnyValue::String("both".into()));
+    logger.emit(r_both);
+
+    let after = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+
+    provider.shutdown();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    shutdown.store(true, Ordering::Release);
+    let _ = collector.await;
+    server.abort();
+
+    let logs = mock.logs.lock().unwrap();
+    let all_logs: Vec<_> = logs
+        .iter()
+        .flat_map(|r| &r.resource_logs)
+        .flat_map(|rl| &rl.scope_logs)
+        .flat_map(|sl| &sl.log_records)
+        .collect();
+    assert_eq!(all_logs.len(), 4);
+
+    let find = |name: &str| {
+        all_logs
+            .iter()
+            .find(|l| l.event_name == name)
+            .unwrap_or_else(|| panic!("missing log {name}"))
+    };
+
+    let neither = find("ts.neither");
+    assert!(neither.time_unix_nano >= before && neither.time_unix_nano <= after);
+    assert_eq!(neither.time_unix_nano, neither.observed_time_unix_nano);
+
+    let ts_only = find("ts.only");
+    assert_eq!(ts_only.time_unix_nano, explicit_ts_ns);
+    assert!(ts_only.observed_time_unix_nano >= before && ts_only.observed_time_unix_nano <= after);
+
+    let obs_only = find("obs.only");
+    assert!(obs_only.time_unix_nano >= before && obs_only.time_unix_nano <= after);
+    assert_eq!(obs_only.observed_time_unix_nano, explicit_obs_ns);
+
+    let both = find("ts.both");
+    assert_eq!(both.time_unix_nano, explicit_ts_ns);
+    assert_eq!(both.observed_time_unix_nano, explicit_obs_ns);
 }
 
 #[tokio::test]

@@ -1150,3 +1150,52 @@ def test_metrics_ambient_exemplar_capture_and_precedence(tmp_path: Path) -> None
     async_rows = [r for r in rows if r["metric_name"] == "ex.async_gauge"]
     assert len(async_rows) >= 1
     assert all(r["span_context"] is None for r in async_rows)
+
+
+def test_log_timestamps_consistent_all_four_combinations(tmp_path: Path) -> None:
+    """Unspecified log Timestamp / ObservedTimestamp must be populated consistently."""
+    mmap_file = str(tmp_path / "log_timestamps.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="log-ts-svc", preset="standard")
+    logger = sdk.logger_provider.get_logger("log.ts", "1.0")
+
+    explicit_ts = 1_700_000_000_111_000_000
+    explicit_obs = 1_700_000_000_222_000_000
+
+    before = time.time_ns()
+
+    # 1. Neither specified -> single emit-time clock read for both
+    logger.emit(event_name="ts.neither", body="neither")
+    # 2. Timestamp only -> preserve Timestamp, populate ObservedTimestamp = now
+    logger.emit(event_name="ts.only", timestamp=explicit_ts, body="ts-only")
+    # 3. ObservedTimestamp only -> populate Timestamp = now, preserve ObservedTimestamp
+    logger.emit(event_name="obs.only", observed_timestamp=explicit_obs, body="obs-only")
+    # 4. Both specified -> preserve both untouched
+    logger.emit(
+        event_name="ts.both",
+        timestamp=explicit_ts,
+        observed_timestamp=explicit_obs,
+        body="both",
+    )
+
+    after = time.time_ns()
+    sdk.shutdown()
+
+    logs = native.TestReader(mmap_file).drain_all()["logs"]
+    assert len(logs) == 4
+    by_name = {entry["event_name"]: entry for entry in logs}
+
+    neither = by_name["ts.neither"]
+    assert before <= neither["time_unix_nano"] <= after
+    assert neither["observed_time_unix_nano"] == neither["time_unix_nano"]
+
+    ts_only = by_name["ts.only"]
+    assert ts_only["time_unix_nano"] == explicit_ts
+    assert before <= ts_only["observed_time_unix_nano"] <= after
+
+    obs_only = by_name["obs.only"]
+    assert before <= obs_only["time_unix_nano"] <= after
+    assert obs_only["observed_time_unix_nano"] == explicit_obs
+
+    both = by_name["ts.both"]
+    assert both["time_unix_nano"] == explicit_ts
+    assert both["observed_time_unix_nano"] == explicit_obs

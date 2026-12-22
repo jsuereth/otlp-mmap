@@ -150,11 +150,18 @@ impl OtelLogger for OtlpMmapLogger {
         }
 
         let d = self.inner.writer.dict();
-        let time_unix_nano = record.timestamp.map(system_time_to_nanos).unwrap_or(0);
-        let observed_time_unix_nano = record
-            .observed_timestamp
-            .map(system_time_to_nanos)
-            .or_else(|| Some(now_unix_nanos()));
+        let (time_unix_nano, observed_time_unix_nano) =
+            match (record.timestamp, record.observed_timestamp) {
+                (Some(ts), Some(obs)) => {
+                    (system_time_to_nanos(ts), Some(system_time_to_nanos(obs)))
+                }
+                (Some(ts), None) => (system_time_to_nanos(ts), Some(now_unix_nanos())),
+                (None, Some(obs)) => (now_unix_nanos(), Some(system_time_to_nanos(obs))),
+                (None, None) => {
+                    let now = now_unix_nanos();
+                    (now, Some(now))
+                }
+            };
 
         let event_name_ref = match record.event_name {
             Some(s) if !s.is_empty() => d.intern_string(s).ok().filter(|&r| r != 0),

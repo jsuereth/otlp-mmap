@@ -904,4 +904,84 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('populates log Timestamp and ObservedTimestamp consistently across all 4 combinations', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'otlp-mmap-log-ts-'));
+    const file = join(dir, 'log-ts.otlp');
+    try {
+      const sdk = initOtlpMmap({
+        path: file,
+        preset: 'light',
+        resource: { serviceName: 'log-ts-svc' },
+        observableIntervalMs: 0,
+      });
+
+      const logger = sdk.loggerProvider.getLogger('log.ts.test');
+      const explicitTs = [1_700_000_000, 111_000_000];
+      const explicitObs = [1_700_000_000, 222_000_000];
+      const explicitTsNs = 1_700_000_000_111_000_000n;
+      const explicitObsNs = 1_700_000_000_222_000_000n;
+
+      const before = native.nowUnixNano();
+
+      // Without attributes
+      logger.emit({ body: 'neither', context: ROOT_CONTEXT });
+      logger.emit({ body: 'ts-only', timestamp: explicitTs, context: ROOT_CONTEXT });
+      logger.emit({ body: 'obs-only', observedTimestamp: explicitObs, context: ROOT_CONTEXT });
+      logger.emit({
+        body: 'both',
+        timestamp: explicitTs,
+        observedTimestamp: explicitObs,
+        context: ROOT_CONTEXT,
+      });
+
+      // With attributes
+      logger.emit({ body: 'attr-neither', attributes: { k: 'v' }, context: ROOT_CONTEXT });
+      logger.emit({
+        body: 'attr-ts-only',
+        timestamp: explicitTs,
+        attributes: { k: 'v' },
+        context: ROOT_CONTEXT,
+      });
+      logger.emit({
+        body: 'attr-obs-only',
+        observedTimestamp: explicitObs,
+        attributes: { k: 'v' },
+        context: ROOT_CONTEXT,
+      });
+      logger.emit({
+        body: 'attr-both',
+        timestamp: explicitTs,
+        observedTimestamp: explicitObs,
+        attributes: { k: 'v' },
+        context: ROOT_CONTEXT,
+      });
+
+      const after = native.nowUnixNano();
+      await sdk.shutdown();
+
+      const snap = native.drainMmapFile(file, true);
+      assert.equal(snap.logsFrames.length, 8);
+
+      for (const base of [0, 4]) {
+        const neither = native.decodeLogEventFrame(snap.logsFrames[base].rawFrame);
+        assert.ok(neither.timeUnixNano >= before && neither.timeUnixNano <= after);
+        assert.equal(neither.observedTimeUnixNano, neither.timeUnixNano);
+
+        const tsOnly = native.decodeLogEventFrame(snap.logsFrames[base + 1].rawFrame);
+        assert.equal(tsOnly.timeUnixNano, explicitTsNs);
+        assert.ok(tsOnly.observedTimeUnixNano >= before && tsOnly.observedTimeUnixNano <= after);
+
+        const obsOnly = native.decodeLogEventFrame(snap.logsFrames[base + 2].rawFrame);
+        assert.ok(obsOnly.timeUnixNano >= before && obsOnly.timeUnixNano <= after);
+        assert.equal(obsOnly.observedTimeUnixNano, explicitObsNs);
+
+        const both = native.decodeLogEventFrame(snap.logsFrames[base + 3].rawFrame);
+        assert.equal(both.timeUnixNano, explicitTsNs);
+        assert.equal(both.observedTimeUnixNano, explicitObsNs);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -37,6 +37,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -551,6 +552,70 @@ class OpenTelemetryApiTest {
                     .map(a -> ((DictionaryCodec.StringEntry) mf.dictionary().readEntry((int) a.keyRef())).value())
                     .toList();
             assertEquals(List.of("l1.str", "l2.arr", "l3.num", "l4.str"), logKeys);
+        }
+    }
+
+    @Test
+    void logRecordTimestampsConsistentAcrossAllFourCombinations(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("log_timestamps.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("log-ts-test").build()) {
+            var logger = otel.getLogsBridge().get("log.ts.test");
+            long explicitTs = 1_700_000_000_111_000_000L;
+            long explicitObs = 1_700_000_000_222_000_000L;
+
+            long before = MmapConfig.currentEpochNanos();
+
+            // Fast path (no attrs, root context) — all 4 combinations
+            logger.logRecordBuilder().setBody("fast-neither").emit();
+            logger.logRecordBuilder().setTimestamp(explicitTs, TimeUnit.NANOSECONDS).setBody("fast-ts-only").emit();
+            logger.logRecordBuilder().setObservedTimestamp(explicitObs, TimeUnit.NANOSECONDS).setBody("fast-obs-only").emit();
+            logger.logRecordBuilder()
+                    .setTimestamp(explicitTs, TimeUnit.NANOSECONDS)
+                    .setObservedTimestamp(explicitObs, TimeUnit.NANOSECONDS)
+                    .setBody("fast-both")
+                    .emit();
+
+            // General/inline path (with attribute) — all 4 combinations
+            logger.logRecordBuilder().setBody("gen-neither").setAttribute("k", "v").emit();
+            logger.logRecordBuilder().setTimestamp(explicitTs, TimeUnit.NANOSECONDS).setBody("gen-ts-only").setAttribute("k", "v").emit();
+            logger.logRecordBuilder().setObservedTimestamp(explicitObs, TimeUnit.NANOSECONDS).setBody("gen-obs-only").setAttribute("k", "v").emit();
+            logger.logRecordBuilder()
+                    .setTimestamp(explicitTs, TimeUnit.NANOSECONDS)
+                    .setObservedTimestamp(explicitObs, TimeUnit.NANOSECONDS)
+                    .setBody("gen-both")
+                    .setAttribute("k", "v")
+                    .emit();
+
+            long after = MmapConfig.currentEpochNanos();
+
+            List<Codec01.LogEvent> logs = drainLogEvents(otel.mmapFile());
+            assertEquals(8, logs.size());
+
+            for (int base : new int[] {0, 4}) {
+                // 1. Neither -> single now used for both (ts == obsTs in [before, after])
+                Codec01.LogEvent neither = logs.get(base);
+                assertTrue(neither.hasObservedTs());
+                assertTrue(neither.timeUnixNano() >= before && neither.timeUnixNano() <= after);
+                assertEquals(neither.timeUnixNano(), neither.observedTimeUnixNano());
+
+                // 2. Timestamp only -> preserve ts, obsTs = now
+                Codec01.LogEvent tsOnly = logs.get(base + 1);
+                assertTrue(tsOnly.hasObservedTs());
+                assertEquals(explicitTs, tsOnly.timeUnixNano());
+                assertTrue(tsOnly.observedTimeUnixNano() >= before && tsOnly.observedTimeUnixNano() <= after);
+
+                // 3. ObservedTimestamp only -> ts = now, preserve obsTs
+                Codec01.LogEvent obsOnly = logs.get(base + 2);
+                assertTrue(obsOnly.hasObservedTs());
+                assertTrue(obsOnly.timeUnixNano() >= before && obsOnly.timeUnixNano() <= after);
+                assertEquals(explicitObs, obsOnly.observedTimeUnixNano());
+
+                // 4. Both -> preserve both
+                Codec01.LogEvent both = logs.get(base + 3);
+                assertTrue(both.hasObservedTs());
+                assertEquals(explicitTs, both.timeUnixNano());
+                assertEquals(explicitObs, both.observedTimeUnixNano());
+            }
         }
     }
 
