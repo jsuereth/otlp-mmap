@@ -46,6 +46,23 @@ docker build --target test -f sdk/python/Dockerfile -t otlp-mmap-demo-python:tes
 cd sdk/nodejs && npm ci --ignore-scripts && npm run build && npm test
 ```
 
+To run the standalone C++20 AddressSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer suite against the native ring/codec headers:
+
+```bash
+cd sdk/nodejs && npm run test:sanitizers
+```
+
+### Rust Memory Sanitizers (Nightly)
+
+To run `otlp-mmap-core` tests under Rust nightly AddressSanitizer (Linux x86_64):
+
+```bash
+cd rust && RUSTFLAGS="-Zsanitizer=address" ASAN_OPTIONS="detect_leaks=0:handle_sigbus=0" \
+  cargo +nightly test --target x86_64-unknown-linux-gnu -p otlp-mmap-core --locked
+```
+
+(`handle_sigbus=0` allows `otlp-mmap-core`'s own `SIGBUS` quarantine guard tests to receive `SIGBUS` directly.) Pure-logic protocol tests (TLV, codecs, layout) can also be run under Miri once installed (`rustup +nightly component add miri`), while tests using Linux `mmap`, `futex`, or `sigaction` syscalls require OS-level sanitizers (`-Zsanitizer=address`, or `-Zsanitizer=thread` with `-Zbuild-std` + `rust-src`).
+
 ### Kubernetes Manifests, OTel Schema Sync & Version Parity
 
 ```bash
