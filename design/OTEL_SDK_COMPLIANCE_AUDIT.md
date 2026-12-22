@@ -1,6 +1,11 @@
 # OpenTelemetry SDK & Protocol Compliance Audit: `otlp-mmap-collector`
 
-- **Audit Target**: `otlp-mmap-collector` on `origin/main` (commit `a896ac2`, post-PR #150, #152, #153, #154, #157)
+> [!NOTE]
+> **Historical Point-in-Time Snapshot (`a896ac2`)**: This design document records the compliance audit conducted at commit `a896ac2` and is intentionally preserved as historical architectural context rather than maintained as a live scorecard.
+>
+> For **current, live OpenTelemetry SDK conformance** across all 5 languages (Go, Java, Python, Node.js, Rust), always consult the auto-published [GitHub Pages Conformance Dashboard](https://jsuereth.github.io/otlp-mmap/conformance/), inspect [`tests/equivalence/conformance.yaml`](../tests/equivalence/conformance.yaml), or run `./tests/equivalence/run_all.sh` locally.
+
+- **Audit Snapshot Commit**: `otlp-mmap-collector` on `origin/main` (commit `a896ac2`, post-PR #150, #152, #153, #154, #157)
 - **Live 5-Language Verification Spec**: [`spec/SDK_EQUIVALENCE_TEST_SPEC.md`](../spec/SDK_EQUIVALENCE_TEST_SPEC.md) (`rust/crates/otlp-mmap-equivalence`, 45 canonical differential + normative scenarios `A1`–`H2` across Go, Java, Python, Node.js, and Rust)
 - **Reference Specifications**:
   - [OpenTelemetry Specification](https://github.com/open-telemetry/opentelemetry-specification) (Metrics SDK, Traces SDK, Logs SDK, Resource & Entities SDK, OTLP Protocol & Exporter Specification)
