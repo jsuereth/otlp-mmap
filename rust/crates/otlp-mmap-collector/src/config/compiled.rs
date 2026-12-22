@@ -362,7 +362,12 @@ pub enum TemporalityPreference {
 
 impl TemporalityPreference {
     #[inline]
-    pub fn resolve(self, sdk_temporality: Temporality, agg: &AggregationConfig) -> Temporality {
+    pub fn resolve(
+        self,
+        sdk_temporality: Temporality,
+        agg: &AggregationConfig,
+        is_async: bool,
+    ) -> Temporality {
         match self {
             Self::SdkDefault => match sdk_temporality {
                 Temporality::Unspecified => Temporality::Cumulative,
@@ -376,9 +381,13 @@ impl TemporalityPreference {
                 _ => Temporality::Delta,
             },
             Self::LowMemory => match agg {
-                AggregationConfig::Sum { is_monotonic: true }
-                | AggregationConfig::ExplicitHistogram { .. }
-                | AggregationConfig::ExponentialHistogram { .. } => Temporality::Delta,
+                AggregationConfig::Sum { is_monotonic: true } if !is_async => Temporality::Delta,
+                AggregationConfig::ExplicitHistogram { .. }
+                | AggregationConfig::ExponentialHistogram { .. }
+                    if !is_async =>
+                {
+                    Temporality::Delta
+                }
                 _ => Temporality::Cumulative,
             },
         }
@@ -392,28 +401,50 @@ pub enum DefaultHistogramAggregation {
     Base2ExponentialBucketHistogram,
 }
 
-/// Instrument family inferred from Dictionary v2 `MetricRef`.
+/// Instrument kind inferred from Dictionary v2 `MetricRef` (`aggregation` + `is_async`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstrumentFamily {
     Counter,
+    ObservableCounter,
     UpDownCounter,
+    ObservableUpDownCounter,
     Histogram,
     Gauge,
+    ObservableGauge,
     Summary,
 }
 
 impl InstrumentFamily {
     #[inline]
     pub fn from_aggregation(agg: &AggregationConfig) -> Self {
-        match agg {
-            AggregationConfig::Gauge => Self::Gauge,
-            AggregationConfig::Sum { is_monotonic: true } => Self::Counter,
-            AggregationConfig::Sum {
-                is_monotonic: false,
-            } => Self::UpDownCounter,
-            AggregationConfig::ExplicitHistogram { .. }
-            | AggregationConfig::ExponentialHistogram { .. } => Self::Histogram,
-            AggregationConfig::Summary { .. } => Self::Summary,
+        Self::from_metric_ref(agg, false)
+    }
+
+    #[inline]
+    pub fn from_metric_ref(agg: &AggregationConfig, is_async: bool) -> Self {
+        match (agg, is_async) {
+            (AggregationConfig::Gauge, false) => Self::Gauge,
+            (AggregationConfig::Gauge, true) => Self::ObservableGauge,
+            (AggregationConfig::Sum { is_monotonic: true }, false) => Self::Counter,
+            (AggregationConfig::Sum { is_monotonic: true }, true) => Self::ObservableCounter,
+            (
+                AggregationConfig::Sum {
+                    is_monotonic: false,
+                },
+                false,
+            ) => Self::UpDownCounter,
+            (
+                AggregationConfig::Sum {
+                    is_monotonic: false,
+                },
+                true,
+            ) => Self::ObservableUpDownCounter,
+            (
+                AggregationConfig::ExplicitHistogram { .. }
+                | AggregationConfig::ExponentialHistogram { .. },
+                _,
+            ) => Self::Histogram,
+            (AggregationConfig::Summary { .. }, _) => Self::Summary,
         }
     }
 }
@@ -422,9 +453,12 @@ impl InstrumentFamily {
 pub struct CardinalityLimits {
     pub default: usize,
     pub counter: Option<usize>,
+    pub observable_counter: Option<usize>,
     pub up_down_counter: Option<usize>,
+    pub observable_up_down_counter: Option<usize>,
     pub histogram: Option<usize>,
     pub gauge: Option<usize>,
+    pub observable_gauge: Option<usize>,
 }
 
 impl Default for CardinalityLimits {
@@ -432,9 +466,12 @@ impl Default for CardinalityLimits {
         Self {
             default: crate::metrics::DEFAULT_MAX_SERIES_PER_METRIC,
             counter: None,
+            observable_counter: None,
             up_down_counter: None,
+            observable_up_down_counter: None,
             histogram: None,
             gauge: None,
+            observable_gauge: None,
         }
     }
 }
@@ -444,11 +481,16 @@ impl CardinalityLimits {
     pub fn limit_for(&self, family: InstrumentFamily) -> usize {
         match family {
             InstrumentFamily::Counter => self.counter.unwrap_or(self.default),
+            InstrumentFamily::ObservableCounter => self.observable_counter.unwrap_or(self.default),
             InstrumentFamily::UpDownCounter => self.up_down_counter.unwrap_or(self.default),
+            InstrumentFamily::ObservableUpDownCounter => {
+                self.observable_up_down_counter.unwrap_or(self.default)
+            }
             InstrumentFamily::Histogram => self.histogram.unwrap_or(self.default),
             InstrumentFamily::Gauge | InstrumentFamily::Summary => {
                 self.gauge.unwrap_or(self.default)
             }
+            InstrumentFamily::ObservableGauge => self.observable_gauge.unwrap_or(self.default),
         }
     }
 }
@@ -517,7 +559,7 @@ impl CompiledViewSelector {
             return false;
         }
         if let Some(expected_fam) = self.instrument_family
-            && InstrumentFamily::from_aggregation(&meta.aggregation) != expected_fam
+            && InstrumentFamily::from_metric_ref(&meta.aggregation, meta.is_async) != expected_fam
         {
             return false;
         }
@@ -593,12 +635,13 @@ impl CompiledViewSet {
         default_hist_agg: DefaultHistogramAggregation,
         cardinality_limits: &CardinalityLimits,
     ) -> Vec<ResolvedMetricStream> {
-        let family = InstrumentFamily::from_aggregation(&meta.aggregation);
+        let family = InstrumentFamily::from_metric_ref(&meta.aggregation, meta.is_async);
         let default_agg = apply_default_histogram_agg(&meta.aggregation, default_hist_agg);
         let default_max_series = cardinality_limits.limit_for(family);
 
         if self.views.is_empty() {
-            let temporality = temporality_pref.resolve(meta.temporality, &default_agg);
+            let temporality =
+                temporality_pref.resolve(meta.temporality, &default_agg, meta.is_async);
             return vec![ResolvedMetricStream {
                 name_override: None,
                 description_override: None,
@@ -678,7 +721,7 @@ impl CompiledViewSet {
                     zero_threshold: 0.0,
                 },
             };
-            let temporality = temporality_pref.resolve(meta.temporality, &agg);
+            let temporality = temporality_pref.resolve(meta.temporality, &agg, meta.is_async);
             streams.push(ResolvedMetricStream {
                 name_override: view.stream_name.clone(),
                 description_override: view.stream_description.clone(),
@@ -690,7 +733,8 @@ impl CompiledViewSet {
         }
 
         if !matched_any {
-            let temporality = temporality_pref.resolve(meta.temporality, &default_agg);
+            let temporality =
+                temporality_pref.resolve(meta.temporality, &default_agg, meta.is_async);
             streams.push(ResolvedMetricStream {
                 name_override: None,
                 description_override: None,
@@ -2805,16 +2849,19 @@ fn compile_cardinality_limits(cl: schema::CardinalityLimits) -> CardinalityLimit
     };
     CardinalityLimits {
         default,
-        counter: clamp_one(
-            "cardinality_limits.counter",
-            cl.counter.or(cl.observable_counter),
+        counter: clamp_one("cardinality_limits.counter", cl.counter),
+        observable_counter: clamp_one(
+            "cardinality_limits.observable_counter",
+            cl.observable_counter,
         ),
-        up_down_counter: clamp_one(
-            "cardinality_limits.up_down_counter",
-            cl.up_down_counter.or(cl.observable_up_down_counter),
+        up_down_counter: clamp_one("cardinality_limits.up_down_counter", cl.up_down_counter),
+        observable_up_down_counter: clamp_one(
+            "cardinality_limits.observable_up_down_counter",
+            cl.observable_up_down_counter,
         ),
         histogram: clamp_one("cardinality_limits.histogram", cl.histogram),
-        gauge: clamp_one("cardinality_limits.gauge", cl.gauge.or(cl.observable_gauge)),
+        gauge: clamp_one("cardinality_limits.gauge", cl.gauge),
+        observable_gauge: clamp_one("cardinality_limits.observable_gauge", cl.observable_gauge),
     }
 }
 
@@ -2837,15 +2884,15 @@ fn compile_views(views: Vec<schema::View>) -> Result<CompiledViewSet> {
             _ => None,
         };
         let inst_family = v.selector.instrument_type.map(|it| match it {
-            schema::InstrumentType::Counter | schema::InstrumentType::ObservableCounter => {
-                InstrumentFamily::Counter
+            schema::InstrumentType::Counter => InstrumentFamily::Counter,
+            schema::InstrumentType::ObservableCounter => InstrumentFamily::ObservableCounter,
+            schema::InstrumentType::UpDownCounter => InstrumentFamily::UpDownCounter,
+            schema::InstrumentType::ObservableUpDownCounter => {
+                InstrumentFamily::ObservableUpDownCounter
             }
-            schema::InstrumentType::UpDownCounter
-            | schema::InstrumentType::ObservableUpDownCounter => InstrumentFamily::UpDownCounter,
             schema::InstrumentType::Histogram => InstrumentFamily::Histogram,
-            schema::InstrumentType::Gauge | schema::InstrumentType::ObservableGauge => {
-                InstrumentFamily::Gauge
-            }
+            schema::InstrumentType::Gauge => InstrumentFamily::Gauge,
+            schema::InstrumentType::ObservableGauge => InstrumentFamily::ObservableGauge,
         });
         if inst_name.is_none()
             && inst_family.is_none()
@@ -3611,5 +3658,254 @@ tracer_provider:
 "#;
         let cfg_only = parse_config_str(collector_only).unwrap();
         assert_eq!(cfg_only.trace_sampler, TraceSamplerPolicy::AlwaysOff);
+    }
+
+    #[test]
+    fn low_memory_temporality_maps_async_sums_to_cumulative_and_sync_counter_hist_to_delta() {
+        let sum_mono = AggregationConfig::Sum { is_monotonic: true };
+        let sum_nonmono = AggregationConfig::Sum {
+            is_monotonic: false,
+        };
+        let hist = AggregationConfig::ExplicitHistogram {
+            no_min_max: false,
+            boundaries: vec![1.0, 10.0],
+        };
+        let exp_hist = AggregationConfig::ExponentialHistogram {
+            no_min_max: false,
+            max_buckets: 160,
+            max_scale: 20,
+            zero_threshold: 0.0,
+        };
+        let gauge = AggregationConfig::Gauge;
+
+        // LowMemory: sync Counter & Histograms -> Delta; sync UpDownCounter + all async -> Cumulative
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Cumulative, &sum_mono, false),
+            Temporality::Delta
+        );
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Cumulative, &sum_mono, true),
+            Temporality::Cumulative
+        );
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Cumulative, &sum_nonmono, false),
+            Temporality::Cumulative
+        );
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Cumulative, &sum_nonmono, true),
+            Temporality::Cumulative
+        );
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Cumulative, &hist, false),
+            Temporality::Delta
+        );
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Cumulative, &exp_hist, false),
+            Temporality::Delta
+        );
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Unspecified, &gauge, false),
+            Temporality::Cumulative
+        );
+        assert_eq!(
+            TemporalityPreference::LowMemory.resolve(Temporality::Unspecified, &gauge, true),
+            Temporality::Cumulative
+        );
+
+        // Delta preference: monotonic sums (both sync & async) -> Delta; non-monotonic sums -> Cumulative
+        assert_eq!(
+            TemporalityPreference::Delta.resolve(Temporality::Cumulative, &sum_mono, false),
+            Temporality::Delta
+        );
+        assert_eq!(
+            TemporalityPreference::Delta.resolve(Temporality::Cumulative, &sum_mono, true),
+            Temporality::Delta
+        );
+        assert_eq!(
+            TemporalityPreference::Delta.resolve(Temporality::Cumulative, &sum_nonmono, true),
+            Temporality::Cumulative
+        );
+    }
+
+    #[test]
+    fn cardinality_limits_and_view_instrument_types_distinguish_sync_and_async() {
+        let yaml = r#"
+file_format: "1.0"
+meter_provider:
+  readers:
+    - periodic:
+        cardinality_limits:
+          default: 100
+          counter: 10
+          observable_counter: 20
+          up_down_counter: 30
+          observable_up_down_counter: 40
+          histogram: 50
+          gauge: 60
+          observable_gauge: 70
+        exporter:
+          otlp_grpc:
+            endpoint: http://127.0.0.1:4317
+            temporality_preference: low_memory
+  views:
+    - selector:
+        instrument_type: counter
+      stream:
+        name: "renamed.sync.counter"
+    - selector:
+        instrument_type: observable_counter
+      stream:
+        name: "renamed.async.counter"
+    - selector:
+        instrument_type: up_down_counter
+      stream:
+        name: "renamed.sync.updown"
+    - selector:
+        instrument_type: observable_up_down_counter
+      stream:
+        name: "renamed.async.updown"
+    - selector:
+        instrument_type: gauge
+      stream:
+        name: "renamed.sync.gauge"
+    - selector:
+        instrument_type: observable_gauge
+      stream:
+        name: "renamed.async.gauge"
+"#;
+        let cfg = parse_config_str(yaml).unwrap();
+        assert_eq!(
+            cfg.cardinality_limits.limit_for(InstrumentFamily::Counter),
+            10
+        );
+        assert_eq!(
+            cfg.cardinality_limits
+                .limit_for(InstrumentFamily::ObservableCounter),
+            20
+        );
+        assert_eq!(
+            cfg.cardinality_limits
+                .limit_for(InstrumentFamily::UpDownCounter),
+            30
+        );
+        assert_eq!(
+            cfg.cardinality_limits
+                .limit_for(InstrumentFamily::ObservableUpDownCounter),
+            40
+        );
+        assert_eq!(
+            cfg.cardinality_limits
+                .limit_for(InstrumentFamily::Histogram),
+            50
+        );
+        assert_eq!(
+            cfg.cardinality_limits.limit_for(InstrumentFamily::Gauge),
+            60
+        );
+        assert_eq!(
+            cfg.cardinality_limits
+                .limit_for(InstrumentFamily::ObservableGauge),
+            70
+        );
+
+        let make_meta = |agg: AggregationConfig, is_async: bool| MetricRefEntry {
+            scope_ref: 0,
+            name_ref: 0,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: agg,
+            is_async,
+            allowed_attr_key_refs: vec![],
+            metadata_attrs: vec![],
+        };
+
+        let cases = [
+            (
+                AggregationConfig::Sum { is_monotonic: true },
+                false,
+                "renamed.sync.counter",
+                10,
+                Temporality::Delta,
+            ),
+            (
+                AggregationConfig::Sum { is_monotonic: true },
+                true,
+                "renamed.async.counter",
+                20,
+                Temporality::Cumulative,
+            ),
+            (
+                AggregationConfig::Sum {
+                    is_monotonic: false,
+                },
+                false,
+                "renamed.sync.updown",
+                30,
+                Temporality::Cumulative,
+            ),
+            (
+                AggregationConfig::Sum {
+                    is_monotonic: false,
+                },
+                true,
+                "renamed.async.updown",
+                40,
+                Temporality::Cumulative,
+            ),
+            (
+                AggregationConfig::Gauge,
+                false,
+                "renamed.sync.gauge",
+                60,
+                Temporality::Cumulative,
+            ),
+            (
+                AggregationConfig::Gauge,
+                true,
+                "renamed.async.gauge",
+                70,
+                Temporality::Cumulative,
+            ),
+        ];
+
+        // Verify CompiledViewSelector::matches directly for each pair (sync vs async must never cross-match).
+        for (idx, (agg, is_async, expected_name, expected_limit, expected_temp)) in
+            cases.iter().enumerate()
+        {
+            let meta = make_meta(agg.clone(), *is_async);
+            let matching_views: Vec<&CompiledView> = cfg
+                .views
+                .views
+                .iter()
+                .filter(|v| v.selector.matches(&meta, "x", "", "", "", ""))
+                .collect();
+            assert_eq!(
+                matching_views.len(),
+                1,
+                "case {idx} should match exactly 1 view"
+            );
+            assert_eq!(
+                matching_views[0].stream_name.as_deref(),
+                Some(*expected_name)
+            );
+            assert_eq!(
+                cfg.cardinality_limits
+                    .limit_for(InstrumentFamily::from_metric_ref(
+                        &meta.aggregation,
+                        meta.is_async
+                    )),
+                *expected_limit
+            );
+            assert_eq!(
+                cfg.temporality_preference.resolve(
+                    meta.temporality,
+                    &meta.aggregation,
+                    meta.is_async
+                ),
+                *expected_temp
+            );
+        }
     }
 }

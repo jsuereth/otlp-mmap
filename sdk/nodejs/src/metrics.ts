@@ -429,8 +429,10 @@ export class MmapMeter implements Meter {
     aggFlags: number,
     options?: MetricOptions,
     boundaries?: number[],
+    isAsync = false,
   ): MetricRecorder {
     const isDouble = (options?.valueType ?? ValueType.DOUBLE) !== ValueType.INT;
+    const effectiveAggFlags = isAsync ? aggFlags | AggFlags.IS_ASYNCHRONOUS : aggFlags;
     const metricRef = this.client.writer.internMetricRef({
       scopeRef: this.scopeRef,
       name,
@@ -438,7 +440,8 @@ export class MmapMeter implements Meter {
       unit: options?.unit,
       aggKind,
       temporality,
-      aggFlags,
+      aggFlags: effectiveAggFlags,
+      isAsync,
       boundaries,
     });
     return new MetricRecorder(this.client, metricRef, isDouble);
@@ -502,8 +505,10 @@ export class MmapMeter implements Meter {
       name,
       AggKind.SUM,
       Temporality.CUMULATIVE,
-      AggFlags.IS_MONOTONIC,
+      AggFlags.IS_MONOTONIC | AggFlags.IS_ASYNCHRONOUS,
       options,
+      undefined,
+      true,
     );
     const obs = new MmapObservable<T>(rec, true, true);
     this.observables.push(obs as unknown as MmapObservable);
@@ -515,7 +520,15 @@ export class MmapMeter implements Meter {
     name: string,
     options?: MetricOptions,
   ): ObservableUpDownCounter<T> {
-    const rec = this.registerInstrument(name, AggKind.SUM, Temporality.CUMULATIVE, 0, options);
+    const rec = this.registerInstrument(
+      name,
+      AggKind.SUM,
+      Temporality.CUMULATIVE,
+      AggFlags.IS_ASYNCHRONOUS,
+      options,
+      undefined,
+      true,
+    );
     const obs = new MmapObservable<T>(rec, true, false);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();
@@ -526,7 +539,15 @@ export class MmapMeter implements Meter {
     name: string,
     options?: MetricOptions,
   ): ObservableGauge<T> {
-    const rec = this.registerInstrument(name, AggKind.GAUGE, Temporality.UNSPECIFIED, 0, options);
+    const rec = this.registerInstrument(
+      name,
+      AggKind.GAUGE,
+      Temporality.UNSPECIFIED,
+      AggFlags.IS_ASYNCHRONOUS,
+      options,
+      undefined,
+      true,
+    );
     const obs = new MmapObservable<T>(rec, false, false);
     this.observables.push(obs as unknown as MmapObservable);
     this.ensureCollectorRegistered();

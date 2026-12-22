@@ -415,6 +415,24 @@ quirks:
       candidate_must_not_contain: "NaN"
       candidate_must_be_finite: true
 
+  - id: nodejs-c7-stale-async-gauge
+    language: nodejs
+    classification: upstream_sdk_spec_violation
+    scenarios: ["C7"]
+    spec_reference: "OTel Metrics SDK — MetricReader (Unobserved asynchronous series)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#metricreader"
+    explanation: >-
+      OTel Metrics SDK specifies that asynchronous instruments MUST only emit data points with
+      measurements recorded since the previous collection; @opentelemetry/sdk-metrics v2.12.1
+      merges previous cumulative accumulations in TemporalMetricProcessor and retains stale
+      unobserved ObservableGauge series (host=b), whereas otlp-mmap-collector omits vanished
+      series.
+    match:
+      categories: [missing_in_candidate]
+      path_contains: 'metric[c7.async.gauge].dp[[{"key":"host","value":{"type":"String","value":"b"}}]]'
+      baseline_equals: "Int(20)"
+      candidate_equals: "<missing series>"
+
   - id: nodejs-b5-event-eviction-order
     language: nodejs
     classification: spec_optional_or_should

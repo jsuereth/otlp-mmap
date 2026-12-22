@@ -1220,10 +1220,11 @@ pending:
             );
         }
 
-        // Genuine normative MUST violations (11, including go-b5-{event,link}-attr-len-limit & python-span-flags-*)
+        // Genuine normative MUST violations (12, including go-b5-{event,link}-attr-len-limit, python-span-flags-* & nodejs-c7-stale-async-gauge)
         for id in [
             "go-b5-event-attr-len-limit",
             "go-b5-link-attr-len-limit",
+            "nodejs-c7-stale-async-gauge",
             "python-span-flags-local",
             "python-span-flags-random-local",
             "python-span-flags-remote",

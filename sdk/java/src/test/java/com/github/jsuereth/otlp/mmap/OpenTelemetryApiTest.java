@@ -476,36 +476,51 @@ class OpenTelemetryApiTest {
     }
 
     @Test
-    void observableGaugeSetsIsAsynchronousAggFlagWhileSyncGaugeDoesNot(@TempDir Path tempDir) throws Exception {
-        Path file = tempDir.resolve("async_gauge_flag.otlp");
+    void observableInstrumentsSetIsAsynchronousAggFlagWhileSyncInstrumentsDoNot(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("async_instruments_flag.otlp");
         try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file)
-                .serviceName("gauge-flag-test")
+                .serviceName("async-flag-test")
                 .asyncMetricIntervalMs(60_000L)
                 .build()) {
-            Meter meter = otel.getMeter("gauge.flag.test");
+            Meter meter = otel.getMeter("async.flag.test");
             meter.gaugeBuilder("sync.double.gauge").build().set(1.5d);
             meter.gaugeBuilder("sync.long.gauge").ofLongs().build().set(7L);
-            var asyncDouble = meter.gaugeBuilder("async.double.gauge").buildWithCallback(m -> m.record(2.5d));
-            var asyncLong = meter.gaugeBuilder("async.long.gauge").ofLongs().buildWithCallback(m -> m.record(9L));
+            meter.counterBuilder("sync.long.counter").build().add(1L);
+            meter.counterBuilder("sync.double.counter").ofDoubles().build().add(1.5d);
+            meter.upDownCounterBuilder("sync.long.updown").build().add(2L);
+            meter.upDownCounterBuilder("sync.double.updown").ofDoubles().build().add(-2.5d);
+
+            var asyncDoubleGauge = meter.gaugeBuilder("async.double.gauge").buildWithCallback(m -> m.record(2.5d));
+            var asyncLongGauge = meter.gaugeBuilder("async.long.gauge").ofLongs().buildWithCallback(m -> m.record(9L));
+            var asyncLongCounter = meter.counterBuilder("async.long.counter").buildWithCallback(m -> m.record(10L));
+            var asyncDoubleCounter = meter.counterBuilder("async.double.counter").ofDoubles().buildWithCallback(m -> m.record(10.5d));
+            var asyncLongUpDown = meter.upDownCounterBuilder("async.long.updown").buildWithCallback(m -> m.record(5L));
+            var asyncDoubleUpDown = meter.upDownCounterBuilder("async.double.updown").ofDoubles().buildWithCallback(m -> m.record(-5.5d));
 
             otel.flush();
-            asyncDouble.close();
-            asyncLong.close();
+            asyncDoubleGauge.close();
+            asyncLongGauge.close();
+            asyncLongCounter.close();
+            asyncDoubleCounter.close();
+            asyncLongUpDown.close();
+            asyncDoubleUpDown.close();
 
             MmapFile mf = otel.mmapFile();
             List<Codec02.MetricRow> rows = drainMetricRows(mf);
-            assertEquals(4, rows.size());
+            assertEquals(12, rows.size());
             for (Codec02.MetricRow row : rows) {
                 DictionaryCodec.MetricRefEntry ref =
                         (DictionaryCodec.MetricRefEntry) mf.dictionary().readEntry(row.metricRef());
                 String name = ((DictionaryCodec.StringEntry) mf.dictionary().readEntry(ref.nameRef())).value();
-                if (name.startsWith("async.")) {
-                    assertEquals(AGG_FLAG_IS_ASYNCHRONOUS, ref.aggFlags(),
-                            "Expected AGG_FLAG_IS_ASYNCHRONOUS for " + name);
-                } else {
-                    assertEquals(0, ref.aggFlags(),
-                            "Expected aggFlags=0 for sync gauge " + name);
+                int expectedFlags = 0;
+                if (name.endsWith(".counter")) {
+                    expectedFlags |= AGG_FLAG_IS_MONOTONIC;
                 }
+                if (name.startsWith("async.")) {
+                    expectedFlags |= AGG_FLAG_IS_ASYNCHRONOUS;
+                }
+                assertEquals(expectedFlags, ref.aggFlags(),
+                        "Unexpected aggFlags for " + name);
             }
         }
     }

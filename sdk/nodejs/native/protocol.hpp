@@ -117,7 +117,8 @@ inline constexpr uint8_t CUMULATIVE = 2;
 namespace AggFlags {
 inline constexpr uint8_t IS_MONOTONIC = 0x01;
 inline constexpr uint8_t NO_MIN_MAX = 0x02;
-inline constexpr uint8_t KNOWN_MASK = 0x03;
+inline constexpr uint8_t IS_ASYNCHRONOUS = 0x04;
+inline constexpr uint8_t KNOWN_MASK = 0x07;
 } // namespace AggFlags
 
 // Codec 0x01 Measurement Flags

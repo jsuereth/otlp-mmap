@@ -2472,6 +2472,17 @@ fn harvest_table(
                         s.idle_exports = s.idle_exports.saturating_add(1);
                         any_idle_delta = true;
                     }
+                } else if meta.is_async {
+                    // Asynchronous Cumulative Sum callbacks report a fresh snapshot of active
+                    // series each collection cycle (OTel metrics/sdk.md: only emit data points
+                    // with measurements recorded since the previous collection). Clear `has_value`
+                    // so unobserved series are omitted in cycles where they disappear, while
+                    // retaining the running cumulative sum so SDK cumulative-to-delta deltas
+                    // remain exact if the series reappears or if the collector exports between
+                    // SDK callback intervals.
+                    if let AggregationState::Sum { has_value, .. } = &mut s.state {
+                        *has_value = false;
+                    }
                 }
             }
             if is_delta && any_idle_delta {
@@ -5146,5 +5157,325 @@ meter_provider:
             ExemplarFilter::AlwaysOn.filter(None),
             Some(ExemplarContext::Traceless)
         );
+    }
+
+    #[test]
+    fn async_observable_sum_omits_unobserved_series_and_preserves_cumulative_running_sum() {
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let d = writer.dict();
+        let k_id = d.intern_string("series").unwrap();
+
+        let m_async_cum = d
+            .write_metric_ref(&MetricRefEntry {
+                scope_ref,
+                name_ref: d.intern_string("async.cum.counter").unwrap(),
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: AggregationConfig::Sum { is_monotonic: true },
+                is_async: true,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![],
+            })
+            .unwrap();
+        let m_async_delta = d
+            .write_metric_ref(&MetricRefEntry {
+                scope_ref,
+                name_ref: d.intern_string("async.delta.counter").unwrap(),
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Delta,
+                aggregation: AggregationConfig::Sum { is_monotonic: true },
+                is_async: true,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![],
+            })
+            .unwrap();
+        let m_sync_cum = register_metric(
+            &writer,
+            scope_ref,
+            "sync.cum.counter",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1_000);
+
+        let record_series =
+            |storage: &mut MetricStorage, metric_ref: u32, ts: u64, label: &str, delta: i64| {
+                let mut buf = [0u8; 256];
+                let attrs = [TlvAttrRef::new(k_id as u64, AnyValueRef::String(label))];
+                let n = encode_measurement(
+                    &mut buf,
+                    &MeasurementWrite {
+                        metric_ref,
+                        time_unix_nano: ts,
+                        value: MetricValue::Int(delta),
+                        no_recorded_value: false,
+                        attr_set_ref: None,
+                        span_context: None,
+                        attrs: &attrs,
+                    },
+                )
+                .unwrap();
+                let view = decode_measurement(&buf[..n]).unwrap();
+                storage.record_measurement_view(&view, dict);
+            };
+
+        let extract_sum_map = |exported: &ExportMetricsServiceRequest, name: &str| {
+            let mut out = std::collections::BTreeMap::new();
+            for rm in &exported.resource_metrics {
+                for sm in &rm.scope_metrics {
+                    for m in &sm.metrics {
+                        if m.name == name
+                            && let Some(Data::Sum(s)) = m.data.as_ref()
+                        {
+                            for dp in &s.data_points {
+                                let label = dp
+                                    .attributes
+                                    .iter()
+                                    .find(|kv| kv.key == "series")
+                                    .and_then(|kv| kv.value.as_ref())
+                                    .and_then(|v| match v.value.as_ref() {
+                                        Some(ProtoValue::StringValue(s)) => Some(s.clone()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                let val = match dp.value {
+                                    Some(number_data_point::Value::AsInt(i)) => i,
+                                    other => panic!("unexpected value {other:?}"),
+                                };
+                                out.insert(label, val);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // Cycle 1: both A (+10) and B (+20) observed.
+        for m in [m_async_cum, m_async_delta, m_sync_cum] {
+            record_series(&mut storage, m, 1_500, "A", 10);
+            record_series(&mut storage, m, 1_500, "B", 20);
+        }
+        let exp1 = storage.export_otlp(dict, 2_000).unwrap();
+        assert_eq!(
+            extract_sum_map(&exp1, "async.cum.counter"),
+            std::collections::BTreeMap::from([("A".into(), 10), ("B".into(), 20)])
+        );
+        assert_eq!(
+            extract_sum_map(&exp1, "async.delta.counter"),
+            std::collections::BTreeMap::from([("A".into(), 10), ("B".into(), 20)])
+        );
+        assert_eq!(
+            extract_sum_map(&exp1, "sync.cum.counter"),
+            std::collections::BTreeMap::from([("A".into(), 10), ("B".into(), 20)])
+        );
+
+        // Cycle 2: only A (+5) observed; B disappeared.
+        for m in [m_async_cum, m_async_delta, m_sync_cum] {
+            record_series(&mut storage, m, 2_500, "A", 5);
+        }
+        let exp2 = storage.export_otlp(dict, 3_000).unwrap();
+        assert_eq!(
+            extract_sum_map(&exp2, "async.cum.counter"),
+            std::collections::BTreeMap::from([("A".into(), 15)]),
+            "unobserved async Cumulative Sum series B must be omitted"
+        );
+        assert_eq!(
+            extract_sum_map(&exp2, "async.delta.counter"),
+            std::collections::BTreeMap::from([("A".into(), 5)]),
+            "unobserved async Delta Sum series B must be omitted and pruned"
+        );
+        assert_eq!(
+            extract_sum_map(&exp2, "sync.cum.counter"),
+            std::collections::BTreeMap::from([("A".into(), 15), ("B".into(), 20)]),
+            "sync Cumulative Sum must retain series B"
+        );
+        if let Some(MetricDispatchPlan::Single(t)) = storage.tables.get(&m_async_delta) {
+            assert_eq!(
+                t.series.len(),
+                1,
+                "idle Delta async Sum series must be pruned"
+            );
+        } else {
+            panic!("expected single table for async.delta.counter");
+        }
+
+        // Cycle 3: A unchanged (SDK sends delta 0) and B reappears with cumulative 25 (SDK sends delta +5).
+        for m in [m_async_cum, m_async_delta] {
+            record_series(&mut storage, m, 3_500, "A", 0);
+            record_series(&mut storage, m, 3_500, "B", 5);
+        }
+        let exp3 = storage.export_otlp(dict, 4_000).unwrap();
+        assert_eq!(
+            extract_sum_map(&exp3, "async.cum.counter"),
+            std::collections::BTreeMap::from([("A".into(), 15), ("B".into(), 25)]),
+            "reappearing async Cumulative Sum series B must preserve cumulative running sum (20 + 5 = 25)"
+        );
+        assert_eq!(
+            extract_sum_map(&exp3, "async.delta.counter"),
+            std::collections::BTreeMap::from([("A".into(), 0), ("B".into(), 5)])
+        );
+
+        // Cycle 4: zero observations on async instruments -> neither async metric emits data points;
+        // sync Cumulative Sum still emits both A and B.
+        let exp4 = storage.export_otlp(dict, 5_000).unwrap();
+        assert!(extract_sum_map(&exp4, "async.cum.counter").is_empty());
+        assert!(extract_sum_map(&exp4, "async.delta.counter").is_empty());
+        assert_eq!(
+            extract_sum_map(&exp4, "sync.cum.counter"),
+            std::collections::BTreeMap::from([("A".into(), 15), ("B".into(), 20)])
+        );
+    }
+
+    #[test]
+    fn low_memory_views_and_cardinality_limits_discriminate_sync_vs_async_end_to_end() {
+        use crate::config::parse_config_str;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope_ref) = make_test_env();
+        let d = writer.dict();
+        let k_id = d.intern_string("id").unwrap();
+
+        let reg = |name: &str, agg: AggregationConfig, is_async: bool| {
+            d.write_metric_ref(&MetricRefEntry {
+                scope_ref,
+                name_ref: d.intern_string(name).unwrap(),
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: agg,
+                is_async,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![],
+            })
+            .unwrap()
+        };
+
+        let m_sync_ctr = reg(
+            "req.sync",
+            AggregationConfig::Sum { is_monotonic: true },
+            false,
+        );
+        let m_async_ctr = reg(
+            "req.async",
+            AggregationConfig::Sum { is_monotonic: true },
+            true,
+        );
+        let m_sync_gauge = reg("mem.sync", AggregationConfig::Gauge, false);
+        let m_async_gauge = reg("mem.async", AggregationConfig::Gauge, true);
+
+        let cfg = parse_config_str(
+            r#"
+file_format: "1.0"
+meter_provider:
+  readers:
+    - periodic:
+        cardinality_limits:
+          default: 10
+          counter: 2
+          observable_counter: 4
+          gauge: 2
+          observable_gauge: 4
+        exporter:
+          otlp_grpc:
+            endpoint: http://127.0.0.1:4317
+            temporality_preference: low_memory
+  views:
+    - selector:
+        instrument_type: counter
+      stream:
+        name: "view.sync.counter"
+    - selector:
+        instrument_type: observable_counter
+      stream:
+        name: "view.async.counter"
+    - selector:
+        instrument_type: gauge
+      stream:
+        name: "view.sync.gauge"
+    - selector:
+        instrument_type: observable_gauge
+      stream:
+        name: "view.async.gauge"
+"#,
+        )
+        .unwrap();
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::with_policies(
+            1_000,
+            None,
+            Arc::clone(&cfg.views),
+            cfg.exemplar_filter,
+            cfg.temporality_preference,
+            cfg.default_histogram_aggregation,
+            cfg.cardinality_limits,
+            Arc::clone(&cfg.resource_merger),
+        );
+
+        // Record 4 distinct series into each of the 4 instruments.
+        for i in 0..4 {
+            let label = format!("s{i}");
+            let attrs = [TlvAttrRef::new(k_id as u64, AnyValueRef::String(&label))];
+            for m in [m_sync_ctr, m_async_ctr, m_sync_gauge, m_async_gauge] {
+                record_one(
+                    &mut storage,
+                    dict,
+                    m,
+                    2_000,
+                    MetricValue::Int(1),
+                    None,
+                    None,
+                    &attrs,
+                );
+            }
+        }
+
+        let exported = storage.export_otlp(dict, 3_000).unwrap();
+
+        // Sync counter: renamed by `counter` View, Delta under LowMemory, capped at 2 (1 normal + 1 overflow).
+        let sync_ctr = extract_metric(&exported, "view.sync.counter");
+        let Data::Sum(s_sync) = sync_ctr.data.as_ref().unwrap() else {
+            panic!("expected Sum for view.sync.counter");
+        };
+        assert_eq!(
+            s_sync.aggregation_temporality,
+            AggregationTemporality::Delta as i32
+        );
+        assert_eq!(s_sync.data_points.len(), 2);
+
+        // Async ObservableCounter: renamed by `observable_counter` View, Cumulative under LowMemory, capped at 4 (all 4 kept).
+        let async_ctr = extract_metric(&exported, "view.async.counter");
+        let Data::Sum(s_async) = async_ctr.data.as_ref().unwrap() else {
+            panic!("expected Sum for view.async.counter");
+        };
+        assert_eq!(
+            s_async.aggregation_temporality,
+            AggregationTemporality::Cumulative as i32
+        );
+        assert_eq!(s_async.data_points.len(), 4);
+
+        // Sync gauge: renamed by `gauge` View, capped at 2.
+        let sync_gauge = extract_metric(&exported, "view.sync.gauge");
+        let Data::Gauge(g_sync) = sync_gauge.data.as_ref().unwrap() else {
+            panic!("expected Gauge for view.sync.gauge");
+        };
+        assert_eq!(g_sync.data_points.len(), 2);
+
+        // Async ObservableGauge: renamed by `observable_gauge` View, capped at 4.
+        let async_gauge = extract_metric(&exported, "view.async.gauge");
+        let Data::Gauge(g_async) = async_gauge.data.as_ref().unwrap() else {
+            panic!("expected Gauge for view.async.gauge");
+        };
+        assert_eq!(g_async.data_points.len(), 4);
     }
 }
