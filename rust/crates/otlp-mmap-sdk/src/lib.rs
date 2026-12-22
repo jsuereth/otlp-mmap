@@ -659,6 +659,10 @@ impl Tracer {
             };
             (tid, sid, psid, should_shed)
         });
+        let raw_flags = match parent {
+            Some(p) => p.flags & 0x03,
+            None => 0x03,
+        };
         if shed {
             self.inner.writer.record_shed(SignalKind::Traces, 64);
             return Ok(Span {
@@ -666,6 +670,7 @@ impl Tracer {
                 scope_ref: self.scope_ref,
                 trace_id,
                 span_id,
+                flags: raw_flags & !0x01,
                 ended: true,
                 shed: true,
             });
@@ -692,7 +697,7 @@ impl Tracer {
                 timestamp_ns: start_ns,
                 body: SpanEventBodyWrite::StartSpan {
                     span_kind: kind as u8,
-                    flags: 1,
+                    flags: raw_flags,
                     parent_span_id,
                     dropped_attributes_count: None,
                     name,
@@ -708,6 +713,7 @@ impl Tracer {
             scope_ref: self.scope_ref,
             trace_id,
             span_id,
+            flags: raw_flags,
             ended: false,
             shed: false,
         })
@@ -720,6 +726,7 @@ pub struct Span {
     scope_ref: u32,
     trace_id: [u8; 16],
     span_id: [u8; 8],
+    flags: u32,
     ended: bool,
     shed: bool,
 }
@@ -729,7 +736,7 @@ impl Span {
         SpanContext {
             trace_id: self.trace_id,
             span_id: self.span_id,
-            flags: 1,
+            flags: self.flags,
         }
     }
 

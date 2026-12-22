@@ -94,6 +94,13 @@ type tracer struct {
 	scopeRef uint32
 }
 
+const (
+	// traceFlagsRandom is the W3C Trace Context Level 2 RANDOM trace flag bit (0x02).
+	traceFlagsRandom trace.TraceFlags = 0x02
+	// traceFlagsW3CMask masks recognized W3C Trace Context Level 2 trace flags (SAMPLED | RANDOM).
+	traceFlagsW3CMask trace.TraceFlags = trace.FlagsSampled | traceFlagsRandom
+)
+
 func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -105,6 +112,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 	var hasParent bool
 	var parentIsRemote bool
 	var traceState trace.TraceState
+	traceFlags := traceFlagsW3CMask
 
 	if !cfg.NewRoot() {
 		parentSC := trace.SpanContextFromContext(ctx)
@@ -114,18 +122,25 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 			copy(parentSpanID[:], psid[:])
 			hasParent = true
 			parentIsRemote = parentSC.IsRemote()
+			traceFlags = parentSC.TraceFlags() & traceFlagsW3CMask
 			traceState = parentSC.TraceState()
 		}
 	}
 	if !traceID.IsValid() {
 		traceID = t.tp.idGen.newTraceID()
+		traceFlags = traceFlagsW3CMask
 	}
 	spanID := t.tp.idGen.newSpanID()
+
+	recording := !t.tp.provider.closed.Load()
+	if !recording {
+		traceFlags &^= trace.FlagsSampled
+	}
 
 	sc := trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID:    traceID,
 		SpanID:     spanID,
-		TraceFlags: trace.FlagsSampled,
+		TraceFlags: traceFlags,
 		TraceState: traceState,
 		Remote:     false,
 	})
@@ -138,7 +153,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 	s := &span{
 		tracer:    t,
 		sc:        sc,
-		recording: !t.tp.provider.closed.Load(),
+		recording: recording,
 	}
 
 	if s.recording && !t.tp.provider.closed.Load() {

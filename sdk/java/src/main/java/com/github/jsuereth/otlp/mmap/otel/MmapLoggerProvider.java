@@ -431,7 +431,7 @@ public final class MmapLoggerProvider implements LoggerProvider {
                     traceIdHi = ms.traceIdHi;
                     traceIdLo = ms.traceIdLo;
                     spanId = ms.spanId;
-                    spanFlags = OtelConverters.SPAN_FLAG_SAMPLED_LOCAL;
+                    spanFlags = Byte.toUnsignedInt(ms.traceFlags);
                 } else if (span != null) {
                     SpanContext sc = span.getSpanContext();
                     if (sc.isValid()) {

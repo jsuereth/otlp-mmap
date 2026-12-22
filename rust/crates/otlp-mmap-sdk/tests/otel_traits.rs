@@ -574,7 +574,10 @@ async fn otel_logs_anyvalue_bodies_and_trace_correlation_8bit_flags() {
     assert_eq!(l1.severity_text, "WARN");
     assert_eq!(l1.trace_id.len(), 16);
     assert_eq!(l1.span_id.len(), 8);
-    assert_eq!(l1.flags, 1, "LogRecord.flags must be 8-bit W3C trace flags");
+    assert_eq!(
+        l1.flags, 0x03,
+        "LogRecord.flags must be 8-bit W3C trace flags (SAMPLED | RANDOM for root span)"
+    );
     assert!(matches!(
         l1.body.as_ref().and_then(|b| b.value.as_ref()),
         Some(any_value::Value::KvlistValue(_))
@@ -588,4 +591,135 @@ async fn otel_logs_anyvalue_bodies_and_trace_correlation_8bit_flags() {
     assert!(l2.trace_id.is_empty());
     assert!(l2.span_id.is_empty());
     assert_eq!(l2.flags, 0);
+}
+
+#[tokio::test]
+async fn otel_w3c_trace_flags_random_root_and_parent_propagation() {
+    let (addr, mock, server) = start_mock_server().await;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("otel_w3c_flags.otlp");
+
+    let cfg = CollectorConfig {
+        mmap_file: Some(path.clone()),
+        mmap_dir: None,
+        otlp_endpoint: format!("http://{addr}"),
+        flush_interval: Duration::from_millis(50),
+        metric_interval: Duration::from_millis(50),
+        ..CollectorConfig::default()
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let c_sd = Arc::clone(&shutdown);
+    let collector = tokio::spawn(async move {
+        run_collector(cfg, c_sd).await.unwrap();
+    });
+
+    let provider = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_service_name("otel-w3c-flags-test")
+        .with_observable_interval(Duration::ZERO)
+        .build(&path)
+        .unwrap();
+
+    let tracer = provider.tracer("w3c.flags.tracer");
+
+    // 1. Root span with freshly generated random TraceId -> SAMPLED | RANDOM (0x03), wire 0x103.
+    let mut root = tracer.start_with_context("root.random", &Context::new());
+    assert_eq!(root.span_context().trace_flags().to_u8(), 0x03);
+    assert!(root.span_context().is_sampled());
+    let root_cx = Context::new().with_remote_span_context(SpanContext::new(
+        root.span_context().trace_id(),
+        root.span_context().span_id(),
+        root.span_context().trace_flags(),
+        false,
+        TraceState::NONE,
+    ));
+    let mut child_of_root = tracer.start_with_context("child.of.root.0x03", &root_cx);
+    assert_eq!(child_of_root.span_context().trace_flags().to_u8(), 0x03);
+    child_of_root.end();
+    root.end();
+
+    // 2. Child of valid sampled parent WITHOUT RANDOM (0x01) -> must inherit 0x01 (never fabricate 0x02).
+    let sampled_local_parent = Context::new().with_remote_span_context(SpanContext::new(
+        TraceId::from_bytes([1; 16]),
+        SpanId::from_bytes([1; 8]),
+        TraceFlags::new(0x01),
+        false,
+        TraceState::NONE,
+    ));
+    let mut child_01_local = tracer.start_with_context("child.local.0x01", &sampled_local_parent);
+    assert_eq!(child_01_local.span_context().trace_flags().to_u8(), 0x01);
+    child_01_local.end();
+
+    let sampled_remote_parent = Context::new().with_remote_span_context(SpanContext::new(
+        TraceId::from_bytes([2; 16]),
+        SpanId::from_bytes([2; 8]),
+        TraceFlags::new(0x01),
+        true,
+        TraceState::NONE,
+    ));
+    let mut child_01_remote =
+        tracer.start_with_context("child.remote.0x01", &sampled_remote_parent);
+    assert_eq!(child_01_remote.span_context().trace_flags().to_u8(), 0x01);
+    child_01_remote.end();
+
+    // 3. Child of valid sampled+random remote parent (0x03) -> inherits 0x03 (wire 0x303).
+    let sampled_random_remote = Context::new().with_remote_span_context(SpanContext::new(
+        TraceId::from_bytes([3; 16]),
+        SpanId::from_bytes([3; 8]),
+        TraceFlags::new(0x03),
+        true,
+        TraceState::NONE,
+    ));
+    let mut child_03_remote =
+        tracer.start_with_context("child.remote.0x03", &sampled_random_remote);
+    assert_eq!(child_03_remote.span_context().trace_flags().to_u8(), 0x03);
+    child_03_remote.end();
+
+    // 4. Child of valid unsampled parent (0x00 and 0x02) -> MUST NOT force SAMPLED (0x01).
+    let unsampled_local_00 = Context::new().with_remote_span_context(SpanContext::new(
+        TraceId::from_bytes([4; 16]),
+        SpanId::from_bytes([4; 8]),
+        TraceFlags::new(0x00),
+        false,
+        TraceState::NONE,
+    ));
+    let mut child_00_local = tracer.start_with_context("child.local.0x00", &unsampled_local_00);
+    assert_eq!(child_00_local.span_context().trace_flags().to_u8(), 0x00);
+    assert!(!child_00_local.span_context().is_sampled());
+    child_00_local.end();
+
+    let unsampled_remote_02 = Context::new().with_remote_span_context(SpanContext::new(
+        TraceId::from_bytes([5; 16]),
+        SpanId::from_bytes([5; 8]),
+        TraceFlags::new(0x02),
+        true,
+        TraceState::NONE,
+    ));
+    let mut child_02_remote = tracer.start_with_context("child.remote.0x02", &unsampled_remote_02);
+    assert_eq!(child_02_remote.span_context().trace_flags().to_u8(), 0x02);
+    assert!(!child_02_remote.span_context().is_sampled());
+    child_02_remote.end();
+
+    provider.shutdown();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    shutdown.store(true, Ordering::Release);
+    let _ = collector.await;
+    server.abort();
+
+    let traces = mock.traces.lock().unwrap();
+    let flags_by_name: HashMap<String, u32> = traces
+        .iter()
+        .flat_map(|r| &r.resource_spans)
+        .flat_map(|rs| &rs.scope_spans)
+        .flat_map(|ss| &ss.spans)
+        .map(|s| (s.name.clone(), s.flags))
+        .collect();
+
+    assert_eq!(flags_by_name.get("root.random"), Some(&0x103));
+    assert_eq!(flags_by_name.get("child.of.root.0x03"), Some(&0x103));
+    assert_eq!(flags_by_name.get("child.local.0x01"), Some(&0x101));
+    assert_eq!(flags_by_name.get("child.remote.0x01"), Some(&0x301));
+    assert_eq!(flags_by_name.get("child.remote.0x03"), Some(&0x303));
+    assert_eq!(flags_by_name.get("child.local.0x00"), Some(&0x100));
+    assert_eq!(flags_by_name.get("child.remote.0x02"), Some(&0x302));
 }

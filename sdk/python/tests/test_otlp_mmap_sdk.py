@@ -898,21 +898,23 @@ def test_metric_array_attributes_interned_and_decoded_as_array(tmp_path: Path) -
 
 
 def test_span_flags_has_is_remote_for_root_local_and_remote_parent(tmp_path: Path) -> None:
-    """Root and local-child spans emit 0x101 (257); remote-parent spans emit 0x301 (769)."""
+    """Root spans emit 0x103 (SAMPLED|RANDOM); children propagate parent SAMPLED & RANDOM bits."""
     mmap_file = str(tmp_path / "span_flags.otlp")
     sdk = OtlpMmapSdk(mmap_file, service_name="flags-svc", preset="standard")
     tracer = sdk.tracer_provider.get_tracer("flags.tracer", "1.0")
 
-    # 1. Root span (no parent) -> HAS_IS_REMOTE | SAMPLED = 0x101 (257)
+    # 1. Root span (no parent) -> HAS_IS_REMOTE | SAMPLED | RANDOM = 0x103 (259)
     root = tracer.start_span("root-span")
+    assert int(root.get_span_context().trace_flags) == 0x03
     root_ctx = trace.set_span_in_context(root)
 
-    # 2. Local child span -> HAS_IS_REMOTE | SAMPLED = 0x101 (257)
+    # 2. Local child of root (inherits 0x03) -> HAS_IS_REMOTE | SAMPLED | RANDOM = 0x103 (259)
     local_child = tracer.start_span("local-child", context=root_ctx)
+    assert int(local_child.get_span_context().trace_flags) == 0x03
     local_child.end()
     root.end()
 
-    # 3. Remote parent span -> HAS_IS_REMOTE | IS_REMOTE | SAMPLED = 0x301 (769)
+    # 3. Remote parent with SAMPLED only (0x01) -> HAS_IS_REMOTE | IS_REMOTE | SAMPLED = 0x301 (769)
     remote_parent = SpanContext(
         trace_id=0x0102030405060708090A0B0C0D0E0F10,
         span_id=0x0102030405060708,
@@ -921,7 +923,66 @@ def test_span_flags_has_is_remote_for_root_local_and_remote_parent(tmp_path: Pat
     )
     remote_ctx = trace.set_span_in_context(trace.NonRecordingSpan(remote_parent))
     remote_child = tracer.start_span("remote-child", context=remote_ctx)
+    assert int(remote_child.get_span_context().trace_flags) == 0x01
     remote_child.end()
+
+    # 4. Local parent with SAMPLED only (0x01) -> does NOT fabricate RANDOM (0x02)
+    local_01_parent = SpanContext(
+        trace_id=0x1112131415161718191A1B1C1D1E1F20,
+        span_id=0x1112131415161718,
+        is_remote=False,
+        trace_flags=TraceFlags(0x01),
+    )
+    local_01_child = tracer.start_span(
+        "local-0x01-child",
+        context=trace.set_span_in_context(trace.NonRecordingSpan(local_01_parent)),
+    )
+    assert int(local_01_child.get_span_context().trace_flags) == 0x01
+    local_01_child.end()
+
+    # 5. Remote parent with SAMPLED | RANDOM (0x03) -> 0x303 (771)
+    remote_03_parent = SpanContext(
+        trace_id=0x2122232425262728292A2B2C2D2E2F30,
+        span_id=0x2122232425262728,
+        is_remote=True,
+        trace_flags=TraceFlags(0x03),
+    )
+    remote_03_child = tracer.start_span(
+        "remote-0x03-child",
+        context=trace.set_span_in_context(trace.NonRecordingSpan(remote_03_parent)),
+    )
+    assert int(remote_03_child.get_span_context().trace_flags) == 0x03
+    remote_03_child.end()
+
+    # 6. Unsampled local parent (0x00) -> MUST NOT force SAMPLED (0x01) -> 0x100 (256)
+    unsampled_00_parent = SpanContext(
+        trace_id=0x3132333435363738393A3B3C3D3E3F40,
+        span_id=0x3132333435363738,
+        is_remote=False,
+        trace_flags=TraceFlags(0x00),
+    )
+    unsampled_00_child = tracer.start_span(
+        "unsampled-local-0x00",
+        context=trace.set_span_in_context(trace.NonRecordingSpan(unsampled_00_parent)),
+    )
+    assert int(unsampled_00_child.get_span_context().trace_flags) == 0x00
+    assert not unsampled_00_child.get_span_context().trace_flags.sampled
+    unsampled_00_child.end()
+
+    # 7. Unsampled + RANDOM remote parent (0x02) -> preserves 0x02 without forcing SAMPLED -> 0x302 (770)
+    unsampled_02_parent = SpanContext(
+        trace_id=0x4142434445464748494A4B4C4D4E4F50,
+        span_id=0x4142434445464748,
+        is_remote=True,
+        trace_flags=TraceFlags(0x02),
+    )
+    unsampled_02_child = tracer.start_span(
+        "unsampled-remote-0x02",
+        context=trace.set_span_in_context(trace.NonRecordingSpan(unsampled_02_parent)),
+    )
+    assert int(unsampled_02_child.get_span_context().trace_flags) == 0x02
+    assert not unsampled_02_child.get_span_context().trace_flags.sampled
+    unsampled_02_child.end()
 
     sdk.shutdown()
 
@@ -930,9 +991,13 @@ def test_span_flags_has_is_remote_for_root_local_and_remote_parent(tmp_path: Pat
         for ev in native.TestReader(mmap_file).drain_all()["spans"]
         if ev["event_kind"] == 1
     }
-    assert starts["root-span"]["flags"] == 0x101
-    assert starts["local-child"]["flags"] == 0x101
+    assert starts["root-span"]["flags"] == 0x103
+    assert starts["local-child"]["flags"] == 0x103
     assert starts["remote-child"]["flags"] == 0x301
+    assert starts["local-0x01-child"]["flags"] == 0x101
+    assert starts["remote-0x03-child"]["flags"] == 0x303
+    assert starts["unsampled-local-0x00"]["flags"] == 0x100
+    assert starts["unsampled-remote-0x02"]["flags"] == 0x302
 
 
 def test_observable_gauge_sets_is_asynchronous_flag(tmp_path: Path) -> None:

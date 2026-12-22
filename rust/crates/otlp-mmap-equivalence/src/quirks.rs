@@ -726,12 +726,20 @@ pending:
     }
 
     #[test]
-    fn python_flag_quirk_matches_256_vs_257_and_768_vs_769_never_missing_has_is_remote() {
+    fn python_flag_quirk_matches_256_vs_257_259_and_768_vs_769_never_missing_has_is_remote() {
         let local_ok = DiffItem {
             path: "traces[0].scope[conformance.b1@].spans[0:b1.client].flags".to_owned(),
             category: DiffCategory::ValueMismatch,
             baseline: "256".to_owned(),
             candidate: "257".to_owned(),
+            note: "span flags mismatch".to_owned(),
+        };
+        let root_random_ok = DiffItem {
+            path: "traces[0].scope[conformance.a1@1.0.0].spans[0:a1.all_types.span].flags"
+                .to_owned(),
+            category: DiffCategory::ValueMismatch,
+            baseline: "256".to_owned(),
+            candidate: "259".to_owned(),
             note: "span flags mismatch".to_owned(),
         };
         let remote_ok = DiffItem {
@@ -750,28 +758,31 @@ pending:
             note: "span flags mismatch".to_owned(),
         };
 
-        let (rem, matched) =
-            apply_baseline_quirks("python", "B1", vec![local_ok, remote_ok, sdk_bug.clone()]);
-        assert_eq!(matched.len(), 2);
+        let (rem, matched) = apply_baseline_quirks(
+            "python",
+            "B1",
+            vec![local_ok, root_random_ok, remote_ok, sdk_bug.clone()],
+        );
+        assert_eq!(matched.len(), 3);
         assert_eq!(rem, vec![sdk_bug]);
     }
 
     #[test]
-    fn java_flag_quirk_never_masks_missing_is_remote_bug() {
-        let random_bit_ok = DiffItem {
+    fn random_trace_flag_quirks_never_mask_missing_is_remote_or_java_regressions() {
+        let span_random_ok = DiffItem {
             path: "traces[0].scope[conformance.a1@1.0.0].spans[0:a1.all_types.span].flags"
                 .to_owned(),
             category: DiffCategory::ValueMismatch,
-            baseline: "259".to_owned(),
-            candidate: "257".to_owned(),
+            baseline: "257".to_owned(),
+            candidate: "259".to_owned(),
             note: "span flags mismatch".to_owned(),
         };
-        let remote_random_ok = DiffItem {
-            path: "traces[0].scope[conformance.b1@].spans[4:b1.server].flags".to_owned(),
+        let log_random_ok = DiffItem {
+            path: "logs[0].scope[conformance.g2@].logs[0].flags".to_owned(),
             category: DiffCategory::ValueMismatch,
-            baseline: "771".to_owned(),
-            candidate: "769".to_owned(),
-            note: "span flags mismatch".to_owned(),
+            baseline: "1".to_owned(),
+            candidate: "3".to_owned(),
+            note: "log trace flags mismatch".to_owned(),
         };
         let missing_is_remote_bug = DiffItem {
             path: "traces[0].scope[conformance.b1@].spans[4:b1.server].flags".to_owned(),
@@ -780,18 +791,43 @@ pending:
             candidate: "257".to_owned(),
             note: "span flags mismatch".to_owned(),
         };
+        let fabricated_random_on_remote_bug = DiffItem {
+            path: "traces[0].scope[conformance.b1@].spans[4:b1.server].flags".to_owned(),
+            category: DiffCategory::ValueMismatch,
+            baseline: "769".to_owned(),
+            candidate: "771".to_owned(),
+            note: "must never fabricate RANDOM bit on remote non-random parent".to_owned(),
+        };
 
-        let (rem, matched) = apply_baseline_quirks(
+        for lang in ["go", "nodejs", "rust"] {
+            let (rem, matched) = apply_baseline_quirks(
+                lang,
+                "B1",
+                vec![
+                    span_random_ok.clone(),
+                    log_random_ok.clone(),
+                    missing_is_remote_bug.clone(),
+                    fabricated_random_on_remote_bug.clone(),
+                ],
+            );
+            assert_eq!(matched.len(), 2, "expected 2 random-bit quirks for {lang}");
+            assert_eq!(
+                rem,
+                vec![
+                    missing_is_remote_bug.clone(),
+                    fabricated_random_on_remote_bug.clone()
+                ]
+            );
+        }
+
+        // Java upstream SDK already emits RANDOM (0x02), so any Java flag diff MUST fail.
+        let (java_rem, java_matched) = apply_baseline_quirks(
             "java",
-            "B1",
-            vec![
-                random_bit_ok,
-                remote_random_ok,
-                missing_is_remote_bug.clone(),
-            ],
+            "A1",
+            vec![span_random_ok, log_random_ok, missing_is_remote_bug],
         );
-        assert_eq!(matched.len(), 2);
-        assert_eq!(rem, vec![missing_is_remote_bug]);
+        assert!(java_matched.is_empty());
+        assert_eq!(java_rem.len(), 3);
     }
 
     #[test]
@@ -1146,8 +1182,14 @@ pending:
                 .unwrap_or_else(|| panic!("missing quirk '{id}'"))
         };
 
-        // Reclassified SHOULD / MAY / unspecified quirks (22)
+        // Reclassified SHOULD / MAY / unspecified quirks + W3C Level 2 RANDOM bit SHOULD quirks
         for id in [
+            "go-span-flags-random-bit",
+            "go-log-flags-random-bit",
+            "nodejs-span-flags-random-bit",
+            "nodejs-log-flags-random-bit",
+            "rust-span-flags-random-bit",
+            "rust-log-flags-random-bit",
             "go-c1-nan-sum",
             "go-c2-nan-updown",
             "nodejs-c1-nan-sum",
@@ -1178,11 +1220,12 @@ pending:
             );
         }
 
-        // Genuine normative MUST violations (10, including go-b5-{event,link}-attr-len-limit)
+        // Genuine normative MUST violations (11, including go-b5-{event,link}-attr-len-limit & python-span-flags-*)
         for id in [
             "go-b5-event-attr-len-limit",
             "go-b5-link-attr-len-limit",
             "python-span-flags-local",
+            "python-span-flags-random-local",
             "python-span-flags-remote",
             "python-b2-link-tracestate",
             "python-e4-hist-as-sum-monotonic",

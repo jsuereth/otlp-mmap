@@ -411,9 +411,9 @@ public final class MmapTracerProvider implements TracerProvider {
                             p.mmapFile.tracesLane().writeStartSpanNoAttrsFast(
                                     scopeRef, hi, lo, sid, startNs,
                                     OtelConverters.toWireSpanKind(spanKind),
-                                    OtelConverters.SPAN_FLAG_SAMPLED_LOCAL,
+                                    OtelConverters.SPAN_FLAG_ROOT_LOCAL,
                                     false, 0L, name, null);
-                            return new MmapSpan(p, scopeRef, hi, lo, sid, TraceState.getDefault());
+                            return new MmapSpan(p, scopeRef, hi, lo, sid, OtelConverters.TRACE_FLAGS_ROOT, TraceState.getDefault());
                         }
                     }
                 }
@@ -440,6 +440,7 @@ public final class MmapTracerProvider implements TracerProvider {
             long parentSpanId = 0L;
             boolean hasParent = false;
             boolean parentIsRemote = false;
+            byte traceFlags = OtelConverters.TRACE_FLAGS_ROOT;
             TraceState traceState = TraceState.getDefault();
 
             if (!noParent) {
@@ -451,6 +452,7 @@ public final class MmapTracerProvider implements TracerProvider {
                         traceIdLo = mp.traceIdLo;
                         parentSpanId = mp.spanId;
                         hasParent = true;
+                        traceFlags = mp.traceFlags;
                         traceState = mp.traceState;
                     } else if (parentSpan != null) {
                         SpanContext psc = parentSpan.getSpanContext();
@@ -462,6 +464,7 @@ public final class MmapTracerProvider implements TracerProvider {
                             parentSpanId = OtelConverters.getBigEndianLong(ps, 0);
                             hasParent = true;
                             parentIsRemote = psc.isRemote();
+                            traceFlags = (byte) (psc.getTraceFlags().asByte() & OtelConverters.TRACE_FLAGS_W3C_MASK);
                             traceState = psc.getTraceState();
                         }
                     }
@@ -480,7 +483,8 @@ public final class MmapTracerProvider implements TracerProvider {
             String traceStateStr = OtelConverters.formatTraceState(traceState);
             long startNs = startTimeNanos != 0L ? startTimeNanos : MmapConfig.currentEpochNanos();
             int wireKind = OtelConverters.toWireSpanKind(spanKind);
-            int spanFlags = OtelConverters.SPAN_FLAG_SAMPLED_LOCAL
+            int spanFlags = Byte.toUnsignedInt(traceFlags)
+                    | OtelConverters.SPAN_FLAG_HAS_IS_REMOTE
                     | (parentIsRemote ? OtelConverters.SPAN_FLAG_IS_REMOTE : 0);
 
             int maxPayload = p.mmapFile.tracesLane().maxPayloadSize();
@@ -522,18 +526,18 @@ public final class MmapTracerProvider implements TracerProvider {
                             k1, t1, o1, v1,
                             k2, t2, o2, v2,
                             k3, t3, o3, v3);
-                    return new MmapSpan(p, scopeRef, traceIdHi, traceIdLo, spanId, traceState);
+                    return new MmapSpan(p, scopeRef, traceIdHi, traceIdLo, spanId, traceFlags, traceState);
                 }
             }
 
             return startSpanSlow(p, traceIdHi, traceIdLo, spanId, hasParent, parentSpanId,
-                    traceState, traceStateStr, startNs, wireKind, spanFlags, baseSize, maxPayload);
+                    traceFlags, traceState, traceStateStr, startNs, wireKind, spanFlags, baseSize, maxPayload);
         }
 
         private Span startSpanSlow(
                 MmapTracerProvider p,
                 long traceIdHi, long traceIdLo, long spanId, boolean hasParent, long parentSpanId,
-                TraceState traceState, String traceStateStr, long startNs, int wireKind, int spanFlags, int baseSize, int maxPayload) {
+                byte traceFlags, TraceState traceState, String traceStateStr, long startNs, int wireKind, int spanFlags, int baseSize, int maxPayload) {
             byte[] traceIdBytes = new byte[16];
             OtelConverters.putBigEndianLong(traceIdBytes, 0, traceIdHi);
             OtelConverters.putBigEndianLong(traceIdBytes, 8, traceIdLo);
@@ -577,7 +581,7 @@ public final class MmapTracerProvider implements TracerProvider {
                 p.emitSplitPendingLinks(scopeRef, traceIdBytes, spanIdBytes, links);
             }
 
-            return new MmapSpan(p, scopeRef, traceIdHi, traceIdLo, spanId, traceState);
+            return new MmapSpan(p, scopeRef, traceIdHi, traceIdLo, spanId, traceFlags, traceState);
         }
     }
 
@@ -674,6 +678,7 @@ public final class MmapTracerProvider implements TracerProvider {
         final long traceIdHi;
         final long traceIdLo;
         final long spanId;
+        final byte traceFlags;
         final TraceState traceState;
 
         @SuppressWarnings("unused") // accessed via ENDED_VH
@@ -682,12 +687,13 @@ public final class MmapTracerProvider implements TracerProvider {
         private volatile StatusState status = StatusState.UNSET;
         private MmapSpanContext cachedSpanContext;
 
-        MmapSpan(MmapTracerProvider provider, int scopeRef, long traceIdHi, long traceIdLo, long spanId, TraceState traceState) {
+        MmapSpan(MmapTracerProvider provider, int scopeRef, long traceIdHi, long traceIdLo, long spanId, byte traceFlags, TraceState traceState) {
             this.provider = provider;
             this.scopeRef = scopeRef;
             this.traceIdHi = traceIdHi;
             this.traceIdLo = traceIdLo;
             this.spanId = spanId;
+            this.traceFlags = traceFlags;
             this.traceState = traceState;
         }
 
@@ -705,7 +711,10 @@ public final class MmapTracerProvider implements TracerProvider {
         }
 
         SpanContextData toSpanContextData() {
-            return new SpanContextData(traceIdBytes(), spanIdBytes(), OtelConverters.SPAN_FLAG_SAMPLED_LOCAL);
+            return new SpanContextData(
+                    traceIdBytes(),
+                    spanIdBytes(),
+                    Byte.toUnsignedInt(traceFlags) | OtelConverters.SPAN_FLAG_HAS_IS_REMOTE);
         }
 
         private void emitSingleInlineAttr(String key, byte type, String strVal, long longVal) {
@@ -1079,7 +1088,7 @@ public final class MmapTracerProvider implements TracerProvider {
         public SpanContext getSpanContext() {
             MmapSpanContext ctx = cachedSpanContext;
             if (ctx == null) {
-                ctx = new MmapSpanContext(traceIdHi, traceIdLo, spanId, traceState);
+                ctx = new MmapSpanContext(traceIdHi, traceIdLo, spanId, traceFlags, traceState);
                 cachedSpanContext = ctx;
             }
             return ctx;
@@ -1098,14 +1107,16 @@ public final class MmapTracerProvider implements TracerProvider {
         private final long traceIdHi;
         private final long traceIdLo;
         private final long spanId;
+        private final TraceFlags traceFlags;
         private final TraceState traceState;
         private String traceIdHex;
         private String spanIdHex;
 
-        MmapSpanContext(long traceIdHi, long traceIdLo, long spanId, TraceState traceState) {
+        MmapSpanContext(long traceIdHi, long traceIdLo, long spanId, byte traceFlags, TraceState traceState) {
             this.traceIdHi = traceIdHi;
             this.traceIdLo = traceIdLo;
             this.spanId = spanId;
+            this.traceFlags = TraceFlags.fromByte(traceFlags);
             this.traceState = traceState;
         }
 
@@ -1146,7 +1157,7 @@ public final class MmapTracerProvider implements TracerProvider {
 
         @Override
         public TraceFlags getTraceFlags() {
-            return TraceFlags.getSampled();
+            return traceFlags;
         }
 
         @Override
@@ -1166,7 +1177,7 @@ public final class MmapTracerProvider implements TracerProvider {
 
         @Override
         public boolean isSampled() {
-            return true;
+            return traceFlags.isSampled();
         }
 
         @Override
@@ -1176,11 +1187,12 @@ public final class MmapTracerProvider implements TracerProvider {
                 return traceIdHi == other.traceIdHi
                         && traceIdLo == other.traceIdLo
                         && spanId == other.spanId
+                        && Objects.equals(traceFlags, other.traceFlags)
                         && Objects.equals(traceState, other.traceState);
             }
             if (o instanceof SpanContext other) {
                 return !other.isRemote()
-                        && TraceFlags.getSampled().equals(other.getTraceFlags())
+                        && Objects.equals(traceFlags, other.getTraceFlags())
                         && Objects.equals(traceState, other.getTraceState())
                         && getTraceId().equals(other.getTraceId())
                         && getSpanId().equals(other.getSpanId());
@@ -1193,6 +1205,7 @@ public final class MmapTracerProvider implements TracerProvider {
             int h = Long.hashCode(traceIdHi);
             h = 31 * h + Long.hashCode(traceIdLo);
             h = 31 * h + Long.hashCode(spanId);
+            h = 31 * h + Objects.hashCode(traceFlags);
             h = 31 * h + Objects.hashCode(traceState);
             return h;
         }

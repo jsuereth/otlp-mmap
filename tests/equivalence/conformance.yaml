@@ -39,6 +39,41 @@ quirks:
   # ===========================================================================
   # Go OTel SDK v1.48.0
   # ===========================================================================
+  - id: go-span-flags-random-bit
+    language: go
+    classification: spec_optional_or_should
+    scenarios: ["*"]
+    spec_reference: "OTel Trace SDK — Random trace flag (trace/sdk.md#random-trace-flag)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
+    explanation: >-
+      Go OTel SDK v1.48.0 does not yet set the W3C Trace Context Level 2 RANDOM trace flag (0x02)
+      on newly generated random root TraceIds (emitting Span.flags = 257 = HAS_IS_REMOTE |
+      SAMPLED), whereas otlp-mmap sets RANDOM per trace/sdk.md#random-trace-flag (emitting 259 =
+      HAS_IS_REMOTE | SAMPLED | RANDOM).
+    match:
+      categories: [value_mismatch]
+      path_contains: "traces["
+      path_suffixes: [".flags"]
+      baseline_equals: "257"
+      candidate_equals: "259"
+
+  - id: go-log-flags-random-bit
+    language: go
+    classification: spec_optional_or_should
+    scenarios: ["*"]
+    spec_reference: "OTel Trace SDK — Random trace flag (trace/sdk.md#random-trace-flag)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
+    explanation: >-
+      Go OTel SDK v1.48.0 does not yet set the W3C Trace Context Level 2 RANDOM trace flag (0x02)
+      on newly generated random root TraceIds (emitting LogRecord.flags = 1), whereas otlp-mmap
+      sets RANDOM per trace/sdk.md#random-trace-flag (emitting 3 = SAMPLED | RANDOM).
+    match:
+      categories: [value_mismatch]
+      path_contains: "logs["
+      path_suffixes: [".flags"]
+      baseline_equals: "1"
+      candidate_equals: "3"
+
   - id: go-c1-nan-sum
     language: go
     classification: spec_optional_or_should
@@ -295,6 +330,41 @@ quirks:
   # ===========================================================================
   # Node.js @opentelemetry/sdk-*
   # ===========================================================================
+  - id: nodejs-span-flags-random-bit
+    language: nodejs
+    classification: spec_optional_or_should
+    scenarios: ["*"]
+    spec_reference: "OTel Trace SDK — Random trace flag (trace/sdk.md#random-trace-flag)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
+    explanation: >-
+      @opentelemetry/sdk-trace-base does not yet set the W3C Trace Context Level 2 RANDOM trace
+      flag (0x02) on newly generated random root TraceIds (emitting Span.flags = 257 =
+      HAS_IS_REMOTE | SAMPLED), whereas otlp-mmap sets RANDOM per trace/sdk.md#random-trace-flag
+      (emitting 259 = HAS_IS_REMOTE | SAMPLED | RANDOM).
+    match:
+      categories: [value_mismatch]
+      path_contains: "traces["
+      path_suffixes: [".flags"]
+      baseline_equals: "257"
+      candidate_equals: "259"
+
+  - id: nodejs-log-flags-random-bit
+    language: nodejs
+    classification: spec_optional_or_should
+    scenarios: ["*"]
+    spec_reference: "OTel Trace SDK — Random trace flag (trace/sdk.md#random-trace-flag)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
+    explanation: >-
+      @opentelemetry/sdk-trace-base does not yet set the W3C Trace Context Level 2 RANDOM trace
+      flag (0x02) on newly generated random root TraceIds (emitting LogRecord.flags = 1), whereas
+      otlp-mmap sets RANDOM per trace/sdk.md#random-trace-flag (emitting 3 = SAMPLED | RANDOM).
+    match:
+      categories: [value_mismatch]
+      path_contains: "logs["
+      path_suffixes: [".flags"]
+      baseline_equals: "1"
+      candidate_equals: "3"
+
   - id: nodejs-c1-nan-sum
     language: nodejs
     classification: spec_optional_or_should
@@ -521,14 +591,32 @@ quirks:
     explanation: >-
       OTLP Span.flags encodes the 8-bit W3C Trace Context trace-flags in bits 0-7 (SAMPLED bit 0x01
       for sampled spans); opentelemetry-sdk 1.46.1 emits Span.flags = 256 (HAS_IS_REMOTE without
-      W3C SAMPLED bit 0x01), whereas OTLP specifies 257 (HAS_IS_REMOTE | SAMPLED) for sampled
-      local/root spans.
+      W3C SAMPLED bit 0x01), whereas OTLP specifies 257 (HAS_IS_REMOTE | SAMPLED) for sampled local
+      spans whose parent did not set RANDOM.
     match:
       categories: [value_mismatch]
       path_contains: "traces["
       path_suffixes: [".flags"]
       baseline_equals: "256"
       candidate_equals: "257"
+
+  - id: python-span-flags-random-local
+    language: python
+    classification: upstream_sdk_spec_violation
+    scenarios: ["*"]
+    spec_reference: "OTLP Trace Proto — Span.flags (W3C SAMPLED | RANDOM bits 0x03; trace/sdk.md#random-trace-flag)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto"
+    explanation: >-
+      OTLP Span.flags encodes the 8-bit W3C Trace Context trace-flags in bits 0-7;
+      opentelemetry-sdk 1.46.1 OTLP span exporter emits Span.flags = 256 (HAS_IS_REMOTE without
+      low 8-bit W3C trace flags), whereas OTLP specifies 259 (HAS_IS_REMOTE | SAMPLED | RANDOM)
+      for newly generated random root spans and their children.
+    match:
+      categories: [value_mismatch]
+      path_contains: "traces["
+      path_suffixes: [".flags"]
+      baseline_equals: "256"
+      candidate_equals: "259"
 
   - id: python-span-flags-remote
     language: python
@@ -547,23 +635,6 @@ quirks:
       path_suffixes: [".flags"]
       baseline_equals: "768"
       candidate_equals: "769"
-
-  - id: python-log-flags-random-bit
-    language: python
-    classification: spec_optional_or_should
-    scenarios: ["*"]
-    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02)"
-    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
-    explanation: >-
-      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
-      trace-flag bit (0x02); Python OTel SDK 1.46.1 propagates RANDOM onto LogRecord.flags
-      (flags=3), whereas otlp-mmap currently emits W3C SAMPLED only (flags=1).
-    match:
-      categories: [value_mismatch]
-      path_contains: "logs["
-      path_suffixes: [".flags"]
-      baseline_equals: "3"
-      candidate_equals: "1"
 
   - id: python-b2-link-tracestate
     language: python
@@ -738,57 +809,6 @@ quirks:
   # ===========================================================================
   # Java opentelemetry-sdk 1.67.0
   # ===========================================================================
-  - id: java-span-flags-random-local
-    language: java
-    classification: spec_optional_or_should
-    scenarios: ["*"]
-    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02)"
-    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
-    explanation: >-
-      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
-      trace-flag bit (0x02); Java OTel SDK 1.67.0 sets RANDOM on locally sampled spans (flags=259),
-      whereas otlp-mmap currently emits 257 (HAS_IS_REMOTE | SAMPLED).
-    match:
-      categories: [value_mismatch]
-      path_contains: "traces["
-      path_suffixes: [".flags"]
-      baseline_equals: "259"
-      candidate_equals: "257"
-
-  - id: java-span-flags-random-remote
-    language: java
-    classification: spec_optional_or_should
-    scenarios: ["*"]
-    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02 with remote parent)"
-    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
-    explanation: >-
-      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
-      trace-flag bit (0x02); Java OTel SDK 1.67.0 propagates RANDOM on remote-parent spans
-      (flags=771), whereas otlp-mmap currently emits 769 (HAS_IS_REMOTE | IS_REMOTE | SAMPLED).
-    match:
-      categories: [value_mismatch]
-      path_contains: "traces["
-      path_suffixes: [".flags"]
-      baseline_equals: "771"
-      candidate_equals: "769"
-
-  - id: java-log-flags-random-bit
-    language: java
-    classification: spec_optional_or_should
-    scenarios: ["*"]
-    spec_reference: "OTel Trace SDK & W3C Trace Context Level 2 — Random trace flag (0x02)"
-    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
-    explanation: >-
-      OTel Trace SDK specifies root span contexts SHOULD set the W3C Trace Context Level 2 RANDOM
-      trace-flag bit (0x02); Java OTel SDK 1.67.0 propagates RANDOM onto LogRecord.flags (flags=3),
-      whereas otlp-mmap currently emits W3C SAMPLED only (flags=1).
-    match:
-      categories: [value_mismatch]
-      path_contains: "logs["
-      path_suffixes: [".flags"]
-      baseline_equals: "3"
-      candidate_equals: "1"
-
   - id: java-c4-non-finite-hist
     language: java
     classification: spec_optional_or_should
@@ -900,6 +920,41 @@ quirks:
   # ===========================================================================
   # Rust opentelemetry_sdk 0.33.1
   # ===========================================================================
+  - id: rust-span-flags-random-bit
+    language: rust
+    classification: spec_optional_or_should
+    scenarios: ["*"]
+    spec_reference: "OTel Trace SDK — Random trace flag (trace/sdk.md#random-trace-flag)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
+    explanation: >-
+      opentelemetry_sdk 0.33.1 does not yet set the W3C Trace Context Level 2 RANDOM trace flag
+      (0x02) on newly generated random root TraceIds (emitting Span.flags = 257 = HAS_IS_REMOTE |
+      SAMPLED), whereas otlp-mmap sets RANDOM per trace/sdk.md#random-trace-flag (emitting 259 =
+      HAS_IS_REMOTE | SAMPLED | RANDOM).
+    match:
+      categories: [value_mismatch]
+      path_contains: "traces["
+      path_suffixes: [".flags"]
+      baseline_equals: "257"
+      candidate_equals: "259"
+
+  - id: rust-log-flags-random-bit
+    language: rust
+    classification: spec_optional_or_should
+    scenarios: ["*"]
+    spec_reference: "OTel Trace SDK — Random trace flag (trace/sdk.md#random-trace-flag)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#random-trace-flag"
+    explanation: >-
+      opentelemetry_sdk 0.33.1 does not yet set the W3C Trace Context Level 2 RANDOM trace flag
+      (0x02) on newly generated random root TraceIds (emitting LogRecord.flags = 1), whereas
+      otlp-mmap sets RANDOM per trace/sdk.md#random-trace-flag (emitting 3 = SAMPLED | RANDOM).
+    match:
+      categories: [value_mismatch]
+      path_contains: "logs["
+      path_suffixes: [".flags"]
+      baseline_equals: "1"
+      candidate_equals: "3"
+
   - id: rust-b2-exception-type
     language: rust
     classification: spec_optional_or_should
