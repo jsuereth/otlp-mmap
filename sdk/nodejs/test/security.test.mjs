@@ -1020,4 +1020,111 @@ describe('Security Regression Suite (N-01 .. N-11)', () => {
         assert.ok(strings.size > 0);
       }));
   });
+
+  // ==========================================================================
+  // Multi-byte UTF-8 boundary preservation across all N-API stack-buffer fast paths
+  // ==========================================================================
+  describe('N-API UTF-8 stack-buffer boundary handling', () => {
+    it('never silently truncates 2/3/4-byte UTF-8 chars at 256B and 512B stack-buffer boundaries', () =>
+      withTempDir((dir) => {
+        const file = join(dir, 'utf8-boundaries.otlp');
+        const w = new native.MmapWriter({ path: file, preset: 'light' });
+        const scopeRef = w.internScope({ resourceRef: 0, name: 'utf8-scope' });
+        const traceId = Buffer.alloc(16, 1);
+        const spanId = Buffer.alloc(8, 2);
+
+        const suffixes = [
+          { ch: 'é', bytes: 2 },
+          { ch: '€', bytes: 3 },
+          { ch: '🚀', bytes: 4 },
+        ];
+
+        // 1. intern_js_string (char stack_buf[256]): exercise total UTF-8 byte lengths 251..257
+        const internedCases = [];
+        for (const { ch, bytes } of suffixes) {
+          for (let totalBytes = 251; totalBytes <= 257; totalBytes += 1) {
+            const s = 'a'.repeat(totalBytes - bytes) + ch;
+            assert.equal(Buffer.byteLength(s, 'utf8'), totalBytes);
+            const ref = w.internString(s);
+            assert.ok(ref > 0);
+            internedCases.push({ ref, expected: s });
+          }
+        }
+
+        // 2. write_js_lp_str (span name), encode_js_any_value_direct (log body),
+        //    and encode_js_tlv_attr_direct (inline string attr): char stack_buf[512], lengths 507..513
+        const lpExpected = [];
+        const bodyExpected = [];
+        const attrExpected = [];
+        for (const { ch, bytes } of suffixes) {
+          for (let totalBytes = 507; totalBytes <= 513; totalBytes += 1) {
+            const s = 'b'.repeat(totalBytes - bytes) + ch;
+            assert.equal(Buffer.byteLength(s, 'utf8'), totalBytes);
+            lpExpected.push(s);
+            bodyExpected.push(s);
+            attrExpected.push(s);
+
+            const stSpan = w.writeSpanEvent({
+              eventKind: SpanEventKind.START_SPAN,
+              scopeRef,
+              traceId,
+              spanId,
+              timeUnixNano: 1000n,
+              spanKind: 1,
+              name: s,
+              attributes: { utf8Val: s },
+            });
+            assert.equal(stSpan, WriteStatus.Ok);
+
+            const stLog = w.writeLogEvent({
+              scopeRef,
+              timeUnixNano: 2000n,
+              severityNumber: 9,
+              severityText: s,
+              body: s,
+              attributes: { logUtf8: s },
+            });
+            assert.equal(stLog, WriteStatus.Ok);
+          }
+        }
+
+        w.shutdown();
+
+        const snap = native.drainMmapFile(file, true);
+        const dictStrings = new Map(
+          snap.dictEntries.filter((e) => e.kind === DictKind.STRING).map((e) => [e.ref, e.value]),
+        );
+
+        for (const { ref, expected } of internedCases) {
+          assert.equal(
+            dictStrings.get(ref),
+            expected,
+            `intern_js_string truncated UTF-8 string of length ${Buffer.byteLength(expected, 'utf8')}`,
+          );
+        }
+
+        const spans = snap.tracesFrames.map((f) => native.decodeSpanEventFrame(f.rawFrame));
+        assert.equal(spans.length, lpExpected.length);
+        for (let i = 0; i < spans.length; i += 1) {
+          assert.equal(spans[i].name, lpExpected[i], `write_js_lp_str (span name) mismatch at ${i}`);
+          assert.equal(
+            spans[i].attributes[0].value,
+            attrExpected[i],
+            `encode_js_tlv_attr_direct (span attr) mismatch at ${i}`,
+          );
+        }
+
+        const logs = snap.logsFrames.map((f) => native.decodeLogEventFrame(f.rawFrame));
+        assert.equal(logs.length, bodyExpected.length);
+        for (let i = 0; i < logs.length; i += 1) {
+          assert.equal(logs[i].severityText, lpExpected[i], `write_js_lp_str (log severityText) mismatch at ${i}`);
+          assert.equal(logs[i].body, bodyExpected[i], `encode_js_any_value_direct (log body) mismatch at ${i}`);
+          assert.equal(
+            logs[i].attributes[0].value,
+            attrExpected[i],
+            `encode_js_tlv_attr_direct (log attr) mismatch at ${i}`,
+          );
+        }
+      }));
+  });
 });

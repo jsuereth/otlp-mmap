@@ -330,7 +330,10 @@ inline uint32_t intern_js_string(MmapWriter* writer, napi_env env, napi_value v)
     size_t copied = 0;
     check_napi(env, napi_get_value_string_utf8(env, v, stack_buf, sizeof(stack_buf), &copied),
                "Expected string");
-    if (copied < sizeof(stack_buf) - 1) {
+    // N-API never splits a multi-byte UTF-8 sequence (up to 4 bytes) at the end of `stack_buf`.
+    // Therefore `copied` is guaranteed untruncated iff at least 4 payload bytes + 1 NUL byte
+    // remained unused (`copied < sizeof(stack_buf) - 4`). Otherwise fall back to exact length.
+    if (copied < sizeof(stack_buf) - 4) {
         if (copied == 0) return 0;
         return writer->intern_string(std::string_view(stack_buf, copied));
     }
@@ -343,7 +346,8 @@ inline void write_js_lp_str(ByteWriter& w, napi_env env, napi_value v) {
     size_t copied = 0;
     check_napi(env, napi_get_value_string_utf8(env, v, stack_buf, sizeof(stack_buf), &copied),
                "Expected string");
-    if (copied < sizeof(stack_buf) - 1) {
+    // Require >= 4 unused payload bytes + NUL so a trailing 2/3/4-byte UTF-8 char cannot be dropped.
+    if (copied < sizeof(stack_buf) - 4) {
         w.write_u16(static_cast<uint16_t>(copied));
         if (copied > 0) {
             w.write_bytes(reinterpret_cast<const uint8_t*>(stack_buf), copied);
@@ -673,7 +677,8 @@ inline void encode_js_any_value_direct(ByteWriter& w, napi_env env, napi_value v
         size_t copied = 0;
         check_napi(env, napi_get_value_string_utf8(env, v, stack_buf, sizeof(stack_buf), &copied),
                    "Expected string");
-        if (copied < sizeof(stack_buf) - 1) {
+        // Require >= 4 unused payload bytes + NUL so a trailing 2/3/4-byte UTF-8 char cannot be dropped.
+        if (copied < sizeof(stack_buf) - 4) {
             if (copied <= 255) {
                 w.write_u8(static_cast<uint8_t>(ValKind::STRING | TAG_SHORT_LEN));
                 w.write_u8(static_cast<uint8_t>(copied));
@@ -788,7 +793,8 @@ inline void encode_js_tlv_attr_direct(ByteWriter& w, napi_env env, uint64_t key_
         size_t copied = 0;
         check_napi(env, napi_get_value_string_utf8(env, val, stack_buf, sizeof(stack_buf), &copied),
                    "Expected string");
-        if (copied < sizeof(stack_buf) - 1) {
+        // Require >= 4 unused payload bytes + NUL so a trailing 2/3/4-byte UTF-8 char cannot be dropped.
+        if (copied < sizeof(stack_buf) - 4) {
             if (copied <= 255) {
                 w.write_u8(static_cast<uint8_t>(ValKind::STRING | key_flag | TAG_SHORT_LEN));
                 write_key();
