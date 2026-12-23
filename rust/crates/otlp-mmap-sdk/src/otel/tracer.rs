@@ -51,6 +51,13 @@ pub struct OtlpMmapTracer {
     scope_ref: u32,
 }
 
+/// W3C Trace Context Level 2 `SAMPLED` trace flag bit (`0x01`).
+const TRACE_FLAG_SAMPLED: u8 = 0x01;
+/// W3C Trace Context Level 2 `RANDOM` trace flag bit (`0x02`).
+const TRACE_FLAG_RANDOM: u8 = 0x02;
+/// Mask of recognized W3C Trace Context Level 2 trace flags (`SAMPLED | RANDOM`).
+const TRACE_FLAGS_W3C_MASK: u8 = TRACE_FLAG_SAMPLED | TRACE_FLAG_RANDOM;
+
 fn map_span_kind(kind: Option<OtelSpanKind>) -> u8 {
     match kind.unwrap_or(OtelSpanKind::Internal) {
         OtelSpanKind::Internal => 1,
@@ -118,20 +125,31 @@ impl OtelTracer for OtlpMmapTracer {
             .map(|p| p.trace_state().clone())
             .unwrap_or(TraceState::NONE);
 
-        let sc = OtelSpanContext::new(
-            TraceId::from_bytes(trace_id_bytes),
-            SpanId::from_bytes(span_id_bytes),
-            TraceFlags::SAMPLED,
-            false,
-            trace_state,
-        );
-
         let closed = self.inner.is_closed() || Context::is_current_telemetry_suppressed();
         if shed {
             self.inner.writer.record_shed(SignalKind::Traces, 64);
         }
 
         let recording = !closed && !shed;
+        let raw_trace_flags = match &parent_sc {
+            Some(p) => p.trace_flags().to_u8() & TRACE_FLAGS_W3C_MASK,
+            None => TRACE_FLAGS_W3C_MASK,
+        };
+        // OTel Trace SDK spec forbids Sampled=true with IsRecording=false.
+        let effective_trace_flags = if recording {
+            raw_trace_flags
+        } else {
+            raw_trace_flags & !TRACE_FLAG_SAMPLED
+        };
+
+        let sc = OtelSpanContext::new(
+            TraceId::from_bytes(trace_id_bytes),
+            SpanId::from_bytes(span_id_bytes),
+            TraceFlags::new(effective_trace_flags),
+            false,
+            trace_state,
+        );
+
         let span = OtlpMmapSpan {
             inner: Arc::clone(&self.inner),
             scope_ref: self.scope_ref,

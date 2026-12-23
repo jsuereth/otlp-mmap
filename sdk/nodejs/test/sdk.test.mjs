@@ -822,6 +822,19 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
         isRemote: true,
       });
 
+      const unsampledRandomRemoteParentCtx = otelTrace.setSpanContext(ROOT_CONTEXT, {
+        traceId: '2122232425262728292a2b2c2d2e2f30',
+        spanId: '2122232425262728',
+        traceFlags: 0x02,
+        isRemote: true,
+      });
+      const sampledRandomRemoteParentCtx = otelTrace.setSpanContext(ROOT_CONTEXT, {
+        traceId: '3132333435363738393a3b3c3d3e3f40',
+        spanId: '3132333435363738',
+        traceFlags: 0x03,
+        isRemote: true,
+      });
+
       const fromRemote = tracer.startSpan('from-remote-parent', { kind: SpanKind.SERVER }, remoteParentCtx);
       const fromLocal = tracer.startSpan(
         'from-local-parent',
@@ -833,13 +846,39 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
         { kind: SpanKind.SERVER },
         unsampledRemoteParentCtx,
       );
+      const fromUnsampledRandomRemote = tracer.startSpan(
+        'from-unsampled-random-remote',
+        { kind: SpanKind.SERVER },
+        unsampledRandomRemoteParentCtx,
+      );
+      const fromSampledRandomRemote = tracer.startSpan(
+        'from-sampled-random-remote',
+        { kind: SpanKind.SERVER },
+        sampledRandomRemoteParentCtx,
+      );
       const newRoot = tracer.startSpan(
         'new-root-ignores-remote',
         { kind: SpanKind.INTERNAL, root: true },
         remoteParentCtx,
       );
+      const childOfNewRoot = tracer.startSpan(
+        'child-of-new-root',
+        { kind: SpanKind.INTERNAL },
+        otelTrace.setSpan(ROOT_CONTEXT, newRoot),
+      );
 
+      assert.equal(fromRemote.spanContext().traceFlags, 0x01);
+      assert.equal(fromLocal.spanContext().traceFlags, 0x01);
+      assert.equal(fromUnsampledRemote.spanContext().traceFlags, 0x00);
+      assert.equal(fromUnsampledRandomRemote.spanContext().traceFlags, 0x02);
+      assert.equal(fromSampledRandomRemote.spanContext().traceFlags, 0x03);
+      assert.equal(newRoot.spanContext().traceFlags, 0x03);
+      assert.equal(childOfNewRoot.spanContext().traceFlags, 0x03);
+
+      childOfNewRoot.end();
       newRoot.end();
+      fromSampledRandomRemote.end();
+      fromUnsampledRandomRemote.end();
       fromUnsampledRemote.end();
       fromLocal.end();
       fromRemote.end();
@@ -857,7 +896,10 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
       assert.equal(flagsByName.get('from-remote-parent'), 0x301); // HAS_IS_REMOTE | IS_REMOTE | SAMPLED (769)
       assert.equal(flagsByName.get('from-local-parent'), 0x101); // HAS_IS_REMOTE | SAMPLED (257)
       assert.equal(flagsByName.get('from-unsampled-remote'), 0x300); // HAS_IS_REMOTE | IS_REMOTE (768)
-      assert.equal(flagsByName.get('new-root-ignores-remote'), 0x101); // HAS_IS_REMOTE | SAMPLED (257)
+      assert.equal(flagsByName.get('from-unsampled-random-remote'), 0x302); // HAS_IS_REMOTE | IS_REMOTE | RANDOM (770)
+      assert.equal(flagsByName.get('from-sampled-random-remote'), 0x303); // HAS_IS_REMOTE | IS_REMOTE | SAMPLED | RANDOM (771)
+      assert.equal(flagsByName.get('new-root-ignores-remote'), 0x103); // HAS_IS_REMOTE | SAMPLED | RANDOM (259)
+      assert.equal(flagsByName.get('child-of-new-root'), 0x103); // HAS_IS_REMOTE | SAMPLED | RANDOM (259)
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -24,6 +24,8 @@ import type { OtlpMmapClient } from './client.js';
 import { native, SpanEventKind, type NativeLinkInput } from './native.js';
 import { hexToFixedBytes, spanContextHexToIdBuf24, timeInputToUnixNanoOpt } from './types.js';
 
+const TRACE_FLAG_RANDOM = 0x02;
+const TRACE_FLAGS_W3C_MASK = TraceFlags.SAMPLED | TRACE_FLAG_RANDOM;
 const SPAN_FLAG_HAS_IS_REMOTE = 0x100;
 const SPAN_FLAG_IS_REMOTE = 0x200;
 
@@ -103,20 +105,20 @@ export class MmapSpan implements Span {
     this.scopeRef = scopeRef;
 
     let parentIdBuf: Buffer | undefined;
-    let traceFlags: number = TraceFlags.SAMPLED;
+    let traceFlags: number = TRACE_FLAGS_W3C_MASK;
     let traceState: TraceState | undefined;
     let parentIsRemote = false;
 
     if (!options?.root && parentSpan !== undefined) {
       if (parentSpan instanceof MmapSpan) {
         parentIdBuf = parentSpan._idBuf;
-        traceFlags = parentSpan._traceFlags;
+        traceFlags = parentSpan._traceFlags & TRACE_FLAGS_W3C_MASK;
         traceState = parentSpan._traceState;
       } else {
         const parentSpanCtx = parentSpan.spanContext();
         if (otelTrace.isSpanContextValid(parentSpanCtx)) {
           parentIdBuf = spanContextHexToIdBuf24(parentSpanCtx.traceId, parentSpanCtx.spanId);
-          traceFlags = parentSpanCtx.traceFlags;
+          traceFlags = (parentSpanCtx.traceFlags ?? 0) & TRACE_FLAGS_W3C_MASK;
           traceState = parentSpanCtx.traceState;
           parentIsRemote = parentSpanCtx.isRemote === true;
         }
@@ -128,7 +130,7 @@ export class MmapSpan implements Span {
 
     // OTLP Span.flags bit 8 (0x100) = HAS_IS_REMOTE, bit 9 (0x200) = parent IS_REMOTE
     const wireFlags =
-      (traceFlags & 0xff) | SPAN_FLAG_HAS_IS_REMOTE | (parentIsRemote ? SPAN_FLAG_IS_REMOTE : 0);
+      traceFlags | SPAN_FLAG_HAS_IS_REMOTE | (parentIsRemote ? SPAN_FLAG_IS_REMOTE : 0);
     const startTimeNs =
       options?.startTime !== undefined ? timeInputToUnixNanoOpt(options.startTime) : undefined;
     const traceStateStr = traceState?.serialize();

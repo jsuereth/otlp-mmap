@@ -26,9 +26,13 @@ import java.util.concurrent.ThreadLocalRandom;
 final class OtelConverters {
 
     private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
-    private static final int SPAN_FLAG_HAS_IS_REMOTE = 0x100;
+    static final int TRACE_FLAG_SAMPLED = 0x01;
+    static final int TRACE_FLAG_RANDOM = 0x02;
+    static final int TRACE_FLAGS_W3C_MASK = TRACE_FLAG_SAMPLED | TRACE_FLAG_RANDOM;
+    static final byte TRACE_FLAGS_ROOT = (byte) TRACE_FLAGS_W3C_MASK;
+    static final int SPAN_FLAG_HAS_IS_REMOTE = 0x100;
     static final int SPAN_FLAG_IS_REMOTE = 0x200;
-    static final int SPAN_FLAG_SAMPLED_LOCAL = 0x01 | SPAN_FLAG_HAS_IS_REMOTE;
+    static final int SPAN_FLAG_ROOT_LOCAL = TRACE_FLAGS_W3C_MASK | SPAN_FLAG_HAS_IS_REMOTE;
 
     private OtelConverters() {}
 

@@ -354,7 +354,7 @@ class OpenTelemetryApiTest {
                     .startSpan();
             remoteSlow.end();
 
-            // Root span without parent -> flags = 0x101 (257)
+            // Root span without parent -> flags = 0x103 (259 = HAS_IS_REMOTE | SAMPLED | RANDOM)
             Span root = tracer.spanBuilder("root.span").startSpan();
             root.end();
 
@@ -366,7 +366,112 @@ class OpenTelemetryApiTest {
             assertEquals(0x301, starts.stream().filter(s -> s.name().equals("remote.fast")).findFirst().orElseThrow().flags());
             assertEquals(0x301, starts.stream().filter(s -> s.name().equals("remote.slow")).findFirst().orElseThrow().flags());
             assertEquals(0x101, starts.stream().filter(s -> s.name().equals("local.child")).findFirst().orElseThrow().flags());
-            assertEquals(0x101, starts.stream().filter(s -> s.name().equals("root.span")).findFirst().orElseThrow().flags());
+            assertEquals(0x103, starts.stream().filter(s -> s.name().equals("root.span")).findFirst().orElseThrow().flags());
+        }
+    }
+
+    @Test
+    void w3cTraceFlagsRandomRootAndParentPropagation(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("w3c_trace_flags.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file).serviceName("w3c-flags-test").build()) {
+            Tracer tracer = otel.getTracer("w3c.flags.test");
+
+            // 1. Root span (no parent, fast path) -> 0x03 (SAMPLED | RANDOM), wire 0x103
+            Span root = tracer.spanBuilder("root.random").startSpan();
+            assertEquals((byte) 0x03, root.getSpanContext().getTraceFlags().asByte());
+            assertTrue(root.getSpanContext().isSampled());
+
+            // Child of root (MmapSpan parent with 0x03) -> inherits 0x03, wire 0x103
+            Span childOfRoot = tracer.spanBuilder("child.of.root.0x03")
+                    .setParent(Context.root().with(root))
+                    .startSpan();
+            assertEquals((byte) 0x03, childOfRoot.getSpanContext().getTraceFlags().asByte());
+            childOfRoot.end();
+
+            // Log inside root span carries 8-bit W3C trace flags = 0x03
+            otel.getLogsBridge().get("w3c.flags.logs").logRecordBuilder()
+                    .setContext(Context.root().with(root))
+                    .setBody("in-root")
+                    .emit();
+            root.end();
+
+            // 2. Child of valid sampled local parent without RANDOM (0x01) -> 0x01, wire 0x101
+            SpanContext sampled01 = SpanContext.create(
+                    "01010101010101010101010101010101",
+                    "0101010101010101",
+                    TraceFlags.fromByte((byte) 0x01),
+                    TraceState.getDefault());
+            Span childLocal01 = tracer.spanBuilder("child.local.0x01")
+                    .setParent(Context.root().with(Span.wrap(sampled01)))
+                    .startSpan();
+            assertEquals((byte) 0x01, childLocal01.getSpanContext().getTraceFlags().asByte());
+            childLocal01.end();
+
+            // 3. Child of valid sampled+random remote parent (0x03) -> 0x03, wire 0x303
+            SpanContext remote03 = SpanContext.createFromRemoteParent(
+                    "02020202020202020202020202020202",
+                    "0202020202020202",
+                    TraceFlags.fromByte((byte) 0x03),
+                    TraceState.getDefault());
+            Span childRemote03 = tracer.spanBuilder("child.remote.0x03")
+                    .setParent(Context.root().with(Span.wrap(remote03)))
+                    .startSpan();
+            assertEquals((byte) 0x03, childRemote03.getSpanContext().getTraceFlags().asByte());
+            childRemote03.end();
+
+            // 4. Child of valid unsampled parents (0x00 and 0x02) -> MUST NOT force SAMPLED (0x01)
+            SpanContext unsampledLocal00 = SpanContext.create(
+                    "03030303030303030303030303030303",
+                    "0303030303030303",
+                    TraceFlags.fromByte((byte) 0x00),
+                    TraceState.getDefault());
+            Span childLocal00 = tracer.spanBuilder("child.local.0x00")
+                    .setParent(Context.root().with(Span.wrap(unsampledLocal00)))
+                    .startSpan();
+            assertEquals((byte) 0x00, childLocal00.getSpanContext().getTraceFlags().asByte());
+            assertFalse(childLocal00.getSpanContext().isSampled());
+            otel.getLogsBridge().get("w3c.flags.logs").logRecordBuilder()
+                    .setContext(Context.root().with(childLocal00))
+                    .setBody("in-unsampled")
+                    .emit();
+            childLocal00.end();
+
+            SpanContext unsampledRemote02 = SpanContext.createFromRemoteParent(
+                    "04040404040404040404040404040404",
+                    "0404040404040404",
+                    TraceFlags.fromByte((byte) 0x02),
+                    TraceState.getDefault());
+            Span childRemote02 = tracer.spanBuilder("child.remote.0x02")
+                    .setParent(Context.root().with(Span.wrap(unsampledRemote02)))
+                    .startSpan();
+            assertEquals((byte) 0x02, childRemote02.getSpanContext().getTraceFlags().asByte());
+            assertFalse(childRemote02.getSpanContext().isSampled());
+            childRemote02.end();
+
+            // 5. Explicit setNoParent() ignores unsampled parent -> root 0x03, wire 0x103
+            Span explicitRoot = tracer.spanBuilder("explicit.root")
+                    .setParent(Context.root().with(Span.wrap(unsampledLocal00)))
+                    .setNoParent()
+                    .startSpan();
+            assertEquals((byte) 0x03, explicitRoot.getSpanContext().getTraceFlags().asByte());
+            explicitRoot.end();
+
+            List<Codec01.StartSpan> starts = drainSpanEvents(otel.mmapFile()).stream()
+                    .filter(Codec01.StartSpan.class::isInstance)
+                    .map(Codec01.StartSpan.class::cast)
+                    .toList();
+            assertEquals(0x103, starts.stream().filter(s -> s.name().equals("root.random")).findFirst().orElseThrow().flags());
+            assertEquals(0x103, starts.stream().filter(s -> s.name().equals("child.of.root.0x03")).findFirst().orElseThrow().flags());
+            assertEquals(0x101, starts.stream().filter(s -> s.name().equals("child.local.0x01")).findFirst().orElseThrow().flags());
+            assertEquals(0x303, starts.stream().filter(s -> s.name().equals("child.remote.0x03")).findFirst().orElseThrow().flags());
+            assertEquals(0x100, starts.stream().filter(s -> s.name().equals("child.local.0x00")).findFirst().orElseThrow().flags());
+            assertEquals(0x302, starts.stream().filter(s -> s.name().equals("child.remote.0x02")).findFirst().orElseThrow().flags());
+            assertEquals(0x103, starts.stream().filter(s -> s.name().equals("explicit.root")).findFirst().orElseThrow().flags());
+
+            List<Codec01.LogEvent> logs = drainLogEvents(otel.mmapFile());
+            assertEquals(2, logs.size());
+            assertEquals(0x03, logs.get(0).spanContext().flags());
+            assertEquals(0x00, logs.get(1).spanContext().flags());
         }
     }
 

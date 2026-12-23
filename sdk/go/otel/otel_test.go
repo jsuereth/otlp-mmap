@@ -369,8 +369,110 @@ func TestRemoteParentSetsIsRemoteSpanFlag(t *testing.T) {
 	if got := flagsByName["from-local-parent"]; got != 0x101 {
 		t.Fatalf("from-local-parent flags = 0x%x, want 0x101 (HAS_IS_REMOTE | SAMPLED)", got)
 	}
-	if got := flagsByName["new-root-ignores-remote"]; got != 0x101 {
-		t.Fatalf("new-root-ignores-remote flags = 0x%x, want 0x101 (HAS_IS_REMOTE | SAMPLED)", got)
+	if got := flagsByName["new-root-ignores-remote"]; got != 0x103 {
+		t.Fatalf("new-root-ignores-remote flags = 0x%x, want 0x103 (HAS_IS_REMOTE | SAMPLED | RANDOM)", got)
+	}
+}
+
+func TestW3CTraceFlagsRandomRootAndParentPropagation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w3c-trace-flags.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	tr := p.TracerProvider().Tracer("test.w3c.flags")
+
+	// 1. Root span with freshly generated random TraceID -> 0x03 (SAMPLED | RANDOM), wire 0x103.
+	rootCtx, root := tr.Start(context.Background(), "root.random")
+	if got := root.SpanContext().TraceFlags(); got != 0x03 {
+		t.Fatalf("root TraceFlags = 0x%02x, want 0x03", got)
+	}
+	_, childOfRoot := tr.Start(rootCtx, "child.of.root.0x03")
+	if got := childOfRoot.SpanContext().TraceFlags(); got != 0x03 {
+		t.Fatalf("child of root TraceFlags = 0x%02x, want 0x03", got)
+	}
+	childOfRoot.End()
+	root.End()
+
+	// 2. Child of valid sampled parent WITHOUT RANDOM (0x01) -> inherits 0x01 (does not fabricate 0x02).
+	sampledParent01 := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+		SpanID:     trace.SpanID{1, 1, 1, 1, 1, 1, 1, 1},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     false,
+	})
+	_, childLocal01 := tr.Start(trace.ContextWithSpanContext(context.Background(), sampledParent01), "child.local.0x01")
+	if got := childLocal01.SpanContext().TraceFlags(); got != 0x01 {
+		t.Fatalf("child.local.0x01 TraceFlags = 0x%02x, want 0x01", got)
+	}
+	childLocal01.End()
+
+	// 3. Child of valid sampled+random remote parent (0x03) -> inherits 0x03, wire 0x303.
+	remoteSampledRandom := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
+		SpanID:     trace.SpanID{2, 2, 2, 2, 2, 2, 2, 2},
+		TraceFlags: trace.TraceFlags(0x03),
+		Remote:     true,
+	})
+	_, childRemote03 := tr.Start(trace.ContextWithRemoteSpanContext(context.Background(), remoteSampledRandom), "child.remote.0x03")
+	if got := childRemote03.SpanContext().TraceFlags(); got != 0x03 {
+		t.Fatalf("child.remote.0x03 TraceFlags = 0x%02x, want 0x03", got)
+	}
+	childRemote03.End()
+
+	// 4. Child of valid unsampled parents (0x00 and 0x02) -> MUST NOT force SAMPLED (0x01).
+	unsampledLocal00 := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3},
+		SpanID:     trace.SpanID{3, 3, 3, 3, 3, 3, 3, 3},
+		TraceFlags: 0x00,
+		Remote:     false,
+	})
+	_, childLocal00 := tr.Start(trace.ContextWithSpanContext(context.Background(), unsampledLocal00), "child.local.0x00")
+	if got := childLocal00.SpanContext().TraceFlags(); got != 0x00 || childLocal00.SpanContext().IsSampled() {
+		t.Fatalf("child.local.0x00 TraceFlags = 0x%02x (IsSampled=%v), want 0x00", got, childLocal00.SpanContext().IsSampled())
+	}
+	childLocal00.End()
+
+	unsampledRemote02 := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4},
+		SpanID:     trace.SpanID{4, 4, 4, 4, 4, 4, 4, 4},
+		TraceFlags: trace.TraceFlags(0x02),
+		Remote:     true,
+	})
+	_, childRemote02 := tr.Start(trace.ContextWithRemoteSpanContext(context.Background(), unsampledRemote02), "child.remote.0x02")
+	if got := childRemote02.SpanContext().TraceFlags(); got != 0x02 || childRemote02.SpanContext().IsSampled() {
+		t.Fatalf("child.remote.0x02 TraceFlags = 0x%02x (IsSampled=%v), want 0x02", got, childRemote02.SpanContext().IsSampled())
+	}
+	childRemote02.End()
+
+	flagsByName := map[string]uint32{}
+	_, err = p.Writer().DrainAllTraces(func(f mmap.Frame) error {
+		ev, err := mmap.DecodeSpanEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		if ev.EventKind == mmap.SpanEventStart {
+			flagsByName[ev.Name] = ev.Flags
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllTraces: %v", err)
+	}
+	want := map[string]uint32{
+		"root.random":        0x103,
+		"child.of.root.0x03": 0x103,
+		"child.local.0x01":   0x101,
+		"child.remote.0x03":  0x303,
+		"child.local.0x00":   0x100,
+		"child.remote.0x02":  0x302,
+	}
+	for name, w := range want {
+		if got := flagsByName[name]; got != w {
+			t.Fatalf("%s wire flags = 0x%x, want 0x%x", name, got, w)
+		}
 	}
 }
 

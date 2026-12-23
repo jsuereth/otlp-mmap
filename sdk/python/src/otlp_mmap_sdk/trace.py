@@ -30,6 +30,9 @@ _MAX_CACHED_TRACERS = 4096
 _MAX_STACKTRACE_CHARS = 1024
 _MAX_EXCEPTION_MESSAGE_CHARS = 512
 _TRUNCATION_MARKER = "\n... (truncated) ...\n"
+_TRACE_FLAG_SAMPLED = int(TraceFlags.SAMPLED)
+_TRACE_FLAG_RANDOM = 0x02
+_TRACE_FLAGS_W3C_MASK = _TRACE_FLAG_SAMPLED | _TRACE_FLAG_RANDOM
 
 _SPAN_KIND_TO_WIRE: dict[SpanKind, int] = {
     SpanKind.INTERNAL: 1,
@@ -401,14 +404,16 @@ class MmapTracer(Tracer):
             trace_id: int | None = parent_ctx.trace_id
             parent_span_id: int | None = parent_ctx.span_id
             trace_state = parent_ctx.trace_state
-            flags = int(TraceFlags.SAMPLED) | (1 << 8)
+            raw_trace_flags = int(parent_ctx.trace_flags) & _TRACE_FLAGS_W3C_MASK
+            flags = raw_trace_flags | (1 << 8)
             if parent_ctx.is_remote:
                 flags |= 1 << 9
         else:
             trace_id = None
             parent_span_id = None
             trace_state = TraceState()
-            flags = int(TraceFlags.SAMPLED) | (1 << 8)
+            raw_trace_flags = _TRACE_FLAGS_W3C_MASK
+            flags = raw_trace_flags | (1 << 8)
 
         scope_ref, writer_epoch = self._resolve_scope_ref()
         if scope_ref <= 0:
@@ -418,7 +423,7 @@ class MmapTracer(Tracer):
                 trace_id=tid,
                 span_id=sid,
                 is_remote=False,
-                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                trace_flags=TraceFlags(raw_trace_flags & ~_TRACE_FLAG_SAMPLED),
                 trace_state=trace_state,
             )
             return MmapSpan(
@@ -451,7 +456,7 @@ class MmapTracer(Tracer):
             trace_id=tid,
             span_id=sid,
             is_remote=False,
-            trace_flags=TraceFlags(TraceFlags.SAMPLED),
+            trace_flags=TraceFlags(raw_trace_flags),
             trace_state=trace_state,
         )
         span = MmapSpan(
