@@ -13,9 +13,11 @@ from pathlib import Path
 import otlp_mmap_pybindings as native
 import pytest
 from opentelemetry import trace
+from opentelemetry.context import Context
 from opentelemetry.metrics import CallbackOptions, Observation
 from opentelemetry.trace import (
     Link,
+    NonRecordingSpan,
     SpanContext,
     SpanKind,
     Status,
@@ -1044,3 +1046,107 @@ def test_record_exception_emits_exception_escaped(tmp_path: Path) -> None:
     assert exc_events[1]["attributes"]["exception.type"] == "ValueError"
     assert exc_events[1]["attributes"]["exception.message"] == "escaped-err"
     assert exc_events[1]["attributes"]["exception.escaped"] == "True"
+
+
+def test_metrics_ambient_exemplar_capture_and_precedence(tmp_path: Path) -> None:
+    """Sync instruments capture ambient active SpanContext when context= is omitted (#179)."""
+    mmap_file = str(tmp_path / "ambient_exemplars.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="ambient-ex-svc", preset="standard")
+    tracer = sdk.tracer_provider.get_tracer("ambient.tracer", "1.0")
+    meter = sdk.meter_provider.get_meter("ambient.meter", "1.0")
+
+    counter = meter.create_counter("ex.counter")
+    updown = meter.create_up_down_counter("ex.updown")
+    hist = meter.create_histogram("ex.hist")
+    gauge = meter.create_gauge("ex.gauge")
+    meter.create_observable_gauge(
+        "ex.async_gauge",
+        callbacks=[lambda _opts: [Observation(7.0, {"src": "async"})]],
+    )
+
+    # 1. Recording outside any active span emits cleanly with no exemplar span context.
+    counter.add(1, {"phase": "outside"})
+    updown.add(2, {"phase": "outside"})
+    hist.record(3.5, {"phase": "outside"})
+    gauge.set(4.0, {"phase": "outside"})
+
+    # 2. Recording inside start_as_current_span WITHOUT context= captures ambient SpanContext
+    #    for all 4 synchronous instrument types, and explicit context= takes precedence.
+    explicit_sc = SpanContext(
+        trace_id=0x11223344556677889900AABBCCDDEEFF,
+        span_id=0x0102030405060708,
+        is_remote=False,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+    explicit_ctx = trace.set_span_in_context(NonRecordingSpan(explicit_sc), Context())
+
+    with tracer.start_as_current_span("ambient-op") as span:
+        ambient_sc = span.get_span_context()
+
+        counter.add(10, {"phase": "ambient"})
+        updown.add(-5, {"phase": "ambient"})
+        hist.record(42.5, {"phase": "ambient"})
+        gauge.set(99.0, {"phase": "ambient"})
+
+        # Explicit context= overrides ambient span context.
+        counter.add(11, {"phase": "explicit"}, context=explicit_ctx)
+        updown.add(6, {"phase": "explicit"}, context=explicit_ctx)
+        hist.record(12.25, {"phase": "explicit"}, context=explicit_ctx)
+        gauge.set(88.0, {"phase": "explicit"}, context=explicit_ctx)
+
+        # Explicit empty Context() suppresses ambient span capture.
+        counter.add(12, {"phase": "explicit_empty"}, context=Context())
+
+        # Async collection triggered while a span is active must NOT attach ambient span.
+        sdk.meter_provider.collect()
+
+    # 3. Ambient unsampled valid SpanContext preserves trace_id, span_id, and unsampled trace_flags
+    #    so collector-side ExemplarFilter::AlwaysOn vs TraceBased works accurately.
+    unsampled_sc = SpanContext(
+        trace_id=0xAABBCCDDEEFF00112233445566778899,
+        span_id=0x0A0B0C0D0E0F1011,
+        is_remote=False,
+        trace_flags=TraceFlags(0),
+    )
+    with trace.use_span(NonRecordingSpan(unsampled_sc), end_on_exit=False):
+        counter.add(13, {"phase": "ambient_unsampled"})
+
+    sdk.shutdown()
+
+    rows = native.TestReader(mmap_file).drain_all()["metrics"]
+    by_key = {(r["metric_name"], r["attributes"].get("phase")): r for r in rows}
+
+    # Outside any span -> no span_context
+    for name in ("ex.counter", "ex.updown", "ex.hist", "ex.gauge"):
+        assert by_key[(name, "outside")]["span_context"] is None
+
+    # Inside ambient active span -> captures ambient trace_id, span_id, and SAMPLED flag
+    for name in ("ex.counter", "ex.updown", "ex.hist", "ex.gauge"):
+        sc = by_key[(name, "ambient")]["span_context"]
+        assert sc is not None, f"{name} did not capture ambient SpanContext"
+        assert sc["trace_id"] == ambient_sc.trace_id
+        assert sc["span_id"] == ambient_sc.span_id
+        assert (sc["flags"] & 0x01) == 0x01
+
+    # Explicit context= takes precedence over ambient active span
+    for name in ("ex.counter", "ex.updown", "ex.hist", "ex.gauge"):
+        sc = by_key[(name, "explicit")]["span_context"]
+        assert sc is not None, f"{name} missing explicit SpanContext"
+        assert sc["trace_id"] == explicit_sc.trace_id
+        assert sc["span_id"] == explicit_sc.span_id
+        assert (sc["flags"] & 0x01) == 0x01
+
+    # Explicit empty Context() suppresses ambient span capture
+    assert by_key[("ex.counter", "explicit_empty")]["span_context"] is None
+
+    # Ambient unsampled SpanContext is preserved with SAMPLED bit unset (0)
+    unsampled_row_sc = by_key[("ex.counter", "ambient_unsampled")]["span_context"]
+    assert unsampled_row_sc is not None
+    assert unsampled_row_sc["trace_id"] == unsampled_sc.trace_id
+    assert unsampled_row_sc["span_id"] == unsampled_sc.span_id
+    assert (unsampled_row_sc["flags"] & 0x01) == 0
+
+    # Async observations collected inside an active span do not inherit ambient span
+    async_rows = [r for r in rows if r["metric_name"] == "ex.async_gauge"]
+    assert len(async_rows) >= 1
+    assert all(r["span_context"] is None for r in async_rows)

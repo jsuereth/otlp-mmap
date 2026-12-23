@@ -88,8 +88,6 @@ def _normalize_callbacks(
 
 
 def _active_exemplar_ctx(context: Context | None) -> Any:
-    if context is None:
-        return None
     try:
         span_ctx = trace.get_current_span(context).get_span_context()
         if span_ctx is not None and span_ctx.is_valid:
@@ -174,6 +172,7 @@ class _BoundMetricBase:
         context: Context | None = None,
         *,
         force_float: bool = False,
+        capture_ambient_context: bool = True,
     ) -> None:
         metric_ref = self._resolve_metric_ref()
         if metric_ref <= 0:
@@ -182,7 +181,11 @@ class _BoundMetricBase:
             self._client.record_sdk_drop(1)
             return
         try:
-            span_ctx = _active_exemplar_ctx(context)
+            span_ctx = (
+                _active_exemplar_ctx(context)
+                if (capture_ambient_context or context is not None)
+                else None
+            )
             attr_set_ref, inline_attrs = self._client.resolve_metric_attributes(
                 attributes
             )
@@ -502,7 +505,12 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
                                 continue
                         else:
                             emit_val = val
-                        self._record_value(emit_val, obs.attributes, obs.context)
+                        self._record_value(
+                            emit_val,
+                            obs.attributes,
+                            obs.context,
+                            capture_ambient_context=False,
+                        )
                     except Exception:
                         self._client.record_sdk_drop(1)
             except Exception:
