@@ -347,7 +347,7 @@ func (m *meter) Float64Gauge(name string, options ...metric.Float64GaugeOption) 
 
 func (m *meter) Int64ObservableCounter(name string, options ...metric.Int64ObservableCounterOption) (metric.Int64ObservableCounter, error) {
 	cfg := metric.NewInt64ObservableCounterConfig(options...)
-	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, mmap.AggFlagIsMonotonic, nil)
+	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, mmap.AggFlagIsMonotonic|mmap.AggFlagIsAsynchronous, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +366,7 @@ func (m *meter) Int64ObservableCounter(name string, options ...metric.Int64Obser
 
 func (m *meter) Int64ObservableUpDownCounter(name string, options ...metric.Int64ObservableUpDownCounterOption) (metric.Int64ObservableUpDownCounter, error) {
 	cfg := metric.NewInt64ObservableUpDownCounterConfig(options...)
-	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, 0, nil)
+	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, mmap.AggFlagIsAsynchronous, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +401,7 @@ func (m *meter) Int64ObservableGauge(name string, options ...metric.Int64Observa
 
 func (m *meter) Float64ObservableCounter(name string, options ...metric.Float64ObservableCounterOption) (metric.Float64ObservableCounter, error) {
 	cfg := metric.NewFloat64ObservableCounterConfig(options...)
-	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, mmap.AggFlagIsMonotonic, nil)
+	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, mmap.AggFlagIsMonotonic|mmap.AggFlagIsAsynchronous, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +420,7 @@ func (m *meter) Float64ObservableCounter(name string, options ...metric.Float64O
 
 func (m *meter) Float64ObservableUpDownCounter(name string, options ...metric.Float64ObservableUpDownCounterOption) (metric.Float64ObservableUpDownCounter, error) {
 	cfg := metric.NewFloat64ObservableUpDownCounterConfig(options...)
-	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, 0, nil)
+	ref, err := m.registerMetric(name, cfg.Description(), cfg.Unit(), mmap.AggKindSum, mmap.TemporalityCumulative, mmap.AggFlagIsAsynchronous, nil)
 	if err != nil {
 		return nil, err
 	}

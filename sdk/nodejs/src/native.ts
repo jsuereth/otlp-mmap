@@ -58,6 +58,7 @@ export const Temporality = {
 export const AggFlags = {
   IS_MONOTONIC: 0x01,
   NO_MIN_MAX: 0x02,
+  IS_ASYNCHRONOUS: 0x04,
 } as const;
 
 export const SpanEventKind = {
@@ -146,6 +147,7 @@ export interface NativeMetricRefInput {
   aggKind: number;
   temporality: number;
   aggFlags?: number;
+  isAsync?: boolean;
   boundaries?: number[];
   maxBuckets?: number;
   maxScale?: number;

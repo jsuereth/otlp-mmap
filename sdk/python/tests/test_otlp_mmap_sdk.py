@@ -1002,24 +1002,43 @@ def test_span_flags_has_is_remote_for_root_local_and_remote_parent(tmp_path: Pat
     assert starts["unsampled-remote-0x02"]["flags"] == 0x302
 
 
-def test_observable_gauge_sets_is_asynchronous_flag(tmp_path: Path) -> None:
-    """ObservableGauge must register MetricRef with is_async=True (agg_flags bit 0x04)."""
-    mmap_file = str(tmp_path / "async_gauge_flag.otlp")
-    sdk = OtlpMmapSdk(mmap_file, service_name="gauge-svc", preset="standard")
-    meter = sdk.meter_provider.get_meter("gauge.meter", "1.0")
+def test_observable_instruments_set_is_asynchronous_flag(tmp_path: Path) -> None:
+    """All observable instruments must register MetricRef with is_async=True (agg_flags bit 0x04)."""
+    mmap_file = str(tmp_path / "async_flags.otlp")
+    sdk = OtlpMmapSdk(mmap_file, service_name="async-flag-svc", preset="standard")
+    meter = sdk.meter_provider.get_meter("async.flag.meter", "1.0")
 
     sync_gauge = meter.create_gauge("sync.gauge")
     sync_counter = meter.create_counter("sync.counter")
+    sync_updown = meter.create_up_down_counter("sync.updown")
     async_gauge = meter.create_observable_gauge(
         "async.gauge",
         callbacks=[lambda _opts: [Observation(10, {"host": "a"})]],
     )
+    async_counter = meter.create_observable_counter(
+        "async.counter",
+        callbacks=[lambda _opts: [Observation(20, {"host": "a"})]],
+    )
+    async_updown = meter.create_observable_up_down_counter(
+        "async.updown",
+        callbacks=[lambda _opts: [Observation(-5, {"host": "a"})]],
+    )
+    # Verify post-fork re-registration kwargs preserve is_async=True
+    assert async_gauge._register_kwargs is not None
+    assert async_gauge._register_kwargs.get("is_async") is True
+    assert async_counter._register_kwargs is not None
+    assert async_counter._register_kwargs.get("is_async") is True
+    assert async_updown._register_kwargs is not None
+    assert async_updown._register_kwargs.get("is_async") is True
     sdk.shutdown()
 
     reader = native.TestReader(mmap_file)
     assert reader.dict_get_metric_ref(async_gauge.metric_ref)["is_async"] is True
+    assert reader.dict_get_metric_ref(async_counter.metric_ref)["is_async"] is True
+    assert reader.dict_get_metric_ref(async_updown.metric_ref)["is_async"] is True
     assert reader.dict_get_metric_ref(sync_gauge.metric_ref)["is_async"] is False
     assert reader.dict_get_metric_ref(sync_counter.metric_ref)["is_async"] is False
+    assert reader.dict_get_metric_ref(sync_updown.metric_ref)["is_async"] is False
 
 
 def test_record_exception_emits_exception_escaped(tmp_path: Path) -> None:

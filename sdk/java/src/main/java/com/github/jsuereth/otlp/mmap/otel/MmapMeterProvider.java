@@ -532,7 +532,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableLongMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC | AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.SumConfig.INSTANCE);
             return new DeltaTrackingLongObserver(ref, true);
         }
     }
@@ -575,7 +575,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableDoubleMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_MONOTONIC | AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.SumConfig.INSTANCE);
             return new DeltaTrackingDoubleObserver(ref, true);
         }
     }
@@ -623,7 +623,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableLongMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.SumConfig.INSTANCE);
             return new DeltaTrackingLongObserver(ref, false);
         }
     }
@@ -666,7 +666,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
         @Override
         public ObservableDoubleMeasurement buildObserver() {
-            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, 0, DictionaryCodec.SumConfig.INSTANCE);
+            int ref = internMetric(scopeRef, name, description, unit, TEMPORALITY_CUMULATIVE, AGG_FLAG_IS_ASYNCHRONOUS, DictionaryCodec.SumConfig.INSTANCE);
             return new DeltaTrackingDoubleObserver(ref, false);
         }
     }

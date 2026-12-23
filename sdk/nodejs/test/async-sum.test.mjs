@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { ValueType } from '@opentelemetry/api';
-import { CodecId, DictKind, initOtlpMmap, native } from '../dist/index.js';
+import { AggFlags, AggKind, CodecId, DictKind, initOtlpMmap, native, Temporality } from '../dist/index.js';
 
 function drainRowsByMetricName(file) {
   const snap = native.drainMmapFile(file, true);
@@ -273,6 +273,73 @@ describe('Async Observable Sum cumulative-to-delta tracking', () => {
         `expected >= ${overflow + 1} dropped metric frames, got ${stats.laneDroppedFrames[0]}`,
       );
       await sdk.shutdown();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sets IS_ASYNCHRONOUS (0x04) on all async instruments and rejects unknown aggFlags', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'otlp-mmap-async-flags-'));
+    const file = join(dir, 'async-flags.otlp');
+    try {
+      const sdk = initOtlpMmap({
+        path: file,
+        preset: 'standard',
+        observableIntervalMs: 0,
+      });
+      const meter = sdk.meterProvider.getMeter('async.flags');
+
+      meter.createCounter('sync.counter', { valueType: ValueType.INT });
+      meter.createUpDownCounter('sync.updown', { valueType: ValueType.INT });
+      meter.createGauge('sync.gauge', { valueType: ValueType.INT });
+      meter.createHistogram('sync.hist', { valueType: ValueType.DOUBLE });
+
+      meter.createObservableCounter('async.counter', { valueType: ValueType.INT });
+      meter.createObservableUpDownCounter('async.updown', { valueType: ValueType.INT });
+      meter.createObservableGauge('async.gauge', { valueType: ValueType.INT });
+
+      await sdk.shutdown();
+
+      const snap = native.drainMmapFile(file, true);
+      const strings = new Map(
+        snap.dictEntries.filter((e) => e.kind === DictKind.STRING).map((e) => [e.ref, e.value]),
+      );
+      const byName = new Map(
+        snap.dictEntries
+          .filter((e) => e.kind === DictKind.METRIC_REF)
+          .map((e) => [strings.get(e.nameRef), e]),
+      );
+
+      assert.equal(byName.get('sync.counter')?.aggFlags, AggFlags.IS_MONOTONIC);
+      assert.equal(byName.get('sync.counter')?.isAsync, false);
+      assert.equal(byName.get('sync.updown')?.aggFlags, 0);
+      assert.equal(byName.get('sync.updown')?.isAsync, false);
+      assert.equal(byName.get('sync.gauge')?.aggFlags, 0);
+      assert.equal(byName.get('sync.gauge')?.isAsync, false);
+      assert.equal(byName.get('sync.hist')?.aggFlags, 0);
+      assert.equal(byName.get('sync.hist')?.isAsync, false);
+
+      assert.equal(
+        byName.get('async.counter')?.aggFlags,
+        AggFlags.IS_MONOTONIC | AggFlags.IS_ASYNCHRONOUS,
+      );
+      assert.equal(byName.get('async.counter')?.isAsync, true);
+      assert.equal(byName.get('async.updown')?.aggFlags, AggFlags.IS_ASYNCHRONOUS);
+      assert.equal(byName.get('async.updown')?.isAsync, true);
+      assert.equal(byName.get('async.gauge')?.aggFlags, AggFlags.IS_ASYNCHRONOUS);
+      assert.equal(byName.get('async.gauge')?.isAsync, true);
+
+      // Unknown aggFlags bit 0x08 must still be rejected cleanly.
+      assert.throws(() =>
+        native.encodeDictEntry({
+          kind: DictKind.METRIC_REF,
+          scopeRef: 64,
+          nameRef: 64,
+          aggKind: AggKind.SUM,
+          temporality: Temporality.CUMULATIVE,
+          aggFlags: 0x08,
+        }),
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

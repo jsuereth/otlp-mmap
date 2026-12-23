@@ -880,6 +880,7 @@ class MmapMeter(Meter):
                 "agg_kind": "sum",
                 "temporality": "cumulative",
                 "is_monotonic": True,
+                "is_async": True,
             }
             metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapObservableCounter(
@@ -919,6 +920,7 @@ class MmapMeter(Meter):
                 "agg_kind": "sum",
                 "temporality": "cumulative",
                 "is_monotonic": False,
+                "is_async": True,
             }
             metric_ref = self._safe_register_metric(**reg_kwargs)
             inst = MmapObservableUpDownCounter(

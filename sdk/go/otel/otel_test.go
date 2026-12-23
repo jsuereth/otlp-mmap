@@ -701,43 +701,85 @@ func TestOTelCounterZeroAllocsHotPath(t *testing.T) {
 	}
 }
 
-func TestObservableGaugeSetsAggFlagIsAsynchronous(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "async-gauge.otlp")
+func TestObservableInstrumentsSetAggFlagIsAsynchronous(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "async-flags.otlp")
 	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
 	defer func() { _ = p.Shutdown(context.Background()) }()
 
-	m := p.MeterProvider().Meter("async-gauge-test")
+	m := p.MeterProvider().Meter("async-flags-test")
 
-	asyncI64, err := m.Int64ObservableGauge("async.i64")
+	asyncGaugeI64, err := m.Int64ObservableGauge("async.gauge.i64")
 	if err != nil {
 		t.Fatalf("Int64ObservableGauge: %v", err)
 	}
-	asyncF64, err := m.Float64ObservableGauge("async.f64")
+	asyncGaugeF64, err := m.Float64ObservableGauge("async.gauge.f64")
 	if err != nil {
 		t.Fatalf("Float64ObservableGauge: %v", err)
 	}
-	syncI64, err := m.Int64Gauge("sync.i64")
+	asyncCtrI64, err := m.Int64ObservableCounter("async.counter.i64")
+	if err != nil {
+		t.Fatalf("Int64ObservableCounter: %v", err)
+	}
+	asyncCtrF64, err := m.Float64ObservableCounter("async.counter.f64")
+	if err != nil {
+		t.Fatalf("Float64ObservableCounter: %v", err)
+	}
+	asyncUdI64, err := m.Int64ObservableUpDownCounter("async.updown.i64")
+	if err != nil {
+		t.Fatalf("Int64ObservableUpDownCounter: %v", err)
+	}
+	asyncUdF64, err := m.Float64ObservableUpDownCounter("async.updown.f64")
+	if err != nil {
+		t.Fatalf("Float64ObservableUpDownCounter: %v", err)
+	}
+
+	syncGaugeI64, err := m.Int64Gauge("sync.gauge.i64")
 	if err != nil {
 		t.Fatalf("Int64Gauge: %v", err)
 	}
-	syncF64, err := m.Float64Gauge("sync.f64")
+	syncGaugeF64, err := m.Float64Gauge("sync.gauge.f64")
 	if err != nil {
 		t.Fatalf("Float64Gauge: %v", err)
+	}
+	syncCtrI64, err := m.Int64Counter("sync.counter.i64")
+	if err != nil {
+		t.Fatalf("Int64Counter: %v", err)
+	}
+	syncCtrF64, err := m.Float64Counter("sync.counter.f64")
+	if err != nil {
+		t.Fatalf("Float64Counter: %v", err)
+	}
+	syncUdI64, err := m.Int64UpDownCounter("sync.updown.i64")
+	if err != nil {
+		t.Fatalf("Int64UpDownCounter: %v", err)
+	}
+	syncUdF64, err := m.Float64UpDownCounter("sync.updown.f64")
+	if err != nil {
+		t.Fatalf("Float64UpDownCounter: %v", err)
 	}
 
 	dict := p.Writer().Dict()
 	checks := []struct {
 		name      string
 		metricRef uint32
+		wantKind  uint8
 		wantFlags uint8
 	}{
-		{"async.i64", asyncI64.(*int64ObservableGauge).metricRef, mmap.AggFlagIsAsynchronous},
-		{"async.f64", asyncF64.(*float64ObservableGauge).metricRef, mmap.AggFlagIsAsynchronous},
-		{"sync.i64", syncI64.(*int64Gauge).metricRef, 0},
-		{"sync.f64", syncF64.(*float64Gauge).metricRef, 0},
+		{"async.gauge.i64", asyncGaugeI64.(*int64ObservableGauge).metricRef, mmap.AggKindGauge, mmap.AggFlagIsAsynchronous},
+		{"async.gauge.f64", asyncGaugeF64.(*float64ObservableGauge).metricRef, mmap.AggKindGauge, mmap.AggFlagIsAsynchronous},
+		{"async.counter.i64", asyncCtrI64.(*int64ObservableCounter).metricRef, mmap.AggKindSum, mmap.AggFlagIsMonotonic | mmap.AggFlagIsAsynchronous},
+		{"async.counter.f64", asyncCtrF64.(*float64ObservableCounter).metricRef, mmap.AggKindSum, mmap.AggFlagIsMonotonic | mmap.AggFlagIsAsynchronous},
+		{"async.updown.i64", asyncUdI64.(*int64ObservableUpDownCounter).metricRef, mmap.AggKindSum, mmap.AggFlagIsAsynchronous},
+		{"async.updown.f64", asyncUdF64.(*float64ObservableUpDownCounter).metricRef, mmap.AggKindSum, mmap.AggFlagIsAsynchronous},
+		{"sync.gauge.i64", syncGaugeI64.(*int64Gauge).metricRef, mmap.AggKindGauge, 0},
+		{"sync.gauge.f64", syncGaugeF64.(*float64Gauge).metricRef, mmap.AggKindGauge, 0},
+		{"sync.counter.i64", syncCtrI64.(*int64Counter).metricRef, mmap.AggKindSum, mmap.AggFlagIsMonotonic},
+		{"sync.counter.f64", syncCtrF64.(*float64Counter).metricRef, mmap.AggKindSum, mmap.AggFlagIsMonotonic},
+		{"sync.updown.i64", syncUdI64.(*int64UpDownCounter).metricRef, mmap.AggKindSum, 0},
+		{"sync.updown.f64", syncUdF64.(*float64UpDownCounter).metricRef, mmap.AggKindSum, 0},
 	}
 	for _, tc := range checks {
 		entry, err := dict.ReadEntry(tc.metricRef)
@@ -747,8 +789,8 @@ func TestObservableGaugeSetsAggFlagIsAsynchronous(t *testing.T) {
 		if entry.Kind != mmap.DictKindMetricRef {
 			t.Fatalf("%s entry kind = %d, want DictKindMetricRef", tc.name, entry.Kind)
 		}
-		if entry.MetricRef.AggKind != mmap.AggKindGauge {
-			t.Fatalf("%s AggKind = %d, want AggKindGauge", tc.name, entry.MetricRef.AggKind)
+		if entry.MetricRef.AggKind != tc.wantKind {
+			t.Fatalf("%s AggKind = %d, want %d", tc.name, entry.MetricRef.AggKind, tc.wantKind)
 		}
 		if entry.MetricRef.AggFlags != tc.wantFlags {
 			t.Fatalf("%s AggFlags = 0x%x, want 0x%x", tc.name, entry.MetricRef.AggFlags, tc.wantFlags)

@@ -1099,6 +1099,7 @@ inline napi_value dict_entry_to_js(napi_env env, const DictEntry& de) {
         set_prop(env, obj, "aggKind", make_u32(env, m.agg_kind));
         set_prop(env, obj, "temporality", make_u32(env, m.temporality));
         set_prop(env, obj, "aggFlags", make_u32(env, m.agg_flags));
+        set_prop(env, obj, "isAsync", make_bool(env, (m.agg_flags & AggFlags::IS_ASYNCHRONOUS) != 0));
         if (m.agg_kind == AggKind::EXPLICIT_HISTOGRAM) {
             napi_value arr = nullptr;
             check_napi(env, napi_create_array_with_length(env, m.boundaries.size(), &arr), "arr");
@@ -1174,6 +1175,9 @@ inline MetricRefEntry js_to_metric_ref(napi_env env, napi_value obj, MmapWriter*
             throw ProtocolError("Unknown MetricRef agg_flags");
         }
         m.agg_flags = static_cast<uint8_t>(af);
+    }
+    if (has_prop(env, obj, "isAsync") && to_bool(env, get_prop(env, obj, "isAsync"))) {
+        m.agg_flags |= AggFlags::IS_ASYNCHRONOUS;
     }
     if (has_prop(env, obj, "boundaries")) {
         napi_value arr = get_prop(env, obj, "boundaries");
