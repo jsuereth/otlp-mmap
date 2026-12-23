@@ -2,7 +2,8 @@
 
 use crate::config::{
     CardinalityLimits, CompiledKeyFilter, CompiledViewSet, DefaultHistogramAggregation,
-    EntityResourceMerger, ExemplarFilter, ResolvedMetricStream, TemporalityPreference,
+    EntityResourceMerger, ExemplarContext, ExemplarFilter, ResolvedMetricStream,
+    TemporalityPreference,
 };
 use crate::convert::{owned_tlv_attr_to_proto, resource_entry_to_proto, scope_entry_to_proto};
 use ahash::{AHashMap, AHasher, RandomState};
@@ -208,7 +209,7 @@ impl ExpBuckets {
 struct RecordedExemplar {
     time_unix_nano: u64,
     value: MetricValue,
-    span_context: SpanContext,
+    exemplar_ctx: ExemplarContext,
     /// Attributes dropped by View `attribute_keys` / SDK `allowed_keys`, bounded to
     /// `MAX_EXEMPLAR_FILTERED_ATTRS`. Uses `Arc<[OwnedTlvAttr]>` so warm `attr_set_ref`
     /// hits reuse cached filtered attributes with 0 steady-state heap allocations.
@@ -228,11 +229,15 @@ impl RecordedExemplar {
                 .collect(),
             None => Vec::new(),
         };
+        let (trace_id, span_id) = match self.exemplar_ctx {
+            ExemplarContext::WithSpan(sc) => (sc.trace_id.to_vec(), sc.span_id.to_vec()),
+            ExemplarContext::Traceless => (Vec::new(), Vec::new()),
+        };
         Exemplar {
             filtered_attributes,
             time_unix_nano: self.time_unix_nano,
-            span_id: self.span_context.span_id.to_vec(),
-            trace_id: self.span_context.trace_id.to_vec(),
+            span_id,
+            trace_id,
             value,
         }
     }
@@ -240,8 +245,11 @@ impl RecordedExemplar {
 
 /// Deterministic splitmix64 seed mixer for per-series exemplar reservoirs.
 #[inline]
-fn reservoir_seed(time_unix_nano: u64, span_context: &SpanContext) -> u64 {
-    let span_bits = u64::from_le_bytes(span_context.span_id);
+fn reservoir_seed(time_unix_nano: u64, exemplar_ctx: &ExemplarContext) -> u64 {
+    let span_bits = match exemplar_ctx {
+        ExemplarContext::WithSpan(sc) => u64::from_le_bytes(sc.span_id),
+        ExemplarContext::Traceless => 0,
+    };
     let mut s = (time_unix_nano ^ span_bits).wrapping_add(0x9E37_79B9_7F4A_7C15);
     s = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     s = (s ^ (s >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -303,7 +311,7 @@ impl<const N: usize> SimpleFixedSizeReservoir<N> {
         &mut self,
         time_unix_nano: u64,
         value: MetricValue,
-        span_context: SpanContext,
+        exemplar_ctx: ExemplarContext,
         build_filtered: F,
     ) where
         F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
@@ -312,7 +320,7 @@ impl<const N: usize> SimpleFixedSizeReservoir<N> {
             self.slots[slot] = Some(RecordedExemplar {
                 time_unix_nano,
                 value,
-                span_context,
+                exemplar_ctx,
                 filtered_attributes: build_filtered(),
             });
         }
@@ -343,7 +351,7 @@ fn record_simple_exemplar<const N: usize, F>(
     reservoir: &mut Option<Box<SimpleFixedSizeReservoir<N>>>,
     time_unix_nano: u64,
     value: MetricValue,
-    span_context: SpanContext,
+    exemplar_ctx: ExemplarContext,
     build_filtered: F,
 ) where
     F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
@@ -351,10 +359,10 @@ fn record_simple_exemplar<const N: usize, F>(
     let res = reservoir.get_or_insert_with(|| {
         Box::new(SimpleFixedSizeReservoir::<N>::new(reservoir_seed(
             time_unix_nano,
-            &span_context,
+            &exemplar_ctx,
         )))
     });
-    res.offer(time_unix_nano, value, span_context, build_filtered);
+    res.offer(time_unix_nano, value, exemplar_ctx, build_filtered);
 }
 
 /// Statically dispatched inline aggregation state (zero trait objects, zero per-sample allocs).
@@ -504,7 +512,7 @@ impl AggregationState {
         &mut self,
         value: MetricValue,
         time_unix_nano: u64,
-        exemplar_ctx: Option<SpanContext>,
+        exemplar_ctx: Option<ExemplarContext>,
         build_filtered: F,
     ) where
         F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
@@ -524,12 +532,12 @@ impl AggregationState {
                 *has_value = true;
                 *last_value = value;
                 *ts = time_unix_nano;
-                if let Some(span_context) = exemplar_ctx {
+                if let Some(exemplar_ctx) = exemplar_ctx {
                     record_simple_exemplar(
                         exemplar_reservoir,
                         time_unix_nano,
                         value,
-                        span_context,
+                        exemplar_ctx,
                         build_filtered,
                     );
                 }
@@ -566,12 +574,12 @@ impl AggregationState {
                         *double_sum += d;
                     }
                 }
-                if let Some(span_context) = exemplar_ctx {
+                if let Some(exemplar_ctx) = exemplar_ctx {
                     record_simple_exemplar(
                         exemplar_reservoir,
                         time_unix_nano,
                         value,
-                        span_context,
+                        exemplar_ctx,
                         build_filtered,
                     );
                 }
@@ -618,13 +626,13 @@ impl AggregationState {
                 };
                 if idx < counts.len() {
                     counts[idx] += 1;
-                    if let Some(span_context) = exemplar_ctx {
+                    if let Some(exemplar_ctx) = exemplar_ctx {
                         let ex_vec =
                             bucket_exemplars.get_or_insert_with(|| vec![None; counts.len()]);
                         ex_vec[idx] = Some(RecordedExemplar {
                             time_unix_nano,
                             value,
-                            span_context,
+                            exemplar_ctx,
                             filtered_attributes: build_filtered(),
                         });
                     }
@@ -688,12 +696,12 @@ impl AggregationState {
                         neg_buckets.increment(bucket_idx, *max_buckets);
                     }
                 }
-                if let Some(span_context) = exemplar_ctx {
+                if let Some(exemplar_ctx) = exemplar_ctx {
                     record_simple_exemplar(
                         exemplar_reservoir,
                         time_unix_nano,
                         value,
-                        span_context,
+                        exemplar_ctx,
                         build_filtered,
                     );
                 }
@@ -1177,7 +1185,7 @@ impl MetricTable {
         &mut self,
         value: MetricValue,
         time_unix_nano: u64,
-        exemplar: Option<SpanContext>,
+        exemplar: Option<ExemplarContext>,
         build_filtered: F,
     ) where
         F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
@@ -1243,7 +1251,7 @@ impl MetricTable {
         attr_set_ref: u32,
         value: MetricValue,
         time_unix_nano: u64,
-        exemplar: Option<SpanContext>,
+        exemplar: Option<ExemplarContext>,
         dict: &DictionaryReader,
     ) {
         if attr_set_ref == self.last_attr_set_ref {
@@ -1376,7 +1384,7 @@ impl MetricTable {
         probe: &[ProbeAttr<'_>],
         value: MetricValue,
         time_unix_nano: u64,
-        exemplar: Option<SpanContext>,
+        exemplar: Option<ExemplarContext>,
         build_filtered: F,
     ) where
         F: FnOnce() -> Option<Arc<[OwnedTlvAttr]>>,
@@ -1536,7 +1544,7 @@ impl MetricStorage {
             file_start_time_ns,
             reattached_start_time_ns: None,
             views: Arc::new(CompiledViewSet::default()),
-            exemplar_filter: ExemplarFilter::AlwaysOn,
+            exemplar_filter: ExemplarFilter::TraceBased,
             temporality_preference: TemporalityPreference::SdkDefault,
             default_histogram_aggregation: DefaultHistogramAggregation::ExplicitBucketHistogram,
             cardinality_limits: CardinalityLimits {
@@ -1960,7 +1968,7 @@ fn record_into_single_table<'a, I>(
     time_unix_nano: u64,
     value: MetricValue,
     attr_set_ref: Option<u32>,
-    exemplar: Option<SpanContext>,
+    exemplar: Option<ExemplarContext>,
     inline_len: usize,
     inline_attrs: I,
     dict: &DictionaryReader,
@@ -2145,7 +2153,7 @@ fn record_into_multi_tables<'a, I>(
     time_unix_nano: u64,
     value: MetricValue,
     attr_set_ref: Option<u32>,
-    exemplar: Option<SpanContext>,
+    exemplar: Option<ExemplarContext>,
     inline_len: usize,
     inline_attrs: I,
     dict: &DictionaryReader,
@@ -4450,7 +4458,7 @@ mod tests {
             res.offer(
                 1000 + i,
                 MetricValue::Int(i as i64),
-                make_ctx((i % 250) as u8 + 1),
+                ExemplarContext::WithSpan(make_ctx((i % 250) as u8 + 1)),
                 || {
                     build_calls += 1;
                     None
@@ -4481,7 +4489,12 @@ mod tests {
         );
 
         assert_eq!(res.seen, 0);
-        res.offer(9999, MetricValue::Int(4242), make_ctx(0xAB), || None);
+        res.offer(
+            9999,
+            MetricValue::Int(4242),
+            ExemplarContext::WithSpan(make_ctx(0xAB)),
+            || None,
+        );
         let next = res.collect(dict);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].value, Some(exemplar::Value::AsInt(4242)));
@@ -4691,5 +4704,447 @@ meter_provider:
         } else {
             panic!("expected Sum");
         }
+    }
+
+    #[test]
+    fn always_on_records_traceless_unsampled_and_sampled_exemplars_with_empty_ids_on_traceless() {
+        use crate::config::parse_config_str;
+        use otlp_mmap_core::codec02::{MetricsBatchBuilder, decode_metrics_batch};
+        use otlp_mmap_core::dict_codec::AttributeSetEntry;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope) = make_test_env();
+        let d = writer.dict();
+        let k_ctx = d.intern_string("ctx").unwrap();
+        let k_req = d.intern_string("request.id").unwrap();
+
+        let register_filtered = |name: &str, agg: AggregationConfig| -> u32 {
+            let nref = d.intern_string(name).unwrap();
+            d.write_metric_ref(&MetricRefEntry {
+                scope_ref: scope,
+                name_ref: nref,
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: agg,
+                allowed_attr_key_refs: vec![k_ctx],
+                metadata_attrs: vec![],
+                is_async: false,
+            })
+            .unwrap()
+        };
+
+        let m_sum = register_filtered("ao.sum", AggregationConfig::Sum { is_monotonic: true });
+        let m_gauge = register_filtered("ao.gauge", AggregationConfig::Gauge);
+        let m_hist = register_filtered(
+            "ao.hist",
+            AggregationConfig::ExplicitHistogram {
+                no_min_max: false,
+                boundaries: vec![10.0, 50.0],
+            },
+        );
+        let m_exp = register_filtered(
+            "ao.exp",
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 160,
+                max_scale: 3,
+                zero_threshold: 0.0,
+            },
+        );
+        let m_soa = register_filtered("ao.soa", AggregationConfig::Sum { is_monotonic: true });
+
+        let aset_none = d
+            .write_attribute_set(&AttributeSetEntry {
+                attributes: vec![
+                    OwnedTlvAttr {
+                        key_ref: k_ctx as u64,
+                        value: OwnedAnyValue::String("none_aset".into()),
+                    },
+                    OwnedTlvAttr {
+                        key_ref: k_req as u64,
+                        value: OwnedAnyValue::String("req-aset-traceless".into()),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let cfg = parse_config_str(
+            r#"
+file_format: "1.0"
+meter_provider:
+  exemplar_filter: always_on
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.exemplar_filter, ExemplarFilter::AlwaysOn);
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::with_policies(
+            1000,
+            None,
+            Arc::clone(&cfg.views),
+            cfg.exemplar_filter,
+            cfg.temporality_preference,
+            cfg.default_histogram_aggregation,
+            cfg.cardinality_limits,
+            Arc::clone(&cfg.resource_merger),
+        );
+
+        let unsampled_ctx = SpanContext {
+            trace_id: [0xF1; 16],
+            span_id: [0xE2; 8],
+            flags: 0,
+        };
+        let zero_ctx = SpanContext {
+            trace_id: [0u8; 16],
+            span_id: [0u8; 8],
+            flags: 0,
+        };
+
+        // Codec 0x01: sampled, unsampled, None, all-zero SpanContext, and cached attr_set_ref None
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            2001,
+            MetricValue::Int(10),
+            None,
+            Some(make_ctx(0xAA)),
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("sampled")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-sampled")),
+            ],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            2002,
+            MetricValue::Int(20),
+            None,
+            Some(unsampled_ctx),
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("unsampled")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-unsampled")),
+            ],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            2003,
+            MetricValue::Int(30),
+            None,
+            None,
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("none")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-none")),
+            ],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            2004,
+            MetricValue::Int(40),
+            None,
+            Some(zero_ctx),
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("zero")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-zero")),
+            ],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_sum,
+            2005,
+            MetricValue::Int(50),
+            Some(aset_none),
+            None,
+            &[],
+        );
+
+        // NaN / non-finite measurements must NOT produce traceless exemplars even under AlwaysOn.
+        record_one(
+            &mut storage,
+            dict,
+            m_gauge,
+            2010,
+            MetricValue::Double(f64::NAN),
+            None,
+            None,
+            &[TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("nan"))],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_gauge,
+            2011,
+            MetricValue::Double(7.25),
+            None,
+            None,
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("valid")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-gauge")),
+            ],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_hist,
+            2012,
+            MetricValue::Double(f64::INFINITY),
+            None,
+            None,
+            &[TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("inf"))],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_hist,
+            2013,
+            MetricValue::Double(25.0),
+            None,
+            None,
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("valid")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-hist")),
+            ],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_exp,
+            2014,
+            MetricValue::Double(8.0),
+            None,
+            None,
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("valid")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-exp")),
+            ],
+        );
+
+        // Codec 0x02 SoA batch with traceless (None) and unsampled measurements.
+        let mut mb = MetricsBatchBuilder::new(4096);
+        mb.try_push(
+            m_soa,
+            2020,
+            MetricValue::Int(11),
+            false,
+            None,
+            None,
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("soa_none")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-soa-none")),
+            ],
+        )
+        .unwrap();
+        mb.try_push(
+            m_soa,
+            2021,
+            MetricValue::Int(22),
+            false,
+            None,
+            Some(unsampled_ctx),
+            &[
+                TlvAttrRef::new(k_ctx as u64, AnyValueRef::String("soa_unsampled")),
+                TlvAttrRef::new(k_req as u64, AnyValueRef::String("req-soa-unsampled")),
+            ],
+        )
+        .unwrap();
+        let mut soa_buf = [0u8; 4096];
+        let soa_len = mb.finish(&mut soa_buf).unwrap();
+        storage.record_metrics_batch(&decode_metrics_batch(&soa_buf[..soa_len]).unwrap(), dict);
+
+        let exported = storage.export_otlp(dict, 3000).unwrap();
+
+        fn find_dp<'a>(dps: &'a [NumberDataPoint], ctx_val: &str) -> &'a NumberDataPoint {
+            dps.iter()
+                .find(|dp| {
+                    dp.attributes.iter().any(|kv| {
+                        kv.key == "ctx"
+                            && kv.value.as_ref().and_then(|v| v.value.as_ref())
+                                == Some(&ProtoValue::StringValue(ctx_val.to_owned()))
+                    })
+                })
+                .unwrap_or_else(|| panic!("missing dp for ctx={ctx_val}"))
+        }
+
+        if let Data::Sum(s) = extract_metric(&exported, "ao.sum").data.as_ref().unwrap() {
+            assert_eq!(s.data_points.len(), 5);
+
+            let dp_sampled = find_dp(&s.data_points, "sampled");
+            assert_eq!(dp_sampled.exemplars.len(), 1);
+            assert_eq!(dp_sampled.exemplars[0].trace_id, vec![0xAA; 16]);
+            assert_eq!(dp_sampled.exemplars[0].span_id, vec![0xAB; 8]);
+            assert_eq!(dp_sampled.exemplars[0].time_unix_nano, 2001);
+            assert_eq!(
+                dp_sampled.exemplars[0].value,
+                Some(exemplar::Value::AsInt(10))
+            );
+
+            let dp_unsampled = find_dp(&s.data_points, "unsampled");
+            assert_eq!(dp_unsampled.exemplars.len(), 1);
+            assert_eq!(dp_unsampled.exemplars[0].trace_id, vec![0xF1; 16]);
+            assert_eq!(dp_unsampled.exemplars[0].span_id, vec![0xE2; 8]);
+            assert_eq!(dp_unsampled.exemplars[0].time_unix_nano, 2002);
+            assert_eq!(
+                dp_unsampled.exemplars[0].value,
+                Some(exemplar::Value::AsInt(20))
+            );
+
+            for (label, expected_ts, expected_val, expected_req) in [
+                ("none", 2003u64, 30i64, "req-none"),
+                ("zero", 2004u64, 40i64, "req-zero"),
+                ("none_aset", 2005u64, 50i64, "req-aset-traceless"),
+            ] {
+                let dp = find_dp(&s.data_points, label);
+                assert_eq!(dp.exemplars.len(), 1, "expected 1 exemplar for {label}");
+                let ex = &dp.exemplars[0];
+                assert!(
+                    ex.trace_id.is_empty(),
+                    "traceless exemplar ({label}) must emit empty trace_id, got {:?}",
+                    ex.trace_id
+                );
+                assert!(
+                    ex.span_id.is_empty(),
+                    "traceless exemplar ({label}) must emit empty span_id, got {:?}",
+                    ex.span_id
+                );
+                assert_eq!(ex.time_unix_nano, expected_ts);
+                assert_eq!(ex.value, Some(exemplar::Value::AsInt(expected_val)));
+                assert_eq!(ex.filtered_attributes.len(), 1);
+                assert_eq!(ex.filtered_attributes[0].key, "request.id");
+                assert_eq!(
+                    ex.filtered_attributes[0]
+                        .value
+                        .as_ref()
+                        .and_then(|v| v.value.as_ref()),
+                    Some(&ProtoValue::StringValue(expected_req.to_owned()))
+                );
+            }
+        } else {
+            panic!("expected Sum");
+        }
+
+        if let Data::Gauge(g) = extract_metric(&exported, "ao.gauge").data.as_ref().unwrap() {
+            assert_eq!(g.data_points.len(), 1, "NaN gauge series must be ignored");
+            let ex = &g.data_points[0].exemplars[0];
+            assert!(ex.trace_id.is_empty());
+            assert!(ex.span_id.is_empty());
+            assert_eq!(ex.time_unix_nano, 2011);
+            assert_eq!(ex.value, Some(exemplar::Value::AsDouble(7.25)));
+            assert_eq!(ex.filtered_attributes[0].key, "request.id");
+        } else {
+            panic!("expected Gauge");
+        }
+
+        if let Data::Histogram(h) = extract_metric(&exported, "ao.hist").data.as_ref().unwrap() {
+            assert_eq!(h.data_points.len(), 1, "Inf hist series must be ignored");
+            assert_eq!(h.data_points[0].exemplars.len(), 1);
+            let ex = &h.data_points[0].exemplars[0];
+            assert!(ex.trace_id.is_empty());
+            assert!(ex.span_id.is_empty());
+            assert_eq!(ex.time_unix_nano, 2013);
+            assert_eq!(ex.value, Some(exemplar::Value::AsDouble(25.0)));
+            assert_eq!(ex.filtered_attributes[0].key, "request.id");
+        } else {
+            panic!("expected Histogram");
+        }
+
+        if let Data::ExponentialHistogram(eh) =
+            extract_metric(&exported, "ao.exp").data.as_ref().unwrap()
+        {
+            assert_eq!(eh.data_points.len(), 1);
+            assert_eq!(eh.data_points[0].exemplars.len(), 1);
+            let ex = &eh.data_points[0].exemplars[0];
+            assert!(ex.trace_id.is_empty());
+            assert!(ex.span_id.is_empty());
+            assert_eq!(ex.time_unix_nano, 2014);
+            assert_eq!(ex.value, Some(exemplar::Value::AsDouble(8.0)));
+            assert_eq!(ex.filtered_attributes[0].key, "request.id");
+        } else {
+            panic!("expected ExponentialHistogram");
+        }
+
+        if let Data::Sum(s) = extract_metric(&exported, "ao.soa").data.as_ref().unwrap() {
+            let dp_none = find_dp(&s.data_points, "soa_none");
+            assert_eq!(dp_none.exemplars.len(), 1);
+            assert!(dp_none.exemplars[0].trace_id.is_empty());
+            assert!(dp_none.exemplars[0].span_id.is_empty());
+            assert_eq!(dp_none.exemplars[0].value, Some(exemplar::Value::AsInt(11)));
+            assert_eq!(dp_none.exemplars[0].filtered_attributes.len(), 1);
+
+            let dp_unsampled = find_dp(&s.data_points, "soa_unsampled");
+            assert_eq!(dp_unsampled.exemplars.len(), 1);
+            assert_eq!(dp_unsampled.exemplars[0].trace_id, vec![0xF1; 16]);
+            assert_eq!(dp_unsampled.exemplars[0].span_id, vec![0xE2; 8]);
+            assert_eq!(
+                dp_unsampled.exemplars[0].value,
+                Some(exemplar::Value::AsInt(22))
+            );
+        } else {
+            panic!("expected Sum for ao.soa");
+        }
+
+        // Verify next export cycle resets all traceless exemplars to empty.
+        let cycle2 = storage.export_otlp(dict, 4000).unwrap();
+        if let Data::Sum(s) = extract_metric(&cycle2, "ao.sum").data.as_ref().unwrap() {
+            for dp in &s.data_points {
+                assert!(dp.exemplars.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn exemplar_filter_trace_based_and_always_off_semantics_unchanged() {
+        let sampled = SpanContext {
+            trace_id: [0x11; 16],
+            span_id: [0x22; 8],
+            flags: 0x01,
+        };
+        let unsampled = SpanContext {
+            trace_id: [0x11; 16],
+            span_id: [0x22; 8],
+            flags: 0x00,
+        };
+        let zero_sampled = SpanContext {
+            trace_id: [0u8; 16],
+            span_id: [0u8; 8],
+            flags: 0x01,
+        };
+
+        assert_eq!(
+            ExemplarFilter::TraceBased.filter(Some(sampled)),
+            Some(ExemplarContext::WithSpan(sampled))
+        );
+        assert_eq!(ExemplarFilter::TraceBased.filter(Some(unsampled)), None);
+        assert_eq!(ExemplarFilter::TraceBased.filter(Some(zero_sampled)), None);
+        assert_eq!(ExemplarFilter::TraceBased.filter(None), None);
+
+        assert_eq!(ExemplarFilter::AlwaysOff.filter(Some(sampled)), None);
+        assert_eq!(ExemplarFilter::AlwaysOff.filter(Some(unsampled)), None);
+        assert_eq!(ExemplarFilter::AlwaysOff.filter(None), None);
+
+        assert_eq!(
+            ExemplarFilter::AlwaysOn.filter(Some(sampled)),
+            Some(ExemplarContext::WithSpan(sampled))
+        );
+        assert_eq!(
+            ExemplarFilter::AlwaysOn.filter(Some(unsampled)),
+            Some(ExemplarContext::WithSpan(unsampled))
+        );
+        assert_eq!(
+            ExemplarFilter::AlwaysOn.filter(Some(zero_sampled)),
+            Some(ExemplarContext::Traceless)
+        );
+        assert_eq!(
+            ExemplarFilter::AlwaysOn.filter(None),
+            Some(ExemplarContext::Traceless)
+        );
     }
 }

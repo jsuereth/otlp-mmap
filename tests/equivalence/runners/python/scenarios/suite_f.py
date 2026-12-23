@@ -117,10 +117,6 @@ register(
         id="F1_always_on",
         suite="F",
         title="ExemplarFilter Mode (always_on)",
-        pending_reason=(
-            "PENDING(P1-M-12): ExemplarFilter::AlwaysOn drops measurements "
-            "without a SpanContext"
-        ),
         run=scenario_f1,
     )
 )

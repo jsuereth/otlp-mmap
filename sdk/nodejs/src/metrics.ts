@@ -223,13 +223,11 @@ class MetricRecorder {
         const span = otelTrace.getSpan(active);
         if (span !== undefined) {
           if (span instanceof MmapSpan) {
-            if ((span._traceFlags & 0x01) !== 0) {
-              exemplarBuf = span._idBuf;
-              exemplarFlags = span._traceFlags & 0xff;
-            }
+            exemplarBuf = span._idBuf;
+            exemplarFlags = span._traceFlags & 0xff;
           } else {
             const sc = span.spanContext();
-            if (otelTrace.isSpanContextValid(sc) && (sc.traceFlags & 0x01) !== 0) {
+            if (otelTrace.isSpanContextValid(sc)) {
               exemplarBuf = spanContextHexToIdBuf24(sc.traceId, sc.spanId);
               exemplarFlags = sc.traceFlags & 0xff;
             }

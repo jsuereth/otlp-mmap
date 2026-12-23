@@ -1198,4 +1198,62 @@ pending:
             );
         }
     }
+
+    #[test]
+    fn f1_always_on_quirks_for_nodejs_and_rust_require_exact_candidate_one_and_never_mask_normative()
+     {
+        for lang in ["nodejs", "rust"] {
+            let ok = DiffItem {
+                path: r#"metrics[0].scope[conformance.f1@].metric[f1.exemplar.counter].dp[[{"key":"ctx","value":{"type":"String","value":"none"}}]].exemplars.len"#
+                    .to_owned(),
+                category: DiffCategory::ExemplarMismatch,
+                baseline: "0".to_owned(),
+                candidate: "1".to_owned(),
+                note: "exemplar count mismatch".to_owned(),
+            };
+            let cand_zero_bug = DiffItem {
+                candidate: "0".to_owned(),
+                ..ok.clone()
+            };
+            let cand_two_bug = DiffItem {
+                candidate: "2".to_owned(),
+                ..ok.clone()
+            };
+            let norm_bug = DiffItem {
+                path: "normative.F1_always_on.traceless_exemplar".to_owned(),
+                category: DiffCategory::NormativeViolation,
+                baseline: "1 exemplar with empty trace_id and span_id".to_owned(),
+                candidate: "[]".to_owned(),
+                note: "traceless missing".to_owned(),
+            };
+
+            let (rem, matched) = apply_baseline_quirks(
+                lang,
+                "F1_always_on",
+                vec![
+                    ok,
+                    cand_zero_bug.clone(),
+                    cand_two_bug.clone(),
+                    norm_bug.clone(),
+                ],
+            );
+            assert_eq!(matched.len(), 1, "expected 1 matched quirk for {lang}");
+            assert_eq!(rem, vec![cand_zero_bug, cand_two_bug, norm_bug]);
+        }
+
+        // Go, Java, and Python support always_on exemplars natively — must NEVER be masked.
+        for lang in ["go", "java", "python"] {
+            let diff = DiffItem {
+                path: r#"metrics[0].scope[conformance.f1@].metric[f1.exemplar.counter].dp[[{"key":"ctx","value":{"type":"String","value":"none"}}]].exemplars.len"#
+                    .to_owned(),
+                category: DiffCategory::ExemplarMismatch,
+                baseline: "1".to_owned(),
+                candidate: "0".to_owned(),
+                note: "exemplar count mismatch".to_owned(),
+            };
+            let (rem, matched) = apply_baseline_quirks(lang, "F1_always_on", vec![diff.clone()]);
+            assert!(matched.is_empty(), "{lang} must have no F1_always_on quirk");
+            assert_eq!(rem, vec![diff]);
+        }
+    }
 }

@@ -950,3 +950,140 @@ fn otap_roundtrip_preserves_exemplar_filtered_attributes_and_cumulative_reset() 
         }
     }
 }
+
+#[test]
+fn otap_roundtrip_preserves_always_on_traceless_exemplars_with_empty_ids() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
+    use opentelemetry_proto::tonic::metrics::v1::{exemplar, metric::Data as MetricData};
+    use otlp_mmap_collector::config::parse_config_str;
+    use otlp_mmap_collector::{MetricStorage, OtapEncoder};
+    use otlp_mmap_core::codec01::{
+        MeasurementWrite, MetricValue, decode_measurement, encode_measurement,
+    };
+    use otlp_mmap_core::dict_codec::{
+        AggregationConfig, MetricRefEntry, ResourceEntry, ScopeEntry, Temporality,
+    };
+    use otlp_mmap_core::file::{MmapReader, MmapWriter};
+    use otlp_mmap_core::layout::FileConfig;
+    use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("otap_traceless_exemplar.otlp");
+    let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+    let d = writer.dict();
+
+    let scope_name = d.intern_string("otap.traceless.scope").unwrap();
+    let k_keep = d.intern_string("http.route").unwrap();
+    let k_drop = d.intern_string("request.id").unwrap();
+    let res_ref = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope_ref = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res_ref,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+    let sum_name = d.intern_string("otap.traceless.sum").unwrap();
+    let sum_ref = d
+        .write_metric_ref(&MetricRefEntry {
+            scope_ref,
+            name_ref: sum_name,
+            description_ref: 0,
+            unit_ref: 0,
+            start_time_unix_nano: 0,
+            temporality: Temporality::Cumulative,
+            aggregation: AggregationConfig::Sum { is_monotonic: true },
+            allowed_attr_key_refs: vec![k_keep],
+            metadata_attrs: vec![],
+            is_async: false,
+        })
+        .unwrap();
+
+    let cfg = parse_config_str(
+        r#"
+file_format: "1.0"
+meter_provider:
+  exemplar_filter: always_on
+"#,
+    )
+    .unwrap();
+    let reader = MmapReader::open(&path).unwrap();
+    let dict = reader.dict();
+    let mut storage = MetricStorage::with_policies(
+        1000,
+        None,
+        Arc::clone(&cfg.views),
+        cfg.exemplar_filter,
+        cfg.temporality_preference,
+        cfg.default_histogram_aggregation,
+        cfg.cardinality_limits,
+        Arc::clone(&cfg.resource_merger),
+    );
+
+    let mut buf = [0u8; 512];
+    let attrs = [
+        TlvAttrRef::new(k_keep as u64, AnyValueRef::String("/health")),
+        TlvAttrRef::new(k_drop as u64, AnyValueRef::String("req-no-trace")),
+    ];
+    let n = encode_measurement(
+        &mut buf,
+        &MeasurementWrite {
+            metric_ref: sum_ref,
+            time_unix_nano: 2500,
+            value: MetricValue::Int(30),
+            no_recorded_value: false,
+            attr_set_ref: None,
+            span_context: None,
+            attrs: &attrs,
+        },
+    )
+    .unwrap();
+    storage.record_measurement_view(&decode_measurement(&buf[..n]).unwrap(), dict);
+
+    let req = storage.export_otlp(dict, 3000).unwrap();
+    let mut encoder = OtapEncoder::with_compression(IpcCompression::Zstd);
+    let mut decoder = OtapDecoder::new();
+    let mut bar = encoder.encode_metrics(&req).unwrap();
+    let decoded = decoder.decode_metrics(&mut bar).unwrap();
+    let m = &decoded.resource_metrics[0].scope_metrics[0].metrics[0];
+    if let Some(MetricData::Sum(ref s)) = m.data {
+        let dp = &s.data_points[0];
+        assert_eq!(dp.exemplars.len(), 1);
+        let ex = &dp.exemplars[0];
+        assert!(
+            ex.trace_id.is_empty(),
+            "OTAP roundtrip traceless exemplar must have empty trace_id, got {:?}",
+            ex.trace_id
+        );
+        assert!(
+            ex.span_id.is_empty(),
+            "OTAP roundtrip traceless exemplar must have empty span_id, got {:?}",
+            ex.span_id
+        );
+        assert_eq!(ex.time_unix_nano, 2500);
+        assert_eq!(ex.value, Some(exemplar::Value::AsInt(30)));
+        assert_eq!(ex.filtered_attributes.len(), 1);
+        assert_eq!(ex.filtered_attributes[0].key, "request.id");
+        assert_eq!(
+            ex.filtered_attributes[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.value.as_ref()),
+            Some(&ProtoValue::StringValue("req-no-trace".to_owned()))
+        );
+    } else {
+        panic!("expected Sum");
+    }
+}

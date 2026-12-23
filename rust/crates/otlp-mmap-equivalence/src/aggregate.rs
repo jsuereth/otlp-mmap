@@ -2037,8 +2037,6 @@ mod tests {
         assert!(html.contains("A3_fill_missing"));
         assert!(html.contains("https://github.com/jsuereth/otlp-mmap/issues/168"));
         assert!(html.contains(">#168</a>"));
-        assert!(html.contains("https://github.com/jsuereth/otlp-mmap/issues/169"));
-        assert!(html.contains(">#169</a>"));
         assert!(dir.path().join("site/conformance/go.html").is_file());
         assert!(dir.path().join("site/conformance/python.html").is_file());
         assert!(dir.path().join("site/conformance/rust.html").is_file());

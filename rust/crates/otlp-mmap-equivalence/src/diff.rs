@@ -2291,12 +2291,71 @@ fn run_normative_assertions(
             let ex_count = count_all_exemplars(cand);
             assert_norm(
                 diffs,
-                ex_count > 0,
+                ex_count >= 3,
                 "normative.F1_always_on.exemplars",
-                "> 0",
+                ">= 3 (sampled, unsampled, traceless)",
                 ex_count.to_string(),
-                "always_on exemplar_filter must retain offered exemplars",
+                "always_on exemplar_filter must retain sampled, unsampled, and traceless exemplars",
             );
+            if let Some(m) = find_metric(cand, "f1.exemplar.counter")
+                && let NormalizedMetricData::Sum { data_points, .. } = &m.data
+            {
+                let dp_for_ctx = |ctx_val: &str| {
+                    data_points.iter().find(|dp| {
+                        dp.attributes.iter().any(|a| {
+                            a.key == "ctx"
+                                && a.value == NormalizedAnyValue::String(ctx_val.to_owned())
+                        })
+                    })
+                };
+                if let Some(dp_none) = dp_for_ctx("none") {
+                    let has_traceless = dp_none
+                        .exemplars
+                        .iter()
+                        .any(|ex| ex.trace_id.is_empty() && ex.span_id.is_empty());
+                    assert_norm(
+                        diffs,
+                        dp_none.exemplars.len() == 1 && has_traceless,
+                        "normative.F1_always_on.traceless_exemplar",
+                        "1 exemplar with empty trace_id and span_id",
+                        format!("{:?}", dp_none.exemplars),
+                        "always_on must record traceless measurements with empty trace_id and span_id",
+                    );
+                }
+                if let Some(dp_sampled) = dp_for_ctx("sampled") {
+                    let has_sampled = dp_sampled
+                        .exemplars
+                        .iter()
+                        .any(|ex| !ex.trace_id.is_empty() && !ex.span_id.is_empty());
+                    assert_norm(
+                        diffs,
+                        dp_sampled.exemplars.len() == 1 && has_sampled,
+                        "normative.F1_always_on.sampled_exemplar",
+                        "1 exemplar with non-empty trace_id/span_id",
+                        format!("{:?}", dp_sampled.exemplars),
+                        "always_on must retain sampled SpanContext exemplars",
+                    );
+                }
+                if let Some(dp_unsampled) = dp_for_ctx("unsampled") {
+                    let sampled_tid = dp_for_ctx("sampled")
+                        .and_then(|dp| dp.exemplars.first())
+                        .map(|ex| ex.trace_id.as_str())
+                        .unwrap_or("");
+                    let has_unsampled = dp_unsampled.exemplars.iter().any(|ex| {
+                        !ex.trace_id.is_empty()
+                            && !ex.span_id.is_empty()
+                            && ex.trace_id != sampled_tid
+                    });
+                    assert_norm(
+                        diffs,
+                        dp_unsampled.exemplars.len() == 1 && has_unsampled,
+                        "normative.F1_always_on.unsampled_exemplar",
+                        "1 exemplar with non-empty unsampled trace_id/span_id",
+                        format!("{:?}", dp_unsampled.exemplars),
+                        "always_on must retain unsampled SpanContext exemplars",
+                    );
+                }
+            }
         }
         "F2" => {
             if let Some(m) = find_metric(cand, "f2.http.requests")

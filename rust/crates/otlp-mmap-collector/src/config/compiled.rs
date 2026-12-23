@@ -311,6 +311,21 @@ impl Default for LogLimits {
 // Exemplar Filter, Temporality, Cardinality, Views
 // ---------------------------------------------------------------------------
 
+/// Outcome of applying [`ExemplarFilter`] to a measurement's optional [`SpanContext`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExemplarContext {
+    /// Measurement recorded with a valid `SpanContext` (non-zero `trace_id` and `span_id`).
+    WithSpan(SpanContext),
+    /// Measurement recorded without an active/valid `SpanContext` under [`ExemplarFilter::AlwaysOn`].
+    /// Exported with empty `trace_id: []` and `span_id: []`.
+    Traceless,
+}
+
+#[inline]
+fn has_valid_span_ids(sc: &SpanContext) -> bool {
+    sc.trace_id != [0u8; 16] && sc.span_id != [0u8; 8]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExemplarFilter {
     #[default]
@@ -321,11 +336,16 @@ pub enum ExemplarFilter {
 
 impl ExemplarFilter {
     #[inline]
-    pub fn filter(self, ctx: Option<SpanContext>) -> Option<SpanContext> {
+    pub fn filter(self, ctx: Option<SpanContext>) -> Option<ExemplarContext> {
         match self {
             Self::AlwaysOff => None,
-            Self::AlwaysOn => ctx,
-            Self::TraceBased => ctx.filter(|c| (c.flags & 0x01) != 0),
+            Self::AlwaysOn => Some(match ctx.filter(has_valid_span_ids) {
+                Some(sc) => ExemplarContext::WithSpan(sc),
+                None => ExemplarContext::Traceless,
+            }),
+            Self::TraceBased => ctx
+                .filter(|c| (c.flags & 0x01) != 0 && has_valid_span_ids(c))
+                .map(ExemplarContext::WithSpan),
         }
     }
 }
