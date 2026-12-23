@@ -27,6 +27,7 @@
     "build:ts": "tsc -p tsconfig.json",
     "build": "npm run build:native && npm run build:ts",
     "test": "node --test test/*.test.mjs",
+    "test:sanitizers": "node scripts/run-sanitizers.mjs",
     "bench": "node bench/bench.mjs",
     "demo": "node demo/index.mjs",
     "clean": "rm -rf build dist"

@@ -101,6 +101,9 @@ impl SpscProducer {
     /// Refreshes `head` and returns `true` iff this SPSC shard has room for `aligned_len` bytes.
     #[inline]
     pub fn has_space_for(&mut self, shm: &ShmMapping, aligned_len: usize) -> bool {
+        if !self.local_tail.is_multiple_of(8) {
+            return false;
+        }
         self.cached_head = shm
             .atomic_u64(self.shard_offset + SPSC_HEAD_OFF)
             .load(Ordering::Acquire);
@@ -111,7 +114,12 @@ impl SpscProducer {
         } else {
             (remaining + aligned_len) as u64
         };
-        self.local_tail + needed <= self.cached_head + self.capacity
+        let Some(next_tail) = self.local_tail.checked_add(needed) else {
+            return false;
+        };
+        // `next_tail` is verified `<= u64::MAX` via `checked_add`, so `saturating_add` is
+        // mathematically identical to `u128` widening without 128-bit arithmetic.
+        next_tail <= self.cached_head.saturating_add(self.capacity)
     }
 
     /// Writes a pre-encoded payload into this SPSC shard (zero CAS).
@@ -130,6 +138,9 @@ impl SpscProducer {
                 max_frame_size: self.max_frame_size,
             });
         }
+        if !self.local_tail.is_multiple_of(8) {
+            return Err(RingWriteError::Full);
+        }
 
         let off = (self.local_tail & self.mask) as usize;
         let remaining = (self.capacity as usize) - off;
@@ -139,12 +150,18 @@ impl SpscProducer {
             (remaining, 0usize, (remaining + aligned_len) as u64)
         };
 
-        // Overflow-safe capacity check
-        if self.local_tail + needed > self.cached_head + self.capacity {
+        let Some(new_tail) = self.local_tail.checked_add(needed) else {
+            return Err(RingWriteError::Full);
+        };
+
+        // Overflow- and underflow-safe capacity check: `new_tail` is already verified `<= u64::MAX`
+        // via `checked_add`, so `cached_head.saturating_add(capacity)` is mathematically identical
+        // to `u128` widening without 128-bit arithmetic.
+        if new_tail > self.cached_head.saturating_add(self.capacity) {
             self.cached_head = shm
                 .atomic_u64(self.shard_offset + SPSC_HEAD_OFF)
                 .load(Ordering::Acquire);
-            if self.local_tail + needed > self.cached_head + self.capacity {
+            if new_tail > self.cached_head.saturating_add(self.capacity) {
                 return Err(RingWriteError::Full);
             }
         }
@@ -169,7 +186,6 @@ impl SpscProducer {
             shm.zero_bytes(pos + frame_len, aligned_len - frame_len);
         }
 
-        let new_tail = self.local_tail + needed;
         shm.atomic_u64(self.shard_offset + SPSC_TAIL_OFF)
             .store(new_tail, Ordering::Release);
         self.local_tail = new_tail;
@@ -523,6 +539,9 @@ impl MpscProducer {
         let cur = shm
             .atomic_u64(self.shard_offset + MPSC_TAIL_OFF)
             .load(Ordering::Relaxed);
+        if !cur.is_multiple_of(8) {
+            return false;
+        }
         self.cached_head = shm
             .atomic_u64(self.shard_offset + MPSC_HEAD_OFF)
             .load(Ordering::Acquire);
@@ -533,7 +552,12 @@ impl MpscProducer {
         } else {
             (remaining + aligned_len) as u64
         };
-        cur + needed <= self.cached_head + self.capacity
+        let Some(next_tail) = cur.checked_add(needed) else {
+            return false;
+        };
+        // `next_tail` is verified `<= u64::MAX` via `checked_add`, so `saturating_add` is
+        // mathematically identical to `u128` widening without 128-bit arithmetic.
+        next_tail <= self.cached_head.saturating_add(self.capacity)
     }
 
     /// Writes a pre-encoded payload into the shared Aeron MPSC shard.
@@ -557,7 +581,10 @@ impl MpscProducer {
         let head_atom = shm.atomic_u64(self.shard_offset + MPSC_HEAD_OFF);
 
         let mut cur = tail_atom.load(Ordering::Relaxed);
-        let (reserved_cur, off, pad_bytes, write_off, needed) = loop {
+        let (next_tail, off, pad_bytes, write_off, needed) = loop {
+            if !cur.is_multiple_of(8) {
+                return Err(RingWriteError::Full);
+            }
             let off = (cur & self.mask) as usize;
             let remaining = (self.capacity as usize) - off;
             let (pad_bytes, write_off, needed) = if aligned_len <= remaining {
@@ -566,21 +593,28 @@ impl MpscProducer {
                 (remaining, 0usize, (remaining + aligned_len) as u64)
             };
 
-            // Overflow-safe capacity check (NEVER `cur - cached_head`, which underflows on preemption!)
-            if cur + needed > self.cached_head + self.capacity {
+            let Some(next_tail) = cur.checked_add(needed) else {
+                return Err(RingWriteError::Full);
+            };
+
+            // Overflow- and underflow-safe capacity check (NEVER `cur - cached_head` and never
+            // unchecked `cur + needed` or `cached_head + capacity`!). Since `next_tail` is already
+            // verified `<= u64::MAX` via `checked_add`, `cached_head.saturating_add(capacity)` is
+            // mathematically identical to `u128` widening without 128-bit arithmetic.
+            if next_tail > self.cached_head.saturating_add(self.capacity) {
                 self.cached_head = head_atom.load(Ordering::Acquire);
-                if cur + needed > self.cached_head + self.capacity {
+                if next_tail > self.cached_head.saturating_add(self.capacity) {
                     return Err(RingWriteError::Full);
                 }
             }
 
             match tail_atom.compare_exchange_weak(
                 cur,
-                cur + needed,
+                next_tail,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break (cur, off, pad_bytes, write_off, needed),
+                Ok(_) => break (next_tail, off, pad_bytes, write_off, needed),
                 Err(actual) => cur = actual,
             }
         };
@@ -613,7 +647,7 @@ impl MpscProducer {
         shm.atomic_i32(pos)
             .store(frame_len as i32, Ordering::Release);
 
-        let should_notify = (reserved_cur + needed).saturating_sub(self.cached_head) <= needed;
+        let should_notify = next_tail.saturating_sub(self.cached_head) <= needed;
         Ok(WriteOutcome {
             should_notify,
             aligned_len,
@@ -639,6 +673,9 @@ impl MpscProducer {
         let head_atom = shm.atomic_u64(self.shard_offset + MPSC_HEAD_OFF);
         let mut cur = tail_atom.load(Ordering::Relaxed);
         let (off, pad_bytes, write_off) = loop {
+            if !cur.is_multiple_of(8) {
+                return Err(RingWriteError::Full);
+            }
             let off = (cur & self.mask) as usize;
             let remaining = (self.capacity as usize) - off;
             let (pad_bytes, write_off, needed) = if aligned_len <= remaining {
@@ -646,15 +683,18 @@ impl MpscProducer {
             } else {
                 (remaining, 0usize, (remaining + aligned_len) as u64)
             };
-            if cur + needed > self.cached_head + self.capacity {
+            let Some(next_tail) = cur.checked_add(needed) else {
+                return Err(RingWriteError::Full);
+            };
+            if next_tail > self.cached_head.saturating_add(self.capacity) {
                 self.cached_head = head_atom.load(Ordering::Acquire);
-                if cur + needed > self.cached_head + self.capacity {
+                if next_tail > self.cached_head.saturating_add(self.capacity) {
                     return Err(RingWriteError::Full);
                 }
             }
             match tail_atom.compare_exchange_weak(
                 cur,
-                cur + needed,
+                next_tail,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {

@@ -211,12 +211,16 @@ inline LaneDescriptorData decode_lane_descriptor(const uint8_t* data, size_t len
     return d;
 }
 
-// Validates all shared-memory region bounds (overflow-safe) and pairwise non-overlap.
+// Validates all shared-memory region bounds (overflow-safe), hard security ceilings
+// (MAX_FILE_SIZE, MAX_TOTAL_RING_BYTES), and pairwise non-overlap.
 inline void validate_file_layout(const FileHeaderData& hdr,
                                  const std::array<LaneDescriptorData, NUM_LANES>& lanes,
                                  uint64_t file_len) {
     if (file_len < FIRST_LANE_OFFSET) {
         throw ProtocolError("File smaller than header + lane directory");
+    }
+    if (file_len > MAX_FILE_SIZE) {
+        throw ProtocolError("Mmap file exceeds MAX_FILE_SIZE (256 MiB)");
     }
     if (hdr.dict_offset < FIRST_LANE_OFFSET || (hdr.dict_offset % 64) != 0) {
         throw ProtocolError("dict_offset out of valid range");
@@ -231,12 +235,19 @@ inline void validate_file_layout(const FileHeaderData& hdr,
     std::vector<std::pair<uint64_t, uint64_t>> regions;
     regions.reserve(1 + NUM_LANES * 2 + 1);
     regions.emplace_back(0ULL, static_cast<uint64_t>(FIRST_LANE_OFFSET));
+    uint64_t total_ring_bytes = 0;
 
     for (size_t i = 0; i < NUM_LANES; ++i) {
         const auto& ld = lanes[i];
         if (ld.num_spsc_shards > 0) {
             if (ld.spsc_base_offset < FIRST_LANE_OFFSET) {
                 throw ProtocolError("SPSC base offset overlaps file header");
+            }
+            uint64_t spsc_data_bytes = 0;
+            if (!checked_mul_u64(static_cast<uint64_t>(ld.num_spsc_shards),
+                                 ld.spsc_shard_capacity, spsc_data_bytes) ||
+                !checked_add_u64(total_ring_bytes, spsc_data_bytes, total_ring_bytes)) {
+                throw ProtocolError("Total ring bytes overflow");
             }
             uint64_t raw_stride = 0;
             if (!checked_add_u64(SPSC_HEADER_SIZE, ld.spsc_shard_capacity, raw_stride)) {
@@ -264,6 +275,9 @@ inline void validate_file_layout(const FileHeaderData& hdr,
         if (ld.mpsc_offset < FIRST_LANE_OFFSET) {
             throw ProtocolError("MPSC offset overlaps file header");
         }
+        if (!checked_add_u64(total_ring_bytes, ld.mpsc_capacity, total_ring_bytes)) {
+            throw ProtocolError("Total ring bytes overflow");
+        }
         uint64_t mpsc_size = 0;
         if (!checked_add_u64(MPSC_HEADER_SIZE, ld.mpsc_capacity, mpsc_size)) {
             throw ProtocolError("MPSC size overflow");
@@ -273,6 +287,10 @@ inline void validate_file_layout(const FileHeaderData& hdr,
             throw ProtocolError("MPSC shard region out of file bounds");
         }
         regions.emplace_back(ld.mpsc_offset, mpsc_end);
+    }
+
+    if (total_ring_bytes > MAX_TOTAL_RING_BYTES) {
+        throw ProtocolError("Total ring buffer bytes exceed MAX_TOTAL_RING_BYTES (128 MiB)");
     }
 
     // Dictionary occupies the trailing growable region [dict_offset, file_len)

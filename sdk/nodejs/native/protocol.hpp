@@ -40,6 +40,9 @@ inline constexpr uint32_t MAX_SOA_FRAME_SIZE = 8192;
 inline constexpr uint32_t MIN_FRAME_SIZE = 64;
 inline constexpr uint64_t MIN_SHARD_CAPACITY = 4096;
 inline constexpr uint32_t MAX_SPSC_SHARDS = 63;
+inline constexpr uint64_t MAX_FILE_SIZE = 256ULL * 1024ULL * 1024ULL;        // 256 MiB
+inline constexpr uint64_t MAX_TOTAL_RING_BYTES = 128ULL * 1024ULL * 1024ULL; // 128 MiB
+inline constexpr size_t MAX_DICT_ENTRY_BYTES = 64ULL * 1024ULL;              // 64 KiB
 inline constexpr uint64_t DEFAULT_MAX_DICT_BYTES = 64ULL * 1024ULL * 1024ULL; // 67,108,864
 inline constexpr uint32_t DEFAULT_TOMBSTONE_TIMEOUT_MS = 50;
 
@@ -310,9 +313,12 @@ inline void put_f64_le(uint8_t* dst, double v) noexcept {
 }
 
 // ============================================================================
-// Shared-Memory Atomic Accessors (C++20 std::atomic_ref)
+// Shared-Memory Atomic Accessors & Relaxed Snapshot Helpers (C++20 std::atomic_ref)
 // ============================================================================
 
+// SAFETY: Callers MUST ensure `base + offset` is aligned to `alignof(T)` (guaranteed when `base`
+// is a page-aligned `mmap` pointer and `offset % alignof(T) == 0`) and lies within the live mapped
+// range. `std::atomic_ref<uint32_t|int32_t|uint64_t>` is lock-free on all 64-bit targets.
 inline std::atomic_ref<uint32_t> atomic_u32_at(uint8_t* base, size_t offset) noexcept {
     return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(base + offset));
 }
@@ -323,6 +329,85 @@ inline std::atomic_ref<int32_t> atomic_i32_at(uint8_t* base, size_t offset) noex
 
 inline std::atomic_ref<uint64_t> atomic_u64_at(uint8_t* base, size_t offset) noexcept {
     return std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + offset));
+}
+
+// Overflow- and underflow-safe ring capacity check: returns true iff `cur + needed` does not wrap
+// `uint64_t` AND `cur + needed <= head + cap` (in exact integer arithmetic).
+[[nodiscard]] inline bool ring_can_advance(uint64_t cur, uint64_t needed, uint64_t head,
+                                           uint64_t cap, uint64_t& next_tail) noexcept {
+    if (!checked_add_u64(cur, needed, next_tail)) return false;
+    return next_tail <= head || (next_tail - head) <= cap;
+}
+
+// Atomically snapshots `len` bytes from `[off .. off + len)` of a live `MAP_SHARED` mapping into
+// consumer-private memory `dst` using relaxed `std::atomic_ref<uint64_t>` + `std::atomic_ref<uint8_t>`
+// loads (OTLP_MMAP_SPEC.md §2.2.7).
+//
+// SAFETY:
+// 1. Bounds `[off .. off + len)` are checked against `map_len` with overflow-safe arithmetic.
+// 2. Leading/trailing bytes use `std::atomic_ref<uint8_t>` (alignment 1); the bulk loop only uses
+//    `std::atomic_ref<uint64_t>` once `(reinterpret_cast<uintptr_t>(base) + off + i) % 8 == 0`.
+// 3. Using atomic loads avoids C++20 data-race UB and TOCTOU re-reads even if an adversarial
+//    cross-process producer mutates `MAP_SHARED` concurrently.
+// 4. `std::atomic_ref<T>::load()` only emits load instructions (never stores), so it is safe on
+//    both `PROT_READ | PROT_WRITE` and `PROT_READ` mappings.
+inline void copy_from_shm_relaxed(uint8_t* base, size_t map_len, size_t off, uint8_t* dst,
+                                  size_t len) {
+    uint64_t end = 0;
+    if (!checked_add_u64(static_cast<uint64_t>(off), static_cast<uint64_t>(len), end) ||
+        end > static_cast<uint64_t>(map_len)) {
+        throw ProtocolError("Shared-memory snapshot copy out of bounds");
+    }
+    if (len == 0) return;
+
+    const uintptr_t start_addr = reinterpret_cast<uintptr_t>(base) + off;
+    size_t i = 0;
+    while (i < len && ((start_addr + i) % 8u) != 0) {
+        dst[i] = std::atomic_ref<uint8_t>(base[off + i]).load(std::memory_order_relaxed);
+        ++i;
+    }
+    while (i + 8 <= len) {
+        uint64_t word =
+            std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + off + i))
+                .load(std::memory_order_relaxed);
+        std::memcpy(dst + i, &word, 8);
+        i += 8;
+    }
+    while (i < len) {
+        dst[i] = std::atomic_ref<uint8_t>(base[off + i]).load(std::memory_order_relaxed);
+        ++i;
+    }
+}
+
+// Atomically zeros `[off .. off + len)` of a writable `MAP_SHARED` mapping using relaxed
+// `std::atomic_ref<uint64_t>` + `std::atomic_ref<uint8_t>` stores.
+//
+// SAFETY: Bounds-checked against `map_len`; 8-byte alignment is verified before every
+// `std::atomic_ref<uint64_t>` store. Eliminates C++20 data-race UB during MPSC L1-hot zeroing
+// even under adversarial concurrent `MAP_SHARED` mutation.
+inline void zero_shm_relaxed(uint8_t* base, size_t map_len, size_t off, size_t len) {
+    uint64_t end = 0;
+    if (!checked_add_u64(static_cast<uint64_t>(off), static_cast<uint64_t>(len), end) ||
+        end > static_cast<uint64_t>(map_len)) {
+        throw ProtocolError("Shared-memory zero range out of bounds");
+    }
+    if (len == 0) return;
+
+    const uintptr_t start_addr = reinterpret_cast<uintptr_t>(base) + off;
+    size_t i = 0;
+    while (i < len && ((start_addr + i) % 8u) != 0) {
+        std::atomic_ref<uint8_t>(base[off + i]).store(0, std::memory_order_relaxed);
+        ++i;
+    }
+    while (i + 8 <= len) {
+        std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + off + i))
+            .store(0, std::memory_order_relaxed);
+        i += 8;
+    }
+    while (i < len) {
+        std::atomic_ref<uint8_t>(base[off + i]).store(0, std::memory_order_relaxed);
+        ++i;
+    }
 }
 
 // ============================================================================
