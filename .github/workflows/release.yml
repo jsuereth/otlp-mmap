@@ -301,6 +301,43 @@ jobs:
           name: release-nodejs
           path: dist-nodejs/*.tgz
 
+  build-telemetry-docs:
+    name: Build Release Telemetry Reference (Weaver)
+    needs: [resolve-version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up OpenTelemetry Weaver
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@b53b64a67a6e6f452046471ccfc117d8f6db416b # v0.29.0
+        with:
+          version: "v0.29.0"
+
+      - name: Validate policies, assert zero drift, and render HTML site
+        run: ./scripts/sync_telemetry_schema.sh --check --html-out _telemetry_site
+
+      - name: Upload telemetry HTML site artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: telemetry-docs-site
+          path: _telemetry_site
+          retention-days: 30
+
+  build-conformance:
+    name: Build Release SDK Conformance Reports
+    needs: [resolve-version]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/conformance.yml
+    with:
+      skip_publish: true
+
   publish-release:
     name: Publish GitHub Release
     needs: [resolve-version, tag-release, build-java, build-python-native, build-python-sdk, build-nodejs]
@@ -350,11 +387,14 @@ jobs:
           fi
 
   publish-pages:
-    name: Publish GitHub Pages (Maven & PEP 503 Index)
-    needs: [resolve-version, build-java, publish-release]
+    name: Publish GitHub Pages (Maven, PEP 503, Conformance & Telemetry)
+    needs: [resolve-version, build-java, build-telemetry-docs, build-conformance, publish-release]
     if: needs.resolve-version.outputs.dry_run != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    concurrency:
+      group: github-pages-deploy
+      cancel-in-progress: false
     permissions:
       contents: read
       pages: write
@@ -379,10 +419,22 @@ jobs:
           name: maven-repo
           path: dist-maven
 
+      - name: Download release conformance reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conformance-site
+          path: downloaded/conformance-site
+
+      - name: Download release telemetry HTML docs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: telemetry-docs-site
+          path: downloaded/telemetry-site
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
-      - name: Build static Maven & PEP 503 package index
+      - name: Build combined GitHub Pages site (Maven, PEP 503, Conformance & Telemetry)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -392,6 +444,10 @@ jobs:
             --repo "${REPO}" \
             --version "${RELEASE_TAG}" \
             --maven-stage dist-maven \
+            --conformance-dir downloaded/conformance-site \
+            --conformance-version "${RELEASE_TAG}" \
+            --telemetry-dir downloaded/telemetry-site \
+            --telemetry-version "${RELEASE_TAG}" \
             --preserve-live-conformance \
             --preserve-live-telemetry \
             --out-dir _site

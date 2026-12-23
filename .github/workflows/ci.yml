@@ -49,8 +49,10 @@ jobs:
           python3 -m py_compile demos/node-daemon/generate_charts.py
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
           python3 -m py_compile .github/scripts/build_gh_pages_index.py
+          python3 -m py_compile .github/scripts/test_build_gh_pages_index.py
           python3 -m py_compile .github/scripts/verify_release_version.py
           python3 -m py_compile scripts/bump_version.py
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
           python3 scripts/bump_version.py --check
 
       - name: Validate YAML, JSON & pinned GitHub Action commit SHAs

@@ -15,7 +15,7 @@ on:
 
 concurrency:
   group: telemetry-docs-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -52,6 +52,9 @@ jobs:
     if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    concurrency:
+      group: github-pages-deploy
+      cancel-in-progress: false
     permissions:
       contents: read
       pages: write
@@ -87,7 +90,9 @@ jobs:
           python3 .github/scripts/build_gh_pages_index.py \
             --repo "${REPO}" \
             --telemetry-dir downloaded/telemetry-site \
+            --telemetry-version latest \
             --preserve-live-conformance \
+            --preserve-live-telemetry \
             --out-dir _site
 
       - name: Upload Pages artifact
