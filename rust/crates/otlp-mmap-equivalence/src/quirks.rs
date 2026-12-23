@@ -121,6 +121,8 @@ pub struct BaselineQuirk {
     pub scenarios: Vec<String>,
     #[serde(alias = "spec_ref")]
     pub spec_reference: String,
+    /// Direct `https://` link to the upstream specification file/section defining the MUST/SHOULD/MAY behavior.
+    pub spec_url: String,
     pub explanation: String,
     #[serde(rename = "match")]
     pub matcher: QuirkMatcher,
@@ -220,6 +222,7 @@ pub struct QuirkMatch {
     pub candidate: String,
     pub kind: QuirkKind,
     pub spec_ref: String,
+    pub spec_url: String,
     pub explanation: String,
 }
 
@@ -280,6 +283,19 @@ fn validate_conformance_manifest(manifest: &ConformanceManifest) -> Result<()> {
         if q.scenarios.is_empty() {
             bail!("quirk '{}' must specify at least one scenario", q.id);
         }
+        if q.spec_reference.trim().is_empty() {
+            bail!("quirk '{}' must have a non-empty spec_reference", q.id);
+        }
+        if !is_valid_spec_url(&q.spec_url) {
+            bail!(
+                "quirk '{}' must have a valid https:// spec_url linking to the upstream specification, got {:?}",
+                q.id,
+                q.spec_url
+            );
+        }
+        if q.explanation.trim().is_empty() {
+            bail!("quirk '{}' must have a non-empty explanation", q.id);
+        }
         if q.matcher.categories.is_empty() {
             bail!(
                 "quirk '{}' must specify at least one diff category in match.categories",
@@ -300,6 +316,18 @@ fn validate_conformance_manifest(manifest: &ConformanceManifest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Validates that a quirk's `spec_url` is a non-empty `https://` URL without whitespace.
+pub(crate) fn is_valid_spec_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.contains('/')
+        && !rest.starts_with('/')
+        && !trimmed.chars().any(char::is_whitespace)
 }
 
 /// Validates that a pending entry points to a concrete GitHub issue number in this repository.
@@ -373,6 +401,7 @@ pub fn apply_baseline_quirks(
                 candidate: diff.candidate,
                 kind: q.classification,
                 spec_ref: q.spec_reference.clone(),
+                spec_url: q.spec_url.clone(),
                 explanation: q.explanation.clone(),
             });
         } else {
@@ -423,6 +452,12 @@ mod tests {
         }
 
         for q in &manifest.quirks {
+            assert!(
+                is_valid_spec_url(&q.spec_url),
+                "quirk '{}' must have a valid https:// spec_url, got {:?}",
+                q.id,
+                q.spec_url
+            );
             for sc in &q.scenarios {
                 if sc != "*" {
                     assert!(
@@ -446,6 +481,7 @@ quirks:
     classification: upstream_sdk_spec_violation
     scenarios: ["C1"]
     spec_reference: "bad"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: "bad"
     match:
       categories: [normative_violation]
@@ -461,12 +497,60 @@ quirks:
     classification: upstream_sdk_spec_violation
     scenarios: ["C1"]
     spec_reference: "bad"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling"
     explanation: "bad"
     match:
       categories: [runtime_error]
       path_contains: "metric["
 "#;
         assert!(parse_conformance_manifest(bad_rt).is_err());
+
+        let missing_spec_url = r#"
+schema_version: 1
+quirks:
+  - id: missing-url
+    language: go
+    classification: spec_optional_or_should
+    scenarios: ["C1"]
+    spec_reference: "missing"
+    explanation: "missing spec_url"
+    match:
+      categories: [value_mismatch]
+      path_contains: "metric["
+"#;
+        assert!(parse_conformance_manifest(missing_spec_url).is_err());
+
+        let empty_spec_url = r#"
+schema_version: 1
+quirks:
+  - id: empty-url
+    language: go
+    classification: spec_optional_or_should
+    scenarios: ["C1"]
+    spec_reference: "empty"
+    spec_url: ""
+    explanation: "empty spec_url"
+    match:
+      categories: [value_mismatch]
+      path_contains: "metric["
+"#;
+        assert!(parse_conformance_manifest(empty_spec_url).is_err());
+
+        let insecure_spec_url = r#"
+schema_version: 1
+quirks:
+  - id: http-url
+    language: go
+    classification: spec_optional_or_should
+    scenarios: ["C1"]
+    spec_reference: "insecure"
+    spec_url: "http://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md"
+    explanation: "non-https spec_url"
+    match:
+      categories: [value_mismatch]
+      path_contains: "metric["
+"#;
+        assert!(parse_conformance_manifest(insecure_spec_url).is_err());
 
         let bad_issue = r#"
 schema_version: 1
@@ -554,7 +638,8 @@ pending:
             vec![nan_diff, norm_violation.clone(), finite_mismatch.clone()],
         );
         assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].kind, QuirkKind::UpstreamSdkSpecViolation);
+        assert_eq!(matched[0].kind, QuirkKind::SpecOptionalOrShould);
+        assert!(matched[0].spec_url.starts_with("https://"));
         assert_eq!(rem, vec![norm_violation, finite_mismatch]);
     }
 
@@ -580,7 +665,8 @@ pending:
         let (rem, matched) =
             apply_baseline_quirks("go", "B5", vec![kind_diff.clone(), ev_trunc_diff]);
         assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].kind, QuirkKind::SpecOptionalOrShould);
+        assert_eq!(matched[0].kind, QuirkKind::UpstreamSdkSpecViolation);
+        assert!(matched[0].spec_url.starts_with("https://"));
         assert_eq!(rem, vec![kind_diff]);
     }
 
@@ -612,7 +698,7 @@ pending:
         let (rem, matched) = apply_baseline_quirks("go", "C4", vec![valid_neg_diff]);
         assert!(rem.is_empty());
         assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].kind, QuirkKind::UpstreamSdkSpecViolation);
+        assert_eq!(matched[0].kind, QuirkKind::SpecOptionalOrShould);
 
         let wrong_cand_diff = DiffItem {
             path: "metrics[0].scope[conformance.c4@].metric[c4.float.hist.negative].hist[kind=negative].sum"
@@ -1049,5 +1135,67 @@ pending:
         );
         assert_eq!(matched.len(), 1);
         assert_eq!(rem, vec![node_f3_hist_bad]);
+    }
+
+    #[test]
+    fn quirk_classifications_match_normative_must_vs_should_audit() {
+        let by_id = |id: &str| {
+            all_baseline_quirks()
+                .iter()
+                .find(|q| q.id == id)
+                .unwrap_or_else(|| panic!("missing quirk '{id}'"))
+        };
+
+        // Reclassified SHOULD / MAY / unspecified quirks (22)
+        for id in [
+            "go-c1-nan-sum",
+            "go-c2-nan-updown",
+            "nodejs-c1-nan-sum",
+            "nodejs-c2-nan-updown",
+            "go-c4-non-finite-hist",
+            "nodejs-c4-non-finite-hist",
+            "java-c4-non-finite-hist",
+            "go-c5-non-finite-exp-hist",
+            "go-c4-negative-hist-sum",
+            "rust-c4-negative-hist-sum",
+            "go-c5-negative-exp-hist-sum",
+            "rust-c5-negative-exp-hist-sum",
+            "go-f4-cumulative-exemplar-reset",
+            "rust-b2-exception-type",
+            "rust-b5-span-attr-len-limit",
+            "rust-b5-array-attr-len-limit",
+            "rust-b5-event-attr-len-limit",
+            "rust-b5-link-attr-len-limit",
+            "rust-g4-log-attr-len-k1",
+            "rust-g4-log-attr-len-k2",
+            "rust-g4-log-attr-count-limit",
+            "rust-g4-log-dropped-attrs-count",
+        ] {
+            assert_eq!(
+                by_id(id).classification,
+                QuirkKind::SpecOptionalOrShould,
+                "quirk '{id}' should be spec_optional_or_should"
+            );
+        }
+
+        // Genuine normative MUST violations (10, including go-b5-{event,link}-attr-len-limit)
+        for id in [
+            "go-b5-event-attr-len-limit",
+            "go-b5-link-attr-len-limit",
+            "python-span-flags-local",
+            "python-span-flags-remote",
+            "python-b2-link-tracestate",
+            "python-e4-hist-as-sum-monotonic",
+            "java-e1-case-sensitive-glob-missing",
+            "java-e1-case-sensitive-glob-renamed",
+            "rust-c8-duplicate-key-split",
+            "rust-c8-duplicate-key-merged-sum",
+        ] {
+            assert_eq!(
+                by_id(id).classification,
+                QuirkKind::UpstreamSdkSpecViolation,
+                "quirk '{id}' should be upstream_sdk_spec_violation"
+            );
+        }
     }
 }
