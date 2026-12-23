@@ -120,7 +120,7 @@ pub struct SdkConfig {
     pub metrics_flush_interval: Duration,
     /// Whether to use Codec `0x02` micro-batching for metrics (default `true`).
     pub use_columnar_metrics: bool,
-    /// Configurable per-lane overflow, backpressure, and watermark shedding policy (ADR-010).
+    /// Configurable per-lane overflow and backpressure policy (ADR-010).
     pub overflow_config: OverflowConfig,
 }
 
@@ -626,57 +626,18 @@ impl Tracer {
         parent: Option<SpanContext>,
         attrs: &[(&str, AttrValue)],
     ) -> Result<Span, CoreError> {
-        let (trace_id, span_id, parent_span_id, shed) = with_tl_leases(&self.inner.writer, |tl| {
+        let (trace_id, span_id, parent_span_id) = with_tl_leases(&self.inner.writer, |tl| {
             let sid = tl.next_span_id();
             let (tid, psid) = match parent {
                 Some(p) => (p.trace_id, Some(p.span_id)),
                 None => (tl.next_trace_id(), None),
             };
-            let ov = self.inner.writer.overflow_config();
-            // Tail-sampling-safe deterministic trace_id hash: 100% of spans in a trace
-            // receive the same keep/shed decision so partial broken traces are never emitted.
-            let should_shed = if ov.shed_watermark_pct > 0
-                && self
-                    .inner
-                    .writer
-                    .is_above_shed_watermark(tl.traces.as_mut(), SignalKind::Traces)
-            {
-                let rate = ov.shed_trace_sample_rate;
-                if rate <= 0.0 {
-                    true
-                } else if rate >= 1.0 {
-                    false
-                } else {
-                    let lo = u64::from_le_bytes(tid[0..8].try_into().unwrap());
-                    let hi = u64::from_le_bytes(tid[8..16].try_into().unwrap());
-                    let mut h = lo ^ hi.rotate_left(31) ^ 0x9E37_79B9_7F4A_7C15;
-                    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                    h ^= h >> 31;
-                    let bucket = (h % 10_000) as f64;
-                    bucket >= (rate * 10_000.0)
-                }
-            } else {
-                false
-            };
-            (tid, sid, psid, should_shed)
+            (tid, sid, psid)
         });
         let raw_flags = match parent {
             Some(p) => p.flags & 0x03,
             None => 0x03,
         };
-        if shed {
-            self.inner.writer.record_shed(SignalKind::Traces, 64);
-            return Ok(Span {
-                inner: Arc::clone(&self.inner),
-                scope_ref: self.scope_ref,
-                trace_id,
-                span_id,
-                flags: raw_flags & !0x01,
-                ended: true,
-                shed: true,
-            });
-        }
         let start_ns = now_unix_nanos();
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
@@ -717,7 +678,6 @@ impl Tracer {
             span_id,
             flags: raw_flags,
             ended: false,
-            shed: false,
         })
     }
 }
@@ -730,7 +690,6 @@ pub struct Span {
     span_id: [u8; 8],
     flags: u32,
     ended: bool,
-    shed: bool,
 }
 
 impl Span {
@@ -743,9 +702,6 @@ impl Span {
     }
 
     pub fn set_name(&self, name: &str) -> Result<(), CoreError> {
-        if self.shed {
-            return Ok(());
-        }
         let mut buf = [0u8; 1024];
         let len = encode_span_event(
             &mut buf,
@@ -762,9 +718,6 @@ impl Span {
     }
 
     pub fn set_attributes(&self, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
-        if self.shed {
-            return Ok(());
-        }
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
             resolved.push((self.inner.intern_key(k)?, v));
@@ -793,9 +746,6 @@ impl Span {
     }
 
     pub fn add_event(&self, name: &str, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
-        if self.shed {
-            return Ok(());
-        }
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
             resolved.push((self.inner.intern_key(k)?, v));
@@ -825,9 +775,6 @@ impl Span {
     }
 
     pub fn add_link(&self, ctx: SpanContext, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
-        if self.shed {
-            return Ok(());
-        }
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
             resolved.push((self.inner.intern_key(k)?, v));
@@ -861,9 +808,6 @@ impl Span {
     }
 
     pub fn set_status(&self, status: SpanStatus, message: Option<&str>) -> Result<(), CoreError> {
-        if self.shed {
-            return Ok(());
-        }
         let mut buf = [0u8; 1024];
         let len = encode_span_event(
             &mut buf,
@@ -888,9 +832,6 @@ impl Span {
         message: Option<&str>,
     ) -> Result<(), CoreError> {
         self.ended = true;
-        if self.shed {
-            return Ok(());
-        }
         let mut buf = [0u8; 1024];
         let len = encode_span_event(
             &mut buf,
@@ -1158,18 +1099,6 @@ impl Logger {
         span_context: Option<SpanContext>,
         attrs: &[(&str, AttrValue)],
     ) -> Result<(), CoreError> {
-        let ov = self.inner.writer.overflow_config();
-        if ov.shed_watermark_pct > 0 && severity_number < ov.shed_min_log_severity {
-            let above = with_tl_leases(&self.inner.writer, |tl| {
-                self.inner
-                    .writer
-                    .is_above_shed_watermark(tl.logs.as_mut(), SignalKind::Logs)
-            });
-            if above {
-                self.inner.writer.record_shed(SignalKind::Logs, 64);
-                return Ok(());
-            }
-        }
         let now = now_unix_nanos();
         let event_name_ref = match event_name {
             Some(s) if !s.is_empty() => Some(self.inner.intern_key(s)?),

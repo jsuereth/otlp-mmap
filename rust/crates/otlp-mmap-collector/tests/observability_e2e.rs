@@ -599,7 +599,6 @@ fn producer_backpressure_waits_and_export_queue_drops_are_recorded() {
         lane_modes: [OverflowMode::BlockTimeout; 3],
         timeout_ms: 5,
         dead_collector_ms: 0,
-        ..OverflowConfig::default()
     };
     let writer =
         MmapWriter::create_with_overflow(&path, FileConfig::minimal_conformance(), overflow)

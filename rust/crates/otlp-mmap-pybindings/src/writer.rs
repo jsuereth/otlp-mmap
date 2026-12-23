@@ -2130,19 +2130,6 @@ impl MmapWriter {
         if !self.inner.is_usable() {
             return Ok(false);
         }
-        let ov = self.inner.writer.overflow_config();
-        if ov.shed_watermark_pct > 0 && severity_number < ov.shed_min_log_severity {
-            let above = with_tl(&self.inner, |tl| {
-                let lease = tl.and_then(|l| l.logs.as_mut());
-                self.inner
-                    .writer
-                    .is_above_shed_watermark(lease, SignalKind::Logs)
-            });
-            if above {
-                self.inner.writer.record_shed(SignalKind::Logs, 64);
-                return Ok(false);
-            }
-        }
         let max_frame = self.inner.writer.max_frame_size(SignalKind::Logs) as usize;
         let sev_text_ref = severity_text.filter(|s| !s.is_empty());
         let ev_name_ref = event_name.filter(|s| !s.is_empty());

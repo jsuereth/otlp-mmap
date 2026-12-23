@@ -29,27 +29,24 @@ A practical rule of thumb is **at least 2×** your ring buffer preset per servic
 
 ## Overflow Policies, Backpressure & Load-Shedding
 
-Every SDK supports per-lane overflow and load-shedding policies via environment variables (or programmatic configuration), paired with collector-side named policies. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for recommended production profiles (starting with **Resilient Production Service**) and measured overload tradeoffs.
+Every SDK supports per-lane overflow policies via environment variables (or programmatic configuration), paired with collector-side named backpressure and load-shedding policies. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for recommended production profiles (starting with **Resilient Production Service**) and measured overload tradeoffs.
 
 | Environment Variable | Default | Values | Purpose |
 | :--- | :--- | :--- | :--- |
-| `OTLP_MMAP_OVERFLOW_POLICY` | `drop` | `drop` \| `shed` \| `block_timeout` \| `block` | Global overflow policy for all 3 lanes (`shed` = `drop` + `75%` watermark). |
-| `OTLP_MMAP_METRICS_OVERFLOW_POLICY` | *(global)* | `drop` \| `shed` \| `block_timeout` \| `block` | Override for the Metrics lane. |
-| `OTLP_MMAP_TRACES_OVERFLOW_POLICY` | *(global)* | `drop` \| `shed` \| `block_timeout` \| `block` | Override for the Traces lane. |
-| `OTLP_MMAP_LOGS_OVERFLOW_POLICY` | *(global)* | `drop` \| `shed` \| `block_timeout` \| `block` | Override for the Logs lane. |
+| `OTLP_MMAP_OVERFLOW_POLICY` | `drop` | `drop` \| `block_timeout` \| `block` | Global overflow policy for all 3 lanes. |
+| `OTLP_MMAP_METRICS_OVERFLOW_POLICY` | *(global)* | `drop` \| `block_timeout` \| `block` | Override for the Metrics lane. |
+| `OTLP_MMAP_TRACES_OVERFLOW_POLICY` | *(global)* | `drop` \| `block_timeout` \| `block` | Override for the Traces lane. |
+| `OTLP_MMAP_LOGS_OVERFLOW_POLICY` | *(global)* | `drop` \| `block_timeout` \| `block` | Override for the Logs lane. |
 | `OTLP_MMAP_OVERFLOW_TIMEOUT_MS` | `2` | `1..=60000` | Max per-write wait in `block_timeout` mode before failing open to tail-drop. |
 | `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` | `5000` | `0` or `100..=300000` | Heartbeat staleness threshold after which blocking fails open immediately (`0` = block indefinitely for strict audit/batch jobs). |
-| `OTLP_MMAP_SHED_WATERMARK_PCT` | `0` *(75 for `shed`)* | `0` or `50..=95` | Ring fill percentage at which adaptive priority shedding begins (composes with `drop`, `block_timeout`, or `block`). |
-| `OTLP_MMAP_SHED_MIN_LOG_SEVERITY` | `13` (`WARN`) | `1..=24` | Logs below this severity are shed once fill reaches `OTLP_MMAP_SHED_WATERMARK_PCT`. |
-| `OTLP_MMAP_SHED_TRACE_SAMPLE_RATE` | `0.0` | `0.0..=1.0` | Fraction of non-error traces retained (hashed consistently by `trace_id`) once fill reaches `OTLP_MMAP_SHED_WATERMARK_PCT`. `ERROR` spans are kept. |
 
 ### Pairing SDK Policies with Collector Named Policies
 
 In `otlp-mmap-collector`'s declarative configuration (`distribution.otlp_mmap.policies` and `distribution.otlp_mmap.input.policy_rules`), define named policies for both file-level and per-lane behavior and bind them to files or subdirectories using `file_starts_with`, `subdir_starts_with`, `file_glob`, `file_regex`, or `subdir_regex`:
 
-- **Non-blocking / Low-latency (`drop` or `shed`)**: Keep `export_backpressure: drop` (or set `OTLP_MMAP_EXPORT_BACKPRESSURE=drop` with the default configuration). Application writes never stall.
+- **Non-blocking / Low-latency (`drop`)**: Keep `export_backpressure: drop` (or set `OTLP_MMAP_EXPORT_BACKPRESSURE=drop` with the default configuration). Application writes never stall.
 - **Lossless (`block` or `block_timeout`)**: Bind critical files to a policy with `export_backpressure: block` (or set `OTLP_MMAP_EXPORT_BACKPRESSURE=block`) so downstream backpressure pauses only the saturated file's drain loop and reflects cleanly back into that pod's shared-memory ring without affecting sibling pods.
-- **Multi-file priority isolation**: Open a second `.otlp` file in the same shared directory (for example, `audit.otlp` matched by `file_starts_with: "audit-"` to a `priority: critical` + `export_backpressure: block` policy, alongside `app.otlp` using `priority: normal` + `drop`/`shed`). The collector drains `critical` files ahead of `normal` files within each pod's fair round-robin turn (`file_priority_scope: pod`).
+- **Multi-file priority isolation**: Open a second `.otlp` file in the same shared directory (for example, `audit.otlp` matched by `file_starts_with: "audit-"` to a `priority: critical` + `export_backpressure: block` policy, alongside `app.otlp` using `priority: normal` + `drop`). The collector drains `critical` files ahead of `normal` files within each pod's fair round-robin turn (`file_priority_scope: pod`).
 - **Intra-file signal priority & lane shedding**: Set `priority_signals: [metrics]` on a policy to give periodic metric flushes a dedicated queue slot inside a single file's export queue, and configure `lanes.logs` / `lanes.traces` with `backpressure: shed`, `shed_watermark_pct`, `min_severity`, and `trace_sample_rate` to shed low-priority traffic under collector queue pressure.
 
 ## Collector Resource Merging, Views & Filtering

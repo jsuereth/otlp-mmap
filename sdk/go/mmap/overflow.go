@@ -19,40 +19,32 @@ const (
 	OverflowBlock
 )
 
-// OverflowConfig configures per-lane overflow backpressure and adaptive watermark shedding (ADR-010).
+// OverflowConfig configures per-lane overflow backpressure (ADR-010).
 type OverflowConfig struct {
-	LaneModes           [NumLanes]OverflowMode
-	TimeoutMs           int64
-	DeadCollectorMs     int64
-	ShedWatermarkPct    uint8
-	ShedMinLogSeverity  uint8
-	ShedTraceSampleRate float64
+	LaneModes       [NumLanes]OverflowMode
+	TimeoutMs       int64
+	DeadCollectorMs int64
 }
 
 // DefaultOverflowConfig returns the zero-stall default (OverflowDrop, 2ms timeout, 5s dead-collector).
 func DefaultOverflowConfig() OverflowConfig {
 	return OverflowConfig{
-		LaneModes:           [NumLanes]OverflowMode{OverflowDrop, OverflowDrop, OverflowDrop},
-		TimeoutMs:           2,
-		DeadCollectorMs:     5000,
-		ShedWatermarkPct:    0,
-		ShedMinLogSeverity:  13, // WARN
-		ShedTraceSampleRate: 0.0,
+		LaneModes:       [NumLanes]OverflowMode{OverflowDrop, OverflowDrop, OverflowDrop},
+		TimeoutMs:       2,
+		DeadCollectorMs: 5000,
 	}
 }
 
-func parseOverflowPolicy(raw string) (OverflowMode, uint8, bool) {
+func parseOverflowPolicy(raw string) (OverflowMode, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "drop":
-		return OverflowDrop, 0, true
+		return OverflowDrop, true
 	case "block_timeout", "block-timeout", "timeout":
-		return OverflowBlockTimeout, 0, true
+		return OverflowBlockTimeout, true
 	case "block":
-		return OverflowBlock, 0, true
-	case "shed":
-		return OverflowDrop, 75, true
+		return OverflowBlock, true
 	default:
-		return OverflowDrop, 0, false
+		return OverflowDrop, false
 	}
 }
 
@@ -60,11 +52,8 @@ func parseOverflowPolicy(raw string) (OverflowMode, uint8, bool) {
 func OverflowConfigFromEnv() OverflowConfig {
 	cfg := DefaultOverflowConfig()
 	if raw := os.Getenv("OTLP_MMAP_OVERFLOW_POLICY"); raw != "" {
-		if mode, shedPct, ok := parseOverflowPolicy(raw); ok {
+		if mode, ok := parseOverflowPolicy(raw); ok {
 			cfg.LaneModes = [NumLanes]OverflowMode{mode, mode, mode}
-			if shedPct > 0 {
-				cfg.ShedWatermarkPct = shedPct
-			}
 		}
 	}
 	envLanes := [NumLanes]string{
@@ -74,11 +63,8 @@ func OverflowConfigFromEnv() OverflowConfig {
 	}
 	for i, key := range envLanes {
 		if raw := os.Getenv(key); raw != "" {
-			if mode, shedPct, ok := parseOverflowPolicy(raw); ok {
+			if mode, ok := parseOverflowPolicy(raw); ok {
 				cfg.LaneModes[i] = mode
-				if shedPct > 0 && cfg.ShedWatermarkPct == 0 {
-					cfg.ShedWatermarkPct = shedPct
-				}
 			}
 		}
 	}
@@ -103,39 +89,6 @@ func OverflowConfigFromEnv() OverflowConfig {
 			} else {
 				cfg.DeadCollectorMs = v
 			}
-		}
-	}
-	if raw := strings.TrimSpace(os.Getenv("OTLP_MMAP_SHED_WATERMARK_PCT")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil {
-			if v <= 0 {
-				cfg.ShedWatermarkPct = 0
-			} else if v < 50 {
-				cfg.ShedWatermarkPct = 50
-			} else if v > 95 {
-				cfg.ShedWatermarkPct = 95
-			} else {
-				cfg.ShedWatermarkPct = uint8(v)
-			}
-		}
-	}
-	if raw := strings.TrimSpace(os.Getenv("OTLP_MMAP_SHED_MIN_LOG_SEVERITY")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil {
-			if v < 1 {
-				v = 1
-			} else if v > 24 {
-				v = 24
-			}
-			cfg.ShedMinLogSeverity = uint8(v)
-		}
-	}
-	if raw := strings.TrimSpace(os.Getenv("OTLP_MMAP_SHED_TRACE_SAMPLE_RATE")); raw != "" {
-		if v, err := strconv.ParseFloat(raw, 64); err == nil {
-			if v < 0 {
-				v = 0
-			} else if v > 1 {
-				v = 1
-			}
-			cfg.ShedTraceSampleRate = v
 		}
 	}
 	return cfg

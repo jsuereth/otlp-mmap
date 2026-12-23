@@ -80,24 +80,6 @@ impl SpscProducer {
             .store(tid, Ordering::Relaxed);
     }
 
-    /// Estimates ring occupancy percentage (`0..=100`), refreshing `cached_head` only when
-    /// the cached estimate meets or exceeds `refresh_threshold_pct` (`0 ns` overhead when below).
-    #[inline]
-    pub fn fill_pct(&mut self, shm: &ShmMapping, refresh_threshold_pct: u8) -> u8 {
-        if self.capacity == 0 {
-            return 100;
-        }
-        let est = ((self.local_tail.saturating_sub(self.cached_head) * 100) / self.capacity)
-            .min(100) as u8;
-        if est < refresh_threshold_pct {
-            return est;
-        }
-        self.cached_head = shm
-            .atomic_u64(self.shard_offset + SPSC_HEAD_OFF)
-            .load(Ordering::Acquire);
-        ((self.local_tail.saturating_sub(self.cached_head) * 100) / self.capacity).min(100) as u8
-    }
-
     /// Refreshes `head` and returns `true` iff this SPSC shard has room for `aligned_len` bytes.
     #[inline]
     pub fn has_space_for(&mut self, shm: &ShmMapping, aligned_len: usize) -> bool {
@@ -511,26 +493,6 @@ impl MpscProducer {
             max_frame_size,
             cached_head,
         }
-    }
-
-    /// Estimates MPSC ring occupancy percentage (`0..=100`), refreshing `cached_head` only when
-    /// the cached estimate meets or exceeds `refresh_threshold_pct`.
-    #[inline]
-    pub fn fill_pct(&mut self, shm: &ShmMapping, refresh_threshold_pct: u8) -> u8 {
-        if self.capacity == 0 {
-            return 100;
-        }
-        let cur = shm
-            .atomic_u64(self.shard_offset + MPSC_TAIL_OFF)
-            .load(Ordering::Relaxed);
-        let est = ((cur.saturating_sub(self.cached_head) * 100) / self.capacity).min(100) as u8;
-        if est < refresh_threshold_pct {
-            return est;
-        }
-        self.cached_head = shm
-            .atomic_u64(self.shard_offset + MPSC_HEAD_OFF)
-            .load(Ordering::Acquire);
-        ((cur.saturating_sub(self.cached_head) * 100) / self.capacity).min(100) as u8
     }
 
     /// Refreshes `head` and returns `true` iff this MPSC shard currently has room for `aligned_len`.

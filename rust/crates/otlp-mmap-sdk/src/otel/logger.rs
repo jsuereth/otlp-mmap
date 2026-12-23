@@ -2,7 +2,6 @@ use super::ProviderInner;
 use super::convert::{
     otel_log_any_to_owned_any, otel_sc_to_wire_8bit, system_time_to_nanos, with_tlv_refs,
 };
-use crate::with_tl_leases;
 use opentelemetry::logs::{
     AnyValue as OtelLogAnyValue, LogRecord as OtelLogRecord, Logger as OtelLogger,
     LoggerProvider as OtelLoggerProvider, Severity,
@@ -136,18 +135,6 @@ impl OtelLogger for OtlpMmapLogger {
         }
 
         let severity_number = record.severity_number.map(|s| s as u8).unwrap_or(0);
-        let ov = self.inner.writer.overflow_config();
-        if ov.shed_watermark_pct > 0 && severity_number < ov.shed_min_log_severity {
-            let above = with_tl_leases(&self.inner.writer, |tl| {
-                self.inner
-                    .writer
-                    .is_above_shed_watermark(tl.logs.as_mut(), SignalKind::Logs)
-            });
-            if above {
-                self.inner.writer.record_shed(SignalKind::Logs, 64);
-                return;
-            }
-        }
 
         let d = self.inner.writer.dict();
         let (time_unix_nano, observed_time_unix_nano) =

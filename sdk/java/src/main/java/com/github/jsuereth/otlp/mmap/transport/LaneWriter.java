@@ -620,32 +620,6 @@ public final class LaneWriter implements AutoCloseable {
         return now <= hb || (now - hb) <= threshNs;
     }
 
-    /**
-     * Returns {@code true} if adaptive shedding is configured and this lane's MPSC ring fill
-     * meets or exceeds {@link OverflowConfig#shedWatermarkPct()}.
-     */
-    public boolean isAboveShedWatermark() {
-        int wm = overflowConfig.shedWatermarkPct();
-        if (wm <= 0 || unmapped.get() || mpscCapacity <= 0L) {
-            return false;
-        }
-        long stamp = lifecycleLock.readLock();
-        try {
-            if (unmapped.get()) {
-                return false;
-            }
-            long tail = Atomics.getLongOpaque(fileSegment, mpscOffset + MPSC_TAIL_OFF);
-            long head = Atomics.getLongAcquire(fileSegment, mpscOffset + MPSC_HEAD_OFF);
-            if (tail <= head) {
-                return false;
-            }
-            long used = tail - head;
-            return (used * 100L) / mpscCapacity >= wm;
-        } finally {
-            lifecycleLock.unlockRead(stamp);
-        }
-    }
-
     public OverflowConfig overflowConfig() {
         return overflowConfig;
     }
@@ -801,22 +775,6 @@ public final class LaneWriter implements AutoCloseable {
         Atomics.addLong(fileSegment, laneDescOffset + LANE_DROPPED_FRAMES_OFF, 1L);
         Atomics.addLong(fileSegment, HDR_DROPPED_FRAMES_OFF, 1L);
         Atomics.addLong(fileSegment, HDR_DROPPED_BYTES_OFF, Math.max(0, payloadBytes));
-    }
-
-    public void recordShed(int payloadBytes) {
-        if (unmapped.get()) {
-            return;
-        }
-        long stamp = lifecycleLock.readLock();
-        try {
-            if (unmapped.get()) {
-                return;
-            }
-            recordDropLocked(payloadBytes);
-            Atomics.addLong(fileSegment, HDR_SHED_FRAMES_OFF, 1L);
-        } finally {
-            lifecycleLock.unlockRead(stamp);
-        }
     }
 
     public void recordDrop(int payloadBytes) {

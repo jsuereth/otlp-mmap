@@ -37,7 +37,7 @@ OTLP-MMAP moves export work out of the application into a local Rust collector o
 - **Fast, predictable application hot path**: Lock-free per-thread ring buffers keep telemetry writes off TCP, HTTP, and protobuf paths, reducing application CPU, private heap memory, and p99 request latency.
 - **Process-crash survivability**: Committed traces and logs live in OS-backed shared memory. If an application exits abruptly (`SIGSEGV`, `SIGKILL`, or OOM-kill), `otlp-mmap-collector` drains and exports the final records out of band.
 - **Collector-outage buffering**: Separate fixed-size lanes for metrics, traces, and logs absorb traffic during collector restarts or downstream stalls without growing the application's heap.
-- **Tunable latency vs. lossless delivery**: Applications choose their exact point on the zero-stall (`drop`), adaptive priority load-shedding (`shed`), bounded-wait (`block_timeout`), or lossless (`block`) continuum—globally, per signal lane, or via isolated priority files.
+- **Tunable latency vs. lossless delivery**: Applications choose their exact point on the zero-stall (`drop`), bounded-wait (`block_timeout`), or lossless (`block`) continuum—globally, per signal lane, or via isolated priority files—paired with collector-side backpressure and per-lane load-shedding policies.
 - **Production-safe multi-pod sharing on Kubernetes**: Run either one native sidecar per Pod or a single per-node `otlp-mmap-collector` DaemonSet paired with the ephemeral shared-memory CSI driver so workload Pods remain unprivileged and Restricted Pod Security Standards (PSS) compliant.
 
 ### Design Principles
@@ -259,7 +259,7 @@ See [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULTS.md) for the compr
 
 Out of the box, every SDK defaults to the **`Standard` (`8 MiB`)** ring buffer preset and non-blocking **`drop`** overflow handling, and `otlp-mmap-collector` adapts automatically to whatever preset the SDK selects.
 
-For production services, you can tune buffer sizing presets (`Edge` `2 MiB` through `Extreme` `128 MiB`), per-lane overflow and priority load-shedding policies (`drop`, `shed`, `block_timeout`, `block`), and collector concurrency or backpressure behavior—for example, using our recommended **Resilient Production Service** profile to shed noisy `DEBUG`/`INFO` logs early while preserving `ERROR` spans, metrics, and bounded latency.
+For production services, you can tune buffer sizing presets (`Edge` `2 MiB` through `Extreme` `128 MiB`), per-lane SDK overflow policies (`drop`, `block_timeout`, `block`), multi-file priority channels, and collector concurrency, backpressure, or per-lane load-shedding behavior—for example, using our recommended **Resilient Production Service** profile to absorb brief micro-bursts with bounded latency while the collector sheds noisy `DEBUG`/`INFO` logs under queue pressure.
 
 - **[Tuning & Load-Shedding Guide](docs/tuning-and-load-shedding.md)** — Recommended deployment profiles (starting with Resilient Production Service), measured overload tradeoffs, plain-English explanations of every overflow policy, and collector backpressure tuning.
 - **[Configuration & Tuning](docs/configuration-and-tuning.md)** — Sizing presets, shared memory volume sizing, shutdown/crash behavior, environment variables, and production security checklist.

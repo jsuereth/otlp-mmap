@@ -135,34 +135,24 @@ fn block_mode_fails_open_fast_when_collector_heartbeat_is_stale() {
 }
 
 #[test]
-fn watermark_shedding_detects_fill_and_tracks_shed_frames() {
+fn overflow_policy_parsing_and_reserved_shed_header_slot() {
+    assert_eq!(OverflowMode::parse_policy("drop"), Some(OverflowMode::Drop));
+    assert_eq!(
+        OverflowMode::parse_policy("block_timeout"),
+        Some(OverflowMode::BlockTimeout)
+    );
+    assert_eq!(
+        OverflowMode::parse_policy("block"),
+        Some(OverflowMode::Block)
+    );
+    assert_eq!(OverflowMode::parse_policy("shed"), None);
+
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("shed_watermark.otlp");
+    let path = dir.path().join("reserved_shed_slot.otlp");
+    let cfg = FileConfig::minimal_conformance();
+    let writer = MmapWriter::create(&path, cfg).unwrap();
 
-    let cfg = FileConfig::minimal_conformance(); // 4 KiB MPSC per lane
-    let ov = OverflowConfig {
-        shed_watermark_pct: 75,
-        ..Default::default()
-    };
-    let writer = MmapWriter::create_with_overflow(&path, cfg, ov).unwrap();
-
-    assert!(!writer.is_above_shed_watermark(None, SignalKind::Logs));
-    // Fill ~3.2 KiB (>75% of 4 KiB)
-    let payload = [0x55u8; 200];
-    for _ in 0..16 {
-        writer
-            .write_mpsc(SignalKind::Logs, CodecId::CompactBinary, &payload)
-            .unwrap();
-    }
-    assert!(
-        writer.is_above_shed_watermark(None, SignalKind::Logs),
-        "expected Logs lane > 75% full"
-    );
-    assert!(
-        !writer.is_above_shed_watermark(None, SignalKind::Metrics),
-        "Metrics lane must stay unaffected by Logs fill"
-    );
-
+    assert_eq!(writer.stats().shed_frames, 0);
     writer.record_shed(SignalKind::Logs, 128);
     let st = writer.stats();
     assert_eq!(st.shed_frames, 1);
