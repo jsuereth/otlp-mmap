@@ -2248,30 +2248,42 @@ fn run_normative_assertions(
             }
         }
         "E5" => {
+            // Per OTel Metrics SDK spec (`metrics/sdk.md:904-928`), an SDK MUST guarantee that
+            // overflow does not happen when distinct non-overflow attribute sets <= limit, and
+            // cumulative synchronous instruments MUST continue exporting all `limit` attribute
+            // sets observed prior to overflow alongside the single `{otel.metric.overflow: true}`
+            // data point (conserving the total sum without dropping or double-counting).
             for (name, limit) in [("e5.default_limited", 5usize), ("e5.view_limited", 3usize)] {
                 if let Some(m) = find_metric(cand, name)
                     && let NormalizedMetricData::Sum { data_points, .. } = &m.data
                 {
                     let total_sum: f64 =
                         data_points.iter().filter_map(|dp| dp.value.as_f64()).sum();
-                    let has_overflow = data_points.iter().any(|dp| {
-                        dp.attributes.iter().any(|a| {
-                            a.key == "otel.metric.overflow"
-                                && a.value == NormalizedAnyValue::Bool(true)
+                    let overflow_dps: Vec<_> = data_points
+                        .iter()
+                        .filter(|dp| {
+                            dp.attributes.iter().any(|a| {
+                                a.key == "otel.metric.overflow"
+                                    && a.value == NormalizedAnyValue::Bool(true)
+                            })
                         })
-                    });
+                        .collect();
+                    let regular_count = data_points.len().saturating_sub(overflow_dps.len());
+                    let overflow_only_attr =
+                        overflow_dps.len() == 1 && overflow_dps[0].attributes.len() == 1;
                     assert_norm(
                         diffs,
-                        data_points.len() <= limit && has_overflow && approx_eq(total_sum, 8.0),
+                        regular_count == limit && overflow_only_attr && approx_eq(total_sum, 8.0),
                         &format!("normative.E5.{name}"),
-                        format!("len<={limit}, overflow=true, sum=8"),
+                        format!("regular={limit}, overflow=1 (single attr), sum=8"),
                         format!(
-                            "len={}, overflow={}, sum={}",
-                            data_points.len(),
-                            has_overflow,
+                            "regular={}, overflow={} (only_attr={}), sum={}",
+                            regular_count,
+                            overflow_dps.len(),
+                            overflow_only_attr,
                             total_sum
                         ),
-                        "cardinality limit must cap points, emit overflow bucket, and conserve total sum",
+                        "cardinality limit must retain `limit` regular series, emit 1 `{otel.metric.overflow: true}` bucket, and conserve total sum (metrics/sdk.md:904-928)",
                     );
                 }
             }
@@ -2849,6 +2861,85 @@ mod tests {
         assert_eq!(out_bad.diffs.len(), 4);
         assert!(
             out_bad
+                .diffs
+                .iter()
+                .all(|d| d.category == DiffCategory::NormativeViolation)
+        );
+    }
+
+    #[test]
+    fn normative_e5_enforces_exact_regular_limit_plus_overflow() {
+        let make_e5 = |def_regular: usize, view_regular: usize| -> CapturedTelemetry {
+            let make_sum = |name: &str, regular: usize| -> Metric {
+                let mut dps: Vec<NumberDataPoint> = (0..regular)
+                    .map(|i| NumberDataPoint {
+                        attributes: vec![KeyValue {
+                            key: "user_id".to_owned(),
+                            key_strindex: 0,
+                            value: Some(AnyValue {
+                                value: Some(ProtoAnyVal::StringValue(format!("u{i}"))),
+                            }),
+                        }],
+                        value: Some(NumberVal::AsInt(1)),
+                        ..Default::default()
+                    })
+                    .collect();
+                dps.push(NumberDataPoint {
+                    attributes: vec![KeyValue {
+                        key: "otel.metric.overflow".to_owned(),
+                        key_strindex: 0,
+                        value: Some(AnyValue {
+                            value: Some(ProtoAnyVal::BoolValue(true)),
+                        }),
+                    }],
+                    value: Some(NumberVal::AsInt(8 - regular as i64)),
+                    ..Default::default()
+                });
+                Metric {
+                    name: name.to_owned(),
+                    data: Some(MetricData::Sum(Sum {
+                        aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                        is_monotonic: true,
+                        data_points: dps,
+                    })),
+                    ..Default::default()
+                }
+            };
+            CapturedTelemetry {
+                traces: vec![],
+                logs: vec![],
+                metrics: vec![ExportMetricsServiceRequest {
+                    resource_metrics: vec![ResourceMetrics {
+                        scope_metrics: vec![ScopeMetrics {
+                            scope: Some(InstrumentationScope {
+                                name: "conformance.e5".to_owned(),
+                                ..Default::default()
+                            }),
+                            metrics: vec![
+                                make_sum("e5.default_limited", def_regular),
+                                make_sum("e5.view_limited", view_regular),
+                            ],
+                            schema_url: String::new(),
+                        }],
+                        ..Default::default()
+                    }],
+                }],
+            }
+        };
+
+        let sc = find_scenario("E5").unwrap();
+        let out_ok = compare_scenario(sc, None, &make_e5(5, 3));
+        assert!(
+            out_ok.diffs.is_empty(),
+            "limit regular + 1 overflow must pass: {:?}",
+            out_ok.diffs
+        );
+
+        // Off-by-one (limit - 1 regular + 1 overflow) MUST fail normatively.
+        let out_off_by_one = compare_scenario(sc, None, &make_e5(4, 2));
+        assert_eq!(out_off_by_one.diffs.len(), 2);
+        assert!(
+            out_off_by_one
                 .diffs
                 .iter()
                 .all(|d| d.category == DiffCategory::NormativeViolation)

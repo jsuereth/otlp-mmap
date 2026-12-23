@@ -1459,7 +1459,8 @@ distribution:
     assert!(!pb_off_cfg.trace_sampler.should_keep(&[0xFF; 16]));
 
     // 3. `Gauge -> Sum` View override MUST produce non-monotonic Sum (`is_monotonic: false`),
-    //    and `cardinality_limit` (3 and 1) MUST NEVER emit more than `cardinality_limit` total points.
+    //    and `cardinality_limit` (3 and 1) MUST keep `limit` regular series before overflowing
+    //    subsequent distinct series to `{otel.metric.overflow: true}` (`metrics/sdk.md:904-915`).
     let metrics_yaml = r#"
 file_format: "1.0"
 meter_provider:
@@ -1585,14 +1586,19 @@ meter_provider:
     );
     assert_eq!(
         sum_data.data_points.len(),
-        3,
-        "cardinality_limit=3 must emit 2 regular + 1 overflow = 3 points total"
+        4,
+        "cardinality_limit=3 with 5 distinct series must emit 3 regular + 1 overflow = 4 points total"
     );
-    assert!(sum_data.data_points.iter().any(|dp| {
-        dp.attributes
-            .iter()
-            .any(|kv| kv.key == "otel.metric.overflow")
-    }));
+    let overflow_count = sum_data
+        .data_points
+        .iter()
+        .filter(|dp| {
+            dp.attributes
+                .iter()
+                .any(|kv| kv.key == "otel.metric.overflow")
+        })
+        .count();
+    assert_eq!(overflow_count, 1);
 
     let tiny = metrics.iter().find(|m| m.name == "tiny.cap").unwrap();
     let Data::Sum(tiny_sum) = tiny.data.as_ref().unwrap() else {
@@ -1600,14 +1606,20 @@ meter_provider:
     };
     assert_eq!(
         tiny_sum.data_points.len(),
-        1,
-        "cardinality_limit=1 must emit at most 1 total data point"
+        2,
+        "cardinality_limit=1 with 5 distinct series must emit 1 regular + 1 overflow = 2 points total"
     );
-    assert!(
-        tiny_sum.data_points[0]
-            .attributes
+    assert_eq!(
+        tiny_sum
+            .data_points
             .iter()
-            .any(|kv| kv.key == "otel.metric.overflow")
+            .filter(|dp| {
+                dp.attributes
+                    .iter()
+                    .any(|kv| kv.key == "otel.metric.overflow")
+            })
+            .count(),
+        1
     );
 }
 
