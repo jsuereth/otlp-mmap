@@ -58,16 +58,22 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 	}
 
 	ts := record.Timestamp()
+	obsTS := record.ObservedTimestamp()
+	var now uint64
+	if ts.IsZero() || obsTS.IsZero() {
+		now = safeUnixNano(time.Now())
+	}
 	if !ts.IsZero() {
 		ev.TimeUnixNano = safeUnixNano(ts)
 	} else {
-		ev.TimeUnixNano = safeUnixNano(time.Now())
+		ev.TimeUnixNano = now
 	}
 
-	obsTS := record.ObservedTimestamp()
+	ev.HasObservedTS = true
 	if !obsTS.IsZero() {
-		ev.HasObservedTS = true
 		ev.ObservedTimeUnixNano = safeUnixNano(obsTS)
+	} else {
+		ev.ObservedTimeUnixNano = now
 	}
 
 	sev := int(record.Severity())

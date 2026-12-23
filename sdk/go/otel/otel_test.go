@@ -325,6 +325,112 @@ func TestLogRecordFlagsAre8BitW3CTraceFlags(t *testing.T) {
 	}
 }
 
+func TestLogRecordTimestampsConsistency(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log-timestamps.otlp")
+	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	lg := p.LoggerProvider().Logger("test.logger")
+	ctx := context.Background()
+
+	explicitTS := time.Unix(0, 1_700_000_000_111_000_000)
+	explicitObs := time.Unix(0, 1_700_000_000_222_000_000)
+
+	before := safeUnixNano(time.Now())
+
+	// 1. Neither specified -> both populated with the same current timestamp
+	var rNeither log.Record
+	rNeither.SetBody(attribute.StringValue("neither"))
+	lg.Emit(ctx, rNeither)
+
+	// 2. Timestamp only -> preserve Timestamp, set ObservedTimestamp = now
+	var rTsOnly log.Record
+	rTsOnly.SetTimestamp(explicitTS)
+	rTsOnly.SetBody(attribute.StringValue("ts-only"))
+	lg.Emit(ctx, rTsOnly)
+
+	// 3. ObservedTimestamp only -> set Timestamp = now, preserve ObservedTimestamp
+	var rObsOnly log.Record
+	rObsOnly.SetObservedTimestamp(explicitObs)
+	rObsOnly.SetBody(attribute.StringValue("obs-only"))
+	lg.Emit(ctx, rObsOnly)
+
+	// 4. Both specified -> preserve both untouched
+	var rBoth log.Record
+	rBoth.SetTimestamp(explicitTS)
+	rBoth.SetObservedTimestamp(explicitObs)
+	rBoth.SetBody(attribute.StringValue("both"))
+	lg.Emit(ctx, rBoth)
+
+	after := safeUnixNano(time.Now())
+
+	var logs []mmap.LogEvent
+	_, err = p.Writer().DrainAllLogs(func(f mmap.Frame) error {
+		le, err := mmap.DecodeLogEvent(f.Payload)
+		if err != nil {
+			return err
+		}
+		logs = append(logs, le)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainAllLogs: %v", err)
+	}
+	if len(logs) != 4 {
+		t.Fatalf("expected 4 log events, got %d", len(logs))
+	}
+
+	// 1. Neither
+	if !logs[0].HasObservedTS {
+		t.Fatalf("neither: expected HasObservedTS=true")
+	}
+	if logs[0].TimeUnixNano == 0 || logs[0].ObservedTimeUnixNano == 0 {
+		t.Fatalf("neither: expected non-zero timestamps, got ts=%d obs=%d", logs[0].TimeUnixNano, logs[0].ObservedTimeUnixNano)
+	}
+	if logs[0].TimeUnixNano != logs[0].ObservedTimeUnixNano {
+		t.Fatalf("neither: expected TimeUnixNano == ObservedTimeUnixNano, got ts=%d obs=%d", logs[0].TimeUnixNano, logs[0].ObservedTimeUnixNano)
+	}
+	if logs[0].TimeUnixNano < before || logs[0].TimeUnixNano > after {
+		t.Fatalf("neither: timestamp %d outside [%d, %d]", logs[0].TimeUnixNano, before, after)
+	}
+
+	// 2. Timestamp only
+	if !logs[1].HasObservedTS {
+		t.Fatalf("ts-only: expected HasObservedTS=true")
+	}
+	if logs[1].TimeUnixNano != uint64(explicitTS.UnixNano()) {
+		t.Fatalf("ts-only: TimeUnixNano = %d, want %d", logs[1].TimeUnixNano, explicitTS.UnixNano())
+	}
+	if logs[1].ObservedTimeUnixNano < before || logs[1].ObservedTimeUnixNano > after {
+		t.Fatalf("ts-only: ObservedTimeUnixNano %d outside [%d, %d]", logs[1].ObservedTimeUnixNano, before, after)
+	}
+
+	// 3. ObservedTimestamp only
+	if !logs[2].HasObservedTS {
+		t.Fatalf("obs-only: expected HasObservedTS=true")
+	}
+	if logs[2].TimeUnixNano < before || logs[2].TimeUnixNano > after {
+		t.Fatalf("obs-only: TimeUnixNano %d outside [%d, %d]", logs[2].TimeUnixNano, before, after)
+	}
+	if logs[2].ObservedTimeUnixNano != uint64(explicitObs.UnixNano()) {
+		t.Fatalf("obs-only: ObservedTimeUnixNano = %d, want %d", logs[2].ObservedTimeUnixNano, explicitObs.UnixNano())
+	}
+
+	// 4. Both
+	if !logs[3].HasObservedTS {
+		t.Fatalf("both: expected HasObservedTS=true")
+	}
+	if logs[3].TimeUnixNano != uint64(explicitTS.UnixNano()) {
+		t.Fatalf("both: TimeUnixNano = %d, want %d", logs[3].TimeUnixNano, explicitTS.UnixNano())
+	}
+	if logs[3].ObservedTimeUnixNano != uint64(explicitObs.UnixNano()) {
+		t.Fatalf("both: ObservedTimeUnixNano = %d, want %d", logs[3].ObservedTimeUnixNano, explicitObs.UnixNano())
+	}
+}
+
 func TestRemoteParentSetsIsRemoteSpanFlag(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "remote-parent-flags.otlp")
 	p, err := NewProvider(path, WithPreset(mmap.PresetEdge2MiB), WithObservableInterval(0))
