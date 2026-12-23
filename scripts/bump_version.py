@@ -111,6 +111,7 @@ def _sync_json_version(
     version: str,
     *,
     is_lockfile: bool = False,
+    extra_package_keys: tuple[str, ...] = (),
     root: pathlib.Path,
     apply: bool,
     dry_run: bool,
@@ -126,11 +127,15 @@ def _sync_json_version(
     if data.get("version") != version:
         mismatches.append(f'top-level "version"={data.get("version")!r} != {version!r}')
     if is_lockfile:
-        root_pkg = data.get("packages", {}).get("", {})
-        if root_pkg.get("version") != version:
-            mismatches.append(
-                f'packages[""].version={root_pkg.get("version")!r} != {version!r}'
-            )
+        packages = data.get("packages", {})
+        for pkg_key in ("", *extra_package_keys):
+            pkg_entry = packages.get(pkg_key)
+            if not isinstance(pkg_entry, dict):
+                mismatches.append(f"missing packages[{pkg_key!r}] entry")
+            elif pkg_entry.get("version") != version:
+                mismatches.append(
+                    f'packages[{pkg_key!r}].version={pkg_entry.get("version")!r} != {version!r}'
+                )
 
     if not mismatches:
         return CheckResult(rel_path, True, "in sync", changed=False)
@@ -138,22 +143,52 @@ def _sync_json_version(
     if not apply:
         return CheckResult(rel_path, False, "; ".join(mismatches), changed=True)
 
-    # Preserve indentation & formatting via targeted replacement on the first matching keys.
-    updated = re.sub(
+    # Preserve indentation & formatting via targeted anchored replacements.
+    updated, top_count = re.subn(
         rf'^(\s*"version"\s*:\s*"){ANY_VER}(")',
         rf"\g<1>{version}\g<2>",
         original,
-        count=2 if is_lockfile else 1,
+        count=1,
         flags=re.MULTILINE,
     )
+    if top_count != 1:
+        return CheckResult(
+            rel_path, False, 'failed to locate top-level "version" field', changed=False
+        )
+
+    if is_lockfile:
+        for pkg_key in ("", *extra_package_keys):
+            updated, pkg_count = re.subn(
+                rf'^(\s*"{re.escape(pkg_key)}"\s*:\s*\{{[^{{}}]*?"version"\s*:\s*"){ANY_VER}(")',
+                rf"\g<1>{version}\g<2>",
+                updated,
+                count=1,
+                flags=re.MULTILINE | re.DOTALL,
+            )
+            if pkg_count != 1:
+                return CheckResult(
+                    rel_path,
+                    False,
+                    f"failed to locate packages[{pkg_key!r}].version field",
+                    changed=False,
+                )
+
     # Re-parse to guarantee valid JSON and exact expected values.
     verified = json.loads(updated)
-    if verified.get("version") != version or (
-        is_lockfile and verified.get("packages", {}).get("", {}).get("version") != version
-    ):
+    if verified.get("version") != version:
         return CheckResult(
-            rel_path, False, "post-edit JSON verification failed", changed=False
+            rel_path, False, "post-edit JSON verification failed (top-level)", changed=False
         )
+    if is_lockfile:
+        v_pkgs = verified.get("packages", {})
+        for pkg_key in ("", *extra_package_keys):
+            if v_pkgs.get(pkg_key, {}).get("version") != version:
+                return CheckResult(
+                    rel_path,
+                    False,
+                    f"post-edit JSON verification failed (packages[{pkg_key!r}])",
+                    changed=False,
+                )
     if not dry_run:
         path.write_text(updated, encoding="utf-8", newline="")
     return CheckResult(
@@ -193,11 +228,13 @@ def sync_all(
     apply: bool = False,
     dry_run: bool = False,
 ) -> list[CheckResult]:
-    """Check or update every versioned manifest, chart, K8s YAML, and doc file."""
-    if not SEMVER_RE.match(version):
+    """Check or update every versioned manifest, chart, K8s YAML, telemetry schema, and doc file."""
+    sem = SEMVER_RE.match(version)
+    if not sem:
         raise ValueError(f"Invalid semver '{version}' (expected X.Y.Z)")
 
     tag = f"v{version}"
+    minor_series = f"{sem.group(1)}.{sem.group(2)}.x"
     results: list[CheckResult] = []
 
     # 0. Root VERSION file
@@ -218,7 +255,7 @@ def sync_all(
             CheckResult("VERSION", False, f"found '{cur_vf}', expected '{version}'", True)
         )
 
-    # 1. Rust workspace Cargo.toml
+    # 1. Rust workspace & equivalence runner Cargo.toml
     res = _regex_sync(
         "rust/Cargo.toml",
         [
@@ -237,6 +274,25 @@ def sync_all(
             parsed = tomllib.load(fh)
         assert parsed["workspace"]["package"]["version"] == version
     results.append(res)
+
+    res_rust_runner = _regex_sync(
+        "tests/equivalence/runners/rust/Cargo.toml",
+        [
+            (
+                rf'(\[package\](?:\r?\n(?!\[)[^\r\n]*)*?\r?\nversion\s*=\s*"){ANY_VER}(")',
+                rf"\g<1>{version}\g<2>",
+                1,
+            )
+        ],
+        root=root,
+        apply=apply,
+        dry_run=dry_run,
+    )
+    if res_rust_runner.ok and apply and not dry_run:
+        with (root / "tests/equivalence/runners/rust/Cargo.toml").open("rb") as fh:
+            parsed = tomllib.load(fh)
+        assert parsed["package"]["version"] == version
+    results.append(res_rust_runner)
 
     # 2. Python PyO3 & pure-Python manifests
     results.append(
@@ -265,7 +321,7 @@ def sync_all(
         )
     )
 
-    # 3. Node.js SDK & demo server package manifests
+    # 3. Node.js SDK, demo server & equivalence runner package manifests
     results.append(
         _sync_json_version(
             "sdk/nodejs/package.json",
@@ -294,8 +350,39 @@ def sync_all(
             dry_run=dry_run,
         )
     )
+    results.append(
+        _sync_json_version(
+            "demos/vs-pure-sdk/nodejs-server/package-lock.json",
+            version,
+            is_lockfile=True,
+            extra_package_keys=("../../../sdk/nodejs",),
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
+    results.append(
+        _sync_json_version(
+            "tests/equivalence/runners/nodejs/package.json",
+            version,
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
+    results.append(
+        _sync_json_version(
+            "tests/equivalence/runners/nodejs/package-lock.json",
+            version,
+            is_lockfile=True,
+            extra_package_keys=("../../../../sdk/nodejs",),
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
 
-    # 4. Java SDK & demo server Maven POMs
+    # 4. Java SDK, demo server & equivalence runner Maven POMs
     results.append(
         _sync_maven_pom(
             "sdk/java/pom.xml",
@@ -309,6 +396,16 @@ def sync_all(
     results.append(
         _sync_maven_pom(
             "demos/vs-pure-sdk/java-server/pom.xml",
+            version,
+            also_update_sdk_dep=True,
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
+    results.append(
+        _sync_maven_pom(
+            "tests/equivalence/runners/java/pom.xml",
             version,
             also_update_sdk_dep=True,
             root=root,
@@ -361,8 +458,55 @@ def sync_all(
         )
     )
 
-    # 6. Versioned documentation & install snippets
+    # 6. Weaver self-observability telemetry schema & generated Rust schema URL
+    results.append(
+        _regex_sync(
+            "spec/telemetry/registry/manifest.yaml",
+            [
+                (
+                    rf"^(schema_url:\s*https://jsuereth\.github\.io/otlp-mmap/schemas/){ANY_VER}(\r?)$",
+                    rf"\g<1>{version}\g<2>",
+                    1,
+                )
+            ],
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
+    results.append(
+        _regex_sync(
+            "rust/crates/otlp-mmap-collector/src/observability_generated.rs",
+            [
+                (
+                    rf"^(// Schema URL:\s*https://jsuereth\.github\.io/otlp-mmap/schemas/){ANY_VER}(\r?)$",
+                    rf"\g<1>{version}\g<2>",
+                    1,
+                ),
+                (
+                    rf'^(pub const TELEMETRY_SCHEMA_URL:\s*&str\s*=\s*"https://jsuereth\.github\.io/otlp-mmap/schemas/){ANY_VER}(";\r?)$',
+                    rf"\g<1>{version}\g<2>",
+                    1,
+                ),
+            ],
+            root=root,
+            apply=apply,
+            dry_run=dry_run,
+        )
+    )
+
+    # 7. Versioned documentation, security policy & install snippets
     doc_specs: list[tuple[str, list[tuple[str, str, int | None]]]] = [
+        (
+            "SECURITY.md",
+            [
+                (
+                    r"^(\|\s*`)[0-9]+\.[0-9]+\.x(`\s*\(`main`\)\s*\|)",
+                    rf"\g<1>{minor_series}\g<2>",
+                    1,
+                )
+            ],
+        ),
         (
             "docs/deploying-the-collector.md",
             [(rf"(ghcr\.io/jsuereth/otlp-mmap-collector:)v{ANY_VER}", rf"\g<1>{tag}", 2)],
@@ -373,7 +517,7 @@ def sync_all(
                 (
                     rf"(ghcr\.io/jsuereth/otlp-mmap-(?:collector|csi-driver):)v{ANY_VER}",
                     rf"\g<1>{tag}",
-                    4,
+                    5,
                 )
             ],
         ),
@@ -492,10 +636,17 @@ def main() -> None:
         action="store_true",
         help="Preview changes without modifying any files.",
     )
+    parser.add_argument(
+        "--root",
+        type=pathlib.Path,
+        default=REPO_ROOT,
+        help="Repository root directory (defaults to the repo containing this script).",
+    )
     args = parser.parse_args()
 
     try:
-        current = read_canonical_version()
+        root = args.root.resolve()
+        current = read_canonical_version(root)
         if args.check:
             target = current
             apply = False
@@ -506,7 +657,7 @@ def main() -> None:
             target = compute_bumped_version(current, args.bump)
             apply = True
 
-        results = sync_all(target, apply=apply, dry_run=args.dry_run)
+        results = sync_all(target, root=root, apply=apply, dry_run=args.dry_run)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -542,7 +693,12 @@ def main() -> None:
     for r in changed:
         print(f"  [{r.message.upper()}] {r.path}")
     if not args.dry_run:
-        print("\nNext step: refresh Cargo.lock (cd rust && cargo update --workspace) and run CI checks.")
+        print(
+            "\nNext step: refresh Cargo.lock files "
+            "((cd rust && cargo update --workspace) && "
+            "(cd tests/equivalence/runners/rust && cargo update --workspace)) "
+            "and run CI checks (including `./scripts/sync_telemetry_schema.sh --check`)."
+        )
 
 
 if __name__ == "__main__":

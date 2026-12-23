@@ -52,8 +52,10 @@ jobs:
           python3 -m py_compile .github/scripts/test_build_gh_pages_index.py
           python3 -m py_compile .github/scripts/verify_release_version.py
           python3 -m py_compile scripts/bump_version.py
+          python3 -m py_compile scripts/test_bump_version.py
           python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
           python3 scripts/bump_version.py --check
+          python3 -m unittest scripts/test_bump_version.py -v
 
       - name: Validate YAML, JSON & pinned GitHub Action commit SHAs
         run: |
@@ -84,6 +86,7 @@ jobs:
               ".github/renovate.json",
               "sdk/nodejs/package-lock.json",
               "demos/vs-pure-sdk/nodejs-server/package-lock.json",
+              "tests/equivalence/runners/nodejs/package-lock.json",
               "spec/otlp-mmap-configuration.json",
               "spec/upstream/opentelemetry-configuration/opentelemetry_configuration.json",
           ]:
