@@ -2035,8 +2035,7 @@ mod tests {
         assert!(html.contains("go-c1-nan-sum"));
         assert!(html.contains(r#"<a href="https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#numerical-limits-handling" target="_blank" rel="noopener">"#));
         assert!(html.contains("A3_fill_missing"));
-        assert!(html.contains("https://github.com/jsuereth/otlp-mmap/issues/168"));
-        assert!(html.contains(">#168</a>"));
+        assert!(!html.contains(r#"id="pending-table""#));
         assert!(dir.path().join("site/conformance/go.html").is_file());
         assert!(dir.path().join("site/conformance/python.html").is_file());
         assert!(dir.path().join("site/conformance/rust.html").is_file());
