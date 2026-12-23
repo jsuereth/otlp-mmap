@@ -21,6 +21,6 @@
     "@opentelemetry/sdk-metrics": "^2.12.1",
     "@opentelemetry/sdk-trace-base": "^2.12.1",
     "@opentelemetry/sdk-trace-node": "^2.12.1",
-    "yaml": "^2.7.0"
+    "yaml": "^2.8.3"
   }
 }
