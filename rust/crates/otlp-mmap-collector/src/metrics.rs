@@ -1163,12 +1163,23 @@ impl MetricTable {
             .saturating_sub(usize::from(self.overflow_slot.is_some()))
     }
 
-    /// Maximum number of regular (non-overflow) series allowed so that total emitted
-    /// data points (regular + overflow) NEVER exceed `max_series` (`cardinality_limit`).
-    /// Per the OTel Metrics SDK specification, reserves 1 slot for `otel.metric.overflow: true`.
+    /// Maximum number of distinct regular (non-overflow) attribute sets allowed before
+    /// subsequent unseen attribute sets are routed to `{otel.metric.overflow: true}`.
+    ///
+    /// Per the OpenTelemetry Metrics SDK specification (`metrics/sdk.md#overflow-attribute`,
+    /// lines 904-915):
+    /// - "The SDK MUST provide the guarantee that overflow would not happen if the maximum
+    ///   number of distinct, non-overflow attribute sets is less than or equal to the limit."
+    /// - "Aggregators for synchronous instruments with cumulative temporality MUST continue
+    ///   to export all attribute sets that were observed prior to the beginning of overflow."
+    ///
+    /// Thus up to `max_series` distinct regular attribute sets are retained without overflow
+    /// (including `limit == 1` with 1 distinct series), and overflow triggers only upon the
+    /// `(max_series + 1)`-th distinct attribute set (emitting `max_series` regular points +
+    /// 1 overflow point = `max_series + 1` points total when overflow occurs).
     #[inline]
     fn regular_series_limit(&self) -> usize {
-        self.max_series.saturating_sub(1)
+        self.max_series
     }
 
     #[inline]
@@ -5442,7 +5453,7 @@ meter_provider:
 
         let exported = storage.export_otlp(dict, 3_000).unwrap();
 
-        // Sync counter: renamed by `counter` View, Delta under LowMemory, capped at 2 (1 normal + 1 overflow).
+        // Sync counter: renamed by `counter` View, Delta under LowMemory, limit=2 -> 2 regular + 1 overflow = 3.
         let sync_ctr = extract_metric(&exported, "view.sync.counter");
         let Data::Sum(s_sync) = sync_ctr.data.as_ref().unwrap() else {
             panic!("expected Sum for view.sync.counter");
@@ -5451,9 +5462,17 @@ meter_provider:
             s_sync.aggregation_temporality,
             AggregationTemporality::Delta as i32
         );
-        assert_eq!(s_sync.data_points.len(), 2);
+        assert_eq!(s_sync.data_points.len(), 3);
+        assert_eq!(
+            s_sync
+                .data_points
+                .iter()
+                .filter(|dp| sum_dp_is_overflow(dp))
+                .count(),
+            1
+        );
 
-        // Async ObservableCounter: renamed by `observable_counter` View, Cumulative under LowMemory, capped at 4 (all 4 kept).
+        // Async ObservableCounter: renamed by `observable_counter` View, Cumulative under LowMemory, limit=4 -> all 4 regular, no overflow.
         let async_ctr = extract_metric(&exported, "view.async.counter");
         let Data::Sum(s_async) = async_ctr.data.as_ref().unwrap() else {
             panic!("expected Sum for view.async.counter");
@@ -5463,19 +5482,428 @@ meter_provider:
             AggregationTemporality::Cumulative as i32
         );
         assert_eq!(s_async.data_points.len(), 4);
+        assert!(s_async.data_points.iter().all(|dp| !sum_dp_is_overflow(dp)));
 
-        // Sync gauge: renamed by `gauge` View, capped at 2.
+        // Sync gauge: renamed by `gauge` View, limit=2 -> 2 regular + 1 overflow = 3.
         let sync_gauge = extract_metric(&exported, "view.sync.gauge");
         let Data::Gauge(g_sync) = sync_gauge.data.as_ref().unwrap() else {
             panic!("expected Gauge for view.sync.gauge");
         };
-        assert_eq!(g_sync.data_points.len(), 2);
+        assert_eq!(g_sync.data_points.len(), 3);
+        assert_eq!(
+            g_sync
+                .data_points
+                .iter()
+                .filter(|dp| sum_dp_is_overflow(dp))
+                .count(),
+            1
+        );
 
-        // Async ObservableGauge: renamed by `observable_gauge` View, capped at 4.
+        // Async ObservableGauge: renamed by `observable_gauge` View, limit=4 -> all 4 regular, no overflow.
         let async_gauge = extract_metric(&exported, "view.async.gauge");
         let Data::Gauge(g_async) = async_gauge.data.as_ref().unwrap() else {
             panic!("expected Gauge for view.async.gauge");
         };
         assert_eq!(g_async.data_points.len(), 4);
+        assert!(g_async.data_points.iter().all(|dp| !sum_dp_is_overflow(dp)));
+    }
+
+    fn sum_dp_is_overflow(dp: &NumberDataPoint) -> bool {
+        dp.attributes.iter().any(|kv| {
+            kv.key == "otel.metric.overflow"
+                && matches!(
+                    kv.value.as_ref().and_then(|v| v.value.as_ref()),
+                    Some(opentelemetry_proto::tonic::common::v1::any_value::Value::BoolValue(true))
+                )
+        })
+    }
+
+    fn sum_dp_int_value(dp: &NumberDataPoint) -> i64 {
+        match dp.value {
+            Some(number_data_point::Value::AsInt(v)) => v,
+            other => panic!("expected AsInt value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cardinality_limit_distinct_equals_limit_emits_no_overflow() {
+        use otlp_mmap_core::dict_codec::AttributeSetEntry;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope) = make_test_env();
+        let d = writer.dict();
+        let k_id = d.intern_string("id").unwrap();
+        let m_inline = register_metric(
+            &writer,
+            scope,
+            "card.inline.exact",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_aset = register_metric(
+            &writer,
+            scope,
+            "card.aset.exact",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let asets: Vec<u32> = (0..3i64)
+            .map(|i| {
+                d.write_attribute_set(&AttributeSetEntry {
+                    attributes: vec![OwnedTlvAttr {
+                        key_ref: k_id as u64,
+                        value: OwnedAnyValue::Int(i),
+                    }],
+                })
+                .unwrap()
+            })
+            .collect();
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::with_limits(1_000, 16, 3);
+
+        // Record exactly `limit` (3) distinct series via both inline and attr_set_ref paths,
+        // plus repeat updates to existing series: NO overflow may occur (metrics/sdk.md:905-907).
+        for round in 0..2 {
+            for (i, &aset_ref) in asets.iter().enumerate() {
+                let attrs = [TlvAttrRef::new(k_id as u64, AnyValueRef::Int(i as i64))];
+                record_one(
+                    &mut storage,
+                    dict,
+                    m_inline,
+                    2_000 + round * 100 + i as u64,
+                    MetricValue::Int(1),
+                    None,
+                    None,
+                    &attrs,
+                );
+                record_one(
+                    &mut storage,
+                    dict,
+                    m_aset,
+                    2_000 + round * 100 + i as u64,
+                    MetricValue::Int(1),
+                    Some(aset_ref),
+                    None,
+                    &[],
+                );
+            }
+        }
+
+        let exported = storage.export_otlp(dict, 3_000).unwrap();
+        for name in ["card.inline.exact", "card.aset.exact"] {
+            let Data::Sum(sum) = extract_metric(&exported, name).data.as_ref().unwrap() else {
+                panic!("expected Sum for {name}");
+            };
+            assert_eq!(
+                sum.data_points.len(),
+                3,
+                "{name}: distinct == limit (3) must emit all 3 regular series"
+            );
+            assert!(
+                sum.data_points.iter().all(|dp| !sum_dp_is_overflow(dp)),
+                "{name}: distinct == limit must NOT emit otel.metric.overflow"
+            );
+            let total: i64 = sum.data_points.iter().map(sum_dp_int_value).sum();
+            assert_eq!(
+                total, 6,
+                "{name}: all repeat measurements must be conserved"
+            );
+        }
+    }
+
+    #[test]
+    fn cardinality_limit_distinct_equals_limit_plus_one_triggers_overflow_and_preserves_prior() {
+        use otlp_mmap_core::dict_codec::AttributeSetEntry;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope) = make_test_env();
+        let d = writer.dict();
+        let k_id = d.intern_string("id").unwrap();
+        let m_inline = register_metric(
+            &writer,
+            scope,
+            "card.inline.over",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_aset = register_metric(
+            &writer,
+            scope,
+            "card.aset.over",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let asets: Vec<u32> = (0..5i64)
+            .map(|i| {
+                d.write_attribute_set(&AttributeSetEntry {
+                    attributes: vec![OwnedTlvAttr {
+                        key_ref: k_id as u64,
+                        value: OwnedAnyValue::Int(i),
+                    }],
+                })
+                .unwrap()
+            })
+            .collect();
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::with_limits(1_000, 16, 3);
+
+        // Cycle 1: 3 distinct series (== limit) -> 3 regular, NO overflow.
+        for (i, &aset_ref) in asets.iter().enumerate().take(3) {
+            let attrs = [TlvAttrRef::new(k_id as u64, AnyValueRef::Int(i as i64))];
+            record_one(
+                &mut storage,
+                dict,
+                m_inline,
+                2_000,
+                MetricValue::Int(10),
+                None,
+                None,
+                &attrs,
+            );
+            record_one(
+                &mut storage,
+                dict,
+                m_aset,
+                2_000,
+                MetricValue::Int(10),
+                Some(aset_ref),
+                None,
+                &[],
+            );
+        }
+        let cycle1 = storage.export_otlp(dict, 2_500).unwrap();
+        for name in ["card.inline.over", "card.aset.over"] {
+            let Data::Sum(sum) = extract_metric(&cycle1, name).data.as_ref().unwrap() else {
+                panic!("expected Sum");
+            };
+            assert_eq!(sum.data_points.len(), 3);
+            assert!(sum.data_points.iter().all(|dp| !sum_dp_is_overflow(dp)));
+        }
+
+        // Cycle 2: (limit + 1)-th and (limit + 2)-th distinct series trigger overflow,
+        // while updates to an already-observed series (id=1) still land in its regular slot.
+        for i in [3usize, 4usize] {
+            let attrs = [TlvAttrRef::new(k_id as u64, AnyValueRef::Int(i as i64))];
+            record_one(
+                &mut storage,
+                dict,
+                m_inline,
+                3_000,
+                MetricValue::Int(1),
+                None,
+                None,
+                &attrs,
+            );
+            record_one(
+                &mut storage,
+                dict,
+                m_aset,
+                3_000,
+                MetricValue::Int(1),
+                Some(asets[i]),
+                None,
+                &[],
+            );
+        }
+        let existing_attr = [TlvAttrRef::new(k_id as u64, AnyValueRef::Int(1))];
+        record_one(
+            &mut storage,
+            dict,
+            m_inline,
+            3_100,
+            MetricValue::Int(5),
+            None,
+            None,
+            &existing_attr,
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_aset,
+            3_100,
+            MetricValue::Int(5),
+            Some(asets[1]),
+            None,
+            &[],
+        );
+
+        let cycle2 = storage.export_otlp(dict, 3_500).unwrap();
+        for name in ["card.inline.over", "card.aset.over"] {
+            let Data::Sum(sum) = extract_metric(&cycle2, name).data.as_ref().unwrap() else {
+                panic!("expected Sum");
+            };
+            // 3 regular series (preserved from prior to overflow) + 1 overflow = 4 data points.
+            assert_eq!(
+                sum.data_points.len(),
+                4,
+                "{name}: expected 3 regular + 1 overflow"
+            );
+            let overflow_dps: Vec<_> = sum
+                .data_points
+                .iter()
+                .filter(|dp| sum_dp_is_overflow(dp))
+                .collect();
+            assert_eq!(
+                overflow_dps.len(),
+                1,
+                "{name}: expected exactly 1 overflow point"
+            );
+            assert_eq!(
+                overflow_dps[0].attributes.len(),
+                1,
+                "{name}: overflow point must have ONLY otel.metric.overflow: true"
+            );
+            assert_eq!(sum_dp_int_value(overflow_dps[0]), 2, "{name}: u3+u4 = 2");
+
+            let regular_sum: i64 = sum
+                .data_points
+                .iter()
+                .filter(|dp| !sum_dp_is_overflow(dp))
+                .map(sum_dp_int_value)
+                .sum();
+            assert_eq!(
+                regular_sum, 35,
+                "{name}: 10+15+10 = 35 across 3 regular series"
+            );
+        }
+    }
+
+    #[test]
+    fn cardinality_limit_one_edge_cases() {
+        use otlp_mmap_core::dict_codec::AttributeSetEntry;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let (_dir, writer, reader, scope) = make_test_env();
+        let d = writer.dict();
+        let k_id = d.intern_string("id").unwrap();
+        let m_inline = register_metric(
+            &writer,
+            scope,
+            "card.one.inline",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_aset = register_metric(
+            &writer,
+            scope,
+            "card.one.aset",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let aset0 = d
+            .write_attribute_set(&AttributeSetEntry {
+                attributes: vec![OwnedTlvAttr {
+                    key_ref: k_id as u64,
+                    value: OwnedAnyValue::Int(0),
+                }],
+            })
+            .unwrap();
+        let aset1 = d
+            .write_attribute_set(&AttributeSetEntry {
+                attributes: vec![OwnedTlvAttr {
+                    key_ref: k_id as u64,
+                    value: OwnedAnyValue::Int(1),
+                }],
+            })
+            .unwrap();
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::with_limits(1_000, 16, 1);
+
+        // 1. limit == 1 with 1 distinct series (recorded twice): MUST keep regular series, NO overflow.
+        let attr0 = [TlvAttrRef::new(k_id as u64, AnyValueRef::Int(0))];
+        for ts in [2_000, 2_100] {
+            record_one(
+                &mut storage,
+                dict,
+                m_inline,
+                ts,
+                MetricValue::Int(3),
+                None,
+                None,
+                &attr0,
+            );
+            record_one(
+                &mut storage,
+                dict,
+                m_aset,
+                ts,
+                MetricValue::Int(3),
+                Some(aset0),
+                None,
+                &[],
+            );
+        }
+
+        let exported1 = storage.export_otlp(dict, 2_500).unwrap();
+        for name in ["card.one.inline", "card.one.aset"] {
+            let Data::Sum(sum) = extract_metric(&exported1, name).data.as_ref().unwrap() else {
+                panic!("expected Sum");
+            };
+            assert_eq!(
+                sum.data_points.len(),
+                1,
+                "{name}: limit=1 with 1 distinct series must emit 1 regular point"
+            );
+            assert!(
+                !sum_dp_is_overflow(&sum.data_points[0]),
+                "{name}: limit=1 with 1 distinct series MUST NOT overflow"
+            );
+            assert_eq!(sum.data_points[0].attributes.len(), 1);
+            assert_eq!(sum.data_points[0].attributes[0].key, "id");
+            assert_eq!(sum_dp_int_value(&sum.data_points[0]), 6);
+        }
+
+        // 2. limit == 1 with 2nd distinct series: preserves 1st regular series + routes 2nd to overflow.
+        let attr1 = [TlvAttrRef::new(k_id as u64, AnyValueRef::Int(1))];
+        record_one(
+            &mut storage,
+            dict,
+            m_inline,
+            3_000,
+            MetricValue::Int(7),
+            None,
+            None,
+            &attr1,
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_aset,
+            3_000,
+            MetricValue::Int(7),
+            Some(aset1),
+            None,
+            &[],
+        );
+
+        let exported2 = storage.export_otlp(dict, 3_500).unwrap();
+        for name in ["card.one.inline", "card.one.aset"] {
+            let Data::Sum(sum) = extract_metric(&exported2, name).data.as_ref().unwrap() else {
+                panic!("expected Sum");
+            };
+            assert_eq!(
+                sum.data_points.len(),
+                2,
+                "{name}: limit=1 with 2 distinct series must emit 1 regular + 1 overflow"
+            );
+            let reg = sum
+                .data_points
+                .iter()
+                .find(|dp| !sum_dp_is_overflow(dp))
+                .expect("expected preserved first regular series");
+            assert_eq!(reg.attributes[0].key, "id");
+            assert_eq!(sum_dp_int_value(reg), 6);
+
+            let ovf = sum
+                .data_points
+                .iter()
+                .find(|dp| sum_dp_is_overflow(dp))
+                .expect("expected overflow series");
+            assert_eq!(ovf.attributes.len(), 1);
+            assert_eq!(sum_dp_int_value(ovf), 7);
+        }
     }
 }
