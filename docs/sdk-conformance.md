@@ -6,17 +6,18 @@ Each scenario exercises the standard OpenTelemetry APIs (`TracerProvider`, `Mete
 
 ## Live Conformance Dashboard & Reports
 
-Conformance results, the visual matrix, upstream reference SDK quirks, pending features, and side-by-side normalized OTLP JSON diff reports are automatically regenerated on every push to `main` and published to GitHub Pages:
+Conformance results, the visual matrix, upstream reference SDK quirks, pending features, and side-by-side normalized OTLP JSON diff reports are automatically regenerated on every push to `main` (published under `/conformance/latest/`) and snapshotted on every release tag (`/conformance/vX.Y.Z/`):
 
-[![OTLP-MMAP OpenTelemetry SDK Conformance Matrix](https://jsuereth.github.io/otlp-mmap/conformance/sdk-conformance-matrix.svg)](https://jsuereth.github.io/otlp-mmap/conformance/)
+[![OTLP-MMAP OpenTelemetry SDK Conformance Matrix](https://jsuereth.github.io/otlp-mmap/conformance/latest/sdk-conformance-matrix.svg)](https://jsuereth.github.io/otlp-mmap/conformance/)
 
-- **Combined 5-SDK Conformance Dashboard**: [https://jsuereth.github.io/otlp-mmap/conformance/](https://jsuereth.github.io/otlp-mmap/conformance/)
-- **Per-Language Interactive Diff Reports**:
-  - [Go Report](https://jsuereth.github.io/otlp-mmap/conformance/go.html)
-  - [Java Report](https://jsuereth.github.io/otlp-mmap/conformance/java.html)
-  - [Python Report](https://jsuereth.github.io/otlp-mmap/conformance/python.html)
-  - [Node.js Report](https://jsuereth.github.io/otlp-mmap/conformance/nodejs.html)
-  - [Rust Report](https://jsuereth.github.io/otlp-mmap/conformance/rust.html)
+- **All Versions (latest & releases)**: [https://jsuereth.github.io/otlp-mmap/conformance/](https://jsuereth.github.io/otlp-mmap/conformance/)
+- **Combined 5-SDK Conformance Dashboard (`main`)**: [https://jsuereth.github.io/otlp-mmap/conformance/latest/](https://jsuereth.github.io/otlp-mmap/conformance/latest/)
+- **Per-Language Interactive Diff Reports (`main`)**:
+  - [Go Report](https://jsuereth.github.io/otlp-mmap/conformance/latest/go.html)
+  - [Java Report](https://jsuereth.github.io/otlp-mmap/conformance/latest/java.html)
+  - [Python Report](https://jsuereth.github.io/otlp-mmap/conformance/latest/python.html)
+  - [Node.js Report](https://jsuereth.github.io/otlp-mmap/conformance/latest/nodejs.html)
+  - [Rust Report](https://jsuereth.github.io/otlp-mmap/conformance/latest/rust.html)
 
 ## Test Suites (Suites A–H)
 

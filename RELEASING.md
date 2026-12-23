@@ -58,13 +58,15 @@ When run with `dry_run: false`, the workflow executes these stages automatically
 1. **Validate version (`resolve-version`)**: Checks that `tag` matches `vX.Y.Z` (with optional pre-release suffix) and verifies that `rust/Cargo.toml` `[workspace.package] version` equals `X.Y.Z`.
 2. **Create git tags (`tag-release`)**: Creates and pushes both the root release tag (`vX.Y.Z`) and the Go submodule tag (`sdk/go/vX.Y.Z`) at the selected commit SHA.
 3. **Build and push container images (`publish-docker`)**: Invokes [`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml) to build and push `ghcr.io/jsuereth/otlp-mmap-collector` and the 5 language demo images (`otlp-mmap-demo-{rust,java,go,python,nodejs}`), tagged with `:vX.Y.Z` (alongside branch and short-SHA tags) with SBOM and provenance attestations.
-4. **Build language release packages** (in parallel):
+4. **Build language release packages & versioned docs** (in parallel):
    - **Java (`build-java`)**: Sets the Maven version to `X.Y.Z`, runs tests, deploys to a staged static Maven repository, and collects the JAR and POM.
    - **Python native wheels (`build-python-native`)**: Builds `otlp-mmap-pybindings` wheels via `maturin` for Linux `x86_64` and `aarch64` (`manylinux_2_28` and `musllinux_1_2`, Python 3.13 & 3.14).
    - **Python SDK (`build-python-sdk`)**: Builds the pure-Python `otlp-mmap-sdk` wheel.
    - **Node.js (`build-nodejs`)**: Builds, tests, and packs `jsuereth-otlp-mmap-X.Y.Z.tgz` for Linux `x86_64` (Node.js 24).
+   - **Telemetry reference (`build-telemetry-docs`)**: Validates the Weaver v2 registry and renders the static HTML telemetry reference for `/telemetry/vX.Y.Z/`.
+   - **SDK conformance (`build-conformance`)**: Runs the 5-language differential equivalence suite at the release commit to produce `/conformance/vX.Y.Z/`.
 5. **Publish GitHub Release (`publish-release`)**: Generates `SHA256SUMS.txt` over all `.jar`, `.pom`, `.whl`, and `.tgz` assets and creates (or updates) GitHub Release `OTLP-MMAP vX.Y.Z` with auto-generated release notes.
-6. **Deploy GitHub Pages (`publish-pages`)**: Merges the newly staged Maven repository with historical GitHub Releases, regenerates `maven-metadata.xml` and the PEP 503 Simple Index (`pypi/simple/`), and deploys to GitHub Pages.
+6. **Deploy GitHub Pages (`publish-pages`)**: Serialized via the shared `github-pages-deploy` concurrency group across `release.yml`, `conformance.yml`, and `telemetry-docs.yml`. Merges the newly staged Maven repository with historical GitHub Releases, regenerates `maven-metadata.xml` and the PEP 503 Simple Index (`pypi/simple/`), publishes `/conformance/vX.Y.Z/` and `/telemetry/vX.Y.Z/` while preserving `latest/` and all prior released versions, updates `/conformance/`, `/telemetry/`, `/versions.json`, and the root index, and deploys to GitHub Pages.
 
 *(Fallback: pushing a `v*` tag directly also triggers `release.yml` and `docker-build.yml`, but `workflow_dispatch` is preferred because it handles both `vX.Y.Z` and `sdk/go/vX.Y.Z` plus container publishing in a single run.)*
 
@@ -127,6 +129,16 @@ TMPDIR=$(mktemp -d) && (
   npm install https://github.com/jsuereth/otlp-mmap/releases/download/v0.2.0/jsuereth-otlp-mmap-0.2.0.tgz
   node -e "import('@jsuereth/otlp-mmap').then(m => console.log(Object.keys(m)))"
 ) && rm -rf "$TMPDIR"
+```
+
+### Versioned Conformance & Telemetry Docs (GitHub Pages)
+
+Verify that both the version picker landing pages and the immutable release snapshots are live (replace `vX.Y.Z` with your release tag):
+
+```bash
+curl -fsSI https://jsuereth.github.io/otlp-mmap/versions.json
+curl -fsSI https://jsuereth.github.io/otlp-mmap/conformance/vX.Y.Z/
+curl -fsSI https://jsuereth.github.io/otlp-mmap/telemetry/vX.Y.Z/
 ```
 
 ### Release Checksums
