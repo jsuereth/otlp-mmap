@@ -1,4 +1,9 @@
-import { native, type NativeMmapWriter, type NativeWriterStats } from './native.js';
+import {
+  native,
+  type NativeMmapWriter,
+  type NativeOverflowConfig,
+  type NativeWriterStats,
+} from './native.js';
 import { resolveResourceAttributes } from './resource.js';
 import type { OtlpMmapConfig } from './types.js';
 
@@ -94,6 +99,7 @@ export class OtlpMmapClient {
       maxStringCache: this.maxStringCache,
       dictLockTimeoutMs: config.dictLockTimeoutMs,
       lanes: config.lanes,
+      overflow: config.overflow,
     });
 
     // Intern Resource entry with OTel SDK defaults + OTEL_RESOURCE_ATTRIBUTES + OTEL_SERVICE_NAME + user overrides
@@ -389,6 +395,10 @@ export class OtlpMmapClient {
 
   getStats(): NativeWriterStats {
     return this.writer.getStats();
+  }
+
+  getOverflowConfig(): NativeOverflowConfig {
+    return this.writer.getOverflowConfig();
   }
 
   isClosed(): boolean {

@@ -59,33 +59,72 @@ const HDR_SHED_FRAMES_OFF: usize = 112;
 const LANE_CLAIMED_MASK_OFF: usize = 48;
 const LANE_DROPPED_FRAMES_OFF: usize = 56;
 
-/// Producer behavior when both SPSC and MPSC overflow shards are full (ADR-010, Spec Section 10.3).
+/// Producer behavior when both SPSC and MPSC overflow shards are full (ADR-010, ADR-015, Spec Section 10.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverflowMode {
-    /// Option 1 (Level 0, Default): Immediate non-blocking tail-drop (`0 ns` stall).
+    /// Immediate non-blocking drop-newest / tail-drop (`0 ns` stall).
     #[default]
     Drop,
-    /// Option 2 (Level 1): Wake collector and wait up to `timeout_ms` before failing open to drop.
+    /// Wake collector and wait up to `timeout_ms` before failing open to drop.
     BlockTimeout,
-    /// Option 3 (Level 2): Wait until collector frees ring space (subject to dead-collector watchdog).
+    /// Wait until collector frees ring space (subject to dead-collector watchdog).
     Block,
 }
 
 impl OverflowMode {
-    /// Parses `drop`, `block_timeout` (or `block-timeout`), `block`, or `shed` (returns `(mode, implied_shed_pct)`).
-    pub fn parse_policy(raw: &str) -> Option<(Self, Option<u8>)> {
+    /// Parses `drop`, `block_timeout` (or `block-timeout`), or `block`.
+    pub fn parse_policy(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "drop" => Some((Self::Drop, None)),
-            "block_timeout" | "block-timeout" | "timeout" => Some((Self::BlockTimeout, None)),
-            "block" => Some((Self::Block, None)),
-            "shed" => Some((Self::Drop, Some(75))),
+            "drop" => Some(Self::Drop),
+            "block_timeout" | "block-timeout" | "timeout" => Some(Self::BlockTimeout),
+            "block" => Some(Self::Block),
             _ => None,
+        }
+    }
+
+    /// Canonical lowercase string representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drop => "drop",
+            Self::BlockTimeout => "block_timeout",
+            Self::Block => "block",
         }
     }
 }
 
-/// Configurable producer overflow, backpressure, and adaptive watermark shedding settings (ADR-010).
-#[derive(Debug, Clone, PartialEq)]
+/// Named producer overflow profiles (ADR-015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowProfile {
+    /// Default production profile: `block_timeout` (`2 ms`) on Metrics and Traces,
+    /// `drop` on Logs (`overwrite` planned for `v0.4.0` seqlocked SPSC chunks).
+    #[default]
+    Production,
+    /// Lossless profile: `block` on all 3 lanes, still guarded by `dead_collector_ms`
+    /// watchdog unless explicitly configured to `0`.
+    Critical,
+}
+
+impl OverflowProfile {
+    /// Parses `production` (or `prod`) or `critical`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "production" | "prod" => Some(Self::Production),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase string representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// Configurable producer overflow and backpressure settings (ADR-010, ADR-015).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverflowConfig {
     /// Overflow mode per lane: `[Metrics, Traces, Logs]`.
     pub lane_modes: [OverflowMode; NUM_LANES],
@@ -93,97 +132,115 @@ pub struct OverflowConfig {
     pub timeout_ms: u64,
     /// Stale `collector_heartbeat_ns` threshold after which blocking fails open (`0` = block forever, default `5000 ms`).
     pub dead_collector_ms: u64,
-    /// Orthogonal fill watermark percentage (`0` = disabled, `50..=95` = active shedding).
-    pub shed_watermark_pct: u8,
-    /// Minimum OTel `SeverityNumber` preserved when shedding logs (default `13 = WARN`).
-    pub shed_min_log_severity: u8,
-    /// Fraction of non-error traces kept at `SpanStart` above watermark (`0.0..=1.0`, default `0.0`).
-    pub shed_trace_sample_rate: f64,
 }
 
 impl Default for OverflowConfig {
     fn default() -> Self {
-        Self {
-            lane_modes: [OverflowMode::Drop; NUM_LANES],
-            timeout_ms: 2,
-            dead_collector_ms: 5000,
-            shed_watermark_pct: 0,
-            shed_min_log_severity: 13,
-            shed_trace_sample_rate: 0.0,
-        }
+        Self::production()
     }
 }
 
 impl OverflowConfig {
+    /// Default `Production` profile (ADR-015):
+    /// - Metrics: `BlockTimeout` (`2 ms`, `dead_collector_ms = 5000`)
+    /// - Traces: `BlockTimeout` (`2 ms`, `dead_collector_ms = 5000`)
+    /// - Logs: `Drop` (in `v0.3.0`; seqlocked SPSC chunk `overwrite` in `v0.4.0`)
+    pub fn production() -> Self {
+        Self {
+            lane_modes: [
+                OverflowMode::BlockTimeout,
+                OverflowMode::BlockTimeout,
+                OverflowMode::Drop,
+            ],
+            timeout_ms: 2,
+            dead_collector_ms: 5000,
+        }
+    }
+
+    /// `Critical` profile (ADR-015): `Block` on all 3 lanes (`metrics`, `traces`, `logs`),
+    /// guarded by `dead_collector_ms = 5000` unless explicitly set to `0`.
+    pub fn critical() -> Self {
+        Self {
+            lane_modes: [OverflowMode::Block; NUM_LANES],
+            timeout_ms: 2,
+            dead_collector_ms: 5000,
+        }
+    }
+
+    /// Explicit ultra-low-latency opt-in: `Drop` on all 3 lanes (`0 ns` stall).
+    pub fn drop_all() -> Self {
+        Self {
+            lane_modes: [OverflowMode::Drop; NUM_LANES],
+            timeout_ms: 2,
+            dead_collector_ms: 5000,
+        }
+    }
+
+    /// Builds an `OverflowConfig` from a named [`OverflowProfile`].
+    pub fn from_profile(profile: OverflowProfile) -> Self {
+        match profile {
+            OverflowProfile::Production => Self::production(),
+            OverflowProfile::Critical => Self::critical(),
+        }
+    }
+
     /// Builds an `OverflowConfig` applying the same `mode` to all 3 lanes.
     pub fn uniform(mode: OverflowMode) -> Self {
         Self {
             lane_modes: [mode; NUM_LANES],
-            ..Self::default()
+            ..Self::production()
         }
     }
 
-    /// Loads configuration from ADR-010 environment variables:
-    /// - `OTLP_MMAP_OVERFLOW_POLICY` (`drop` | `block_timeout` | `block` | `shed`)
-    /// - `OTLP_MMAP_{METRICS,TRACES,LOGS}_OVERFLOW_POLICY`
-    /// - `OTLP_MMAP_OVERFLOW_TIMEOUT_MS`
-    /// - `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS`
-    /// - `OTLP_MMAP_SHED_WATERMARK_PCT`
-    /// - `OTLP_MMAP_SHED_MIN_LOG_SEVERITY`
-    /// - `OTLP_MMAP_SHED_TRACE_SAMPLE_RATE`
-    pub fn from_env() -> Self {
-        let mut cfg = Self::default();
-        if let Ok(raw) = std::env::var("OTLP_MMAP_OVERFLOW_POLICY")
-            && let Some((mode, shed_pct)) = OverflowMode::parse_policy(&raw)
+    /// Loads configuration from ADR-015 / ADR-010 environment variables using `get_var`:
+    /// 1. Starts from [`OverflowConfig::production()`]
+    /// 2. `OTLP_MMAP_OVERFLOW_PROFILE` (`production` | `critical`)
+    /// 3. `OTLP_MMAP_OVERFLOW_POLICY` (`drop` | `block_timeout` | `block`)
+    /// 4. `OTLP_MMAP_{METRICS,TRACES,LOGS}_OVERFLOW_POLICY`
+    /// 5. `OTLP_MMAP_OVERFLOW_TIMEOUT_MS` (`1..=60000`)
+    /// 6. `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` (`0` or `100..=300000`)
+    pub fn from_env_with<F>(mut get_var: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut cfg = Self::production();
+        if let Some(raw) = get_var("OTLP_MMAP_OVERFLOW_PROFILE")
+            && let Some(profile) = OverflowProfile::parse(&raw)
+        {
+            cfg = Self::from_profile(profile);
+        }
+        if let Some(raw) = get_var("OTLP_MMAP_OVERFLOW_POLICY")
+            && let Some(mode) = OverflowMode::parse_policy(&raw)
         {
             cfg.lane_modes = [mode; NUM_LANES];
-            if let Some(pct) = shed_pct {
-                cfg.shed_watermark_pct = pct;
-            }
         }
         for (idx, var) in [
             (0, "OTLP_MMAP_METRICS_OVERFLOW_POLICY"),
             (1, "OTLP_MMAP_TRACES_OVERFLOW_POLICY"),
             (2, "OTLP_MMAP_LOGS_OVERFLOW_POLICY"),
         ] {
-            if let Ok(raw) = std::env::var(var)
-                && let Some((mode, shed_pct)) = OverflowMode::parse_policy(&raw)
+            if let Some(raw) = get_var(var)
+                && let Some(mode) = OverflowMode::parse_policy(&raw)
             {
                 cfg.lane_modes[idx] = mode;
-                if let Some(pct) = shed_pct
-                    && cfg.shed_watermark_pct == 0
-                {
-                    cfg.shed_watermark_pct = pct;
-                }
             }
         }
-        if let Ok(raw) = std::env::var("OTLP_MMAP_OVERFLOW_TIMEOUT_MS")
+        if let Some(raw) = get_var("OTLP_MMAP_OVERFLOW_TIMEOUT_MS")
             && let Ok(v) = raw.trim().parse::<u64>()
         {
             cfg.timeout_ms = v.clamp(1, 60_000);
         }
-        if let Ok(raw) = std::env::var("OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS")
+        if let Some(raw) = get_var("OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS")
             && let Ok(v) = raw.trim().parse::<u64>()
         {
             cfg.dead_collector_ms = if v == 0 { 0 } else { v.clamp(100, 300_000) };
         }
-        if let Ok(raw) = std::env::var("OTLP_MMAP_SHED_WATERMARK_PCT")
-            && let Ok(v) = raw.trim().parse::<u8>()
-        {
-            cfg.shed_watermark_pct = if v == 0 { 0 } else { v.clamp(50, 95) };
-        }
-        if let Ok(raw) = std::env::var("OTLP_MMAP_SHED_MIN_LOG_SEVERITY")
-            && let Ok(v) = raw.trim().parse::<u8>()
-        {
-            cfg.shed_min_log_severity = v.clamp(1, 24);
-        }
-        if let Ok(raw) = std::env::var("OTLP_MMAP_SHED_TRACE_SAMPLE_RATE")
-            && let Ok(v) = raw.trim().parse::<f64>()
-            && v.is_finite()
-        {
-            cfg.shed_trace_sample_rate = v.clamp(0.0, 1.0);
-        }
         cfg
+    }
+
+    /// Loads configuration from process environment variables.
+    pub fn from_env() -> Self {
+        Self::from_env_with(|k| std::env::var(k).ok())
     }
 
     #[inline]
@@ -230,7 +287,7 @@ pub struct MmapWriter {
     wakeup: Arc<ProducerWakeup>,
     /// Shared per-lane MPSC overflow writers (for direct writes & SPSC spill).
     mpsc_writers: [Mutex<MpscProducer>; NUM_LANES],
-    /// Configurable per-lane overflow, backpressure, and watermark shedding policy (ADR-010).
+    /// Configurable per-lane overflow and backpressure policy (ADR-010).
     overflow: OverflowConfig,
 }
 
@@ -531,7 +588,8 @@ impl MmapWriter {
         }
     }
 
-    /// Records a proactively watermark-shed frame (`dropped_frames`, `lane_dropped_frames`, and `shed_frames`).
+    /// Increments the reserved `shed_frames` wire header counter (CL1 offset 112) alongside
+    /// `dropped_frames` and `lane_dropped_frames` for future cooperative shedding and observability tests.
     pub fn record_shed(&self, signal: SignalKind, estimated_bytes: usize) {
         self.record_drop(signal, estimated_bytes);
         self.shm
@@ -539,44 +597,30 @@ impl MmapWriter {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Returns `true` when adaptive watermark shedding is active (`shed_watermark_pct > 0`) and
-    /// the target shard/lane occupancy meets or exceeds `shed_watermark_pct` (`0 ns` fast path).
-    pub fn is_above_shed_watermark(
-        &self,
-        lease: Option<&mut SpscShardLease>,
-        signal: SignalKind,
-    ) -> bool {
-        let wm = self.overflow.shed_watermark_pct;
-        if wm == 0 {
-            return false;
-        }
-        if let Some(lease) = lease {
-            return lease.fill_pct(wm) >= wm;
-        }
-        let Some(lane_idx) = signal.lane_index() else {
-            return false;
-        };
-        let mut mpsc = self.mpsc_writers[lane_idx].lock();
-        mpsc.fill_pct(&self.shm, wm) >= wm
-    }
-
-    /// Checks whether a live collector is attached (via `collector_heartbeat_ns`), preventing
-    /// blocking modes from hanging when the collector is detached or crashed (ADR-010).
+    /// Checks whether a live collector is attached (via `collector_pid` and `collector_heartbeat_ns`),
+    /// preventing blocking modes from stalling when no collector is attached (`collector_pid == 0`)
+    /// or when the collector has crashed/stalled (ADR-010, ADR-015, Spec Section 10.3.1).
     fn is_collector_alive_for_backpressure(&self) -> bool {
         let dead_ms = self.overflow.dead_collector_ms;
         if dead_ms == 0 {
             return true;
         }
+        let pid = self
+            .shm
+            .atomic_u32(HDR_COLLECTOR_PID_OFF)
+            .load(Ordering::Acquire);
+        if pid == 0 {
+            return false;
+        }
         let hb = self
             .shm
             .atomic_u64(HDR_COLLECTOR_HEARTBEAT_OFF)
             .load(Ordering::Acquire);
+        if hb == 0 {
+            return false;
+        }
         let now = now_unix_nanos();
         let threshold_ns = dead_ms.saturating_mul(1_000_000);
-        if hb == 0 {
-            // Never attached yet: allow brief startup grace up to `dead_collector_ms` from file creation.
-            return now.saturating_sub(self.header.start_time_unix_nano) <= threshold_ns;
-        }
         now.saturating_sub(hb) <= threshold_ns
     }
 
@@ -943,12 +987,6 @@ impl SpscShardLease {
     pub fn write_staging_snapshot(&self, framed_bytes: &[u8]) -> bool {
         self.producer
             .write_staging_snapshot(&self.shm, framed_bytes)
-    }
-
-    /// Estimates occupancy percentage (`0..=100`) of this SPSC shard (ADR-010).
-    #[inline]
-    pub fn fill_pct(&mut self, refresh_threshold_pct: u8) -> u8 {
-        self.producer.fill_pct(&self.shm, refresh_threshold_pct)
     }
 
     /// Returns `true` iff this SPSC shard currently has space for `aligned_len` bytes.

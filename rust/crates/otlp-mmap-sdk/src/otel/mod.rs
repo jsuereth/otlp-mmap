@@ -27,7 +27,7 @@ use opentelemetry::{InstrumentationScope, KeyValue};
 use otlp_mmap_core::codec01::{MeasurementWrite, MetricValue, encode_measurement};
 use otlp_mmap_core::dict_codec::{AttributeSetEntry, EntityRefEntry, ResourceEntry, ScopeEntry};
 use otlp_mmap_core::error::{CoreError, RingWriteError};
-use otlp_mmap_core::file::{MmapWriter, OverflowConfig};
+use otlp_mmap_core::file::{MmapWriter, OverflowConfig, OverflowProfile};
 use otlp_mmap_core::layout::{CodecId, FileConfig, SignalKind, SizingPreset};
 use otlp_mmap_core::tlv::{OwnedTlvAttr, SpanContext};
 use parking_lot::Mutex;
@@ -93,9 +93,15 @@ impl OtlpMmapProviderBuilder {
         self
     }
 
-    /// Sets the overflow / backpressure / shedding policy.
+    /// Sets the overflow / backpressure policy.
     pub fn with_overflow_config(mut self, config: OverflowConfig) -> Self {
         self.overflow_config = config;
+        self
+    }
+
+    /// Selects a named overflow profile ([`OverflowProfile::Production`] or [`OverflowProfile::Critical`]).
+    pub fn with_overflow_profile(mut self, profile: OverflowProfile) -> Self {
+        self.overflow_config = OverflowConfig::from_profile(profile);
         self
     }
 

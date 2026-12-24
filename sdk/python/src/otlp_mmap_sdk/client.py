@@ -11,6 +11,7 @@ import weakref
 from typing import Any, Mapping
 
 import otlp_mmap_pybindings as _native
+from otlp_mmap_sdk.overflow import OverflowConfig
 from otlp_mmap_sdk.resource import resolve_resource_attributes
 
 _SCALAR_TYPES = (str, bool, int, float, bytes)
@@ -229,6 +230,7 @@ class OtlpMmapClient:
         max_cached_attr_sets: int = 4096,
         fork_strategy: str | None = None,
         per_pid_path: bool | None = None,
+        overflow: OverflowConfig | str | None = None,
     ) -> None:
         resolved_strategy = _parse_fork_strategy(fork_strategy)
         resolved_per_pid = (
@@ -240,6 +242,18 @@ class OtlpMmapClient:
             derive_worker_path(path)
             if (resolved_per_pid or "{pid}" in path or "{worker_id}" in path)
             else path
+        )
+
+        if isinstance(overflow, str):
+            resolved_overflow: OverflowConfig | None = OverflowConfig.from_profile(
+                overflow
+            )
+        else:
+            resolved_overflow = overflow
+        overflow_kwargs = (
+            resolved_overflow._to_native_kwargs()
+            if resolved_overflow is not None
+            else {}
         )
 
         resolved_res_attrs = resolve_resource_attributes(
@@ -257,6 +271,7 @@ class OtlpMmapClient:
             metrics_flush_interval_ms=metrics_flush_interval_ms,
             use_columnar_metrics=use_columnar_metrics,
             max_dict_bytes=max_dict_bytes,
+            **overflow_kwargs,
         )
         self._base_path = path
         self._path = effective_path
@@ -268,6 +283,7 @@ class OtlpMmapClient:
         self._metrics_flush_interval_ms = metrics_flush_interval_ms
         self._use_columnar_metrics = use_columnar_metrics
         self._max_dict_bytes = max_dict_bytes
+        self._overflow = resolved_overflow
         self._fork_strategy = resolved_strategy
         self._per_pid_path = resolved_per_pid
 
@@ -413,6 +429,11 @@ class OtlpMmapClient:
             if resource_attributes is None or "process.pid" not in resource_attributes:
                 merged_res["process.pid"] = pid
 
+            overflow_kwargs = (
+                self._overflow._to_native_kwargs()
+                if self._overflow is not None
+                else {}
+            )
             new_writer = _native.MmapWriter(
                 new_path,
                 service_name=str(merged_res.get("service.name", self._service_name)),
@@ -423,6 +444,7 @@ class OtlpMmapClient:
                 metrics_flush_interval_ms=self._metrics_flush_interval_ms,
                 use_columnar_metrics=self._use_columnar_metrics,
                 max_dict_bytes=self._max_dict_bytes,
+                **overflow_kwargs,
             )
 
             # Replace writer reference (the old writer's Rust Drop skips parent SHM
@@ -579,6 +601,9 @@ class OtlpMmapClient:
 
     def stats(self) -> dict[str, Any]:
         return self.writer.stats()
+
+    def overflow_config(self) -> dict[str, Any]:
+        return self.writer.overflow_config()
 
     def header(self) -> dict[str, Any]:
         return self.writer.header()

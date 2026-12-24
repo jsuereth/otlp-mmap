@@ -573,38 +573,23 @@ func (l *hybridLane) recordDrop(payloadLen int) {
 	l.globalDropB.Add(uint64(payloadLen))
 }
 
-func (l *hybridLane) recordShed(estBytes int) {
-	l.recordDrop(estBytes)
-	if l.hdr.shedFrames != nil {
-		l.hdr.shedFrames.Add(1)
-	}
-}
-
-func (l *hybridLane) isAboveShedWatermark() bool {
-	wm := l.overflow.ShedWatermarkPct
-	if wm == 0 || l.mpsc == nil || l.mpsc.cap == 0 {
-		return false
-	}
-	t := l.mpsc.tail.Load()
-	h := l.mpsc.head.Load()
-	if t <= h {
-		return false
-	}
-	pct := ((t - h) * 100) / l.mpsc.cap
-	return pct >= uint64(wm)
-}
-
 func (l *hybridLane) isCollectorAlive() bool {
 	deadMs := l.overflow.DeadCollectorMs
-	if deadMs == 0 || l.hdr.collectorHB == nil {
+	if deadMs == 0 {
 		return true
 	}
+	if l.hdr.collectorPID == nil || l.hdr.collectorPID.Load() == 0 {
+		return false
+	}
+	if l.hdr.collectorHB == nil {
+		return false
+	}
 	hb := l.hdr.collectorHB.Load()
+	if hb == 0 {
+		return false
+	}
 	now := safeUnixNano(time.Now())
 	thresh := uint64(deadMs) * 1_000_000
-	if hb == 0 {
-		return now >= l.startTimeNs && (now-l.startTimeNs) <= thresh
-	}
 	if now <= hb {
 		return true
 	}

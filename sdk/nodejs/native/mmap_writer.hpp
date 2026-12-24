@@ -148,14 +148,59 @@ enum class OverflowMode : uint8_t {
     Block = 2,
 };
 
+enum class OverflowProfile : uint8_t {
+    Production = 0,
+    Critical = 1,
+};
+
+inline const char* overflow_mode_to_str(OverflowMode m) noexcept {
+    switch (m) {
+    case OverflowMode::Drop:
+        return "drop";
+    case OverflowMode::BlockTimeout:
+        return "block_timeout";
+    case OverflowMode::Block:
+        return "block";
+    }
+    return "drop";
+}
+
 struct OverflowConfig {
+    // Default is the ADR-015 Production profile:
+    // metrics=block_timeout (2ms), traces=block_timeout (2ms), logs=drop (overwrite in v0.4.0)
     std::array<OverflowMode, NUM_LANES> lane_modes = {
-        OverflowMode::Drop, OverflowMode::Drop, OverflowMode::Drop};
+        OverflowMode::BlockTimeout, OverflowMode::BlockTimeout, OverflowMode::Drop};
     uint64_t timeout_ms = 2;
     uint64_t dead_collector_ms = 5000;
-    uint8_t shed_watermark_pct = 0;
-    uint8_t shed_min_log_severity = 13; // WARN
-    double shed_trace_sample_rate = 0.0;
+
+    static OverflowConfig production() noexcept {
+        OverflowConfig cfg;
+        cfg.lane_modes = {OverflowMode::BlockTimeout, OverflowMode::BlockTimeout,
+                          OverflowMode::Drop};
+        cfg.timeout_ms = 2;
+        cfg.dead_collector_ms = 5000;
+        return cfg;
+    }
+
+    static OverflowConfig critical() noexcept {
+        OverflowConfig cfg;
+        cfg.lane_modes = {OverflowMode::Block, OverflowMode::Block, OverflowMode::Block};
+        cfg.timeout_ms = 2;
+        cfg.dead_collector_ms = 5000;
+        return cfg;
+    }
+
+    static OverflowConfig drop_all() noexcept {
+        OverflowConfig cfg;
+        cfg.lane_modes = {OverflowMode::Drop, OverflowMode::Drop, OverflowMode::Drop};
+        cfg.timeout_ms = 2;
+        cfg.dead_collector_ms = 5000;
+        return cfg;
+    }
+
+    static OverflowConfig from_profile(OverflowProfile profile) noexcept {
+        return profile == OverflowProfile::Critical ? critical() : production();
+    }
 
     bool uses_blocking() const noexcept {
         for (auto m : lane_modes) {
@@ -164,14 +209,31 @@ struct OverflowConfig {
         return false;
     }
 
-    static bool parse_policy(const char* raw, OverflowMode& mode, uint8_t& implied_shed) noexcept {
+    static bool parse_profile(const char* raw, OverflowProfile& profile) noexcept {
         if (!raw || !*raw) return false;
         std::string s(raw);
         std::transform(s.begin(), s.end(), s.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-        implied_shed = 0;
+        if (s == "production" || s == "prod") {
+            profile = OverflowProfile::Production;
+            return true;
+        }
+        if (s == "critical") {
+            profile = OverflowProfile::Critical;
+            return true;
+        }
+        return false;
+    }
+
+    static bool parse_policy(const char* raw, OverflowMode& mode) noexcept {
+        if (!raw || !*raw) return false;
+        std::string s(raw);
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
         if (s == "drop") {
             mode = OverflowMode::Drop;
             return true;
@@ -184,21 +246,18 @@ struct OverflowConfig {
             mode = OverflowMode::Block;
             return true;
         }
-        if (s == "shed") {
-            mode = OverflowMode::Drop;
-            implied_shed = 75;
-            return true;
-        }
         return false;
     }
 
     static OverflowConfig from_env() noexcept {
-        OverflowConfig cfg;
+        OverflowConfig cfg = production();
+        OverflowProfile profile = OverflowProfile::Production;
+        if (parse_profile(std::getenv("OTLP_MMAP_OVERFLOW_PROFILE"), profile)) {
+            cfg = from_profile(profile);
+        }
         OverflowMode m = OverflowMode::Drop;
-        uint8_t shed = 0;
-        if (parse_policy(std::getenv("OTLP_MMAP_OVERFLOW_POLICY"), m, shed)) {
+        if (parse_policy(std::getenv("OTLP_MMAP_OVERFLOW_POLICY"), m)) {
             cfg.lane_modes = {m, m, m};
-            if (shed > 0) cfg.shed_watermark_pct = shed;
         }
         const char* lane_vars[NUM_LANES] = {
             "OTLP_MMAP_METRICS_OVERFLOW_POLICY",
@@ -206,9 +265,8 @@ struct OverflowConfig {
             "OTLP_MMAP_LOGS_OVERFLOW_POLICY",
         };
         for (size_t i = 0; i < NUM_LANES; ++i) {
-            if (parse_policy(std::getenv(lane_vars[i]), m, shed)) {
+            if (parse_policy(std::getenv(lane_vars[i]), m)) {
                 cfg.lane_modes[i] = m;
-                if (shed > 0 && cfg.shed_watermark_pct == 0) cfg.shed_watermark_pct = shed;
             }
         }
         if (const char* v = std::getenv("OTLP_MMAP_OVERFLOW_TIMEOUT_MS"); v && *v) {
@@ -226,28 +284,6 @@ struct OverflowConfig {
                 if (n > 300000) n = 300000;
                 cfg.dead_collector_ms = static_cast<uint64_t>(n);
             }
-        }
-        if (const char* v = std::getenv("OTLP_MMAP_SHED_WATERMARK_PCT"); v && *v) {
-            int n = std::atoi(v);
-            if (n <= 0) {
-                cfg.shed_watermark_pct = 0;
-            } else {
-                if (n < 50) n = 50;
-                if (n > 95) n = 95;
-                cfg.shed_watermark_pct = static_cast<uint8_t>(n);
-            }
-        }
-        if (const char* v = std::getenv("OTLP_MMAP_SHED_MIN_LOG_SEVERITY"); v && *v) {
-            int n = std::atoi(v);
-            if (n < 1) n = 1;
-            if (n > 24) n = 24;
-            cfg.shed_min_log_severity = static_cast<uint8_t>(n);
-        }
-        if (const char* v = std::getenv("OTLP_MMAP_SHED_TRACE_SAMPLE_RATE"); v && *v) {
-            double d = std::atof(v);
-            if (d < 0.0) d = 0.0;
-            if (d > 1.0) d = 1.0;
-            cfg.shed_trace_sample_rate = d;
         }
         return cfg;
     }
@@ -574,15 +610,6 @@ class MmapWriter {
 
     WriteStatus write_log_event(const LogEventData& log) {
         if (closed_.load(std::memory_order_acquire)) return WriteStatus::Closed;
-        // ADR-010: Adaptive watermark shedding for low-severity logs before encoding.
-        if (cfg_.overflow.shed_watermark_pct > 0 &&
-            log.severity_number < cfg_.overflow.shed_min_log_severity) {
-            std::shared_lock<std::shared_mutex> rlk(map_mu_);
-            if (is_above_shed_watermark_locked(2)) {
-                record_shed_locked(2, 0);
-                return WriteStatus::Full;
-            }
-        }
         auto payload = encode_log_event_payload(log);
         return write_frame(2, CodecId::COMPACT_BINARY, SignalKind::LOGS, payload.data(),
                            payload.size());
@@ -670,6 +697,7 @@ class MmapWriter {
 
     uint64_t start_time_unix_nano() const noexcept { return start_time_ns_; }
     const std::string& path() const noexcept { return cfg_.path; }
+    const OverflowConfig& overflow_config() const noexcept { return cfg_.overflow; }
 
   private:
     struct LaneRuntime {
@@ -1317,28 +1345,16 @@ class MmapWriter {
     // Hybrid Ring Write (SPSC -> Full-Shard MPSC Spill -> Drop)
     // ------------------------------------------------------------------------
 
-    bool is_above_shed_watermark_locked(size_t lane_idx) noexcept {
-        uint8_t wm = cfg_.overflow.shed_watermark_pct;
-        if (wm == 0 || !base_) return false;
-        auto& lane = lanes_[lane_idx];
-        uint64_t cap = lane.mpsc_capacity;
-        if (cap == 0) return false;
-        uint64_t t = atomic_u64_at(base_, lane.mpsc_offset + 128).load(std::memory_order_relaxed);
-        uint64_t h = atomic_u64_at(base_, lane.mpsc_offset + 64).load(std::memory_order_acquire);
-        if (t <= h) return false;
-        uint64_t used = std::min<uint64_t>(t - h, cap);
-        return (used * 100ULL) / cap >= wm;
-    }
-
     bool is_collector_alive_locked() noexcept {
+        if (!base_) return false;
         uint64_t dead_ms = cfg_.overflow.dead_collector_ms;
-        if (dead_ms == 0 || !base_) return true;
+        if (dead_ms == 0) return true;
+        uint32_t collector_pid = atomic_u32_at(base_, 76).load(std::memory_order_acquire);
+        if (collector_pid == 0) return false;
         uint64_t hb = atomic_u64_at(base_, 80).load(std::memory_order_acquire);
+        if (hb == 0) return false;
         uint64_t now = now_unix_nano();
         uint64_t thresh = dead_ms * 1'000'000ULL;
-        if (hb == 0) {
-            return now >= start_time_ns_ && (now - start_time_ns_) <= thresh;
-        }
         return now <= hb || (now - hb) <= thresh;
     }
 
@@ -1664,13 +1680,6 @@ class MmapWriter {
         atomic_u64_at(base_, 96).fetch_add(payload_bytes, std::memory_order_relaxed);
         size_t ld_off = LANE_DIR_OFFSET + lane_idx * LANE_DESC_SIZE;
         atomic_u64_at(base_, ld_off + 56).fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void record_shed_locked(size_t lane_idx, size_t payload_bytes) noexcept {
-        record_drop_locked(lane_idx, payload_bytes);
-        if (base_) {
-            atomic_u64_at(base_, 112).fetch_add(1, std::memory_order_relaxed);
-        }
     }
 
     static size_t estimate_soa_row_bytes(const SoaMetricRow& r) noexcept {

@@ -336,6 +336,47 @@ void test_concurrent_mpsc_and_relaxed_atomic_shm(const TempDir& tmp) {
     }
 }
 
+void test_overflow_profiles_and_collector_pid_zero_fast_fail(const TempDir& tmp) {
+    auto prod = OverflowConfig::production();
+    assert(prod.lane_modes[0] == OverflowMode::BlockTimeout);
+    assert(prod.lane_modes[1] == OverflowMode::BlockTimeout);
+    assert(prod.lane_modes[2] == OverflowMode::Drop);
+    assert(prod.timeout_ms == 2);
+    assert(prod.dead_collector_ms == 5000);
+
+    auto crit = OverflowConfig::critical();
+    assert(crit.lane_modes[0] == OverflowMode::Block);
+    assert(crit.lane_modes[1] == OverflowMode::Block);
+    assert(crit.lane_modes[2] == OverflowMode::Block);
+    assert(crit.dead_collector_ms == 5000);
+
+    auto drop_all = OverflowConfig::drop_all();
+    assert(!drop_all.uses_blocking());
+
+    // Unattached collector (collector_pid == 0) must fail open immediately even in Critical mode.
+    auto p = tmp.path / "fast_fail_pid0.otlp";
+    WriterConfig cfg = minimal_cfg(p, /*spsc_shards=*/0);
+    cfg.overflow = crit;
+    MmapWriter w(cfg);
+    std::vector<uint8_t> payload(200, 0x5A);
+    auto t0 = std::chrono::steady_clock::now();
+    bool saw_full = false;
+    for (int i = 0; i < 40; ++i) {
+        if (w.write_raw_payload(1, CodecId::COMPACT_BINARY, SignalKind::TRACES, payload.data(),
+                                payload.size()) == WriteStatus::Full) {
+            saw_full = true;
+            break;
+        }
+    }
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    assert(saw_full);
+    assert(elapsed_ms < 100);
+    assert(w.get_stats().backpressure_waits == 0);
+    w.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -344,6 +385,7 @@ int main() {
     test_ring_wraparound_and_dict_growth(tmp);
     test_adversarial_alignment_bounds_and_u64_wrap(tmp);
     test_concurrent_mpsc_and_relaxed_atomic_shm(tmp);
+    test_overflow_profiles_and_collector_pid_zero_fast_fail(tmp);
     std::cout << "[sanitizer_test] ALL CHECKS PASSED\n";
     return 0;
 }

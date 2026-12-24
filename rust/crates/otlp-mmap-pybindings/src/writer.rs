@@ -14,7 +14,9 @@ use otlp_mmap_core::dict_codec::{
     AggregationConfig, AttributeSetEntry, MetricRefEntry, ResourceEntry, ScopeEntry, Temporality,
 };
 use otlp_mmap_core::error::RingWriteError;
-use otlp_mmap_core::file::{MmapWriter as CoreMmapWriter, OverflowConfig, SpscShardLease};
+use otlp_mmap_core::file::{
+    MmapWriter as CoreMmapWriter, OverflowConfig, OverflowMode, OverflowProfile, SpscShardLease,
+};
 use otlp_mmap_core::layout::{
     CodecId, FRAME_ENVELOPE_SIZE, FileConfig, SignalKind, SizingPreset, align_up,
 };
@@ -664,6 +666,69 @@ pub struct MmapWriter {
     inner: Arc<WriterInner>,
 }
 
+fn parse_overflow_mode(raw: &str) -> PyResult<OverflowMode> {
+    OverflowMode::parse_policy(raw).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unknown overflow policy '{raw}' (expected drop, block_timeout, or block)"
+        ))
+    })
+}
+
+fn build_overflow_config(
+    overflow_profile: Option<&str>,
+    overflow_policy: Option<&str>,
+    metrics_overflow_policy: Option<&str>,
+    traces_overflow_policy: Option<&str>,
+    logs_overflow_policy: Option<&str>,
+    overflow_timeout_ms: Option<u64>,
+    overflow_dead_collector_ms: Option<u64>,
+) -> PyResult<OverflowConfig> {
+    let any_explicit = overflow_profile.is_some()
+        || overflow_policy.is_some()
+        || metrics_overflow_policy.is_some()
+        || traces_overflow_policy.is_some()
+        || logs_overflow_policy.is_some()
+        || overflow_timeout_ms.is_some()
+        || overflow_dead_collector_ms.is_some();
+
+    let mut cfg = if !any_explicit {
+        OverflowConfig::from_env()
+    } else if let Some(prof) = overflow_profile {
+        match prof.trim().to_ascii_lowercase().as_str() {
+            "production" | "prod" => OverflowConfig::production(),
+            "critical" => OverflowConfig::critical(),
+            "drop_all" | "drop-all" | "all_drop" | "all-drop" => OverflowConfig::drop_all(),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown overflow_profile '{other}' (expected production, critical, or drop_all)"
+                )));
+            }
+        }
+    } else {
+        OverflowConfig::from_profile(OverflowProfile::Production)
+    };
+
+    if let Some(pol) = overflow_policy {
+        cfg.lane_modes = [parse_overflow_mode(pol)?; 3];
+    }
+    if let Some(pol) = metrics_overflow_policy {
+        cfg.lane_modes[0] = parse_overflow_mode(pol)?;
+    }
+    if let Some(pol) = traces_overflow_policy {
+        cfg.lane_modes[1] = parse_overflow_mode(pol)?;
+    }
+    if let Some(pol) = logs_overflow_policy {
+        cfg.lane_modes[2] = parse_overflow_mode(pol)?;
+    }
+    if let Some(ms) = overflow_timeout_ms {
+        cfg.timeout_ms = ms.clamp(1, 60_000);
+    }
+    if let Some(ms) = overflow_dead_collector_ms {
+        cfg.dead_collector_ms = if ms == 0 { 0 } else { ms.clamp(100, 300_000) };
+    }
+    Ok(cfg)
+}
+
 #[pymethods]
 impl MmapWriter {
     #[new]
@@ -677,7 +742,14 @@ impl MmapWriter {
         metrics_batch_rows = 32,
         metrics_flush_interval_ms = 2.0,
         use_columnar_metrics = true,
-        max_dict_bytes = None
+        max_dict_bytes = None,
+        overflow_profile = None,
+        overflow_policy = None,
+        metrics_overflow_policy = None,
+        traces_overflow_policy = None,
+        logs_overflow_policy = None,
+        overflow_timeout_ms = None,
+        overflow_dead_collector_ms = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -691,8 +763,24 @@ impl MmapWriter {
         metrics_flush_interval_ms: f64,
         use_columnar_metrics: bool,
         max_dict_bytes: Option<u64>,
+        overflow_profile: Option<&str>,
+        overflow_policy: Option<&str>,
+        metrics_overflow_policy: Option<&str>,
+        traces_overflow_policy: Option<&str>,
+        logs_overflow_policy: Option<&str>,
+        overflow_timeout_ms: Option<u64>,
+        overflow_dead_collector_ms: Option<u64>,
     ) -> PyResult<Self> {
         let mut cfg = parse_preset(preset)?;
+        let overflow_cfg = build_overflow_config(
+            overflow_profile,
+            overflow_policy,
+            metrics_overflow_policy,
+            traces_overflow_policy,
+            logs_overflow_policy,
+            overflow_timeout_ms,
+            overflow_dead_collector_ms,
+        )?;
         if let Some(mdb) = max_dict_bytes {
             // P-05: reject invalid max_dict_bytes in 1..64 (0 means spec default 64 MiB).
             if (1..64).contains(&mdb) {
@@ -718,7 +806,7 @@ impl MmapWriter {
                     let writer = Arc::new(CoreMmapWriter::create_with_overflow(
                         &path_owned,
                         cfg,
-                        OverflowConfig::from_env(),
+                        overflow_cfg,
                     )?);
                     let d = writer.dict();
 
@@ -933,6 +1021,18 @@ impl MmapWriter {
         d.set_item("backpressure_waits", s.backpressure_waits)?;
         d.set_item("shed_frames", s.shed_frames)?;
         d.set_item("lane_dropped_frames", s.lane_dropped_frames.to_vec())?;
+        Ok(d)
+    }
+
+    /// Returns the effective producer overflow configuration as a Python dictionary.
+    fn overflow_config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let ov = self.inner.writer.overflow_config();
+        let d = PyDict::new(py);
+        d.set_item("metrics", ov.lane_modes[0].as_str())?;
+        d.set_item("traces", ov.lane_modes[1].as_str())?;
+        d.set_item("logs", ov.lane_modes[2].as_str())?;
+        d.set_item("timeout_ms", ov.timeout_ms)?;
+        d.set_item("dead_collector_ms", ov.dead_collector_ms)?;
         Ok(d)
     }
 
@@ -2129,19 +2229,6 @@ impl MmapWriter {
         }
         if !self.inner.is_usable() {
             return Ok(false);
-        }
-        let ov = self.inner.writer.overflow_config();
-        if ov.shed_watermark_pct > 0 && severity_number < ov.shed_min_log_severity {
-            let above = with_tl(&self.inner, |tl| {
-                let lease = tl.and_then(|l| l.logs.as_mut());
-                self.inner
-                    .writer
-                    .is_above_shed_watermark(lease, SignalKind::Logs)
-            });
-            if above {
-                self.inner.writer.record_shed(SignalKind::Logs, 64);
-                return Ok(false);
-            }
         }
         let max_frame = self.inner.writer.max_frame_size(SignalKind::Logs) as usize;
         let sev_text_ref = severity_text.filter(|s| !s.is_empty());

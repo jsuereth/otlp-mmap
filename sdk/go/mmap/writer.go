@@ -537,7 +537,7 @@ func (w *Writer) BackpressureWaits() uint64 {
 	return w.hdrAtomics.backpressureWaits.Load()
 }
 
-// ShedFrames returns cumulative frames proactively shed at the fill watermark (ADR-010).
+// ShedFrames returns the reserved wire-header shed_frames counter (CL1 offset 112).
 func (w *Writer) ShedFrames() uint64 {
 	w.closeMu.RLock()
 	defer w.closeMu.RUnlock()
@@ -653,12 +653,6 @@ func (w *Writer) WriteLogEvent(l *LogEvent) error {
 	defer w.closeMu.RUnlock()
 	if w.closed.Load() {
 		return ErrClosed
-	}
-	if w.logsLane.overflow.ShedWatermarkPct > 0 &&
-		l.SeverityNumber < w.logsLane.overflow.ShedMinLogSeverity &&
-		w.logsLane.isAboveShedWatermark() {
-		w.logsLane.recordShed(64)
-		return ErrRingFull
 	}
 	bp := w.scratchPool.Get().(*[]byte)
 	buf := (*bp)[:0]
