@@ -85,6 +85,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
     private final CopyOnWriteArrayList<Runnable> asyncCallbacks = new CopyOnWriteArrayList<>();
     private final Object schedulerLock = new Object();
     private final AtomicBoolean schedulerStarted = new AtomicBoolean(false);
+    private final AtomicBoolean closing = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile ScheduledExecutorService asyncScheduler;
 
@@ -135,27 +136,32 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
             return;
         }
         boolean ranAny = false;
-        for (Runnable cb : asyncCallbacks) {
-            ranAny = true;
-            try {
-                cb.run();
-            } catch (Exception ignored) {
-                // Keep collecting remaining callbacks
+        mmapFile.beginMetricsBatchScope();
+        try {
+            for (Runnable cb : asyncCallbacks) {
+                ranAny = true;
+                try {
+                    cb.run();
+                } catch (Exception ignored) {
+                    // Keep collecting remaining callbacks
+                }
             }
-        }
-        if (ranAny && !mmapFile.isClosed()) {
-            mmapFile.flush();
+            if (ranAny && !mmapFile.isClosed()) {
+                mmapFile.flush();
+            }
+        } finally {
+            mmapFile.endMetricsBatchScope();
         }
     }
 
     private void registerAsyncCallback(Runnable callback) {
-        if (callback == null || closed.get()) {
+        if (callback == null || closing.get() || closed.get()) {
             return;
         }
         asyncCallbacks.add(callback);
         if (!schedulerStarted.get()) {
             synchronized (schedulerLock) {
-                if (!closed.get() && schedulerStarted.compareAndSet(false, true)) {
+                if (!closing.get() && !closed.get() && schedulerStarted.compareAndSet(false, true)) {
                     ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r ->
                             Thread.ofPlatform().daemon().name("otlp-mmap-async-metrics").unstarted(r));
                     this.asyncScheduler = exec;
@@ -171,7 +177,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
+        if (!closing.compareAndSet(false, true)) {
             return;
         }
         ScheduledExecutorService exec;
@@ -193,6 +199,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
         if (!mmapFile.isClosed()) {
             collectAsyncInstruments();
         }
+        closed.set(true);
         asyncCallbacks.clear();
         for (AttrCache ac : activeAttrCaches) {
             ac.a0 = null;

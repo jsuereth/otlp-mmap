@@ -634,6 +634,137 @@ class OpenTelemetryApiTest {
         }
     }
 
+    @Test
+    void metricsBatcherFallbackFlushWaitsForDaemonAndPreservesRecordTimestamps(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("batcher_fallback_flush.otlp");
+        MmapConfig cfg = MmapConfig.builder()
+                .numSpscShards(2)
+                .metricsSpscCap(65536).metricsMpscCap(65536).metricsMaxFrameSize(4096)
+                .tracesSpscCap(16384).tracesMpscCap(16384).tracesMaxFrameSize(1024)
+                .logsSpscCap(4096).logsMpscCap(4096).logsMaxFrameSize(512)
+                .initialDictCapacity(16384)
+                .metricsFlushIntervalMs(1L) // aggressive 1ms daemon flusher
+                .columnarMetrics(true)
+                .attrSetDict(true)
+                .build();
+
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file)
+                .serviceName("fallback-flush-test")
+                .config(cfg)
+                .build()) {
+            Tracer tracer = otel.getTracer("fallback.test");
+            Meter meter = otel.getMeter("fallback.test");
+            DoubleGauge gauge = meter.gaugeBuilder("fallback.gauge").build();
+
+            Span span = tracer.spanBuilder("fallback.span").startSpan();
+            Context ctx = Context.root().with(span);
+            int total = 100;
+            for (int i = 1; i <= total; i++) {
+                gauge.set(i, Attributes.empty(), ctx);
+                if (i % 10 == 0) {
+                    Thread.sleep(2L); // let 1ms daemon flusher race with main thread
+                }
+            }
+            span.end();
+
+            // Immediately after flush(), all 100 exemplar-bearing rows MUST be committed to SPSC+MPSC rings
+            otel.flush();
+            List<Codec02.MetricRow> rows = drainMetricRows(otel.mmapFile());
+            assertEquals(total, rows.size(), "All fallback rows must be visible immediately after flush()");
+
+            // Verify record-time timestamps strictly identify the final sample (value == 100.0) as having the max timestamp
+            Codec02.MetricRow maxTsRow = rows.stream()
+                    .max((a, b) -> Long.compare(a.timeUnixNano(), b.timeUnixNano()))
+                    .orElseThrow();
+            assertEquals(100.0d, Double.longBitsToDouble(maxTsRow.valueBits()), 1e-9,
+                    "Latest gauge value must carry the highest record-time timestamp");
+        }
+    }
+
+    @Test
+    void meterProviderCloseCollectsFinalAsyncObservationBeforeClosing(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("close_async_collect.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file)
+                .serviceName("close-async-test")
+                .asyncMetricIntervalMs(60_000L)
+                .build()) {
+            Meter meter = otel.getMeter("close.async");
+            meter.gaugeBuilder("close.obs.gauge")
+                    .ofLongs()
+                    .buildWithCallback(m -> m.record(77L));
+
+            // Close MeterProvider directly (before MmapFile is unmapped) without calling otel.flush() first.
+            otel.getMeterProvider().close();
+
+            List<Codec02.MetricRow> rows = drainMetricRows(otel.mmapFile());
+            assertEquals(1, rows.size(), "MmapMeterProvider.close() must collect and commit final async observation");
+            assertEquals(77L, rows.get(0).valueBits());
+        }
+    }
+
+    @Test
+    void asyncCallbackSnapshotIsNotTornByDaemonFlusher(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("async_atomic_batch.otlp");
+        MmapConfig cfg = MmapConfig.builder()
+                .numSpscShards(2)
+                .metricsSpscCap(65536).metricsMpscCap(65536).metricsMaxFrameSize(4096)
+                .tracesSpscCap(4096).tracesMpscCap(4096).tracesMaxFrameSize(512)
+                .logsSpscCap(4096).logsMpscCap(4096).logsMaxFrameSize(512)
+                .initialDictCapacity(16384)
+                .metricsFlushIntervalMs(1L) // aggressive 1ms daemon flusher
+                .columnarMetrics(true)
+                .attrSetDict(true)
+                .build();
+
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file)
+                .serviceName("async-atomic-test")
+                .config(cfg)
+                .asyncMetricIntervalMs(60_000L)
+                .build()) {
+            Meter meter = otel.getMeter("async.atomic");
+            Attributes hostA = Attributes.of(AttributeKey.stringKey("host"), "a");
+            Attributes hostC = Attributes.of(AttributeKey.stringKey("host"), "c");
+            ObservableLongGauge gauge = meter.gaugeBuilder("c7.atomic.gauge")
+                    .ofLongs()
+                    .buildWithCallback(m -> {
+                        m.record(15L, hostA);
+                        try {
+                            // Deliberately pause > 1ms daemon interval between observations
+                            Thread.sleep(10L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        m.record(30L, hostC);
+                    });
+
+            otel.flush();
+            gauge.close();
+
+            // Both observations MUST have been emitted together in ONE single Codec 0x02 frame
+            // (zero partial daemon flush to MPSC mid-callback).
+            MmapFile mf = otel.mmapFile();
+            var desc = mf.layout().metricsLane();
+            long stride = SPSC_HEADER_SIZE + desc.spscShardCapacity();
+            List<Integer> frameSizes = new ArrayList<>();
+            int[] mpscFrames = {0};
+            for (int i = 0; i < desc.numSpscShards(); i++) {
+                var r = new SpscShard.Reader(mf.segment(), desc.spscBaseOffset() + i * stride, desc.spscShardCapacity(), desc.maxFrameSize());
+                r.drain((c, s, p) -> {
+                    assertEquals(CODEC_COLUMNAR_SOA, c);
+                    frameSizes.add(Codec02.decodeMetricsPayload(p, 0L, p.byteSize()).size());
+                }, 1024 * 1024L);
+            }
+            var m = new MpscShard.Reader(mf.segment(), desc.mpscOffset(), desc.mpscCapacity(), desc.maxFrameSize(), 50);
+            m.drain((c, s, p) -> {
+                mpscFrames[0]++;
+                frameSizes.add(Codec02.decodeMetricsPayload(p, 0L, p.byteSize()).size());
+            }, 1024 * 1024L);
+
+            assertEquals(0, mpscFrames[0], "Daemon flusher must not steal async callback rows to MPSC mid-callback");
+            assertEquals(List.of(2), frameSizes, "Both async observations must commit atomically in 1 Codec 0x02 frame");
+        }
+    }
+
     private static List<Codec01.SpanEvent> drainSpanEvents(MmapFile mf) {
         List<Codec01.SpanEvent> out = new ArrayList<>();
         drainLane(mf, mf.layout().tracesLane(), (c, s, p) -> {

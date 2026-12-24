@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
@@ -34,6 +35,7 @@ public final class MetricsBatcher implements AutoCloseable {
     private final LaneWriter metricsLane;
     private final int maxFrameSize;
     private final int fastBatchCap;
+    private final long minDaemonFlushAgeNs;
 
     // Fast path: strong refs in activeBuffers (cleared on close()); ThreadLocal holds WeakReference
     // so closed MetricsBatcher staging buffers are immediately GC-able in thread pools.
@@ -45,7 +47,9 @@ public final class MetricsBatcher implements AutoCloseable {
     private final List<Codec02.MetricRow> fallbackPending = new ArrayList<>(64);
     private int fallbackPendingAttrs = 0;
     private int fallbackEstimatedBytes = FRAME_ENVELOPE_SIZE + SOA_BATCH_HEADER_SIZE;
+    private long fallbackFirstPendingNanos = 0L;
     private final MemorySegment fallbackScratch;
+    private final AtomicInteger fallbackSuppressDepth = new AtomicInteger(0);
 
     private final ScheduledFuture<?> flushTask;
     private final Thread shutdownHook;
@@ -64,10 +68,22 @@ public final class MetricsBatcher implements AutoCloseable {
         this.fastBatchCap = Math.min(DEFAULT_FAST_BATCH_CAP, maxSafeRows);
         this.fallbackScratch = MemorySegment.ofArray(new byte[this.maxFrameSize]);
 
+        // When flushIntervalMs >= 2, poll every 1ms and only flush buffers aged >= 1ms:
+        // keeps worst-case flush latency strictly <= 2ms (Spec Section 2.1) while avoiding
+        // hijacking brand-new microsecond-old buffers mid-burst into MPSC.
+        long daemonPeriodMs;
+        if (flushIntervalMs >= 2L) {
+            this.minDaemonFlushAgeNs = 1_000_000L;
+            daemonPeriodMs = 1L;
+        } else {
+            this.minDaemonFlushAgeNs = 0L;
+            daemonPeriodMs = Math.max(1L, flushIntervalMs);
+        }
+
         this.flushTask = daemonScheduler.scheduleAtFixedRate(
                 this::flushFromDaemonQuietly,
-                flushIntervalMs,
-                flushIntervalMs,
+                daemonPeriodMs,
+                daemonPeriodMs,
                 TimeUnit.MILLISECONDS);
 
         this.shutdownHook = Thread.ofPlatform()
@@ -160,6 +176,7 @@ public final class MetricsBatcher implements AutoCloseable {
             idx++;
             buf.count = idx;
             if (idx == 1) {
+                buf.firstPendingNanos = System.nanoTime();
                 buf.hasPending = true;
             }
             if (idx >= fastBatchCap) {
@@ -207,6 +224,9 @@ public final class MetricsBatcher implements AutoCloseable {
                             || fallbackEstimatedBytes + rowEst > maxFrameSize)) {
                 toFlush = detachFallbackLocked();
             }
+            if (fallbackPending.isEmpty()) {
+                fallbackFirstPendingNanos = System.nanoTime();
+            }
             fallbackPending.add(row);
             fallbackPendingAttrs += rowAttrs;
             fallbackEstimatedBytes += rowEst;
@@ -218,6 +238,49 @@ public final class MetricsBatcher implements AutoCloseable {
             emitFallbackBatch(toFlush, false);
         }
         return true;
+    }
+
+    /**
+     * Suppresses background daemon flushes for the calling thread's staging buffer and fallback
+     * buffer while an atomic collection pass (such as {@code collectAsyncInstruments}) is executing.
+     */
+    public void beginBatchScope() {
+        fallbackSuppressDepth.incrementAndGet();
+        if (!Thread.currentThread().isVirtual()) {
+            ThreadBuffer buf = getOrCreateThreadBuffer();
+            if (buf != null) {
+                buf.bufLock.lock();
+                try {
+                    buf.daemonSuppressDepth++;
+                } finally {
+                    buf.bufLock.unlock();
+                }
+            }
+        }
+    }
+
+    /**
+     * Ends a batch scope started by {@link #beginBatchScope()}.
+     */
+    public void endBatchScope() {
+        try {
+            if (!Thread.currentThread().isVirtual()) {
+                WeakReference<ThreadBuffer> ref = threadBuffer.get();
+                ThreadBuffer buf = ref != null ? ref.get() : null;
+                if (buf != null) {
+                    buf.bufLock.lock();
+                    try {
+                        if (buf.daemonSuppressDepth > 0) {
+                            buf.daemonSuppressDepth--;
+                        }
+                    } finally {
+                        buf.bufLock.unlock();
+                    }
+                }
+            }
+        } finally {
+            fallbackSuppressDepth.updateAndGet(v -> Math.max(0, v - 1));
+        }
     }
 
     /**
@@ -244,6 +307,7 @@ public final class MetricsBatcher implements AutoCloseable {
 
     private void flushFromDaemonQuietly() {
         try {
+            long nowNs = minDaemonFlushAgeNs > 0L ? System.nanoTime() : 0L;
             for (ThreadBuffer buf : activeBuffers) {
                 if (!buf.hasPending) {
                     Thread owner = buf.owner.get();
@@ -258,9 +322,18 @@ public final class MetricsBatcher implements AutoCloseable {
                     }
                     continue;
                 }
+                if (buf.daemonSuppressDepth > 0) {
+                    continue;
+                }
+                if (minDaemonFlushAgeNs > 0L && (nowNs - buf.firstPendingNanos) < minDaemonFlushAgeNs) {
+                    continue;
+                }
                 if (buf.bufLock.tryLock()) {
                     try {
-                        if (buf.count > 0) {
+                        if (buf.count > 0
+                                && buf.daemonSuppressDepth == 0
+                                && (minDaemonFlushAgeNs == 0L
+                                        || (System.nanoTime() - buf.firstPendingNanos) >= minDaemonFlushAgeNs)) {
                             // Never lease an SPSC shard on the daemon thread; route to MPSC directly
                             flushThreadBufferLocked(buf, false);
                         }
@@ -269,7 +342,9 @@ public final class MetricsBatcher implements AutoCloseable {
                     }
                 }
             }
-            flushFallback(true);
+            if (fallbackSuppressDepth.get() == 0) {
+                flushFallback(true);
+            }
         } catch (Exception ignored) {
             // Never kill the daemon scheduler thread
         }
@@ -303,17 +378,31 @@ public final class MetricsBatcher implements AutoCloseable {
     }
 
     private void flushFallback(boolean fromDaemon) {
-        List<Codec02.MetricRow> toFlush;
-        fallbackLock.lock();
-        try {
-            if (fallbackPending.isEmpty()) {
-                return;
+        // Synchronize detach + emit on fallbackScratch (strictly outside fallbackLock) so
+        // explicit flush() always waits for any in-flight daemon flush to commit to the ring
+        // and consecutive fallback batches are never detached and emitted out of order.
+        synchronized (fallbackScratch) {
+            List<Codec02.MetricRow> toFlush;
+            fallbackLock.lock();
+            try {
+                if (fallbackPending.isEmpty()) {
+                    return;
+                }
+                if (fromDaemon) {
+                    if (fallbackSuppressDepth.get() > 0) {
+                        return;
+                    }
+                    if (minDaemonFlushAgeNs > 0L
+                            && (System.nanoTime() - fallbackFirstPendingNanos) < minDaemonFlushAgeNs) {
+                        return;
+                    }
+                }
+                toFlush = detachFallbackLocked();
+            } finally {
+                fallbackLock.unlock();
             }
-            toFlush = detachFallbackLocked();
-        } finally {
-            fallbackLock.unlock();
+            emitFallbackBatchRecursive(toFlush, 0, toFlush.size(), fromDaemon);
         }
-        emitFallbackBatch(toFlush, fromDaemon);
     }
 
     private List<Codec02.MetricRow> detachFallbackLocked() {
@@ -426,6 +515,8 @@ public final class MetricsBatcher implements AutoCloseable {
         final MemorySegment scratch;
         int count;
         volatile boolean hasPending;
+        volatile long firstPendingNanos;
+        volatile int daemonSuppressDepth;
         volatile boolean released;
 
         ThreadBuffer(Thread owner, int cap, int maxFrameSize) {

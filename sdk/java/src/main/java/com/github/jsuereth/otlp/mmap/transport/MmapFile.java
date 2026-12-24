@@ -415,6 +415,25 @@ public final class MmapFile implements AutoCloseable {
     }
 
     /**
+     * Begins a thread-local metrics batch scope (e.g., an async observable collection pass)
+     * preventing the background 2 ms flusher from splitting in-progress rows across frames.
+     */
+    public void beginMetricsBatchScope() {
+        if (metricsBatcher != null) {
+            metricsBatcher.beginBatchScope();
+        }
+    }
+
+    /**
+     * Ends a thread-local metrics batch scope started by {@link #beginMetricsBatchScope()}.
+     */
+    public void endMetricsBatchScope() {
+        if (metricsBatcher != null) {
+            metricsBatcher.endBatchScope();
+        }
+    }
+
+    /**
      * Flushes any staged Codec {@code 0x02} metrics micro-batches and wakes the collector.
      */
     public void flush() {
