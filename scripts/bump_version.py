@@ -600,12 +600,16 @@ def sync_all(
         (
             "RELEASING.md",
             [
-                (rf"(ghcr\.io/jsuereth/otlp-mmap-collector:)v{ANY_VER}", rf"\g<1>{tag}", 2),
+                (
+                    rf"(ghcr\.io/jsuereth/otlp-mmap-(?:collector|csi-driver):)v{ANY_VER}",
+                    rf"\g<1>{tag}",
+                    4,
+                ),
                 (rf"(github\.com/jsuereth/otlp-mmap/sdk/go@)v{ANY_VER}", rf"\g<1>{tag}", 1),
                 (
                     rf'(github\.com/jsuereth/otlp-mmap\.git",\s*tag\s*=\s*")v{ANY_VER}(")',
                     rf"\g<1>{tag}\g<2>",
-                    2,
+                    1,
                 ),
                 (
                     rf"(otlp-mmap-sdk/){ANY_VER}(/otlp-mmap-sdk-){ANY_VER}(\.jar)",
