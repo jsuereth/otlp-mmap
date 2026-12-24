@@ -306,74 +306,18 @@ jobs:
           set -euo pipefail
           ls -la wheelhouse
           VENV_DIR="${RUNNER_TEMP}/wheel-smoke-venv"
+          SMOKE_DIR="${RUNNER_TEMP}/wheel-smoke"
+          mkdir -p "${SMOKE_DIR}"
           python3 -m venv "${VENV_DIR}"
           "${VENV_DIR}/bin/pip" install --no-cache-dir --require-hashes --no-deps -r sdk/python/requirements.txt
           "${VENV_DIR}/bin/pip" install --no-cache-dir --no-index --find-links wheelhouse "otlp-mmap-sdk==${RELEASE_VERSION}"
 
-          # Run outside the repository workspace so imports must come from the installed wheels.
+          # Execute outside the workspace so Python imports strictly from the installed wheels.
           (
-            cd "${RUNNER_TEMP}"
-            "${VENV_DIR}/bin/python" - <<'PYEOF'
-          import os
-          import pathlib
-          import tempfile
-
-          import otlp_mmap_pybindings as native
-          import otlp_mmap_sdk
-          from opentelemetry.trace import SpanKind, Status, StatusCode
-          from otlp_mmap_sdk import OtlpMmapClient, OtlpMmapSdk, SeverityNumber
-
-          expected_version = os.environ["RELEASE_VERSION"]
-          assert otlp_mmap_sdk.__version__ == expected_version, (
-              f"Expected otlp_mmap_sdk.__version__=={expected_version!r}, got {otlp_mmap_sdk.__version__!r}"
-          )
-          venv_prefix = str((pathlib.Path(os.environ["RUNNER_TEMP"]) / "wheel-smoke-venv").resolve())
-          assert str(pathlib.Path(native.__file__).resolve()).startswith(venv_prefix), (
-              f"otlp_mmap_pybindings loaded outside venv: {native.__file__}"
-          )
-          assert str(pathlib.Path(otlp_mmap_sdk.__file__).resolve()).startswith(venv_prefix), (
-              f"otlp_mmap_sdk loaded outside venv: {otlp_mmap_sdk.__file__}"
-          )
-
-          with tempfile.TemporaryDirectory() as tmpdir:
-              mmap_path = str(pathlib.Path(tmpdir) / "wheel-smoke.otlp")
-              with OtlpMmapSdk(mmap_path, service_name="wheel-smoke-test", preset="standard") as sdk:
-                  assert isinstance(sdk.client, OtlpMmapClient)
-
-                  tracer = sdk.tracer_provider.get_tracer("wheel-smoke", expected_version)
-                  meter = sdk.meter_provider.get_meter("wheel-smoke", expected_version)
-                  logger = sdk.logger_provider.get_logger("wheel-smoke", expected_version)
-
-                  counter = meter.create_counter("smoke.requests", unit="{request}")
-                  with tracer.start_as_current_span("smoke-span", kind=SpanKind.SERVER) as span:
-                      span.add_event("smoke.event")
-                      span.set_status(Status(StatusCode.OK))
-                      counter.add(1, {"smoke.ok": "true"})
-                      logger.emit(
-                          event_name="smoke.log",
-                          severity_number=SeverityNumber.INFO,
-                          severity_text="INFO",
-                          body="wheel smoke test",
-                          attributes={"smoke.ok": "true"},
-                      )
-
-                  assert sdk.force_flush(), "sdk.force_flush() returned False"
-
-              p = pathlib.Path(mmap_path)
-              assert p.is_file() and p.stat().st_size > 256, f"Invalid .otlp file: {p}"
-              reader = native.TestReader(mmap_path)
-              header = reader.header()
-              assert header["magic"] == b"OTLPMMP2", f"Unexpected magic: {header['magic']!r}"
-              assert header["version"] == 2, f"Unexpected version: {header['version']!r}"
-              drained = reader.drain_all()
-              assert len(drained["metrics"]) >= 1, f"Expected >=1 metric, got {drained['metrics']}"
-              assert len(drained["spans"]) >= 1, f"Expected >=1 span event, got {drained['spans']}"
-              assert len(drained["logs"]) >= 1, f"Expected >=1 log record, got {drained['logs']}"
-              print(
-                  f"Wheel smoke OK (v{otlp_mmap_sdk.__version__}): "
-                  f"metrics={len(drained['metrics'])}, spans={len(drained['spans'])}, logs={len(drained['logs'])}"
-              )
-          PYEOF
+            cd "${SMOKE_DIR}"
+            "${VENV_DIR}/bin/python" "${GITHUB_WORKSPACE}/.github/scripts/smoke_test_python_wheels.py" \
+              --expected-version "${RELEASE_VERSION}" \
+              --venv-dir "${VENV_DIR}"
           )
 
   build-nodejs:
