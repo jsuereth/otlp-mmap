@@ -56,10 +56,11 @@ jobs:
           NEW_VERSION="$(tr -d '[:space:]' < VERSION)"
           echo "version=${NEW_VERSION}" >> "${GITHUB_OUTPUT}"
 
-      - name: Refresh rust/Cargo.lock and verify parity
+      - name: Refresh Cargo.lock files and verify parity
         run: |
           set -euo pipefail
           (cd rust && cargo update --workspace)
+          (cd tests/equivalence/runners/rust && cargo update --workspace)
           python3 scripts/bump_version.py --check
 
       - name: Create release prep branch and pull request
