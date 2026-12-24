@@ -11,6 +11,29 @@
 
     <name>OTLP-MMAP Java SDK</name>
     <description>Pure Java 22+/25 FFM MemorySegment SDK for OTLP-MMAP Protocol v2 (zero Scala, zero protobuf)</description>
+    <url>https://github.com/jsuereth/otlp-mmap</url>
+
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>jsuereth</id>
+            <name>Josh Suereth</name>
+            <url>https://github.com/jsuereth</url>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/jsuereth/otlp-mmap.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/jsuereth/otlp-mmap.git</developerConnection>
+        <url>https://github.com/jsuereth/otlp-mmap</url>
+    </scm>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

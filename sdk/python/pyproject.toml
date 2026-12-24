@@ -6,12 +6,19 @@ build-backend = "setuptools.build_meta"
 name = "otlp-mmap-sdk"
 dynamic = ["version"]
 description = "OpenTelemetry Python SDK over OTLP-MMAP v2 shared-memory transport"
+readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
     "opentelemetry-api>=1.25.0",
     "otlp-mmap-pybindings>=0.2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jsuereth/otlp-mmap"
+Repository = "https://github.com/jsuereth/otlp-mmap"
+Issues = "https://github.com/jsuereth/otlp-mmap/issues"
+Documentation = "https://jsuereth.github.io/otlp-mmap/"
 
 [project.optional-dependencies]
 dev = [

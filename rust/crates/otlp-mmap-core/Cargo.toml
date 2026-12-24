@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 description = "Core OTLP-MMAP v2 shared-memory transport, Dictionary v2, and zero-copy dual-mode codecs (0x01 / 0x02)"
 
 [dependencies]

@@ -6,8 +6,15 @@ build-backend = "maturin"
 name = "otlp-mmap-pybindings"
 version = "0.2.0"
 description = "PyO3 bindings for OTLP-MMAP v2 shared-memory OpenTelemetry transport"
+readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
+
+[project.urls]
+Homepage = "https://github.com/jsuereth/otlp-mmap"
+Repository = "https://github.com/jsuereth/otlp-mmap"
+Issues = "https://github.com/jsuereth/otlp-mmap/issues"
+Documentation = "https://jsuereth.github.io/otlp-mmap/"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 description = "Ergonomic Rust OpenTelemetry producer SDK over OTLP-MMAP v2"
 
 [dependencies]
