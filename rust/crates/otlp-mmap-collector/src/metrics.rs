@@ -529,9 +529,17 @@ impl AggregationState {
                 {
                     return;
                 }
-                *has_value = true;
-                *last_value = value;
-                *ts = time_unix_nano;
+                // Guard against out-of-order delivery across SPSC and MPSC shards:
+                // keep the newer sample's value/timestamp while preserving last-write-wins
+                // for equal timestamps and legacy zero-timestamp (`time_unix_nano == 0`) recordings.
+                if !(*has_value && time_unix_nano > 0 && *ts > 0 && time_unix_nano < *ts) {
+                    *has_value = true;
+                    *last_value = value;
+                    if time_unix_nano > 0 {
+                        *ts = time_unix_nano;
+                    }
+                }
+                // Still offer out-of-order samples from the same window to the exemplar reservoir.
                 if let Some(exemplar_ctx) = exemplar_ctx {
                     record_simple_exemplar(
                         exemplar_reservoir,
@@ -557,7 +565,7 @@ impl AggregationState {
                     return;
                 }
                 *has_value = true;
-                *last_time_unix_nano = time_unix_nano;
+                *last_time_unix_nano = (*last_time_unix_nano).max(time_unix_nano);
                 match value {
                     MetricValue::Int(i) => {
                         if *is_double {
@@ -600,7 +608,7 @@ impl AggregationState {
                 if !v.is_finite() {
                     return;
                 }
-                *last_time_unix_nano = time_unix_nano;
+                *last_time_unix_nano = (*last_time_unix_nano).max(time_unix_nano);
                 *count += 1;
                 *sum += v;
                 if v < 0.0 {
@@ -629,12 +637,19 @@ impl AggregationState {
                     if let Some(exemplar_ctx) = exemplar_ctx {
                         let ex_vec =
                             bucket_exemplars.get_or_insert_with(|| vec![None; counts.len()]);
-                        ex_vec[idx] = Some(RecordedExemplar {
-                            time_unix_nano,
-                            value,
-                            exemplar_ctx,
-                            filtered_attributes: build_filtered(),
+                        let should_replace = ex_vec[idx].as_ref().is_none_or(|prev| {
+                            time_unix_nano == 0
+                                || prev.time_unix_nano == 0
+                                || time_unix_nano >= prev.time_unix_nano
                         });
+                        if should_replace {
+                            ex_vec[idx] = Some(RecordedExemplar {
+                                time_unix_nano,
+                                value,
+                                exemplar_ctx,
+                                filtered_attributes: build_filtered(),
+                            });
+                        }
                     }
                 }
             }
@@ -659,7 +674,7 @@ impl AggregationState {
                 if !v.is_finite() {
                     return;
                 }
-                *last_time_unix_nano = time_unix_nano;
+                *last_time_unix_nano = (*last_time_unix_nano).max(time_unix_nano);
                 *count += 1;
                 *sum += v;
                 if v < 0.0 {
@@ -717,7 +732,7 @@ impl AggregationState {
                 if !v.is_finite() {
                     return;
                 }
-                *last_time_unix_nano = time_unix_nano;
+                *last_time_unix_nano = (*last_time_unix_nano).max(time_unix_nano);
                 *count += 1;
                 *sum += v;
                 if samples.len() < 4096 {
@@ -731,10 +746,12 @@ impl AggregationState {
         match self {
             Self::Gauge {
                 has_value,
+                time_unix_nano,
                 exemplar_reservoir,
                 ..
             } => {
                 *has_value = false;
+                *time_unix_nano = 0;
                 if let Some(res) = exemplar_reservoir {
                     res.reset();
                 }
@@ -743,12 +760,14 @@ impl AggregationState {
                 has_value,
                 int_sum,
                 double_sum,
+                last_time_unix_nano,
                 exemplar_reservoir,
                 ..
             } => {
                 *has_value = false;
                 *int_sum = 0;
                 *double_sum = 0.0;
+                *last_time_unix_nano = 0;
                 if let Some(res) = exemplar_reservoir {
                     res.reset();
                 }
@@ -760,6 +779,7 @@ impl AggregationState {
                 min,
                 max,
                 has_negative,
+                last_time_unix_nano,
                 bucket_exemplars,
                 ..
             } => {
@@ -769,6 +789,7 @@ impl AggregationState {
                 *min = f64::INFINITY;
                 *max = f64::NEG_INFINITY;
                 *has_negative = false;
+                *last_time_unix_nano = 0;
                 if let Some(ex) = bucket_exemplars {
                     ex.fill(None);
                 }
@@ -784,6 +805,7 @@ impl AggregationState {
                 has_negative,
                 pos_buckets,
                 neg_buckets,
+                last_time_unix_nano,
                 exemplar_reservoir,
                 ..
             } => {
@@ -796,6 +818,7 @@ impl AggregationState {
                 *has_negative = false;
                 pos_buckets.clear();
                 neg_buckets.clear();
+                *last_time_unix_nano = 0;
                 if let Some(res) = exemplar_reservoir {
                     res.reset();
                 }
@@ -804,11 +827,13 @@ impl AggregationState {
                 count,
                 sum,
                 samples,
+                last_time_unix_nano,
                 ..
             } => {
                 *count = 0;
                 *sum = 0.0;
                 samples.clear();
+                *last_time_unix_nano = 0;
             }
         }
     }
@@ -5905,5 +5930,350 @@ meter_provider:
             assert_eq!(ovf.attributes.len(), 1);
             assert_eq!(sum_dp_int_value(ovf), 7);
         }
+    }
+
+    #[test]
+    fn gauge_out_of_order_timestamps_keep_newest_value_and_offer_exemplars() {
+        let (_dir, writer, reader, scope) = make_test_env();
+        let m_int = register_metric(
+            &writer,
+            scope,
+            "ooo.gauge.int",
+            Temporality::Unspecified,
+            AggregationConfig::Gauge,
+        );
+        let m_double = register_metric(
+            &writer,
+            scope,
+            "ooo.gauge.double",
+            Temporality::Unspecified,
+            AggregationConfig::Gauge,
+        );
+        let m_zero = register_metric(
+            &writer,
+            scope,
+            "ooo.gauge.zero_ts",
+            Temporality::Unspecified,
+            AggregationConfig::Gauge,
+        );
+        let m_delta = register_metric(
+            &writer,
+            scope,
+            "ooo.gauge.delta",
+            Temporality::Delta,
+            AggregationConfig::Gauge,
+        );
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1_000);
+
+        let sc1 = SpanContext {
+            trace_id: [1u8; 16],
+            span_id: [0x11u8; 8],
+            flags: 0x01,
+        };
+        let sc2 = SpanContext {
+            trace_id: [2u8; 16],
+            span_id: [0x22u8; 8],
+            flags: 0x01,
+        };
+
+        // 1. Newer ts=2000, val=20 arrives first (e.g. SPSC), then older ts=1000, val=10 (MPSC):
+        // must keep val=20, ts=2000, while still offering the older sample's exemplar!
+        record_one(
+            &mut storage,
+            dict,
+            m_int,
+            2_000,
+            MetricValue::Int(20),
+            None,
+            Some(sc1),
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_int,
+            1_000,
+            MetricValue::Int(10),
+            None,
+            Some(sc2),
+            &[],
+        );
+
+        let exported1 = storage.export_otlp(dict, 1_500).unwrap();
+        let Data::Gauge(g1) = extract_metric(&exported1, "ooo.gauge.int")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(g1.data_points.len(), 1);
+        assert_eq!(
+            g1.data_points[0].value,
+            Some(number_data_point::Value::AsInt(20))
+        );
+        assert_eq!(g1.data_points[0].time_unix_nano, 2_000);
+        assert_eq!(
+            g1.data_points[0].exemplars.len(),
+            2,
+            "older out-of-order gauge sample must still be offered to exemplar reservoir"
+        );
+
+        // 2. Equal ts=2000, val=25 must update (last-write-wins).
+        record_val(&mut storage, dict, m_int, 2_000, MetricValue::Int(25));
+        let exported2 = storage.export_otlp(dict, 1_500).unwrap();
+        let Data::Gauge(g2) = extract_metric(&exported2, "ooo.gauge.int")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(
+            g2.data_points[0].value,
+            Some(number_data_point::Value::AsInt(25))
+        );
+        assert_eq!(g2.data_points[0].time_unix_nano, 2_000);
+
+        // 3. Newer ts=3000, val=30 must update to 30, ts=3000.
+        record_val(&mut storage, dict, m_int, 3_000, MetricValue::Int(30));
+        let exported3 = storage.export_otlp(dict, 1_500).unwrap();
+        let Data::Gauge(g3) = extract_metric(&exported3, "ooo.gauge.int")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(
+            g3.data_points[0].value,
+            Some(number_data_point::Value::AsInt(30))
+        );
+        assert_eq!(g3.data_points[0].time_unix_nano, 3_000);
+
+        // 4. Double gauge out-of-order + NaN ignored.
+        record_val(
+            &mut storage,
+            dict,
+            m_double,
+            4_000,
+            MetricValue::Double(17.25),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_double,
+            3_500,
+            MetricValue::Double(99.0),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_double,
+            5_000,
+            MetricValue::Double(f64::NAN),
+        );
+        let exported4 = storage.export_otlp(dict, 1_500).unwrap();
+        let Data::Gauge(gd) = extract_metric(&exported4, "ooo.gauge.double")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(
+            gd.data_points[0].value,
+            Some(number_data_point::Value::AsDouble(17.25))
+        );
+        assert_eq!(gd.data_points[0].time_unix_nano, 4_000);
+
+        // 5. Legacy zero-timestamp fallback: ts=0 updates last_value even after timestamped samples
+        // without regressing the recorded timestamp back to 0.
+        record_val(&mut storage, dict, m_zero, 0, MetricValue::Int(1));
+        record_val(&mut storage, dict, m_zero, 0, MetricValue::Int(2));
+        record_val(&mut storage, dict, m_zero, 2_500, MetricValue::Int(3));
+        record_val(&mut storage, dict, m_zero, 0, MetricValue::Int(4));
+        let exported5 = storage.export_otlp(dict, 1_500).unwrap();
+        let Data::Gauge(gz) = extract_metric(&exported5, "ooo.gauge.zero_ts")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(
+            gz.data_points[0].value,
+            Some(number_data_point::Value::AsInt(4))
+        );
+        assert_eq!(gz.data_points[0].time_unix_nano, 2_500);
+
+        // 6. Delta gauge reset clears previous cycle timestamp so next cycle starts fresh.
+        record_val(&mut storage, dict, m_delta, 9_000, MetricValue::Int(100));
+        let _ = storage.export_otlp(dict, 1_500).unwrap();
+        record_val(&mut storage, dict, m_delta, 5_000, MetricValue::Int(42));
+        let exported6 = storage.export_otlp(dict, 1_500).unwrap();
+        let Data::Gauge(gdelta) = extract_metric(&exported6, "ooo.gauge.delta")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(
+            gdelta.data_points[0].value,
+            Some(number_data_point::Value::AsInt(42))
+        );
+        assert_eq!(gdelta.data_points[0].time_unix_nano, 5_000);
+    }
+
+    #[test]
+    fn sum_and_histograms_keep_monotonic_last_time_under_out_of_order_samples() {
+        let (_dir, writer, reader, scope) = make_test_env();
+        let m_sum = register_metric(
+            &writer,
+            scope,
+            "ooo.sum",
+            Temporality::Cumulative,
+            AggregationConfig::Sum { is_monotonic: true },
+        );
+        let m_hist = register_metric(
+            &writer,
+            scope,
+            "ooo.explicit_hist",
+            Temporality::Cumulative,
+            AggregationConfig::ExplicitHistogram {
+                boundaries: vec![10.0, 50.0],
+                no_min_max: false,
+            },
+        );
+        let m_exp = register_metric(
+            &writer,
+            scope,
+            "ooo.exp_hist",
+            Temporality::Cumulative,
+            AggregationConfig::ExponentialHistogram {
+                no_min_max: false,
+                max_buckets: 20,
+                max_scale: 4,
+                zero_threshold: 0.0,
+            },
+        );
+        let m_summary = register_metric(
+            &writer,
+            scope,
+            "ooo.summary",
+            Temporality::Cumulative,
+            AggregationConfig::Summary {
+                quantiles: vec![0.5, 0.99],
+            },
+        );
+
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1_000);
+
+        let sc_new = SpanContext {
+            trace_id: [0xAA; 16],
+            span_id: [0xA1; 8],
+            flags: 0x01,
+        };
+        let sc_old = SpanContext {
+            trace_id: [0xBB; 16],
+            span_id: [0xB1; 8],
+            flags: 0x01,
+        };
+
+        // Feed newer ts=5000 first, then older ts=2000 second across every aggregation kind.
+        record_val(&mut storage, dict, m_sum, 5_000, MetricValue::Int(7));
+        record_val(&mut storage, dict, m_sum, 2_000, MetricValue::Int(3));
+
+        record_one(
+            &mut storage,
+            dict,
+            m_hist,
+            5_000,
+            MetricValue::Double(25.0),
+            None,
+            Some(sc_new),
+            &[],
+        );
+        record_one(
+            &mut storage,
+            dict,
+            m_hist,
+            2_000,
+            MetricValue::Double(20.0),
+            None,
+            Some(sc_old),
+            &[],
+        );
+
+        record_val(&mut storage, dict, m_exp, 5_000, MetricValue::Double(4.0));
+        record_val(&mut storage, dict, m_exp, 2_000, MetricValue::Double(2.0));
+
+        record_val(
+            &mut storage,
+            dict,
+            m_summary,
+            5_000,
+            MetricValue::Double(10.0),
+        );
+        record_val(
+            &mut storage,
+            dict,
+            m_summary,
+            2_000,
+            MetricValue::Double(5.0),
+        );
+
+        // Export with export_time_ns=3000 (< 5000) so `(*last_time_unix_nano).max(effective_export_ns)`
+        // directly exposes whether `last_time_unix_nano` stayed at 5000 or regressed to 2000.
+        let exported = storage.export_otlp(dict, 3_000).unwrap();
+
+        let Data::Sum(sum) = extract_metric(&exported, "ooo.sum").data.as_ref().unwrap() else {
+            panic!("expected Sum");
+        };
+        assert_eq!(
+            sum.data_points[0].value,
+            Some(number_data_point::Value::AsInt(10))
+        );
+        assert_eq!(sum.data_points[0].time_unix_nano, 5_000);
+
+        let Data::Histogram(hist) = extract_metric(&exported, "ooo.explicit_hist")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected ExplicitHistogram");
+        };
+        assert_eq!(hist.data_points[0].count, 2);
+        assert_eq!(hist.data_points[0].time_unix_nano, 5_000);
+        assert_eq!(hist.data_points[0].exemplars.len(), 1);
+        assert_eq!(
+            hist.data_points[0].exemplars[0].time_unix_nano, 5_000,
+            "older out-of-order histogram sample must not overwrite newer bucket exemplar"
+        );
+        assert_eq!(hist.data_points[0].exemplars[0].trace_id, sc_new.trace_id);
+
+        let Data::ExponentialHistogram(exp) = extract_metric(&exported, "ooo.exp_hist")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected ExponentialHistogram");
+        };
+        assert_eq!(exp.data_points[0].count, 2);
+        assert_eq!(exp.data_points[0].time_unix_nano, 5_000);
+
+        let Data::Summary(summary) = extract_metric(&exported, "ooo.summary")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Summary");
+        };
+        assert_eq!(summary.data_points[0].count, 2);
+        assert_eq!(summary.data_points[0].time_unix_nano, 5_000);
     }
 }
