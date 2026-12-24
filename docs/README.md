@@ -27,7 +27,7 @@ Stick with a standard OTLP/gRPC or OTLP/HTTP exporter if you cannot run a local 
 - [Collector Self-Observability Metrics](telemetry/otlp-mmap/metrics.md) — Prometheus metrics and attribute reference generated from the OpenTelemetry semantic convention registry (also published as a [live interactive HTML reference](https://jsuereth.github.io/otlp-mmap/telemetry/)).
 - [Kubernetes Deployment Guide](kubernetes-deployment.md) — Compare and deploy **Native Sidecars** vs. **Per-Node DaemonSet + CSI Ephemeral Shared Memory** (Helm & Kustomize).
 - [Configuration & Tuning](configuration-and-tuning.md) — Choose a buffer preset, size shared memory volumes, configure SDK environment variables, and apply production security settings.
-- [Tuning & Load-Shedding](tuning-and-load-shedding.md) — Recommended production profiles, overflow and load-shedding policies (`drop`, `shed`, `block_timeout`, `block`), and collector backpressure tuning.
+- [Tuning & Load-Shedding](tuning-and-load-shedding.md) — Recommended production profiles, SDK overflow policies (`drop`, `block_timeout`, `block`), multi-file priority channels, and collector backpressure and load-shedding tuning.
 - [SDK Conformance](sdk-conformance.md) — Cross-language OpenTelemetry specification conformance matrix, upstream reference SDK quirks, and links to interactive diff reports.
 - Language SDKs:
   - [Rust](sdks/rust.md)

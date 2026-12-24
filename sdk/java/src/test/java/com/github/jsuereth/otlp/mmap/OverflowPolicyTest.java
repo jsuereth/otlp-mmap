@@ -1,11 +1,9 @@
 package com.github.jsuereth.otlp.mmap;
 
-import com.github.jsuereth.otlp.mmap.otel.MmapOpenTelemetry;
 import com.github.jsuereth.otlp.mmap.transport.Atomics;
 import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 import com.github.jsuereth.otlp.mmap.transport.MmapFile;
 import com.github.jsuereth.otlp.mmap.transport.OverflowConfig;
-import io.opentelemetry.api.logs.Severity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -17,7 +15,7 @@ import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Tests for ADR-010 configurable overflow backpressure and adaptive watermark shedding.
+ * Tests for ADR-010 configurable overflow backpressure.
  */
 class OverflowPolicyTest {
 
@@ -135,35 +133,19 @@ class OverflowPolicyTest {
     }
 
     @Test
-    void watermarkSheddingShedsLowSeverityLogs(@TempDir Path tempDir) throws Exception {
-        Path file = tempDir.resolve("shed-logs.otlp");
-        OverflowConfig ov = OverflowConfig.builder()
-                .allLanes(OverflowConfig.OverflowMode.DROP)
-                .shedWatermarkPct(50)
-                .shedMinLogSeverity(13) // WARN
-                .build();
+    void overflowModeParseRejectsLegacyShedAndHeaderSlotDefaultsZero(@TempDir Path tempDir) throws Exception {
+        assertEquals(OverflowConfig.OverflowMode.DROP,
+                OverflowConfig.OverflowMode.parse("drop", OverflowConfig.OverflowMode.BLOCK));
+        assertEquals(OverflowConfig.OverflowMode.BLOCK_TIMEOUT,
+                OverflowConfig.OverflowMode.parse("block_timeout", OverflowConfig.OverflowMode.DROP));
+        assertEquals(OverflowConfig.OverflowMode.BLOCK,
+                OverflowConfig.OverflowMode.parse("block", OverflowConfig.OverflowMode.DROP));
+        assertEquals(OverflowConfig.OverflowMode.BLOCK,
+                OverflowConfig.OverflowMode.parse("shed", OverflowConfig.OverflowMode.BLOCK));
 
-        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(file)
-                .serviceName("test-svc")
-                .config(tinyConfig(ov))
-                .build()) {
-            MmapFile mf = otel.mmapFile();
-            // Fill logs MPSC lane past 50% (> 2048 of 4096 bytes)
-            MemorySegment filler = MemorySegment.ofArray(new byte[256]);
-            for (int i = 0; i < 10; i++) {
-                assertTrue(mf.logsLane().writeEncoded(CODEC_BINARY, filler, 0L, 256));
-            }
-            assertTrue(mf.logsLane().isAboveShedWatermark());
-
-            var logger = otel.getLogsBridge().get("test-logger");
-            logger.logRecordBuilder().setSeverity(Severity.INFO).setBody("drop me").emit();
-            assertEquals(1L, mf.shedFrames());
-            assertEquals(1L, mf.totalDroppedFrames());
-
-            // ERROR (17 >= 13) must bypass watermark shedding and write cleanly
-            logger.logRecordBuilder().setSeverity(Severity.ERROR).setBody("keep me").emit();
-            assertEquals(1L, mf.shedFrames());
-            assertEquals(1L, mf.totalDroppedFrames());
+        Path file = tempDir.resolve("reserved-shed-slot.otlp");
+        try (MmapFile mf = MmapFile.create(file, tinyConfig(OverflowConfig.dropDefault()))) {
+            assertEquals(0L, mf.shedFrames());
         }
     }
 }

@@ -93,7 +93,7 @@ impl OtlpMmapProviderBuilder {
         self
     }
 
-    /// Sets the overflow / backpressure / shedding policy.
+    /// Sets the overflow / backpressure policy.
     pub fn with_overflow_config(mut self, config: OverflowConfig) -> Self {
         self.overflow_config = config;
         self

@@ -1,6 +1,6 @@
 # ADR-010: Configurable Overflow Backpressure, Variable Blocking Levels, and Adaptive Watermark Shedding
 
-- **Status**: Accepted
+- **Status**: Partially Superseded (Sections 1–3, 5 Accepted; Section 4 SDK-side watermark shedding superseded by #191)
 - **Date**: 2026-12-12 (Accepted 2026-12-13)
 - **Specification Reference**: [`spec/OTLP_MMAP_SPEC.md`](../../spec/OTLP_MMAP_SPEC.md) (Sections 2.1, 4, 4.1, 5.2, 6, 10.3, 10.4)
 - **Related ADRs**: [ADR-001](ADR-001-failure-domain-and-crash-loss-model.md), [ADR-002](ADR-002-hybrid-spsc-aeron-mpsc-ringbuffer.md), [ADR-009](ADR-009-per-node-daemonset-csi-and-sigbus-isolation.md)
@@ -91,6 +91,8 @@ Reserve three fields in File Header CL2 (`offsets 136..148`, carved from `_pad_c
 **Zero Steady-State Cost**: When no producer is blocked (`producer_waiters == 0`, the 99.99% case and always true in `drop` mode), the collector performs a single L1-cached load and issues **zero extra atomics and zero syscalls**. When `HAS_BACKPRESSURE_WAKEUP` is `0`, files remain bit-for-bit identical to v2.0.
 
 ### 4. Configurable Adaptive Watermark Shedding (`shed_watermark_pct`) — No Hard-Coded Assumptions
+
+> **Superseded by #191**: SDK-side watermark shedding (`OTLP_MMAP_SHED_*` env vars, `OVERFLOW_POLICY=shed`, and per-SDK watermark/severity/trace-sample shedding logic) has been removed prior to `v0.3.0` and superseded by #191 (collector-config-driven multi-signal shedding). The wire header slot (`shed_frames` at CL1 offset `112`) and collector self-observability metric (`otlp_mmap.collector.producer.shed_frames`) remain reserved and 0-initialized for future Phase 2 cooperative shedding.
 
 Shedding **MUST NOT** bake in fixed assumptions that Metrics outrank Logs/Traces or that `DEBUG`/`INFO` logs are always expendable (for example, `INFO`-level audit logs or head-sampled traces are frequently higher priority than metrics). Instead, shedding is strictly user-configured:
 - Estimate fill ratio from `(local_tail - cached_head) / capacity` (refreshing `cached_head` only if the cached estimate meets or exceeds the watermark).

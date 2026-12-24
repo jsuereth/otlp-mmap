@@ -84,39 +84,14 @@ impl OtelTracer for OtlpMmapTracer {
             (None, false)
         };
 
-        let (trace_id_bytes, span_id_bytes, parent_span_id, shed) =
+        let (trace_id_bytes, span_id_bytes, parent_span_id) =
             with_tl_leases(&self.inner.writer, |tl| {
                 let sid = tl.next_span_id();
                 let (tid, psid) = match &parent_sc {
                     Some(p) => (p.trace_id().to_bytes(), Some(p.span_id().to_bytes())),
                     None => (tl.next_trace_id(), None),
                 };
-                let ov = self.inner.writer.overflow_config();
-                let should_shed = if ov.shed_watermark_pct > 0
-                    && self
-                        .inner
-                        .writer
-                        .is_above_shed_watermark(tl.traces.as_mut(), SignalKind::Traces)
-                {
-                    let rate = ov.shed_trace_sample_rate;
-                    if rate <= 0.0 {
-                        true
-                    } else if rate >= 1.0 {
-                        false
-                    } else {
-                        let lo = u64::from_le_bytes(tid[0..8].try_into().unwrap_or([0; 8]));
-                        let hi = u64::from_le_bytes(tid[8..16].try_into().unwrap_or([0; 8]));
-                        let mut h = lo ^ hi.rotate_left(31) ^ 0x9E37_79B9_7F4A_7C15;
-                        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                        h ^= h >> 31;
-                        let bucket = (h % 10_000) as f64;
-                        bucket >= (rate * 10_000.0)
-                    }
-                } else {
-                    false
-                };
-                (tid, sid, psid, should_shed)
+                (tid, sid, psid)
             });
 
         let parent_is_remote = parent_sc.as_ref().is_some_and(OtelSpanContext::is_remote);
@@ -126,11 +101,7 @@ impl OtelTracer for OtlpMmapTracer {
             .unwrap_or(TraceState::NONE);
 
         let closed = self.inner.is_closed() || Context::is_current_telemetry_suppressed();
-        if shed {
-            self.inner.writer.record_shed(SignalKind::Traces, 64);
-        }
-
-        let recording = !closed && !shed;
+        let recording = !closed;
         let raw_trace_flags = match &parent_sc {
             Some(p) => p.trace_flags().to_u8() & TRACE_FLAGS_W3C_MASK,
             None => TRACE_FLAGS_W3C_MASK,
