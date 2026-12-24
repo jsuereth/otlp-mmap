@@ -5,7 +5,7 @@ Generates a 100% GitHub-hosted, zero-auth static site containing:
   - /index.html                   Landing page with install snippets and versioned doc links
   - /versions.json                Machine-readable manifest of published doc/report versions
   - /pypi/simple/...              PEP 503 Simple Repository for pip (--extra-index-url)
-  - /maven/com/github/jsuereth/   Static Maven repository (POM, JAR, sources, javadoc, metadata)
+  - /maven/com/github/jsuereth/   Static Maven repository (POM, JAR, checksums, metadata)
   - /conformance/                 Version picker + /conformance/latest/ + /conformance/vX.Y.Z/
   - /telemetry/                   Version picker + /telemetry/latest/ + /telemetry/vX.Y.Z/
 

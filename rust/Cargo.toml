@@ -15,6 +15,9 @@ version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.100"
+repository = "https://github.com/jsuereth/otlp-mmap"
+homepage = "https://jsuereth.github.io/otlp-mmap/"
+documentation = "https://github.com/jsuereth/otlp-mmap/blob/main/docs/README.md"
 
 [workspace.dependencies]
 ahash = "0.8"

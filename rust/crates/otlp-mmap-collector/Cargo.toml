@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 description = "Zero-alloc OTLP-MMAP v2 collector daemon with OTLP/gRPC and OTAP/Arrow exporters"
 
 [dependencies]

@@ -23,6 +23,7 @@ WORKDIR /build
 COPY rust/Cargo.toml rust/Cargo.lock ./rust/
 COPY rust/crates ./rust/crates
 COPY sdk/python/pyproject.toml ./sdk/python/pyproject.toml
+COPY sdk/python/README.md ./sdk/python/README.md
 COPY sdk/python/src ./sdk/python/src
 
 WORKDIR /build/rust/crates/otlp-mmap-pybindings
