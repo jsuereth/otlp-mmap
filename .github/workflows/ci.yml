@@ -111,6 +111,12 @@ jobs:
           kubectl kustomize deploy/k8s/ >/dev/null
           kubectl kustomize deploy/e2e/k8s/ >/dev/null
 
+      - name: Validate Helm chart lint & rendering
+        run: |
+          helm version
+          helm lint deploy/helm/otlp-mmap-collector
+          helm template otlp-mmap deploy/helm/otlp-mmap-collector >/dev/null
+
   telemetry-schema:
     name: Weaver Telemetry Schema, Codegen & Docs Drift
     runs-on: ubuntu-24.04
@@ -139,7 +145,7 @@ jobs:
   rust-tests:
     name: Rust Core, Collector & SDK
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,6 +162,11 @@ jobs:
         with:
           workspaces: rust -> target
 
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
       - name: Verify vendored OTel config schema checksums & codegen drift
         run: ./scripts/sync_otel_config_schema.sh --check
 
@@ -167,6 +178,59 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --exclude otlp-mmap-pybindings --all-targets -- -D warnings
           cargo test --workspace --exclude otlp-mmap-pybindings --all-targets --locked
+
+      - name: Zero-alloc hot-path gate (release)
+        working-directory: rust
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo test --release -p otlp-mmap-collector --test zero_alloc_audit --locked
+
+      - name: Validate Kustomize & Helm collector configs
+        run: |
+          set -euo pipefail
+          # renovate: datasource=pypi depName=pyyaml
+          python3 -m pip install --quiet --only-binary=:all: pyyaml==6.0.4
+          helm version
+          python3 - <<'PYEOF'
+          import os
+          import pathlib
+          import subprocess
+          import yaml
+
+          out_dir = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp"))
+
+          def extract_config(cmd: list[str], out_name: str) -> pathlib.Path:
+              rendered = subprocess.check_output(cmd, text=True)
+              matches = [
+                  doc["data"]["config.yaml"]
+                  for doc in yaml.safe_load_all(rendered)
+                  if isinstance(doc, dict)
+                  and doc.get("kind") == "ConfigMap"
+                  and isinstance(doc.get("data"), dict)
+                  and "config.yaml" in doc["data"]
+              ]
+              assert len(matches) == 1, (
+                  f"Expected 1 ConfigMap with data['config.yaml'] from {cmd}, found {len(matches)}"
+              )
+              out_path = out_dir / out_name
+              out_path.write_text(matches[0], encoding="utf-8")
+              return out_path
+
+          k8s_cfg = extract_config(
+              ["kubectl", "kustomize", "deploy/k8s/"],
+              "kustomize-collector-config.yaml",
+          )
+          helm_cfg = extract_config(
+              ["helm", "template", "otlp-mmap", "deploy/helm/otlp-mmap-collector"],
+              "helm-collector-config.yaml",
+          )
+          print(f"Extracted Kustomize config -> {k8s_cfg}")
+          print(f"Extracted Helm config      -> {helm_cfg}")
+          PYEOF
+          (cd rust && CARGO_BUILD_WARNINGS=deny cargo build --locked --bin otlp-mmap-collector)
+          ./rust/target/debug/otlp-mmap-collector --validate-config --config deploy/k8s/otlp-mmap-collector-config.yaml
+          ./rust/target/debug/otlp-mmap-collector --validate-config --config "${RUNNER_TEMP:-/tmp}/kustomize-collector-config.yaml"
+          ./rust/target/debug/otlp-mmap-collector --validate-config --config "${RUNNER_TEMP:-/tmp}/helm-collector-config.yaml"
 
   java-tests:
     name: Java 25 FFM SDK
@@ -268,6 +332,10 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           npm test
+
+      - name: Run C++20 sanitizers (ASan+UBSan & TSan)
+        working-directory: sdk/nodejs
+        run: npm run test:sanitizers
 
   docker-e2e:
     name: Docker Polyglot & Chaos E2E
