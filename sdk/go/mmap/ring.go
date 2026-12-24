@@ -575,15 +575,21 @@ func (l *hybridLane) recordDrop(payloadLen int) {
 
 func (l *hybridLane) isCollectorAlive() bool {
 	deadMs := l.overflow.DeadCollectorMs
-	if deadMs == 0 || l.hdr.collectorHB == nil {
+	if deadMs == 0 {
 		return true
 	}
+	if l.hdr.collectorPID == nil || l.hdr.collectorPID.Load() == 0 {
+		return false
+	}
+	if l.hdr.collectorHB == nil {
+		return false
+	}
 	hb := l.hdr.collectorHB.Load()
+	if hb == 0 {
+		return false
+	}
 	now := safeUnixNano(time.Now())
 	thresh := uint64(deadMs) * 1_000_000
-	if hb == 0 {
-		return now >= l.startTimeNs && (now-l.startTimeNs) <= thresh
-	}
 	if now <= hb {
 		return true
 	}

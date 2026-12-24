@@ -11,6 +11,8 @@ export const FeatureFlags = {
   HAS_MMAP_STAGED_SOA: 0x0000_0004,
   HAS_ATTR_SET_DICT: 0x0000_0008,
   HAS_UDS_DOORBELL: 0x0000_0010,
+  HAS_BACKPRESSURE_WAKEUP: 0x0000_0020,
+  HAS_FILE_PRIORITY: 0x0000_0040,
 } as const;
 
 export const ProducerState = {
@@ -103,6 +105,27 @@ export interface NativeLaneConfig {
   defaultCodec?: number;
 }
 
+export type OverflowMode = 'drop' | 'block_timeout' | 'block';
+export type OverflowProfile = 'production' | 'critical';
+
+export interface NativeOverflowConfigInput {
+  profile?: OverflowProfile | 'drop_all';
+  policy?: OverflowMode;
+  metrics?: OverflowMode;
+  traces?: OverflowMode;
+  logs?: OverflowMode;
+  timeoutMs?: number;
+  deadCollectorMs?: number;
+}
+
+export interface NativeOverflowConfig {
+  metrics: OverflowMode;
+  traces: OverflowMode;
+  logs: OverflowMode;
+  timeoutMs: number;
+  deadCollectorMs: number;
+}
+
 export interface NativeWriterOptions {
   path: string;
   preset?: 'light' | 'edge' | 'standard' | 'high' | 'extreme' | 'minimal';
@@ -118,6 +141,7 @@ export interface NativeWriterOptions {
   maxStringCache?: number;
   dictLockTimeoutMs?: number;
   lanes?: [NativeLaneConfig, NativeLaneConfig, NativeLaneConfig];
+  overflow?: OverflowProfile | 'drop_all' | NativeOverflowConfigInput;
 }
 
 export interface NativeTlvAttrInput {
@@ -224,6 +248,8 @@ export interface NativeLogEventInput {
 export interface NativeWriterStats {
   droppedFrames: bigint;
   droppedBytes: bigint;
+  backpressureWaits: bigint;
+  shedFrames: bigint;
   laneDroppedFrames: [bigint, bigint, bigint];
   dictEnd: bigint;
   dictEntries: bigint;
@@ -343,6 +369,7 @@ export interface NativeMmapWriter {
   drain(): void;
   shutdown(): void;
   getStats(): NativeWriterStats;
+  getOverflowConfig(): NativeOverflowConfig;
 }
 
 export interface NativeAddon {

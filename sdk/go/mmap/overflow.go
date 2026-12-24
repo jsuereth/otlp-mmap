@@ -7,31 +7,86 @@ import (
 	"time"
 )
 
-// OverflowMode selects producer behavior when both SPSC and MPSC overflow shards are full (ADR-010).
+// OverflowMode selects producer behavior when both SPSC and MPSC overflow shards are full (ADR-010, ADR-015).
 type OverflowMode uint8
 
 const (
-	// OverflowDrop (Level 0, default): Immediate non-blocking tail-drop.
+	// OverflowDrop: Immediate non-blocking drop-newest / tail-drop.
 	OverflowDrop OverflowMode = iota
-	// OverflowBlockTimeout (Level 1): Wake collector and wait up to TimeoutMs before failing open.
+	// OverflowBlockTimeout: Wake collector and wait up to TimeoutMs before failing open.
 	OverflowBlockTimeout
-	// OverflowBlock (Level 2): Wait until collector frees ring space (subject to DeadCollectorMs).
+	// OverflowBlock: Wait until collector frees ring space (subject to DeadCollectorMs).
 	OverflowBlock
 )
 
-// OverflowConfig configures per-lane overflow backpressure (ADR-010).
+// OverflowProfile names a built-in producer overflow preset (ADR-015).
+type OverflowProfile string
+
+const (
+	// OverflowProfileProduction (default): block_timeout (2 ms) on metrics & traces,
+	// drop on logs (seqlocked SPSC chunk overwrite planned for v0.4.0).
+	OverflowProfileProduction OverflowProfile = "production"
+	// OverflowProfileCritical: block on all 3 lanes, still guarded by DeadCollectorMs unless 0.
+	OverflowProfileCritical OverflowProfile = "critical"
+)
+
+// OverflowConfig configures per-lane overflow backpressure (ADR-010, ADR-015).
 type OverflowConfig struct {
 	LaneModes       [NumLanes]OverflowMode
 	TimeoutMs       int64
 	DeadCollectorMs int64
 }
 
-// DefaultOverflowConfig returns the zero-stall default (OverflowDrop, 2ms timeout, 5s dead-collector).
-func DefaultOverflowConfig() OverflowConfig {
+// ProductionOverflowConfig returns the default Production profile:
+// metrics=block_timeout (2ms), traces=block_timeout (2ms), logs=drop, dead_collector_ms=5000.
+func ProductionOverflowConfig() OverflowConfig {
+	return OverflowConfig{
+		LaneModes:       [NumLanes]OverflowMode{OverflowBlockTimeout, OverflowBlockTimeout, OverflowDrop},
+		TimeoutMs:       2,
+		DeadCollectorMs: 5000,
+	}
+}
+
+// CriticalOverflowConfig returns the Critical lossless profile:
+// block on all 3 lanes, guarded by dead_collector_ms=5000 unless explicitly set to 0.
+func CriticalOverflowConfig() OverflowConfig {
+	return OverflowConfig{
+		LaneModes:       [NumLanes]OverflowMode{OverflowBlock, OverflowBlock, OverflowBlock},
+		TimeoutMs:       2,
+		DeadCollectorMs: 5000,
+	}
+}
+
+// DropAllOverflowConfig returns an explicit ultra-low-latency opt-in: drop on all 3 lanes.
+func DropAllOverflowConfig() OverflowConfig {
 	return OverflowConfig{
 		LaneModes:       [NumLanes]OverflowMode{OverflowDrop, OverflowDrop, OverflowDrop},
 		TimeoutMs:       2,
 		DeadCollectorMs: 5000,
+	}
+}
+
+// OverflowConfigForProfile returns the OverflowConfig for the given named profile.
+func OverflowConfigForProfile(profile OverflowProfile) OverflowConfig {
+	if profile == OverflowProfileCritical {
+		return CriticalOverflowConfig()
+	}
+	return ProductionOverflowConfig()
+}
+
+// DefaultOverflowConfig returns the default Production overflow profile (ADR-015).
+func DefaultOverflowConfig() OverflowConfig {
+	return ProductionOverflowConfig()
+}
+
+func parseOverflowProfile(raw string) (OverflowProfile, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "production", "prod":
+		return OverflowProfileProduction, true
+	case "critical":
+		return OverflowProfileCritical, true
+	default:
+		return OverflowProfileProduction, false
 	}
 }
 
@@ -48,9 +103,19 @@ func parseOverflowPolicy(raw string) (OverflowMode, bool) {
 	}
 }
 
-// OverflowConfigFromEnv loads ADR-010 environment variables with safe clamping.
+// OverflowConfigFromEnv loads ADR-015 / ADR-010 environment variables with safe clamping:
+// 1. Starts from ProductionOverflowConfig()
+// 2. OTLP_MMAP_OVERFLOW_PROFILE (production | critical)
+// 3. OTLP_MMAP_OVERFLOW_POLICY (drop | block_timeout | block)
+// 4. OTLP_MMAP_{METRICS,TRACES,LOGS}_OVERFLOW_POLICY
+// 5. OTLP_MMAP_OVERFLOW_TIMEOUT_MS & OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS
 func OverflowConfigFromEnv() OverflowConfig {
-	cfg := DefaultOverflowConfig()
+	cfg := ProductionOverflowConfig()
+	if raw := os.Getenv("OTLP_MMAP_OVERFLOW_PROFILE"); raw != "" {
+		if profile, ok := parseOverflowProfile(raw); ok {
+			cfg = OverflowConfigForProfile(profile)
+		}
+	}
 	if raw := os.Getenv("OTLP_MMAP_OVERFLOW_POLICY"); raw != "" {
 		if mode, ok := parseOverflowPolicy(raw); ok {
 			cfg.LaneModes = [NumLanes]OverflowMode{mode, mode, mode}

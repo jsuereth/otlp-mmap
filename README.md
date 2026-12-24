@@ -257,11 +257,11 @@ See [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULTS.md) for the compr
 
 ### Sizing, Tuning & Load-Shedding
 
-Out of the box, every SDK defaults to the **`Standard` (`8 MiB`)** ring buffer preset and non-blocking **`drop`** overflow handling, and `otlp-mmap-collector` adapts automatically to whatever preset the SDK selects.
+Out of the box, every SDK defaults to the **`Standard` (`8 MiB`)** ring buffer preset and the **`Production`** overflow profile (`block_timeout` `2 ms` on metrics and traces, `drop` on logs, failing open immediately when no collector is attached), and `otlp-mmap-collector` adapts automatically to whatever preset the SDK selects.
 
-For production services, you can tune buffer sizing presets (`Edge` `2 MiB` through `Extreme` `128 MiB`), per-lane SDK overflow policies (`drop`, `block_timeout`, `block`), multi-file priority channels, and collector concurrency, backpressure, or per-lane load-shedding behavior—for example, using our recommended **Resilient Production Service** profile to absorb brief micro-bursts with bounded latency while the collector sheds noisy `DEBUG`/`INFO` logs under queue pressure.
+For workloads with stricter guarantees or latency budgets, you can select the **`Critical`** profile (`block` on all three lanes for lossless delivery), opt into explicit drop-everything (`OTLP_MMAP_OVERFLOW_POLICY=drop`), tune buffer sizing presets (`Edge` `2 MiB` through `Extreme` `128 MiB`), configure per-signal overrides (`metrics`, `traces`, `logs`), use multi-file priority channels, and tune collector concurrency, backpressure, or per-lane load-shedding behavior.
 
-- **[Tuning & Load-Shedding Guide](docs/tuning-and-load-shedding.md)** — Recommended deployment profiles (starting with Resilient Production Service), measured overload tradeoffs, plain-English explanations of every overflow policy, and collector backpressure tuning.
+- **[Tuning & Load-Shedding Guide](docs/tuning-and-load-shedding.md)** — Named overflow profiles (`Production` default and `Critical`), per-signal overrides, MPSC fallback sizing guidance, measured overload tradeoffs, and collector backpressure tuning.
 - **[Configuration & Tuning](docs/configuration-and-tuning.md)** — Sizing presets, shared memory volume sizing, shutdown/crash behavior, environment variables, and production security checklist.
 - **[Deploying the Collector](docs/deploying-the-collector.md)** — OpenTelemetry Declarative Configuration (`file_format: "1.0"`), environment variable reference, Kubernetes/Docker deployment examples, health probes, and self-observability ([live interactive telemetry reference](https://jsuereth.github.io/otlp-mmap/telemetry/) / [in-repo Markdown](docs/telemetry/otlp-mmap/metrics.md)).
 
@@ -313,11 +313,12 @@ Engineering specifications, protocol conformance vectors, and architectural deci
 | **[ADR-007: File Sizing, Cache Locality & Outage Survival](design/decisions/ADR-007-file-sizing-cache-utilization-and-crash-survival.md)** | Buffer sizing tradeoffs and standard presets (`Edge`, `Standard`, `HighThroughput`, `Extreme`). |
 | **[ADR-008: Docker & Kubernetes E2E Architecture](design/decisions/ADR-008-docker-and-kubernetes-e2e-architecture.md)** | Sidecar topology, Docker chaos verification, and Kubernetes native-sidecar E2E suite. |
 | **[ADR-009: Per-Node DaemonSet, CSI Ephemeral & `SIGBUS` Isolation](design/decisions/ADR-009-per-node-daemonset-csi-and-sigbus-isolation.md)** | Multi-pod node DaemonSet design, `mmap-collector.otlp.io` CSI driver, `SIGBUS` quarantine guard, and fair per-file export queuing. |
-| **[ADR-010: Configurable Overflow Backpressure & Load-Shedding](design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md)** | Per-lane `drop`/`shed`/`block_timeout`/`block` policies, backpressure wakeups, multi-file priority channels, and collector backpressure propagation. |
+| **[ADR-010: Configurable Overflow Backpressure & Load-Shedding](design/decisions/ADR-010-configurable-overflow-backpressure-and-shedding.md)** | Backpressure wakeups (`HAS_BACKPRESSURE_WAKEUP`), multi-file priority channels (`HAS_FILE_PRIORITY`), and collector backpressure propagation (Section 4 superseded and defaults updated by ADR-015). |
 | **[ADR-011: OpenTelemetry Declarative Configuration](design/decisions/ADR-011-otel-declarative-configuration.md)** | OpenTelemetry Declarative Configuration (`file_format: "1.0"`) for `otlp-mmap-collector`: embedded default YAML, pre-compiled zero-alloc Metric Views, Entity-aware resource merging, limits, logger configurator, and named policies. |
 | **[ADR-012: SDK / Collector Config Boundary & Bridging](design/decisions/ADR-012-sdk-collector-config-boundary-and-bridging.md)** | Responsibility split between zero-YAML producer SDKs and `otlp-mmap-collector`, plus shared-ConfigMap and future bridging tradeoffs. |
 | **[ADR-013: Automated OTel Config Schema Codegen](design/decisions/ADR-013-otel-config-schema-codegen.md)** | Vendored upstream OTel Declarative Config JSON Schema + `spec/otlp-mmap-configuration.json` unified Draft 2020-12 codegen. |
 | **[ADR-014: Weaver v2 Collector Self-Observability](design/decisions/ADR-014-weaver-self-observability.md)** | OpenTelemetry Weaver v2 registry, zero-alloc Rust codegen, generated Markdown/HTML telemetry docs, CI drift checks, and GitHub Pages `/telemetry/` publishing. |
+| **[ADR-015: Ringbuffer Overflow & Seqlocked SPSC Overwrite Chunks](design/decisions/ADR-015-ringbuffer-overflow-and-overwrite-chunks.md)** | Strictly three producer overflow modes (`block`, `drop`, `overwrite`), named `Production` (default) and `Critical` profiles, and seqlocked fixed-size SPSC chunk overwrite with MPSC `drop` fallback. |
 
 ### Repository Map
 

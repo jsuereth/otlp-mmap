@@ -2,66 +2,66 @@
 
 Under normal traffic, `otlp-mmap-collector` drains shared memory faster than your application writes to it, so telemetry flows out with zero drops and no waiting.
 
-When traffic spikes, the collector restarts, or your downstream backend slows down, a fixed-size shared-memory ring buffer can fill up. OTLP-MMAP lets you choose—globally, per signal (metrics, traces, logs), or per `.otlp` file—whether your application should **never wait**, **wait briefly**, or **pace writes for zero loss**, while `otlp-mmap-collector` enforces per-file priority, backpressure, and per-lane load-shedding policies.
+When traffic spikes, the collector restarts, or your downstream backend slows down, a fixed-size shared-memory ring buffer can fill up. OTLP-MMAP lets you choose—via a named overflow profile, per signal (`metrics`, `traces`, `logs`), or per `.otlp` file—how your application handles a full ring buffer, while `otlp-mmap-collector` enforces per-file priority, backpressure, and per-lane load-shedding policies.
 
-> **Current Defaults vs. Recommended Production Setup**: Out of the box, every SDK defaults to the **`Standard` (`8 MiB`)** buffer preset and non-blocking **`drop`** overflow handling so adopting OTLP-MMAP never unexpectedly slows down application requests. For most production web services, we recommend enabling the **Resilient Production Service** profile below to absorb brief micro-bursts with bounded latency while configuring collector-side load-shedding policies to protect `ERROR` spans, warning/error logs, and metrics under export queue pressure.
+> **Out-of-the-Box Default (`Production` Profile)**: Every SDK defaults to the **`Standard` (`8 MiB`)** buffer preset and the **`Production`** overflow profile: bounded **`block_timeout` (`2 ms`)** on **metrics** and **traces** (absorbing brief micro-bursts and collector flush jitter while failing open immediately if no collector is attached or the collector heartbeat goes stale) and non-blocking **`drop`** on **logs** *(chunked `overwrite` / drop-oldest is planned for logs so the most recent diagnostic logs survive sustained spikes)*.
 
 ---
 
-## Understanding Overflow Policies
+## Understanding Overflow Policies & Named Profiles
 
-Every SDK supports three transport overflow policies via `OTLP_MMAP_OVERFLOW_POLICY` (or per-signal overrides):
+### Named Overflow Profiles (`OTLP_MMAP_OVERFLOW_PROFILE`)
 
-- **`drop`** *(SDK default)*: Never blocks application threads. Once a ring buffer reaches 100% full, new records are dropped immediately and drop counters increment. Best when telemetry must never add even a millisecond of latency.
-- **`block_timeout`**: Waits up to `OTLP_MMAP_OVERFLOW_TIMEOUT_MS` (default `2 ms`) for `otlp-mmap-collector` to free ring space before failing open to drop. Absorbs short bursts and collector flush jitter while bounding tail latency.
-- **`block`**: Waits for collector drain space so telemetry is delivered with **0% loss**. If the collector stops heartbeating for longer than `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` (default `5000 ms`), the SDK automatically fails open to drop so a dead collector never deadlocks your service (set to `0` in batch or compliance jobs that should wait indefinitely).
+Select a profile via `OTLP_MMAP_OVERFLOW_PROFILE` or programmatically via `OverflowConfig`:
 
-You can also override the policy independently per signal lane:
+| Profile | `metrics` Lane | `traces` Lane | `logs` Lane | `timeout_ms` | `dead_collector_ms` | Best For |
+| :--- | :--- | :--- | :--- | ---: | ---: | :--- |
+| **`production`** *(Default)* | `block_timeout` | `block_timeout` | `drop` *(chunked `overwrite` planned)* | `2` | `5000` | Most production APIs and microservices: absorbs transient bursts with bounded `<= 2 ms` tail latency on metrics/traces and never blocks on logs. |
+| **`critical`** | `block` | `block` | `block` | `2` | `5000` *(set `0` for strict batch/audit)* | Lossless audit, billing, compliance, and capacity benchmarks where zero loss outweighs request pacing. |
 
-- `OTLP_MMAP_METRICS_OVERFLOW_POLICY`
-- `OTLP_MMAP_TRACES_OVERFLOW_POLICY`
-- `OTLP_MMAP_LOGS_OVERFLOW_POLICY`
+For latency-critical edge or trading paths where telemetry must never wait even `2 ms`, explicitly opt into non-blocking tail-drop across all three lanes with `OTLP_MMAP_OVERFLOW_POLICY=drop` (or `OverflowConfig::drop_all()` / `OverflowConfig.dropAll()`).
 
-For example, a service can protect metrics with `METRICS=block_timeout`, keep traces bounded with `TRACES=block_timeout`, and tail-drop debug logs with `LOGS=drop`.
+### Producer Overflow Policies
+
+Each signal lane (`metrics`, `traces`, `logs`) supports one transport overflow policy, configurable globally via `OTLP_MMAP_OVERFLOW_POLICY` or individually via `OTLP_MMAP_{METRICS,TRACES,LOGS}_OVERFLOW_POLICY` (explicit policy settings cleanly override `OTLP_MMAP_OVERFLOW_PROFILE`):
+
+- **`block_timeout`** *(default on metrics & traces)*: Waits up to `OTLP_MMAP_OVERFLOW_TIMEOUT_MS` (default `2 ms`) for `otlp-mmap-collector` to free ring space before failing open to drop. Absorbs short bursts and collector flush jitter while bounding tail latency.
+- **`drop`** *(drop-newest / tail-drop; default on logs)*: Never blocks application threads. Once a ring buffer reaches 100% full, incoming records are dropped immediately and drop counters increment.
+- **`block`** *(default in `Critical` profile)*: Waits for collector drain space so telemetry is delivered with **0% loss**. Guarded by `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` (default `5000 ms`): if no collector is attached (`collector_pid == 0`) or the collector stops heartbeating longer than the threshold, the SDK fails open immediately to drop so a missing or dead collector never deadlocks your service (set to `0` in batch or compliance jobs that should wait indefinitely).
+- **`overwrite`** *(drop-oldest / head-evict, planned for logs)*: Evicts the oldest unread chunk on per-thread SPSC shards to preserve the newest records without blocking application threads.
+
+> **Important Sizing Caveat for `overwrite` (MPSC `drop` Fallback)**: Lock-free `overwrite` operates strictly on per-thread SPSC shards—the shared Aeron MPSC overflow shard always falls back to **`drop`** (drop-newest) when full. Even when a lane is configured for `overwrite`, records can still be tail-dropped if the number of concurrent active writer threads exceeds `num_spsc_shards` (or when `num_spsc_shards == 0`, such as in the `Edge` `2 MiB` preset) and writes spill onto MPSC. Size `num_spsc_shards` (or pick a sizing preset such as `Standard`, `HighThroughput`, or `Extreme`) to match your peak concurrent writer threads.
+
+Per-signal policies apply uniformly to all records on that lane within a single `.otlp` file. When a service needs mixed policies within the same signal—for example, lossless audit logs alongside droppable debug logs—open separate `.otlp` files with [Multi-File Priority Isolation](#4-multi-file-priority-isolation).
 
 ---
 
 ## Recommended Deployment Profiles
 
-Start with **Profile 1 (Resilient Production Service)** for typical production APIs and microservices, then adjust if your workload requires strict zero-wait latency or guaranteed zero-loss delivery.
+Start with **Profile 1 (`Production` — Out-of-the-Box SDK Default)** for typical production APIs and microservices, then adjust if your workload requires strict lossless delivery or zero-wait tail-drop.
 
-### 1. Resilient Production Service *(Recommended for Most Production Services)*
+### 1. Production Service *(Out-of-the-Box SDK Default)*
 
-Absorbs brief micro-bursts (`<= 2 ms`) with bounded tail latency, fails open automatically if the collector is down, and pairs with collector-side per-lane load-shedding policies so verbose `DEBUG`/`INFO` logs and routine traces are shed under export queue pressure while `ERROR` spans, warning/error logs, and metrics remain intact.
+Absorbs brief micro-bursts (`<= 2 ms`) on metrics and traces with bounded tail latency, never blocks on logs, fails open immediately if the collector is absent or down, and pairs cleanly with collector-side per-lane load-shedding policies under downstream queue pressure.
 
-- **SDK settings**:
+- **SDK settings** *(built-in defaults)*:
   - Buffer preset: `Standard` (`8 MiB`) or `HighThroughput` (`32 MiB`)
-  - `OTLP_MMAP_OVERFLOW_POLICY=block_timeout`
+  - `OTLP_MMAP_OVERFLOW_PROFILE=production` (`metrics=block_timeout`, `traces=block_timeout`, `logs=drop`)
   - `OTLP_MMAP_OVERFLOW_TIMEOUT_MS=2`
+  - `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS=5000`
 - **Collector settings** *(via declarative YAML or environment variables in the default configuration)*:
   - `OTLP_MMAP_EXPORT_PROTOCOL=otap` *(or `otlp` if your backend does not support `otelarrow`)*
   - `OTLP_MMAP_EXPORT_BACKPRESSURE=drop`
   - `OTLP_MMAP_PRIORITY_SIGNALS=metrics` *(optional when using a single `.otlp` file per service)*
   - In declarative YAML (`distribution.otlp_mmap.policies`), configure `lanes.logs` (`backpressure: shed`, `shed_watermark_pct: 75`, `min_severity: warn`) and `lanes.traces` (`backpressure: shed`, `shed_watermark_pct: 75`, `trace_sample_rate: 0.1`) to shed low-priority traffic under collector queue pressure.
 
-### 2. Ultra-Low-Latency Microservice *(Out-of-the-Box SDK Default)*
-
-Best for latency-critical edge or trading APIs where observability must never introduce any wait time on request threads.
-
-- **SDK settings**:
-  - Buffer preset: `Standard` (`8 MiB`)
-  - `OTLP_MMAP_OVERFLOW_POLICY=drop`
-- **Collector settings**:
-  - `OTLP_MMAP_EXPORT_PROTOCOL=otap`
-  - `OTLP_MMAP_EXPORT_BACKPRESSURE=drop`
-
-### 3. Lossless / Audit / Batch Pipeline
+### 2. Critical / Lossless / Audit Pipeline (`OTLP_MMAP_OVERFLOW_PROFILE=critical`)
 
 Best for billing, compliance, audit streams, or offline batch jobs where zero telemetry loss matters more than request pacing.
 
 - **SDK settings**:
   - Buffer preset: `HighThroughput` (`32 MiB`) or `Extreme` (`128 MiB`)
-  - `OTLP_MMAP_OVERFLOW_POLICY=block`
+  - `OTLP_MMAP_OVERFLOW_PROFILE=critical` (`block` on all 3 lanes)
   - `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS=5000` *(or `0` to wait indefinitely in batch jobs)*
 - **Collector settings**:
   - `OTLP_MMAP_EXPORT_PROTOCOL=otap`
@@ -70,12 +70,23 @@ Best for billing, compliance, audit streams, or offline batch jobs where zero te
   - `OTLP_MMAP_EXPORT_CONNECTIONS=0`
   - `OTLP_MMAP_PER_FILE_EXPORT_QUEUE_CAP=24`
 
+### 3. Ultra-Low-Latency Microservice (`OTLP_MMAP_OVERFLOW_POLICY=drop`)
+
+Best for latency-critical edge or trading APIs where observability must never introduce even a `2 ms` bounded wait on request threads.
+
+- **SDK settings**:
+  - Buffer preset: `Standard` (`8 MiB`)
+  - `OTLP_MMAP_OVERFLOW_POLICY=drop` *(or `OverflowConfig::drop_all()` / `OverflowConfig.dropAll()`)*
+- **Collector settings**:
+  - `OTLP_MMAP_EXPORT_PROTOCOL=otap`
+  - `OTLP_MMAP_EXPORT_BACKPRESSURE=drop`
+
 ### 4. Multi-File Priority Isolation
 
 Best for services that emit both high-volume operational telemetry and strict zero-loss audit logs or head-sampled traces. Open two `.otlp` files inside the same pod shared-memory directory:
 
-- `audit.otlp`: configured as high-priority with `block` overflow policy (requests blocking backpressure from the collector).
-- `app.otlp`: configured as normal priority with `drop` or `block_timeout`.
+- `audit.otlp`: configured as high-priority with the `Critical` profile (`block` overflow policy, requesting blocking backpressure from the collector).
+- `app.otlp`: configured as normal priority with the `Production` profile or explicit `drop`.
 
 Pair with these collector settings (or bind each file to a named policy under `distribution.otlp_mmap.policies` and `distribution.otlp_mmap.input.policy_rules`):
 
@@ -101,10 +112,10 @@ To illustrate the tradeoff between throughput, tail latency, and telemetry loss 
 
 | SDK Policy / Collector Backpressure | Aggregate RPS | Span / Log / Metric Drop % | Go p99 | Java p99 | Behavior Under Overload |
 | :--- | ---: | :---: | ---: | ---: | :--- |
-| **`drop`** / `drop` *(SDK default)* | **113,365** | `48.87% / 35.84% / 0.00%` | `3.12 ms` | `3.10 ms` | Zero app stalls; tail-drops once the ring reaches 100% full. |
+| **`drop`** / `drop` *(explicit `drop_all`)* | **113,365** | `48.87% / 35.84% / 0.00%` | `3.12 ms` | `3.10 ms` | Zero app stalls; tail-drops once the ring reaches 100% full. |
 | **`block_timeout` (`5 ms`)** / `block` | **83,489** | `0.55% / 0.00% / 0.00%` | `18.59 ms` | `11.10 ms` | Absorbs transient bursts and flush jitter with bounded tail latency; fails open on sustained overload or collector outage. |
-| **`block`** / `block` *(Standard 8 MiB)* | **87,553** | **`0.00% / 0.00% / 0.00%`** | `14.39 ms` | `4.59 ms` | Lossless end-to-end; paces producer writes to match collector drain rate (fails open after `dead_collector_ms`). |
-| **`block`** / `block` *(`HighThroughput 32 MiB`, `c=8`)* | **89,818** | **`0.00% / 0.00% / 0.00%`** | **`5.14 ms`** | **`3.84 ms`** | Lossless with larger ring absorption and higher export concurrency for low tail latency. |
+| **`block`** / `block` *(`Critical`, Standard 8 MiB)* | **87,553** | **`0.00% / 0.00% / 0.00%`** | `14.39 ms` | `4.59 ms` | Lossless end-to-end; paces producer writes to match collector drain rate (fails open after `dead_collector_ms`). |
+| **`block`** / `block` *(`Critical`, `HighThroughput 32 MiB`, `c=8`)* | **89,818** | **`0.00% / 0.00% / 0.00%`** | **`5.14 ms`** | **`3.84 ms`** | Lossless with larger ring absorption and higher export concurrency for low tail latency. |
 
 ---
 

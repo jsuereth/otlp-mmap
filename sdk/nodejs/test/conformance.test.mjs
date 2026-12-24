@@ -540,6 +540,7 @@ describe('OTLP-MMAP v2 Conformance Vectors (All 20 Hex Vectors Byte-for-Byte)', 
         startTimeUnixNano: START_TS,
         fileGeneration: 0x0102_0304_0506_0708n,
         producerPid: 4242,
+        overflow: 'drop_all',
       });
 
       // Verify File Header (offset 0..256) and Metrics Lane Descriptor (offset 256..320) live on disk!

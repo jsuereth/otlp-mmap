@@ -1590,6 +1590,85 @@ void apply_preset(WriterConfig& cfg, std::string_view preset) {
     }
 }
 
+OverflowConfig parse_js_overflow_config(napi_env env, napi_value val) {
+    napi_valuetype t = napi_undefined;
+    check_napi(env, napi_typeof(env, val, &t), "overflow typeof");
+    if (t == napi_string) {
+        std::string s = to_string(env, val);
+        OverflowProfile prof = OverflowProfile::Production;
+        if (OverflowConfig::parse_profile(s.c_str(), prof)) {
+            return OverflowConfig::from_profile(prof);
+        }
+        std::string low = s;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low == "drop_all" || low == "drop-all" || low == "all_drop" || low == "all-drop") {
+            return OverflowConfig::drop_all();
+        }
+        throw ProtocolError("Unknown overflow profile: " + s);
+    }
+    if (t != napi_object) {
+        throw ProtocolError("overflow option must be a profile string or object");
+    }
+
+    OverflowConfig cfg = OverflowConfig::production();
+    if (has_prop(env, val, "profile")) {
+        std::string ps = to_string(env, get_prop(env, val, "profile"));
+        OverflowProfile prof = OverflowProfile::Production;
+        if (OverflowConfig::parse_profile(ps.c_str(), prof)) {
+            cfg = OverflowConfig::from_profile(prof);
+        } else {
+            std::string low = ps;
+            std::transform(low.begin(), low.end(), low.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (low == "drop_all" || low == "drop-all" || low == "all_drop" || low == "all-drop") {
+                cfg = OverflowConfig::drop_all();
+            } else {
+                throw ProtocolError("Unknown overflow.profile: " + ps);
+            }
+        }
+    }
+    auto parse_mode_str = [](const std::string& s, const char* field) -> OverflowMode {
+        OverflowMode m = OverflowMode::Drop;
+        if (!OverflowConfig::parse_policy(s.c_str(), m)) {
+            throw ProtocolError(std::string("Unknown overflow.") + field + ": " + s);
+        }
+        return m;
+    };
+    if (has_prop(env, val, "policy")) {
+        OverflowMode m = parse_mode_str(to_string(env, get_prop(env, val, "policy")), "policy");
+        cfg.lane_modes = {m, m, m};
+    }
+    if (has_prop(env, val, "metrics")) {
+        cfg.lane_modes[0] =
+            parse_mode_str(to_string(env, get_prop(env, val, "metrics")), "metrics");
+    }
+    if (has_prop(env, val, "traces")) {
+        cfg.lane_modes[1] =
+            parse_mode_str(to_string(env, get_prop(env, val, "traces")), "traces");
+    }
+    if (has_prop(env, val, "logs")) {
+        cfg.lane_modes[2] = parse_mode_str(to_string(env, get_prop(env, val, "logs")), "logs");
+    }
+    if (has_prop(env, val, "timeoutMs")) {
+        uint64_t ms = to_u64(env, get_prop(env, val, "timeoutMs"));
+        if (ms < 1) ms = 1;
+        if (ms > 60000) ms = 60000;
+        cfg.timeout_ms = ms;
+    }
+    if (has_prop(env, val, "deadCollectorMs")) {
+        uint64_t ms = to_u64(env, get_prop(env, val, "deadCollectorMs"));
+        if (ms == 0) {
+            cfg.dead_collector_ms = 0;
+        } else {
+            if (ms < 100) ms = 100;
+            if (ms > 300000) ms = 300000;
+            cfg.dead_collector_ms = ms;
+        }
+    }
+    return cfg;
+}
+
 napi_value js_writer_ctor(napi_env env, napi_callback_info info) {
     try {
         napi_value new_target = nullptr;
@@ -1644,6 +1723,9 @@ napi_value js_writer_ctor(napi_env env, napi_callback_info info) {
         }
         if (has_prop(env, opts, "dictLockTimeoutMs")) {
             cfg.dict_lock_timeout_ms = to_u32(env, get_prop(env, opts, "dictLockTimeoutMs"));
+        }
+        if (has_prop(env, opts, "overflow")) {
+            cfg.overflow = parse_js_overflow_config(env, get_prop(env, opts, "overflow"));
         }
         if (has_prop(env, opts, "lanes")) {
             napi_value larr = get_prop(env, opts, "lanes");
@@ -2854,6 +2936,24 @@ napi_value js_get_stats(napi_env env, napi_callback_info info) {
     NAPI_TRY_END(env)
 }
 
+napi_value js_get_overflow_config(napi_env env, napi_callback_info info) {
+    NAPI_TRY_BEGIN
+    napi_value this_arg = nullptr;
+    check_napi(env, napi_get_cb_info(env, info, nullptr, nullptr, &this_arg, nullptr), "cb_info");
+    auto* w = unwrap_writer(env, this_arg);
+    const auto& ov = w->overflow_config();
+    napi_value obj = nullptr;
+    check_napi(env, napi_create_object(env, &obj), "obj");
+    set_prop(env, obj, "metrics", make_string(env, overflow_mode_to_str(ov.lane_modes[0])));
+    set_prop(env, obj, "traces", make_string(env, overflow_mode_to_str(ov.lane_modes[1])));
+    set_prop(env, obj, "logs", make_string(env, overflow_mode_to_str(ov.lane_modes[2])));
+    set_prop(env, obj, "timeoutMs", make_u32(env, static_cast<uint32_t>(ov.timeout_ms)));
+    set_prop(env, obj, "deadCollectorMs",
+             make_u32(env, static_cast<uint32_t>(ov.dead_collector_ms)));
+    return obj;
+    NAPI_TRY_END(env)
+}
+
 // ============================================================================
 // Standalone Utility & Conformance Codec Functions
 // ============================================================================
@@ -3285,6 +3385,8 @@ napi_value init_module(napi_env env, napi_value exports) {
         {"drain", nullptr, js_drain, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"shutdown", nullptr, js_shutdown, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStats", nullptr, js_get_stats, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getOverflowConfig", nullptr, js_get_overflow_config, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
     };
 
     napi_value writer_ctor = nullptr;
