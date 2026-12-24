@@ -30,7 +30,10 @@ pub use otlp_mmap_core::layout::{FileConfig, FilePriority, SizingPreset};
 pub use otlp_mmap_core::tlv::SpanContext;
 
 pub mod otel;
+mod resource;
+
 use parking_lot::Mutex;
+pub use resource::{TELEMETRY_SDK_LANGUAGE, TELEMETRY_SDK_NAME, TELEMETRY_SDK_VERSION};
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
@@ -137,7 +140,7 @@ impl SdkConfig {
 
 impl Default for SdkConfig {
     fn default() -> Self {
-        Self::with_preset(SizingPreset::Standard8MiB, "unknown_service")
+        Self::with_preset(SizingPreset::Standard8MiB, "")
     }
 }
 
@@ -429,13 +432,12 @@ impl OtlpMmapSdk {
         )?);
         let d = writer.dict();
 
-        let mut res_attrs = Vec::with_capacity(1 + config.resource_attributes.len());
-        let svc_key = d.intern_string("service.name")?;
-        res_attrs.push(OwnedTlvAttr {
-            key_ref: svc_key as u64,
-            value: OwnedAnyValue::String(config.service_name),
-        });
-        for (k, v) in config.resource_attributes {
+        let resolved_attrs = resource::resolve_native_resource_attributes(
+            &config.service_name,
+            config.resource_attributes,
+        );
+        let mut res_attrs = Vec::with_capacity(resolved_attrs.len());
+        for (k, v) in resolved_attrs {
             let kr = d.intern_string(&k)?;
             res_attrs.push(OwnedTlvAttr {
                 key_ref: kr as u64,

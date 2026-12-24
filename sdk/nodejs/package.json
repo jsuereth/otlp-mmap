@@ -24,13 +24,13 @@
   },
   "scripts": {
     "build:native": "node scripts/build-native.mjs",
-    "build:ts": "tsc -p tsconfig.json",
+    "build:ts": "node scripts/gen-version.mjs && tsc -p tsconfig.json",
     "build": "npm run build:native && npm run build:ts",
     "test": "node --test test/*.test.mjs",
     "test:sanitizers": "node scripts/run-sanitizers.mjs",
     "bench": "node bench/bench.mjs",
     "demo": "node demo/index.mjs",
-    "clean": "rm -rf build dist"
+    "clean": "rm -rf build dist src/version.ts"
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.0",

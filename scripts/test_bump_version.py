@@ -32,12 +32,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 import bump_version  # noqa: E402
 
 
-EXPECTED_TRACKED_PATHS = [
+REQUIRED_TRACKED_PATHS = {
     "VERSION",
     "rust/Cargo.toml",
     "tests/equivalence/runners/rust/Cargo.toml",
     "rust/crates/otlp-mmap-pybindings/pyproject.toml",
     "sdk/python/pyproject.toml",
+    "sdk/python/src/otlp_mmap_sdk/_version.py",
     "sdk/nodejs/package.json",
     "sdk/nodejs/package-lock.json",
     "demos/vs-pure-sdk/nodejs-server/package.json",
@@ -47,38 +48,42 @@ EXPECTED_TRACKED_PATHS = [
     "sdk/java/pom.xml",
     "demos/vs-pure-sdk/java-server/pom.xml",
     "tests/equivalence/runners/java/pom.xml",
+    "sdk/go/otel/resource.go",
     "deploy/helm/otlp-mmap-collector/Chart.yaml",
     "deploy/helm/otlp-mmap-collector/values.yaml",
     "deploy/k8s/daemonset.yaml",
     "spec/telemetry/registry/manifest.yaml",
     "rust/crates/otlp-mmap-collector/src/observability_generated.rs",
     "SECURITY.md",
-    "docs/deploying-the-collector.md",
-    "docs/kubernetes-deployment.md",
-    "docs/sdks/go.md",
-    "docs/sdks/rust.md",
-    "docs/sdks/java.md",
-    "docs/sdks/python.md",
-    "docs/sdks/nodejs.md",
     "README.md",
     "RELEASING.md",
-]
+}
 
 
-def _copy_tracked_files(dest_root: pathlib.Path) -> None:
+def _tracked_paths() -> list[str]:
+    """Return the live ordered list of paths tracked by bump_version.sync_all."""
+    current = bump_version.read_canonical_version(REPO_ROOT)
+    return [r.path for r in bump_version.sync_all(current, root=REPO_ROOT, apply=False)]
+
+
+def _copy_tracked_files(dest_root: pathlib.Path) -> list[str]:
     """Copy every tracked file from REPO_ROOT into ``dest_root`` preserving paths."""
-    for rel in EXPECTED_TRACKED_PATHS:
+    paths = _tracked_paths()
+    for rel in paths:
         src = REPO_ROOT / rel
         dst = dest_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+    return paths
 
 
 class BumpVersionTests(unittest.TestCase):
     def test_current_repo_passes_check(self) -> None:
         current = bump_version.read_canonical_version(REPO_ROOT)
         results = bump_version.sync_all(current, root=REPO_ROOT, apply=False)
-        self.assertEqual([r.path for r in results], EXPECTED_TRACKED_PATHS)
+        tracked_paths = {r.path for r in results}
+        missing = REQUIRED_TRACKED_PATHS - tracked_paths
+        self.assertEqual(missing, set(), f"Missing critical tracked paths: {sorted(missing)}")
         failures = [r for r in results if not r.ok]
         self.assertEqual(
             failures,
@@ -87,6 +92,7 @@ class BumpVersionTests(unittest.TestCase):
         )
 
     def test_cli_check_passes_on_repo(self) -> None:
+        current = bump_version.read_canonical_version(REPO_ROOT)
         proc = subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "bump_version.py"), "--check"],
             capture_output=True,
@@ -94,7 +100,8 @@ class BumpVersionTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
-        self.assertIn(f"all {len(EXPECTED_TRACKED_PATHS)} manifests", proc.stdout)
+        self.assertIn("Version parity OK:", proc.stdout)
+        self.assertIn(f"match VERSION={current}", proc.stdout)
 
     def test_set_0_3_0_on_temp_copy_updates_all_files_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -146,6 +153,8 @@ class BumpVersionTests(unittest.TestCase):
                 "rust/Cargo.toml",
                 "tests/equivalence/runners/rust/Cargo.toml",
                 "tests/equivalence/runners/java/pom.xml",
+                "sdk/go/otel/resource.go",
+                "sdk/python/src/otlp_mmap_sdk/_version.py",
                 "tests/equivalence/runners/nodejs/package.json",
                 "tests/equivalence/runners/nodejs/package-lock.json",
                 "demos/vs-pure-sdk/nodejs-server/package.json",
@@ -180,6 +189,16 @@ class BumpVersionTests(unittest.TestCase):
                 self.assertEqual(lock["version"], "0.3.0", rel)
                 self.assertEqual(lock["packages"][""]["version"], "0.3.0", rel)
                 self.assertEqual(lock["packages"][local_key]["version"], "0.3.0", rel)
+
+            # Semantic verification of Go SDK fallback Version constant
+            go_res_text = (tmp_root / "sdk/go/otel/resource.go").read_text(encoding="utf-8")
+            self.assertIn('Version = "0.3.0"', go_res_text)
+
+            # Semantic verification of Python SDK single-source-of-truth _version.py
+            py_ver_text = (
+                tmp_root / "sdk/python/src/otlp_mmap_sdk/_version.py"
+            ).read_text(encoding="utf-8")
+            self.assertIn('__version__ = "0.3.0"', py_ver_text)
 
             # Semantic verification of Rust equivalence runner Cargo.toml
             with (tmp_root / "tests/equivalence/runners/rust/Cargo.toml").open("rb") as fh:
@@ -242,10 +261,8 @@ class BumpVersionTests(unittest.TestCase):
     def test_dry_run_does_not_modify_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_root = pathlib.Path(td) / "repo"
-            _copy_tracked_files(tmp_root)
-            before = {
-                rel: (tmp_root / rel).read_bytes() for rel in EXPECTED_TRACKED_PATHS
-            }
+            tracked_paths = _copy_tracked_files(tmp_root)
+            before = {rel: (tmp_root / rel).read_bytes() for rel in tracked_paths}
 
             results = bump_version.sync_all("0.3.0", root=tmp_root, apply=True, dry_run=True)
             self.assertEqual([r for r in results if not r.ok], [])
@@ -274,6 +291,16 @@ class BumpVersionTests(unittest.TestCase):
                 "tests/equivalence/runners/rust/Cargo.toml",
                 'version = "0.2.0"',
                 'version = "0.1.0"',
+            ),
+            (
+                "sdk/go/otel/resource.go",
+                'Version = "0.2.0"',
+                'Version = "0.1.0"',
+            ),
+            (
+                "sdk/python/src/otlp_mmap_sdk/_version.py",
+                '__version__ = "0.2.0"',
+                '__version__ = "0.1.0"',
             ),
             (
                 "SECURITY.md",

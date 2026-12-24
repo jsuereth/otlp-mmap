@@ -137,7 +137,7 @@ public final class MmapOpenTelemetry implements OpenTelemetry, AutoCloseable {
         public MmapOpenTelemetry build() throws IOException {
             MmapFile file = MmapFile.create(mmapPath, config);
             try {
-                Attributes attrs = resourceAttrs.build();
+                Attributes attrs = ResourceDefaults.resolveResourceAttributes(resourceAttrs.build());
                 int schemaRef = file.dictionary().internString(resourceSchemaUrl);
                 List<AnyValue.TlvAttr> tlvAttrs = OtelConverters.toTlvAttrs(file.dictionary(), attrs);
                 int resourceRef = file.dictionary().internResource(

@@ -1,4 +1,5 @@
 import { native, type NativeMmapWriter, type NativeWriterStats } from './native.js';
+import { resolveResourceAttributes } from './resource.js';
 import type { OtlpMmapConfig } from './types.js';
 
 export type ObservableCollectorFn = () => void | Promise<void>;
@@ -95,11 +96,8 @@ export class OtlpMmapClient {
       lanes: config.lanes,
     });
 
-    // Intern default Resource entry
-    const resAttrs: Record<string, unknown> = { ...(config.resource?.attributes ?? {}) };
-    if (config.resource?.serviceName && resAttrs['service.name'] === undefined) {
-      resAttrs['service.name'] = config.resource.serviceName;
-    }
+    // Intern Resource entry with OTel SDK defaults + OTEL_RESOURCE_ATTRIBUTES + OTEL_SERVICE_NAME + user overrides
+    const resAttrs = resolveResourceAttributes(config.resource);
     this.resourceRef = this.writer.internResource({
       schemaUrl: config.resource?.schemaUrl,
       attributes: resAttrs,

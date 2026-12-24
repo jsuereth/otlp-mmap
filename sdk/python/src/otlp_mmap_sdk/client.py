@@ -11,6 +11,7 @@ import weakref
 from typing import Any, Mapping
 
 import otlp_mmap_pybindings as _native
+from otlp_mmap_sdk.resource import resolve_resource_attributes
 
 _SCALAR_TYPES = (str, bool, int, float, bytes)
 _MAX_CANONICAL_SEQ_LEN = 64
@@ -216,7 +217,7 @@ class OtlpMmapClient:
     def __init__(
         self,
         path: str,
-        service_name: str = "unknown_service",
+        service_name: str | None = None,
         *,
         preset: str = "standard",
         resource_attributes: Mapping[str, Any] | None = None,
@@ -241,14 +242,16 @@ class OtlpMmapClient:
             else path
         )
 
-        copied_res_attrs = (
-            dict(resource_attributes) if resource_attributes is not None else None
+        resolved_res_attrs = resolve_resource_attributes(
+            service_name=service_name,
+            resource_attributes=resource_attributes,
         )
+        resolved_service_name = str(resolved_res_attrs["service.name"])
         self._writer = _native.MmapWriter(
             effective_path,
-            service_name=service_name,
+            service_name=resolved_service_name,
             preset=preset,
-            resource_attributes=copied_res_attrs,
+            resource_attributes=resolved_res_attrs,
             schema_url=schema_url,
             metrics_batch_rows=metrics_batch_rows,
             metrics_flush_interval_ms=metrics_flush_interval_ms,
@@ -257,11 +260,9 @@ class OtlpMmapClient:
         )
         self._base_path = path
         self._path = effective_path
-        self._service_name = service_name
+        self._service_name = resolved_service_name
         self._preset = preset
-        self._resource_attributes: dict[str, Any] = (
-            dict(copied_res_attrs) if copied_res_attrs is not None else {}
-        )
+        self._resource_attributes: dict[str, Any] = dict(resolved_res_attrs)
         self._schema_url = schema_url
         self._metrics_batch_rows = metrics_batch_rows
         self._metrics_flush_interval_ms = metrics_flush_interval_ms
@@ -414,7 +415,7 @@ class OtlpMmapClient:
 
             new_writer = _native.MmapWriter(
                 new_path,
-                service_name=self._service_name,
+                service_name=str(merged_res.get("service.name", self._service_name)),
                 preset=self._preset,
                 resource_attributes=merged_res,
                 schema_url=self._schema_url,
