@@ -60,7 +60,7 @@ When run with `dry_run: false`, the workflow executes these stages automatically
 
 1. **Validate version (`resolve-version`)**: Checks that `tag` matches `vX.Y.Z` (with optional pre-release suffix) and verifies that `rust/Cargo.toml` `[workspace.package] version` equals `X.Y.Z`.
 2. **Create git tags (`tag-release`)**: Creates and pushes both the root release tag (`vX.Y.Z`) and the Go submodule tag (`sdk/go/vX.Y.Z`) at the selected commit SHA.
-3. **Build and push container images (`publish-docker`)**: Invokes [`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml) to build and push `ghcr.io/jsuereth/otlp-mmap-collector` and the 5 language demo images (`otlp-mmap-demo-{rust,java,go,python,nodejs}`), tagged with `:vX.Y.Z` (alongside branch and short-SHA tags) with SBOM and provenance attestations.
+3. **Build and push container images (`publish-docker`)**: Invokes [`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml) to build and push `ghcr.io/jsuereth/otlp-mmap-collector`, `ghcr.io/jsuereth/otlp-mmap-csi-driver`, and the 5 language demo images (`otlp-mmap-demo-{rust,java,go,python,nodejs}`), tagged with `:vX.Y.Z` (alongside branch and short-SHA tags) with SBOM and provenance attestations.
 4. **Build language release packages & versioned docs** (in parallel):
    - **Java (`build-java`)**: Sets the Maven version to `X.Y.Z`, runs tests, deploys to a staged static Maven repository, and collects the JAR and POM.
    - **Python native wheels (`build-python-native`)**: Builds `otlp-mmap-pybindings` wheels via `maturin` for Linux `x86_64` and `aarch64` (`manylinux_2_28` and `musllinux_1_2`, Python 3.13 & 3.14).
@@ -77,11 +77,14 @@ When run with `dry_run: false`, the workflow executes these stages automatically
 
 After the workflow succeeds, verify each distribution channel using the released version (replace `0.2.0` / `v0.2.0` with your release):
 
-### Collector Container (GHCR)
+### Collector & CSI Driver Containers (GHCR)
 
 ```bash
 docker pull ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
 docker run --rm ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0 --help
+
+docker pull ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0
+docker run --rm ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0 --help
 ```
 
 ### Go SDK
@@ -100,7 +103,6 @@ Verify Cargo resolves the git tag in a scratch crate (or check `Cargo.toml` reso
 
 ```toml
 [dependencies]
-otlp-mmap-core = { git = "https://github.com/jsuereth/otlp-mmap.git", tag = "v0.2.0" }
 otlp-mmap-sdk = { git = "https://github.com/jsuereth/otlp-mmap.git", tag = "v0.2.0" }
 ```
 
@@ -136,12 +138,23 @@ TMPDIR=$(mktemp -d) && (
 
 ### Versioned Conformance & Telemetry Docs (GitHub Pages)
 
-Verify that both the version picker landing pages and the immutable release snapshots are live (replace `vX.Y.Z` with your release tag):
+Verify that the versions manifest, version picker landing pages, immutable release snapshots, and preserved `latest/` snapshots are all live (replace `vX.Y.Z` with your release tag):
 
 ```bash
-curl -fsSI https://jsuereth.github.io/otlp-mmap/versions.json
+# Confirm versions.json lists both "latest" and "vX.Y.Z"
+curl -fsS https://jsuereth.github.io/otlp-mmap/versions.json
+
+# Confirm version picker landing pages
+curl -fsSI https://jsuereth.github.io/otlp-mmap/conformance/
+curl -fsSI https://jsuereth.github.io/otlp-mmap/telemetry/
+
+# Confirm immutable release snapshots
 curl -fsSI https://jsuereth.github.io/otlp-mmap/conformance/vX.Y.Z/
 curl -fsSI https://jsuereth.github.io/otlp-mmap/telemetry/vX.Y.Z/
+
+# Confirm rolling latest/ snapshots were preserved alongside vX.Y.Z/
+curl -fsSI https://jsuereth.github.io/otlp-mmap/conformance/latest/
+curl -fsSI https://jsuereth.github.io/otlp-mmap/telemetry/latest/
 ```
 
 ### Release Checksums
