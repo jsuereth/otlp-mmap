@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-use otlp_mmap_core::file::{MmapReader, MmapWriter, OverflowConfig, OverflowMode};
+use otlp_mmap_core::file::{MmapReader, MmapWriter, OverflowConfig, OverflowMode, OverflowProfile};
 use otlp_mmap_core::layout::{CodecId, FileConfig, SignalKind, feature_flags};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -194,4 +194,118 @@ fn multi_file_priority_metadata_round_trips_and_validates() {
     legacy_bad.reserved_0 = 1;
     let raw2 = legacy_bad.encode();
     assert!(FileHeader::decode(&raw2).is_err());
+}
+
+#[test]
+fn overflow_profiles_defaults_and_env_precedence() {
+    // Default is Production: metrics=block_timeout, traces=block_timeout, logs=drop (2ms, 5000ms)
+    let def = OverflowConfig::default();
+    assert_eq!(def, OverflowConfig::production());
+    assert_eq!(
+        def.lane_modes,
+        [
+            OverflowMode::BlockTimeout,
+            OverflowMode::BlockTimeout,
+            OverflowMode::Drop
+        ]
+    );
+    assert_eq!(def.timeout_ms, 2);
+    assert_eq!(def.dead_collector_ms, 5000);
+    assert!(def.uses_blocking());
+
+    // Critical profile: block on all 3 lanes, still guarded by 5000ms watchdog
+    let crit = OverflowConfig::critical();
+    assert_eq!(
+        crit,
+        OverflowConfig::from_profile(OverflowProfile::Critical)
+    );
+    assert_eq!(crit.lane_modes, [OverflowMode::Block; 3]);
+    assert_eq!(crit.dead_collector_ms, 5000);
+
+    // drop_all opt-in: drop on all 3 lanes
+    let drop_all = OverflowConfig::drop_all();
+    assert_eq!(drop_all.lane_modes, [OverflowMode::Drop; 3]);
+    assert!(!drop_all.uses_blocking());
+
+    // Env resolution: empty env -> Production
+    let from_empty = OverflowConfig::from_env_with(|_| None);
+    assert_eq!(from_empty, OverflowConfig::production());
+
+    // Env resolution: profile=critical, overridden on logs=drop, plus timings
+    let from_crit_override = OverflowConfig::from_env_with(|k| match k {
+        "OTLP_MMAP_OVERFLOW_PROFILE" => Some("critical".into()),
+        "OTLP_MMAP_LOGS_OVERFLOW_POLICY" => Some("drop".into()),
+        "OTLP_MMAP_OVERFLOW_TIMEOUT_MS" => Some("15".into()),
+        "OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS" => Some("0".into()),
+        _ => None,
+    });
+    assert_eq!(
+        from_crit_override.lane_modes,
+        [OverflowMode::Block, OverflowMode::Block, OverflowMode::Drop]
+    );
+    assert_eq!(from_crit_override.timeout_ms, 15);
+    assert_eq!(from_crit_override.dead_collector_ms, 0);
+
+    // Env resolution: global POLICY overrides PROFILE, per-lane overrides global POLICY
+    let from_policy_override = OverflowConfig::from_env_with(|k| match k {
+        "OTLP_MMAP_OVERFLOW_PROFILE" => Some("critical".into()),
+        "OTLP_MMAP_OVERFLOW_POLICY" => Some("drop".into()),
+        "OTLP_MMAP_METRICS_OVERFLOW_POLICY" => Some("block_timeout".into()),
+        _ => None,
+    });
+    assert_eq!(
+        from_policy_override.lane_modes,
+        [
+            OverflowMode::BlockTimeout,
+            OverflowMode::Drop,
+            OverflowMode::Drop
+        ]
+    );
+}
+
+#[test]
+fn unattached_collector_pid_zero_fails_open_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no_collector_fast_fail.otlp");
+
+    // Default Production profile has BlockTimeout on Metrics & Traces and dead_collector_ms = 5000.
+    // Even with a large timeout_ms (500ms) or Critical (Block), collector_pid == 0 MUST fail open immediately!
+    for (name, mut ov) in [
+        ("production", OverflowConfig::production()),
+        ("critical", OverflowConfig::critical()),
+    ] {
+        ov.timeout_ms = 500;
+        let p = dir.path().join(format!(
+            "{name}_{}",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let writer =
+            MmapWriter::create_with_overflow(&p, FileConfig::minimal_conformance(), ov).unwrap();
+        assert_eq!(writer.stats().collector_pid, 0);
+
+        let payload = [0x42u8; 200];
+        let t0 = Instant::now();
+        let mut failed = false;
+        for _ in 0..40 {
+            if writer
+                .write_mpsc(SignalKind::Traces, CodecId::CompactBinary, &payload)
+                .is_err()
+            {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "{name}: expected RingWriteError::Full");
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "{name}: collector_pid == 0 must fail open immediately, got {:?}",
+            t0.elapsed()
+        );
+        let st = writer.stats();
+        assert_eq!(
+            st.backpressure_waits, 0,
+            "{name}: must not enter backpressure wait when collector_pid == 0"
+        );
+        assert_eq!(st.dropped_frames, 1);
+    }
 }

@@ -23,6 +23,7 @@ import {
   FeatureFlags,
   initOtlpMmap,
   native,
+  OverflowConfig,
   ProducerState,
   SignalKind,
   SpanEventKind,
@@ -981,6 +982,115 @@ describe('OTLP-MMAP v2 Protocol Coverage, Security Bounds & Concurrency', () => 
         assert.equal(both.observedTimeUnixNano, explicitObsNs);
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults to Production overflow profile, supports Critical/dropAll, env precedence, and collector_pid == 0 fast-fail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'otlp-mmap-overflow-'));
+    const envKeys = [
+      'OTLP_MMAP_OVERFLOW_PROFILE',
+      'OTLP_MMAP_OVERFLOW_POLICY',
+      'OTLP_MMAP_METRICS_OVERFLOW_POLICY',
+      'OTLP_MMAP_TRACES_OVERFLOW_POLICY',
+      'OTLP_MMAP_LOGS_OVERFLOW_POLICY',
+      'OTLP_MMAP_OVERFLOW_TIMEOUT_MS',
+      'OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS',
+    ];
+    const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    for (const k of envKeys) delete process.env[k];
+
+    try {
+      // 1. Default -> Production profile (metrics=block_timeout, traces=block_timeout, logs=drop)
+      const defSdk = initOtlpMmap({ path: join(dir, 'default.otlp'), preset: 'minimal' });
+      assert.deepEqual(defSdk.client.getOverflowConfig(), OverflowConfig.production());
+      await defSdk.shutdown();
+
+      // 2. Programmatic Critical and dropAll profiles
+      const critSdk = initOtlpMmap({
+        path: join(dir, 'crit.otlp'),
+        preset: 'minimal',
+        overflow: OverflowConfig.critical(),
+      });
+      assert.deepEqual(critSdk.client.getOverflowConfig(), {
+        metrics: 'block',
+        traces: 'block',
+        logs: 'block',
+        timeoutMs: 2,
+        deadCollectorMs: 5000,
+      });
+      await critSdk.shutdown();
+
+      const dropSdk = initOtlpMmap({
+        path: join(dir, 'drop.otlp'),
+        preset: 'minimal',
+        overflow: OverflowConfig.dropAll(),
+      });
+      assert.deepEqual(dropSdk.client.getOverflowConfig(), {
+        metrics: 'drop',
+        traces: 'drop',
+        logs: 'drop',
+        timeoutMs: 2,
+        deadCollectorMs: 5000,
+      });
+      await dropSdk.shutdown();
+
+      // 3. Env precedence: PROFILE=critical overridden by LOGS=drop + timings
+      process.env.OTLP_MMAP_OVERFLOW_PROFILE = 'critical';
+      process.env.OTLP_MMAP_LOGS_OVERFLOW_POLICY = 'drop';
+      process.env.OTLP_MMAP_OVERFLOW_TIMEOUT_MS = '15';
+      process.env.OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS = '0';
+      const envSdk1 = initOtlpMmap({ path: join(dir, 'env1.otlp'), preset: 'minimal' });
+      assert.deepEqual(envSdk1.client.getOverflowConfig(), {
+        metrics: 'block',
+        traces: 'block',
+        logs: 'drop',
+        timeoutMs: 15,
+        deadCollectorMs: 0,
+      });
+      await envSdk1.shutdown();
+
+      // Global POLICY overrides PROFILE; per-lane overrides global POLICY
+      process.env.OTLP_MMAP_OVERFLOW_POLICY = 'drop';
+      process.env.OTLP_MMAP_METRICS_OVERFLOW_POLICY = 'block_timeout';
+      delete process.env.OTLP_MMAP_LOGS_OVERFLOW_POLICY;
+      const envSdk2 = initOtlpMmap({ path: join(dir, 'env2.otlp'), preset: 'minimal' });
+      assert.deepEqual(envSdk2.client.getOverflowConfig(), {
+        metrics: 'block_timeout',
+        traces: 'drop',
+        logs: 'drop',
+        timeoutMs: 15,
+        deadCollectorMs: 0,
+      });
+      await envSdk2.shutdown();
+
+      // 4. Unattached collector (collector_pid == 0) MUST fail open immediately even in Critical/Block
+      for (const k of envKeys) delete process.env[k];
+      const ffFile = join(dir, 'fastfail.otlp');
+      const ffWriter = new native.MmapWriter({
+        path: ffFile,
+        preset: 'minimal',
+        overflow: { profile: 'critical', timeoutMs: 500, deadCollectorMs: 5000 },
+      });
+      const payload = Buffer.alloc(200, 0x42);
+      const t0 = performance.now();
+      let sawFull = false;
+      for (let i = 0; i < 40; i++) {
+        if (ffWriter.writeRawPayload(1, 0x01, 2, payload) === WriteStatus.Full) {
+          sawFull = true;
+          break;
+        }
+      }
+      const elapsedMs = performance.now() - t0;
+      assert.equal(sawFull, true, 'expected WriteStatus.Full');
+      assert.ok(elapsedMs < 100, `collector_pid == 0 must fail open immediately, got ${elapsedMs}ms`);
+      assert.equal(ffWriter.getStats().backpressureWaits, 0n);
+      ffWriter.shutdown();
+    } finally {
+      for (const k of envKeys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

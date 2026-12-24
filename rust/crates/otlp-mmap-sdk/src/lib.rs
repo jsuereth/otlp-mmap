@@ -25,7 +25,7 @@ use otlp_mmap_core::layout::{CodecId, SignalKind};
 use otlp_mmap_core::shm::now_unix_nanos;
 use otlp_mmap_core::tlv::{AnyValueRef, OwnedAnyValue, OwnedTlvAttr, TlvAttrRef};
 
-pub use otlp_mmap_core::file::{OverflowConfig, OverflowMode};
+pub use otlp_mmap_core::file::{OverflowConfig, OverflowMode, OverflowProfile};
 pub use otlp_mmap_core::layout::{FileConfig, FilePriority, SizingPreset};
 pub use otlp_mmap_core::tlv::SpanContext;
 

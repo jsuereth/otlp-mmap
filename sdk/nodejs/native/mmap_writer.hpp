@@ -148,15 +148,81 @@ enum class OverflowMode : uint8_t {
     Block = 2,
 };
 
+enum class OverflowProfile : uint8_t {
+    Production = 0,
+    Critical = 1,
+};
+
+inline const char* overflow_mode_to_str(OverflowMode m) noexcept {
+    switch (m) {
+    case OverflowMode::Drop:
+        return "drop";
+    case OverflowMode::BlockTimeout:
+        return "block_timeout";
+    case OverflowMode::Block:
+        return "block";
+    }
+    return "drop";
+}
+
 struct OverflowConfig {
+    // Default is the ADR-015 Production profile:
+    // metrics=block_timeout (2ms), traces=block_timeout (2ms), logs=drop (overwrite in v0.4.0)
     std::array<OverflowMode, NUM_LANES> lane_modes = {
-        OverflowMode::Drop, OverflowMode::Drop, OverflowMode::Drop};
+        OverflowMode::BlockTimeout, OverflowMode::BlockTimeout, OverflowMode::Drop};
     uint64_t timeout_ms = 2;
     uint64_t dead_collector_ms = 5000;
+
+    static OverflowConfig production() noexcept {
+        OverflowConfig cfg;
+        cfg.lane_modes = {OverflowMode::BlockTimeout, OverflowMode::BlockTimeout,
+                          OverflowMode::Drop};
+        cfg.timeout_ms = 2;
+        cfg.dead_collector_ms = 5000;
+        return cfg;
+    }
+
+    static OverflowConfig critical() noexcept {
+        OverflowConfig cfg;
+        cfg.lane_modes = {OverflowMode::Block, OverflowMode::Block, OverflowMode::Block};
+        cfg.timeout_ms = 2;
+        cfg.dead_collector_ms = 5000;
+        return cfg;
+    }
+
+    static OverflowConfig drop_all() noexcept {
+        OverflowConfig cfg;
+        cfg.lane_modes = {OverflowMode::Drop, OverflowMode::Drop, OverflowMode::Drop};
+        cfg.timeout_ms = 2;
+        cfg.dead_collector_ms = 5000;
+        return cfg;
+    }
+
+    static OverflowConfig from_profile(OverflowProfile profile) noexcept {
+        return profile == OverflowProfile::Critical ? critical() : production();
+    }
 
     bool uses_blocking() const noexcept {
         for (auto m : lane_modes) {
             if (m == OverflowMode::BlockTimeout || m == OverflowMode::Block) return true;
+        }
+        return false;
+    }
+
+    static bool parse_profile(const char* raw, OverflowProfile& profile) noexcept {
+        if (!raw || !*raw) return false;
+        std::string s(raw);
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        if (s == "production" || s == "prod") {
+            profile = OverflowProfile::Production;
+            return true;
+        }
+        if (s == "critical") {
+            profile = OverflowProfile::Critical;
+            return true;
         }
         return false;
     }
@@ -184,7 +250,11 @@ struct OverflowConfig {
     }
 
     static OverflowConfig from_env() noexcept {
-        OverflowConfig cfg;
+        OverflowConfig cfg = production();
+        OverflowProfile profile = OverflowProfile::Production;
+        if (parse_profile(std::getenv("OTLP_MMAP_OVERFLOW_PROFILE"), profile)) {
+            cfg = from_profile(profile);
+        }
         OverflowMode m = OverflowMode::Drop;
         if (parse_policy(std::getenv("OTLP_MMAP_OVERFLOW_POLICY"), m)) {
             cfg.lane_modes = {m, m, m};
@@ -627,6 +697,7 @@ class MmapWriter {
 
     uint64_t start_time_unix_nano() const noexcept { return start_time_ns_; }
     const std::string& path() const noexcept { return cfg_.path; }
+    const OverflowConfig& overflow_config() const noexcept { return cfg_.overflow; }
 
   private:
     struct LaneRuntime {
@@ -1275,14 +1346,15 @@ class MmapWriter {
     // ------------------------------------------------------------------------
 
     bool is_collector_alive_locked() noexcept {
+        if (!base_) return false;
         uint64_t dead_ms = cfg_.overflow.dead_collector_ms;
-        if (dead_ms == 0 || !base_) return true;
+        if (dead_ms == 0) return true;
+        uint32_t collector_pid = atomic_u32_at(base_, 76).load(std::memory_order_acquire);
+        if (collector_pid == 0) return false;
         uint64_t hb = atomic_u64_at(base_, 80).load(std::memory_order_acquire);
+        if (hb == 0) return false;
         uint64_t now = now_unix_nano();
         uint64_t thresh = dead_ms * 1'000'000ULL;
-        if (hb == 0) {
-            return now >= start_time_ns_ && (now - start_time_ns_) <= thresh;
-        }
         return now <= hb || (now - hb) <= thresh;
     }
 

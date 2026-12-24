@@ -72,7 +72,7 @@ public final class LaneWriter implements AutoCloseable {
             StampedLock lifecycleLock,
             AtomicBoolean unmapped) {
         this(fileSegment, desc, tombstoneTimeoutMs, wakeup, lifecycleLock, unmapped,
-                OverflowConfig.dropDefault(), MmapConfig.currentEpochNanos());
+                OverflowConfig.production(), MmapConfig.currentEpochNanos());
     }
 
     LaneWriter(
@@ -92,7 +92,7 @@ public final class LaneWriter implements AutoCloseable {
         this.wakeup = wakeup;
         this.lifecycleLock = lifecycleLock;
         this.unmapped = unmapped;
-        this.overflowConfig = overflowConfig != null ? overflowConfig : OverflowConfig.dropDefault();
+        this.overflowConfig = overflowConfig != null ? overflowConfig : OverflowConfig.production();
         this.overflowMode = this.overflowConfig.modeForSignal(this.signalKind);
         this.startTimeUnixNano = startTimeUnixNano;
         this.mpscOffset = desc.mpscOffset();
@@ -611,12 +611,15 @@ public final class LaneWriter implements AutoCloseable {
         if (deadMs <= 0L) {
             return true;
         }
+        if (Atomics.getIntAcquire(fileSegment, HDR_COLLECTOR_PID_OFF) == 0) {
+            return false;
+        }
         long hb = Atomics.getLongAcquire(fileSegment, HDR_COLLECTOR_HEARTBEAT_NS_OFF);
+        if (hb == 0L) {
+            return false;
+        }
         long now = MmapConfig.currentEpochNanos();
         long threshNs = deadMs * 1_000_000L;
-        if (hb == 0L) {
-            return now >= startTimeUnixNano && (now - startTimeUnixNano) <= threshNs;
-        }
         return now <= hb || (now - hb) <= threshNs;
     }
 

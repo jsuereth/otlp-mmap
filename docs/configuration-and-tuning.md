@@ -25,20 +25,23 @@ A practical rule of thumb is **at least 2×** your ring buffer preset per servic
 
 - **Normal shutdown**: Call your SDK's `shutdown()` or `close()` method when your service stops. This flushes any buffered metrics, marks the file as closed, and signals `otlp-mmap-collector` to drain and export all remaining data. In Kubernetes sidecar and DaemonSet deployments, set `distribution.otlp_mmap.shutdown_drain_grace_ms` / `OTLP_MMAP_SHUTDOWN_DRAIN_GRACE_MS` (for example `3000`) so `otlp-mmap-collector` continues draining co-terminating apps on `SIGTERM` and exits early as soon as all watched files close cleanly.
 - **Unexpected crashes**: Traces and logs are written directly into shared memory on every call. If your process crashes or is killed unexpectedly, `otlp-mmap-collector` detects the exited process and exports what was already written.
-- **Collector restarts**: If `otlp-mmap-collector` restarts, your service keeps running without blocking (under the default `drop` policy). Telemetry queues in the fixed-size memory buffers until the collector returns and drains them. If a buffer fills during a long outage, new records follow your configured overflow policy (tail-drop by default) and drop counters are incremented.
+- **Collector restarts**: If `otlp-mmap-collector` restarts or is absent, telemetry queues in the fixed-size memory buffers until the collector returns and drains them. Under the default `Production` profile, metrics and traces wait up to `2 ms` while a live collector is heartbeating and fail open immediately to tail-drop when no collector is attached or the collector heartbeat exceeds `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` (default `5000 ms`); logs tail-drop immediately without waiting. Drop counters increment whenever a record is dropped.
 
-## Overflow Policies, Backpressure & Load-Shedding
+## Overflow Profiles, Backpressure & Load-Shedding
 
-Every SDK supports per-lane overflow policies via environment variables (or programmatic configuration), paired with collector-side named backpressure and load-shedding policies. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for recommended production profiles (starting with **Resilient Production Service**) and measured overload tradeoffs.
+Every SDK supports named overflow profiles and per-lane overrides via environment variables (or programmatic `OverflowConfig` builders), paired with collector-side named backpressure and load-shedding policies. See [Tuning & Load-Shedding](tuning-and-load-shedding.md) for profile guidance and measured overload tradeoffs.
 
 | Environment Variable | Default | Values | Purpose |
 | :--- | :--- | :--- | :--- |
-| `OTLP_MMAP_OVERFLOW_POLICY` | `drop` | `drop` \| `block_timeout` \| `block` | Global overflow policy for all 3 lanes. |
-| `OTLP_MMAP_METRICS_OVERFLOW_POLICY` | *(global)* | `drop` \| `block_timeout` \| `block` | Override for the Metrics lane. |
-| `OTLP_MMAP_TRACES_OVERFLOW_POLICY` | *(global)* | `drop` \| `block_timeout` \| `block` | Override for the Traces lane. |
-| `OTLP_MMAP_LOGS_OVERFLOW_POLICY` | *(global)* | `drop` \| `block_timeout` \| `block` | Override for the Logs lane. |
+| `OTLP_MMAP_OVERFLOW_PROFILE` | `production` | `production` \| `critical` | Named overflow profile. `production` sets `metrics`/`traces` to `block_timeout` (`2 ms`) and `logs` to `drop` *(chunked `overwrite` planned for logs)*. `critical` sets `block` on all 3 lanes. |
+| `OTLP_MMAP_OVERFLOW_POLICY` | *(from profile)* | `drop` \| `block_timeout` \| `block` | Explicit global overflow policy overriding the profile across all 3 lanes (set to `drop` for zero-wait ultra-low-latency paths). |
+| `OTLP_MMAP_METRICS_OVERFLOW_POLICY` | *(from profile/global)* | `drop` \| `block_timeout` \| `block` | Per-lane override for Metrics. |
+| `OTLP_MMAP_TRACES_OVERFLOW_POLICY` | *(from profile/global)* | `drop` \| `block_timeout` \| `block` | Per-lane override for Traces. |
+| `OTLP_MMAP_LOGS_OVERFLOW_POLICY` | *(from profile/global)* | `drop` \| `block_timeout` \| `block` | Per-lane override for Logs. |
 | `OTLP_MMAP_OVERFLOW_TIMEOUT_MS` | `2` | `1..=60000` | Max per-write wait in `block_timeout` mode before failing open to tail-drop. |
-| `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` | `5000` | `0` or `100..=300000` | Heartbeat staleness threshold after which blocking fails open immediately (`0` = block indefinitely for strict audit/batch jobs). |
+| `OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS` | `5000` | `0` or `100..=300000` | Heartbeat staleness threshold after which blocking fails open immediately (`collector_pid == 0` fails open immediately whenever `> 0`; set `0` to block indefinitely for strict audit/batch jobs). |
+
+> **MPSC Overflow Fallback Caveat**: Per-signal policies apply per lane (use separate `.otlp` files with file priority for mixed policies within one signal). For `overwrite` mode (planned for logs), head-eviction runs strictly on per-thread SPSC shards—any writes that exceed `num_spsc_shards` and spill onto the shared MPSC overflow shard fall back to `drop` (drop-newest), so size `num_spsc_shards` appropriately for peak concurrent writer threads.
 
 ### Pairing SDK Policies with Collector Named Policies
 

@@ -1,8 +1,53 @@
 import type { TimeInput } from '@opentelemetry/api';
-import type { NativeLaneConfig } from './native.js';
+import type {
+  NativeLaneConfig,
+  NativeOverflowConfig,
+  NativeOverflowConfigInput,
+  OverflowProfile,
+} from './native.js';
 import { native } from './native.js';
 
 export type SizingPreset = 'light' | 'edge' | 'standard' | 'high' | 'extreme' | 'minimal';
+
+export type OverflowConfigOptions = NativeOverflowConfigInput;
+
+export const OverflowConfig = {
+  /** Default Production profile: block_timeout (2ms) on metrics & traces, drop on logs. */
+  production(opts?: { timeoutMs?: number; deadCollectorMs?: number }): NativeOverflowConfig {
+    return {
+      metrics: 'block_timeout',
+      traces: 'block_timeout',
+      logs: 'drop',
+      timeoutMs: opts?.timeoutMs ?? 2,
+      deadCollectorMs: opts?.deadCollectorMs ?? 5000,
+    };
+  },
+  /** Critical lossless profile: block on all 3 lanes, guarded by deadCollectorMs unless 0. */
+  critical(opts?: { deadCollectorMs?: number }): NativeOverflowConfig {
+    return {
+      metrics: 'block',
+      traces: 'block',
+      logs: 'block',
+      timeoutMs: 2,
+      deadCollectorMs: opts?.deadCollectorMs ?? 5000,
+    };
+  },
+  /** Explicit ultra-low-latency opt-in: non-blocking drop on all 3 lanes. */
+  dropAll(): NativeOverflowConfig {
+    return {
+      metrics: 'drop',
+      traces: 'drop',
+      logs: 'drop',
+      timeoutMs: 2,
+      deadCollectorMs: 5000,
+    };
+  },
+  fromProfile(profile: OverflowProfile | 'drop_all'): NativeOverflowConfig {
+    if (profile === 'critical') return OverflowConfig.critical();
+    if (profile === 'drop_all') return OverflowConfig.dropAll();
+    return OverflowConfig.production();
+  },
+} as const;
 
 export interface ResourceConfig {
   serviceName?: string;
@@ -41,6 +86,8 @@ export interface OtlpMmapConfig {
   dictLockTimeoutMs?: number;
   /** Explicit per-lane ring configuration [metrics, traces, logs]. */
   lanes?: [NativeLaneConfig, NativeLaneConfig, NativeLaneConfig];
+  /** Named overflow profile ('production' default, 'critical', 'drop_all') or explicit per-lane config. */
+  overflow?: OverflowProfile | 'drop_all' | OverflowConfigOptions;
 }
 
 export function timeInputToUnixNanoOpt(input?: TimeInput): bigint | undefined {

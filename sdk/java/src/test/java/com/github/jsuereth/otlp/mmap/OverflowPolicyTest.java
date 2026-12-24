@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.foreign.MemorySegment;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
@@ -40,6 +41,7 @@ class OverflowPolicyTest {
                 .build();
 
         try (MmapFile mf = MmapFile.create(file, tinyConfig(ov))) {
+            Atomics.setIntRelease(mf.segment(), HDR_COLLECTOR_PID_OFF, 12345);
             Atomics.setLongRelease(mf.segment(), HDR_COLLECTOR_HEARTBEAT_NS_OFF, MmapConfig.currentEpochNanos());
             AtomicBoolean stop = new AtomicBoolean(false);
             long mpscOff = mf.layout().tracesLane().mpscOffset();
@@ -83,6 +85,7 @@ class OverflowPolicyTest {
                 .build();
 
         try (MmapFile mf = MmapFile.create(file, tinyConfig(ov))) {
+            Atomics.setIntRelease(mf.segment(), HDR_COLLECTOR_PID_OFF, 12345);
             Atomics.setLongRelease(mf.segment(), HDR_COLLECTOR_HEARTBEAT_NS_OFF, MmapConfig.currentEpochNanos());
             MemorySegment payload = MemorySegment.ofArray(new byte[256]);
 
@@ -111,7 +114,8 @@ class OverflowPolicyTest {
                 .build();
 
         try (MmapFile mf = MmapFile.create(file, tinyConfig(ov))) {
-            // Collector heartbeat 10 seconds in the past
+            // Collector attached, but heartbeat 10 seconds in the past
+            Atomics.setIntRelease(mf.segment(), HDR_COLLECTOR_PID_OFF, 12345);
             Atomics.setLongRelease(mf.segment(), HDR_COLLECTOR_HEARTBEAT_NS_OFF,
                     MmapConfig.currentEpochNanos() - 10_000_000_000L);
             MemorySegment payload = MemorySegment.ofArray(new byte[256]);
@@ -144,8 +148,91 @@ class OverflowPolicyTest {
                 OverflowConfig.OverflowMode.parse("shed", OverflowConfig.OverflowMode.BLOCK));
 
         Path file = tempDir.resolve("reserved-shed-slot.otlp");
-        try (MmapFile mf = MmapFile.create(file, tinyConfig(OverflowConfig.dropDefault()))) {
+        try (MmapFile mf = MmapFile.create(file, tinyConfig(OverflowConfig.dropAll()))) {
             assertEquals(0L, mf.shedFrames());
+        }
+    }
+
+    @Test
+    void overflowProfilesDefaultsAndEnvPrecedence() {
+        OverflowConfig prod = OverflowConfig.production();
+        assertEquals(OverflowConfig.OverflowMode.BLOCK_TIMEOUT, prod.metricsMode());
+        assertEquals(OverflowConfig.OverflowMode.BLOCK_TIMEOUT, prod.tracesMode());
+        assertEquals(OverflowConfig.OverflowMode.DROP, prod.logsMode());
+        assertEquals(2L, prod.timeoutMs());
+        assertEquals(5_000L, prod.deadCollectorMs());
+        assertTrue(prod.usesBlocking());
+
+        OverflowConfig crit = OverflowConfig.critical();
+        assertEquals(OverflowConfig.OverflowMode.BLOCK, crit.metricsMode());
+        assertEquals(OverflowConfig.OverflowMode.BLOCK, crit.tracesMode());
+        assertEquals(OverflowConfig.OverflowMode.BLOCK, crit.logsMode());
+        assertEquals(5_000L, crit.deadCollectorMs());
+
+        OverflowConfig dropAll = OverflowConfig.dropAll();
+        assertEquals(OverflowConfig.OverflowMode.DROP, dropAll.metricsMode());
+        assertEquals(OverflowConfig.OverflowMode.DROP, dropAll.tracesMode());
+        assertEquals(OverflowConfig.OverflowMode.DROP, dropAll.logsMode());
+        assertFalse(dropAll.usesBlocking());
+
+        // Empty env -> Production
+        OverflowConfig fromEmpty = OverflowConfig.fromEnv(k -> null);
+        assertEquals(OverflowConfig.OverflowMode.BLOCK_TIMEOUT, fromEmpty.metricsMode());
+        assertEquals(OverflowConfig.OverflowMode.BLOCK_TIMEOUT, fromEmpty.tracesMode());
+        assertEquals(OverflowConfig.OverflowMode.DROP, fromEmpty.logsMode());
+        assertEquals(2L, fromEmpty.timeoutMs());
+        assertEquals(5_000L, fromEmpty.deadCollectorMs());
+
+        // Profile=critical overridden by logs=drop and timings
+        Map<String, String> env1 = Map.of(
+                "OTLP_MMAP_OVERFLOW_PROFILE", "critical",
+                "OTLP_MMAP_LOGS_OVERFLOW_POLICY", "drop",
+                "OTLP_MMAP_OVERFLOW_TIMEOUT_MS", "15",
+                "OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS", "0"
+        );
+        OverflowConfig fromCrit = OverflowConfig.fromEnv(env1::get);
+        assertEquals(OverflowConfig.OverflowMode.BLOCK, fromCrit.metricsMode());
+        assertEquals(OverflowConfig.OverflowMode.BLOCK, fromCrit.tracesMode());
+        assertEquals(OverflowConfig.OverflowMode.DROP, fromCrit.logsMode());
+        assertEquals(15L, fromCrit.timeoutMs());
+        assertEquals(0L, fromCrit.deadCollectorMs());
+
+        // Global POLICY overrides PROFILE; per-lane overrides global POLICY
+        Map<String, String> env2 = Map.of(
+                "OTLP_MMAP_OVERFLOW_PROFILE", "critical",
+                "OTLP_MMAP_OVERFLOW_POLICY", "drop",
+                "OTLP_MMAP_METRICS_OVERFLOW_POLICY", "block_timeout"
+        );
+        OverflowConfig fromPol = OverflowConfig.fromEnv(env2::get);
+        assertEquals(OverflowConfig.OverflowMode.BLOCK_TIMEOUT, fromPol.metricsMode());
+        assertEquals(OverflowConfig.OverflowMode.DROP, fromPol.tracesMode());
+        assertEquals(OverflowConfig.OverflowMode.DROP, fromPol.logsMode());
+    }
+
+    @Test
+    void unattachedCollectorPidZeroFailsOpenImmediately(@TempDir Path tempDir) throws Exception {
+        for (OverflowConfig ov : new OverflowConfig[]{
+                OverflowConfig.builder().profile(OverflowConfig.OverflowProfile.PRODUCTION).timeoutMs(500).build(),
+                OverflowConfig.critical()
+        }) {
+            Path file = tempDir.resolve("no-collector-" + ov.tracesMode() + ".otlp");
+            try (MmapFile mf = MmapFile.create(file, tinyConfig(ov))) {
+                assertEquals(0, Atomics.getIntAcquire(mf.segment(), HDR_COLLECTOR_PID_OFF));
+                MemorySegment payload = MemorySegment.ofArray(new byte[256]);
+                long startNs = System.nanoTime();
+                boolean sawDrop = false;
+                for (int i = 0; i < 64; i++) {
+                    if (!mf.tracesLane().writeEncoded(CODEC_BINARY, payload, 0L, 256)) {
+                        sawDrop = true;
+                        break;
+                    }
+                }
+                long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                assertTrue(sawDrop, "expected immediate fail-open when collector_pid == 0");
+                assertTrue(elapsedMs < 100L, "collector_pid == 0 must not block, elapsedMs=" + elapsedMs);
+                assertEquals(0L, mf.backpressureWaits());
+                assertEquals(1L, mf.totalDroppedFrames());
+            }
         }
     }
 }
