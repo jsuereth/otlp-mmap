@@ -37,7 +37,7 @@ OTLP-MMAP moves export work out of the application into a local Rust collector o
 - **Fast, predictable application hot path**: Lock-free per-thread ring buffers keep telemetry writes off TCP, HTTP, and protobuf paths, reducing application CPU, private heap memory, and p99 request latency.
 - **Process-crash survivability**: Committed traces and logs live in OS-backed shared memory. If an application exits abruptly (`SIGSEGV`, `SIGKILL`, or OOM-kill), `otlp-mmap-collector` drains and exports the final records out of band.
 - **Collector-outage buffering**: Separate fixed-size lanes for metrics, traces, and logs absorb traffic during collector restarts or downstream stalls without growing the application's heap.
-- **Tunable latency vs. lossless delivery**: Applications choose their exact point on the zero-stall (`drop`), bounded-wait (`block_timeout`), or lossless (`block`) continuum—globally, per signal lane, or via isolated priority files—paired with collector-side backpressure and per-lane load-shedding policies.
+- **Tunable latency vs. lossless delivery**: Pick a built-in overflow profile (`production` default or lossless `critical`), override policies per signal (`block_timeout`, `drop`, `block`), or isolate critical streams in separate priority files—paired with collector-side backpressure and load shedding.
 - **Production-safe multi-pod sharing on Kubernetes**: Run either one native sidecar per Pod or a single per-node `otlp-mmap-collector` DaemonSet paired with the ephemeral shared-memory CSI driver so workload Pods remain unprivileged and Restricted Pod Security Standards (PSS) compliant.
 
 ### Design Principles
@@ -257,13 +257,13 @@ See [`demos/vs-pure-sdk/RESULTS.md`](demos/vs-pure-sdk/RESULTS.md) for the compr
 
 ### Sizing, Tuning & Load-Shedding
 
-Out of the box, every SDK defaults to the **`Standard` (`8 MiB`)** ring buffer preset and the **`Production`** overflow profile (`block_timeout` `2 ms` on metrics and traces, `drop` on logs, failing open immediately when no collector is attached), and `otlp-mmap-collector` adapts automatically to whatever preset the SDK selects.
+Every SDK defaults to the **`Standard` (`8 MiB`)** buffer preset and the **`production`** overflow profile: bounded `2 ms` waits (`block_timeout`) on metrics and traces, non-blocking `drop` on logs, and immediate fail-open if no collector is attached. `otlp-mmap-collector` adapts automatically to whatever preset your SDK chooses.
 
-For workloads with stricter guarantees or latency budgets, you can select the **`Critical`** profile (`block` on all three lanes for lossless delivery), opt into explicit drop-everything (`OTLP_MMAP_OVERFLOW_POLICY=drop`), tune buffer sizing presets (`Edge` `2 MiB` through `Extreme` `128 MiB`), configure per-signal overrides (`metrics`, `traces`, `logs`), use multi-file priority channels, and tune collector concurrency, backpressure, or per-lane load-shedding behavior.
+For stricter durability or zero-wait latency budgets, switch to the lossless **`critical`** profile (`block` on all three signals), opt into `OTLP_MMAP_OVERFLOW_POLICY=drop`, override policies per signal, or isolate critical streams in dedicated priority files.
 
-- **[Tuning & Load-Shedding Guide](docs/tuning-and-load-shedding.md)** — Named overflow profiles (`Production` default and `Critical`), per-signal overrides, MPSC fallback sizing guidance, measured overload tradeoffs, and collector backpressure tuning.
-- **[Configuration & Tuning](docs/configuration-and-tuning.md)** — Sizing presets, shared memory volume sizing, shutdown/crash behavior, environment variables, and production security checklist.
-- **[Deploying the Collector](docs/deploying-the-collector.md)** — OpenTelemetry Declarative Configuration (`file_format: "1.0"`), environment variable reference, Kubernetes/Docker deployment examples, health probes, and self-observability ([live interactive telemetry reference](https://jsuereth.github.io/otlp-mmap/telemetry/) / [in-repo Markdown](docs/telemetry/otlp-mmap/metrics.md)).
+- **[Tuning & Load-Shedding Guide](docs/tuning-and-load-shedding.md)** — Named overflow profiles (`production` and `critical`), per-signal overrides, deployment setups, measured overload tradeoffs, and collector backpressure tuning.
+- **[Configuration & Tuning](docs/configuration-and-tuning.md)** — Buffer presets, shared-memory volume sizing, shutdown and crash behavior, environment variables, and production security checklist.
+- **[Deploying the Collector](docs/deploying-the-collector.md)** — OpenTelemetry Declarative Configuration (`file_format: "1.0"`), environment variable reference, Kubernetes and Docker deployment examples, health probes, and self-observability ([live interactive telemetry reference](https://jsuereth.github.io/otlp-mmap/telemetry/) / [in-repo Markdown](docs/telemetry/otlp-mmap/metrics.md)).
 
 ### Microbenchmarks & Resilience Verification
 
