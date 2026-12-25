@@ -34,6 +34,11 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Install CI Python lint dependencies
+        run: |
+          # renovate: datasource=pypi depName=pyyaml
+          python3 -m pip install --quiet --only-binary=:all: pyyaml==6.0.4
+
       - name: Validate shell scripts & Python verifier
         run: |
           bash -n demos/bench-compare.sh
@@ -49,7 +54,12 @@ jobs:
           python3 -m py_compile demos/node-daemon/generate_charts.py
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
           python3 -m py_compile .github/scripts/build_gh_pages_index.py
+          python3 -m py_compile .github/scripts/smoke_test_python_wheels.py
           python3 -m py_compile .github/scripts/test_build_gh_pages_index.py
+          python3 -m py_compile .github/scripts/test_validate_k8s_collector_configs.py
+          python3 -m py_compile .github/scripts/test_validate_repo_configs.py
+          python3 -m py_compile .github/scripts/validate_k8s_collector_configs.py
+          python3 -m py_compile .github/scripts/validate_repo_configs.py
           python3 -m py_compile .github/scripts/verify_release_version.py
           python3 -m py_compile scripts/bump_version.py
           python3 -m py_compile scripts/test_bump_version.py
@@ -58,58 +68,18 @@ jobs:
           python3 -m unittest scripts/test_bump_version.py -v
 
       - name: Validate YAML, JSON & pinned GitHub Action commit SHAs
-        run: |
-          # renovate: datasource=pypi depName=pyyaml
-          python3 -m pip install --quiet --only-binary=:all: pyyaml==6.0.4
-          python3 - <<'PYEOF'
-          import glob, json, re, yaml
-          yaml_files = sorted(
-              p for p in (
-                  glob.glob("demos/**/*.yaml", recursive=True)
-                  + glob.glob("demos/**/*.yml", recursive=True)
-                  + glob.glob("deploy/**/*.yaml", recursive=True)
-                  + glob.glob("deploy/**/*.yml", recursive=True)
-                  + glob.glob("spec/telemetry/**/*.yaml", recursive=True)
-                  + glob.glob("tests/equivalence/**/*.yaml", recursive=True)
-                  + glob.glob(".github/workflows/*.yml")
-                  + glob.glob(".github/actions/**/*.yml", recursive=True)
-              )
-              if "/templates/" not in p.replace("\\", "/")
-          )
-          assert yaml_files, "No YAML files found"
-          for path in yaml_files:
-              with open(path, "r", encoding="utf-8") as fh:
-                  list(yaml.safe_load_all(fh))
-              print(f"YAML OK: {path}")
-
-          for json_path in [
-              ".github/renovate.json",
-              "sdk/nodejs/package-lock.json",
-              "demos/vs-pure-sdk/nodejs-server/package-lock.json",
-              "tests/equivalence/runners/nodejs/package-lock.json",
-              "spec/otlp-mmap-configuration.json",
-              "spec/upstream/opentelemetry-configuration/opentelemetry_configuration.json",
-          ]:
-              with open(json_path, "r", encoding="utf-8") as fh:
-                  json.load(fh)
-              print(f"JSON OK: {json_path}")
-
-          pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
-          sha_re = re.compile(r"@([0-9a-f]{40})$")
-          for wf in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/actions/**/*.yml", recursive=True)):
-              with open(wf, "r", encoding="utf-8") as fh:
-                  for lineno, line in enumerate(fh, start=1):
-                      m = pin_re.match(line)
-                      if m and not m.group(1).startswith("./"):
-                          ref = m.group(1)
-                          assert sha_re.search(ref), f"{wf}:{lineno} action not pinned to 40-char commit SHA: {ref}"
-              print(f"SHAs OK: {wf}")
-          PYEOF
+        run: python3 .github/scripts/validate_repo_configs.py
 
       - name: Validate Kubernetes Kustomize rendering
         run: |
           kubectl kustomize deploy/k8s/ >/dev/null
           kubectl kustomize deploy/e2e/k8s/ >/dev/null
+
+      - name: Validate Helm chart lint & rendering
+        run: |
+          helm version
+          helm lint deploy/helm/otlp-mmap-collector
+          helm template otlp-mmap deploy/helm/otlp-mmap-collector >/dev/null
 
   telemetry-schema:
     name: Weaver Telemetry Schema, Codegen & Docs Drift
@@ -139,7 +109,7 @@ jobs:
   rust-tests:
     name: Rust Core, Collector & SDK
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,6 +126,11 @@ jobs:
         with:
           workspaces: rust -> target
 
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
       - name: Verify vendored OTel config schema checksums & codegen drift
         run: ./scripts/sync_otel_config_schema.sh --check
 
@@ -167,6 +142,26 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --exclude otlp-mmap-pybindings --all-targets -- -D warnings
           cargo test --workspace --exclude otlp-mmap-pybindings --all-targets --locked
+
+      - name: Zero-alloc hot-path gate (release)
+        working-directory: rust
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo test --release -p otlp-mmap-collector --test zero_alloc_audit --locked
+
+      - name: Validate Kustomize & Helm collector configs
+        run: |
+          set -euo pipefail
+          # renovate: datasource=pypi depName=pyyaml
+          python3 -m pip install --quiet --only-binary=:all: pyyaml==6.0.4
+          helm version
+          (cd rust && CARGO_BUILD_WARNINGS=deny cargo build --locked --bin otlp-mmap-collector)
+          python3 .github/scripts/validate_k8s_collector_configs.py \
+            --collector-bin ./rust/target/debug/otlp-mmap-collector \
+            --direct-config deploy/k8s/otlp-mmap-collector-config.yaml \
+            --kustomize-dir deploy/k8s \
+            --helm-chart deploy/helm/otlp-mmap-collector \
+            --helm-release otlp-mmap
 
   java-tests:
     name: Java 25 FFM SDK
@@ -268,6 +263,10 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           npm test
+
+      - name: Run C++20 sanitizers (ASan+UBSan & TSan)
+        working-directory: sdk/nodejs
+        run: npm run test:sanitizers
 
   docker-e2e:
     name: Docker Polyglot & Chaos E2E

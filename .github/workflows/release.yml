@@ -251,7 +251,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Build otlp-mmap-sdk wheel & sdist
+      - name: Build otlp-mmap-sdk wheel
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
@@ -266,6 +266,59 @@ jobs:
         with:
           name: release-python-sdk
           path: dist-python-sdk/*.whl
+
+  verify-python-wheels:
+    name: Verify Python Wheels (Python ${{ matrix.python-version }})
+    needs: [resolve-version, build-python-native, build-python-sdk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download native manylinux wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-python-x86_64-manylinux_2_28
+          path: wheelhouse
+
+      - name: Download pure-Python SDK wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-python-sdk
+          path: wheelhouse
+
+      - name: Install wheels into clean venv & run round-trip smoke test
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -la wheelhouse
+          VENV_DIR="${RUNNER_TEMP}/wheel-smoke-venv"
+          SMOKE_DIR="${RUNNER_TEMP}/wheel-smoke"
+          mkdir -p "${SMOKE_DIR}"
+          python3 -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/pip" install --no-cache-dir --require-hashes --no-deps -r sdk/python/requirements.txt
+          "${VENV_DIR}/bin/pip" install --no-cache-dir --no-index --find-links wheelhouse "otlp-mmap-sdk==${RELEASE_VERSION}"
+
+          # Execute outside the workspace so Python imports strictly from the installed wheels.
+          (
+            cd "${SMOKE_DIR}"
+            "${VENV_DIR}/bin/python" "${GITHUB_WORKSPACE}/.github/scripts/smoke_test_python_wheels.py" \
+              --expected-version "${RELEASE_VERSION}" \
+              --venv-dir "${VENV_DIR}"
+          )
 
   build-nodejs:
     name: Build Node.js Package Tarball
@@ -340,7 +393,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [resolve-version, tag-release, build-java, build-python-native, build-python-sdk, build-nodejs]
+    needs: [resolve-version, tag-release, build-java, build-python-native, build-python-sdk, verify-python-wheels, build-nodejs]
     if: needs.resolve-version.outputs.dry_run != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
