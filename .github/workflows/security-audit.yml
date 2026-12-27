@@ -39,9 +39,10 @@ jobs:
         # renovate: datasource=crate depName=cargo-audit
         run: cargo install --locked cargo-audit --version 0.23.0
 
-      - name: Run cargo audit
-        working-directory: ./rust
-        run: cargo audit
+      - name: Run cargo audit across workspace and equivalence runner
+        run: |
+          (cd rust && cargo audit)
+          (cd tests/equivalence/runners/rust && cargo audit)
 
   go-vulncheck:
     runs-on: ubuntu-24.04
@@ -64,11 +65,12 @@ jobs:
         # renovate: datasource=go depName=golang.org/x/vuln
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
 
-      - name: Run govulncheck across SDK and demo modules
+      - name: Run govulncheck across SDK, demo, and equivalence runner modules
         run: |
           (cd sdk/go && govulncheck ./...)
           (cd demos/vs-pure-sdk/go-server && govulncheck ./...)
           (cd demos/vs-pure-sdk/loadgen && govulncheck ./...)
+          (cd tests/equivalence/runners/go && govulncheck ./...)
 
   nodejs-audit:
     runs-on: ubuntu-24.04
@@ -89,6 +91,7 @@ jobs:
         run: |
           (cd sdk/nodejs && npm audit --audit-level=high)
           (cd demos/vs-pure-sdk/nodejs-server && npm audit --audit-level=high)
+          (cd tests/equivalence/runners/nodejs && npm audit --audit-level=high)
 
   python-audit:
     runs-on: ubuntu-24.04
@@ -109,12 +112,13 @@ jobs:
         # renovate: datasource=pypi depName=pip-audit
         run: python3 -m pip install --quiet pip-audit==2.10.1
 
-      - name: Audit pinned Python requirements files
+      - name: Audit Python requirements files
         run: |
           pip-audit --no-deps --disable-pip -r sdk/python/requirements-build.txt
           pip-audit --no-deps --disable-pip -r sdk/python/requirements.txt
           pip-audit --no-deps --disable-pip -r sdk/python/requirements-test.txt
           pip-audit --no-deps --disable-pip -r demos/vs-pure-sdk/python-server/requirements.txt
+          pip-audit -r tests/equivalence/runners/python/requirements.txt
 
   filesystem-security-scan:
     runs-on: ubuntu-24.04
