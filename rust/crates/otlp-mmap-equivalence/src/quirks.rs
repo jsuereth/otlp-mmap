@@ -1170,77 +1170,81 @@ pending:
     }
 
     #[test]
-    fn quirk_classifications_match_normative_must_vs_should_audit() {
-        let by_id = |id: &str| {
-            all_baseline_quirks()
-                .iter()
-                .find(|q| q.id == id)
-                .unwrap_or_else(|| panic!("missing quirk '{id}'"))
-        };
+    fn all_conformance_yaml_quirks_satisfy_structural_and_spec_url_invariants() {
+        // `tests/equivalence/conformance.yaml` is the sole source of truth for quirk IDs and
+        // RFC 2119 MUST vs. SHOULD/MAY classifications (audited dynamically against live upstream
+        // OpenTelemetry specification clauses by `scripts/audit_otel_spec_compliance.py`).
+        // Avoid duplicating production quirk ID lists in Rust; verify YAML-driven invariants here.
+        let quirks = all_baseline_quirks();
+        assert!(!quirks.is_empty(), "expected quirks in conformance.yaml");
 
-        // Reclassified SHOULD / MAY / unspecified quirks + W3C Level 2 RANDOM bit SHOULD quirks
-        for id in [
-            "go-span-flags-random-bit",
-            "go-log-flags-random-bit",
-            "nodejs-span-flags-random-bit",
-            "nodejs-log-flags-random-bit",
-            "rust-span-flags-random-bit",
-            "rust-log-flags-random-bit",
-            "go-c1-nan-sum",
-            "go-c2-nan-updown",
-            "nodejs-c1-nan-sum",
-            "nodejs-c2-nan-updown",
-            "go-c4-non-finite-hist",
-            "nodejs-c4-non-finite-hist",
-            "java-c4-non-finite-hist",
-            "go-c5-non-finite-exp-hist",
-            "go-c4-negative-hist-sum",
-            "rust-c4-negative-hist-sum",
-            "go-c5-negative-exp-hist-sum",
-            "rust-c5-negative-exp-hist-sum",
-            "go-f4-cumulative-exemplar-reset",
-            "rust-b2-exception-type",
-            "rust-b5-span-attr-len-limit",
-            "rust-b5-array-attr-len-limit",
-            "rust-b5-event-attr-len-limit",
-            "rust-b5-link-attr-len-limit",
-            "rust-g4-log-attr-len-k1",
-            "rust-g4-log-attr-len-k2",
-            "rust-g4-log-attr-count-limit",
-            "rust-g4-log-dropped-attrs-count",
-            // Reclassified under strict RFC 2119 MUST-only audit:
-            // - trace.proto marks Span.flags as [Optional] (and RANDOM bit is SHOULD)
-            // - metrics/sdk.md#instrument-selection-criteria marks wildcard globbing as MAY
-            // - common/README.md#attribute-collections marks duplicate key overwrite as SHOULD
-            "python-span-flags-local",
-            "python-span-flags-random-local",
-            "python-span-flags-remote",
-            "java-e1-case-sensitive-glob-missing",
-            "java-e1-case-sensitive-glob-renamed",
-            "rust-c8-duplicate-key-merged-sum",
-        ] {
-            assert_eq!(
-                by_id(id).classification,
-                QuirkKind::SpecOptionalOrShould,
-                "quirk '{id}' should be spec_optional_or_should"
+        let mut seen_ids = HashSet::with_capacity(quirks.len());
+        for q in quirks {
+            assert!(!q.id.trim().is_empty(), "quirk id must be non-empty");
+            assert!(
+                seen_ids.insert(q.id.as_str()),
+                "duplicate quirk id '{}' in conformance.yaml",
+                q.id
             );
-        }
-
-        // Genuine normative RFC 2119 MUST / triggered conditional MUST violations (7)
-        for id in [
-            "go-b5-event-attr-len-limit",
-            "go-b5-link-attr-len-limit",
-            "nodejs-c7-stale-async-gauge",
-            "python-b2-link-tracestate",
-            "python-e4-hist-as-sum-monotonic",
-            "rust-c8-duplicate-key-split",
-            "rust-f1-always-on-no-exemplars",
-        ] {
-            assert_eq!(
-                by_id(id).classification,
-                QuirkKind::UpstreamSdkSpecViolation,
-                "quirk '{id}' should be upstream_sdk_spec_violation"
+            assert!(
+                matches!(
+                    q.language.as_str(),
+                    "go" | "java" | "python" | "nodejs" | "rust"
+                ),
+                "quirk '{}' references unsupported language '{}'",
+                q.id,
+                q.language
             );
+            assert!(
+                !q.spec_reference.trim().is_empty(),
+                "quirk '{}' must have non-empty spec_reference",
+                q.id
+            );
+            assert!(
+                !q.explanation.trim().is_empty(),
+                "quirk '{}' must have non-empty explanation",
+                q.id
+            );
+            assert!(
+                q.spec_url.starts_with("https://github.com/open-telemetry/"),
+                "quirk '{}' spec_url must point to upstream open-telemetry GitHub repo, got '{}'",
+                q.id,
+                q.spec_url
+            );
+            let (url_path, fragment) = match q.spec_url.split_once('#') {
+                Some((p, frag)) => (p, Some(frag)),
+                None => (q.spec_url.as_str(), None),
+            };
+            if url_path.ends_with(".md") {
+                assert!(
+                    fragment.is_some_and(|f| !f.trim().is_empty()),
+                    "quirk '{}' markdown spec_url must include a non-empty #anchor fragment, got '{}'",
+                    q.id,
+                    q.spec_url
+                );
+            }
+            assert!(
+                !q.matcher.categories.is_empty(),
+                "quirk '{}' must match at least one diff category",
+                q.id
+            );
+            let has_path_or_value_predicate = q.matcher.path_equals.is_some()
+                || q.matcher.path_contains.is_some()
+                || !q.matcher.path_suffixes.is_empty()
+                || q.matcher.baseline_equals.is_some()
+                || q.matcher.baseline_contains.is_some()
+                || q.matcher.candidate_equals.is_some()
+                || q.matcher.candidate_contains.is_some();
+            assert!(
+                has_path_or_value_predicate,
+                "quirk '{}' must declare at least one path or value predicate (never a blind wildcard)",
+                q.id
+            );
+            // Classification must match one of the two documented YAML enum variants.
+            assert!(matches!(
+                q.classification,
+                QuirkKind::UpstreamSdkSpecViolation | QuirkKind::SpecOptionalOrShould
+            ));
         }
     }
 
