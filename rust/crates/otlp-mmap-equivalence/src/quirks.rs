@@ -1198,7 +1198,13 @@ pending:
             "rust-c4-negative-hist-sum",
             "go-c5-negative-exp-hist-sum",
             "rust-c5-negative-exp-hist-sum",
+            "go-f4-sum-reservoir-size",
             "go-f4-cumulative-exemplar-reset",
+            "nodejs-f4-sum-exemplars",
+            "python-d2-exp-hist-trailing-zeros",
+            "python-f4-sum-reservoir-size",
+            "java-f4-sum-reservoir-size",
+            "rust-f4-sum-reservoir",
             "rust-b2-exception-type",
             "rust-b5-span-attr-len-limit",
             "rust-b5-array-attr-len-limit",
@@ -1294,6 +1300,39 @@ pending:
             let (rem, matched) = apply_baseline_quirks(lang, "F1_always_on", vec![diff.clone()]);
             assert!(matched.is_empty(), "{lang} must have no F1_always_on quirk");
             assert_eq!(rem, vec![diff]);
+        }
+    }
+
+    #[test]
+    fn f4_cycle0_reservoir_quirks_never_mask_cycle1_stale_exemplars() {
+        for (lang, base_len) in [
+            ("go", "5"),
+            ("java", "4"),
+            ("python", "1"),
+            ("nodejs", "0"),
+            ("rust", "0"),
+        ] {
+            let c0_ok = DiffItem {
+                path: r#"metric_cycles[0][0].scope[conformance.f4@].metric[f4.counter].dp[[{"key":"op","value":{"type":"String","value":"read"}}]].exemplars.len"#
+                    .to_owned(),
+                category: DiffCategory::ExemplarMismatch,
+                baseline: base_len.to_owned(),
+                candidate: "2".to_owned(),
+                note: "exemplar reservoir cardinality mismatch".to_owned(),
+            };
+            let c1_stale_bug = DiffItem {
+                path: r#"metric_cycles[1][0].scope[conformance.f4@].metric[f4.counter].dp[[{"key":"op","value":{"type":"String","value":"read"}}]].exemplars.len"#
+                    .to_owned(),
+                ..c0_ok.clone()
+            };
+            let (rem, matched) =
+                apply_baseline_quirks(lang, "F4", vec![c0_ok, c1_stale_bug.clone()]);
+            assert_eq!(matched.len(), 1, "expected 1 F4 Cycle 0 quirk for {lang}");
+            assert_eq!(
+                rem,
+                vec![c1_stale_bug],
+                "Cycle 1 stale exemplars must never be masked for {lang}"
+            );
         }
     }
 }

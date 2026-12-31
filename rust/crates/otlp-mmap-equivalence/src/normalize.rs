@@ -68,6 +68,23 @@ fn normalize_span_event_attrs(attrs: &mut [NormalizedAttr]) {
     }
 }
 
+/// `telemetry.sdk.*` attributes stripped from a single emitted OTLP `Resource` envelope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StrippedSdkResourceAttrs {
+    pub name: Option<String>,
+    pub language: Option<String>,
+    pub version: Option<String>,
+}
+
+impl StrippedSdkResourceAttrs {
+    /// Returns `true` iff all three standard `telemetry.sdk.*` attributes are present and non-empty.
+    pub fn is_complete(&self) -> bool {
+        self.name.as_deref().is_some_and(|s| !s.is_empty())
+            && self.language.as_deref().is_some_and(|s| !s.is_empty())
+            && self.version.as_deref().is_some_and(|s| !s.is_empty())
+    }
+}
+
 /// Canonical normalized view of captured OTLP telemetry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NormalizedTelemetry {
@@ -76,6 +93,8 @@ pub struct NormalizedTelemetry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metric_cycles: Vec<Vec<NormalizedResourceMetrics>>,
     pub logs: Vec<NormalizedResourceLogs>,
+    #[serde(skip)]
+    pub sdk_resource_attrs: Vec<StrippedSdkResourceAttrs>,
     #[serde(skip)]
     pub had_sdk_resource_attrs: bool,
 }
@@ -585,7 +604,7 @@ fn normalize_any_value(val: Option<&AnyValue>) -> NormalizedAnyValue {
                 .collect(),
         ),
         Some(ProtoAnyVal::KvlistValue(kv)) => {
-            NormalizedAnyValue::KvList(normalize_attrs(&kv.values, false, &mut false))
+            NormalizedAnyValue::KvList(normalize_attrs(&kv.values, false, None))
         }
         Some(ProtoAnyVal::StringValueStrindex(idx)) => {
             NormalizedAnyValue::String(format!("<strindex:{idx}>"))
@@ -596,12 +615,21 @@ fn normalize_any_value(val: Option<&AnyValue>) -> NormalizedAnyValue {
 fn normalize_attrs(
     kvs: &[KeyValue],
     strip_sdk: bool,
-    had_sdk_attrs: &mut bool,
+    mut stripped_sdk: Option<&mut StrippedSdkResourceAttrs>,
 ) -> Vec<NormalizedAttr> {
     let mut out = Vec::with_capacity(kvs.len());
     for kv in kvs {
         if strip_sdk && STRIPPED_SDK_RESOURCE_KEYS.contains(&kv.key.as_str()) {
-            *had_sdk_attrs = true;
+            if let Some(ref mut sdk_attrs) = stripped_sdk
+                && let NormalizedAnyValue::String(val) = normalize_any_value(kv.value.as_ref())
+            {
+                match kv.key.as_str() {
+                    "telemetry.sdk.name" => sdk_attrs.name = Some(val),
+                    "telemetry.sdk.language" => sdk_attrs.language = Some(val),
+                    "telemetry.sdk.version" => sdk_attrs.version = Some(val),
+                    _ => {}
+                }
+            }
             continue;
         }
         out.push(NormalizedAttr {
@@ -633,24 +661,30 @@ fn normalize_entity_ref(er: &EntityRef) -> NormalizedEntityRef {
 fn normalize_resource(
     res: Option<&Resource>,
     schema_url: &str,
-    had_sdk_attrs: &mut bool,
-) -> NormalizedResource {
+) -> (NormalizedResource, StrippedSdkResourceAttrs) {
+    let mut stripped_sdk = StrippedSdkResourceAttrs::default();
     let Some(r) = res else {
-        return NormalizedResource {
-            schema_url: schema_url.to_owned(),
-            ..NormalizedResource::default()
-        };
+        return (
+            NormalizedResource {
+                schema_url: schema_url.to_owned(),
+                ..NormalizedResource::default()
+            },
+            stripped_sdk,
+        );
     };
-    let attributes = normalize_attrs(&r.attributes, true, had_sdk_attrs);
+    let attributes = normalize_attrs(&r.attributes, true, Some(&mut stripped_sdk));
     let mut entity_refs: Vec<NormalizedEntityRef> =
         r.entity_refs.iter().map(normalize_entity_ref).collect();
     entity_refs.sort();
-    NormalizedResource {
-        schema_url: schema_url.to_owned(),
-        attributes,
-        dropped_attributes_count: r.dropped_attributes_count,
-        entity_refs,
-    }
+    (
+        NormalizedResource {
+            schema_url: schema_url.to_owned(),
+            attributes,
+            dropped_attributes_count: r.dropped_attributes_count,
+            entity_refs,
+        },
+        stripped_sdk,
+    )
 }
 
 fn normalize_scope(scope: Option<&InstrumentationScope>, schema_url: &str) -> NormalizedScope {
@@ -660,12 +694,11 @@ fn normalize_scope(scope: Option<&InstrumentationScope>, schema_url: &str) -> No
             ..NormalizedScope::default()
         };
     };
-    let mut dummy = false;
     NormalizedScope {
         name: s.name.clone(),
         version: s.version.clone(),
         schema_url: schema_url.to_owned(),
-        attributes: normalize_attrs(&s.attributes, false, &mut dummy),
+        attributes: normalize_attrs(&s.attributes, false, None),
         dropped_attributes_count: s.dropped_attributes_count,
     }
 }
@@ -698,7 +731,6 @@ fn temporality_name(t: i32) -> String {
 }
 
 fn normalize_span(sp: &Span, ids: &mut IdRelabeler) -> NormalizedSpan {
-    let mut dummy = false;
     let trace_id = ids.relabel_trace_id(&sp.trace_id);
     let span_id = ids.relabel_span_id(&sp.span_id);
     let parent_span_id = ids.relabel_span_id(&sp.parent_span_id);
@@ -706,7 +738,7 @@ fn normalize_span(sp: &Span, ids: &mut IdRelabeler) -> NormalizedSpan {
         .events
         .iter()
         .map(|ev: &SpanEvent| {
-            let mut attrs = normalize_attrs(&ev.attributes, false, &mut dummy);
+            let mut attrs = normalize_attrs(&ev.attributes, false, None);
             normalize_span_event_attrs(&mut attrs);
             NormalizedSpanEvent {
                 name: ev.name.clone(),
@@ -725,7 +757,7 @@ fn normalize_span(sp: &Span, ids: &mut IdRelabeler) -> NormalizedSpan {
             span_id: ids.relabel_span_id(&lk.span_id),
             trace_state: lk.trace_state.clone(),
             flags: lk.flags,
-            attributes: normalize_attrs(&lk.attributes, false, &mut dummy),
+            attributes: normalize_attrs(&lk.attributes, false, None),
             dropped_attributes_count: lk.dropped_attributes_count,
         })
         .collect();
@@ -744,7 +776,7 @@ fn normalize_span(sp: &Span, ids: &mut IdRelabeler) -> NormalizedSpan {
         kind: span_kind_name(sp.kind),
         start_time: TimestampRepr::from_raw(sp.start_time_unix_nano),
         end_time: TimestampRepr::from_raw(sp.end_time_unix_nano),
-        attributes: normalize_attrs(&sp.attributes, false, &mut dummy),
+        attributes: normalize_attrs(&sp.attributes, false, None),
         dropped_attributes_count: sp.dropped_attributes_count,
         events,
         dropped_events_count: sp.dropped_events_count,
@@ -758,14 +790,13 @@ fn normalize_span(sp: &Span, ids: &mut IdRelabeler) -> NormalizedSpan {
 }
 
 fn normalize_exemplar(ex: &Exemplar, ids: &mut IdRelabeler) -> NormalizedExemplar {
-    let mut dummy = false;
     let value = match ex.value.as_ref() {
         Some(ExemplarVal::AsInt(v)) => NormalizedNumber::Int(*v),
         Some(ExemplarVal::AsDouble(v)) => NormalizedNumber::Double(*v),
         None => NormalizedNumber::None,
     };
     NormalizedExemplar {
-        filtered_attributes: normalize_attrs(&ex.filtered_attributes, false, &mut dummy),
+        filtered_attributes: normalize_attrs(&ex.filtered_attributes, false, None),
         time: TimestampRepr::from_raw(ex.time_unix_nano),
         value,
         trace_id: ids.relabel_trace_id(&ex.trace_id),
@@ -797,7 +828,6 @@ fn attrs_sort_key(attrs: &[NormalizedAttr]) -> String {
 }
 
 fn normalize_number_dp(dp: &NumberDataPoint, ids: &mut IdRelabeler) -> NormalizedNumberDataPoint {
-    let mut dummy = false;
     let value = match dp.value.as_ref() {
         Some(NumberVal::AsInt(v)) => NormalizedNumber::Int(*v),
         Some(NumberVal::AsDouble(v)) => NormalizedNumber::Double(*v),
@@ -810,7 +840,7 @@ fn normalize_number_dp(dp: &NumberDataPoint, ids: &mut IdRelabeler) -> Normalize
         .collect();
     sort_exemplars(&mut exemplars);
     NormalizedNumberDataPoint {
-        attributes: normalize_attrs(&dp.attributes, false, &mut dummy),
+        attributes: normalize_attrs(&dp.attributes, false, None),
         start_time: TimestampRepr::from_raw(dp.start_time_unix_nano),
         time: TimestampRepr::from_raw(dp.time_unix_nano),
         value,
@@ -824,7 +854,6 @@ fn normalize_hist_dp(
     dp: &HistogramDataPoint,
     ids: &mut IdRelabeler,
 ) -> NormalizedHistogramDataPoint {
-    let mut dummy = false;
     let mut exemplars: Vec<NormalizedExemplar> = dp
         .exemplars
         .iter()
@@ -832,7 +861,7 @@ fn normalize_hist_dp(
         .collect();
     sort_exemplars(&mut exemplars);
     NormalizedHistogramDataPoint {
-        attributes: normalize_attrs(&dp.attributes, false, &mut dummy),
+        attributes: normalize_attrs(&dp.attributes, false, None),
         start_time: TimestampRepr::from_raw(dp.start_time_unix_nano),
         time: TimestampRepr::from_raw(dp.time_unix_nano),
         count: dp.count,
@@ -851,7 +880,6 @@ fn normalize_exp_hist_dp(
     dp: &ExponentialHistogramDataPoint,
     ids: &mut IdRelabeler,
 ) -> NormalizedExpHistogramDataPoint {
-    let mut dummy = false;
     let mut exemplars: Vec<NormalizedExemplar> = dp
         .exemplars
         .iter()
@@ -875,7 +903,7 @@ fn normalize_exp_hist_dp(
         })
         .unwrap_or_default();
     NormalizedExpHistogramDataPoint {
-        attributes: normalize_attrs(&dp.attributes, false, &mut dummy),
+        attributes: normalize_attrs(&dp.attributes, false, None),
         start_time: TimestampRepr::from_raw(dp.start_time_unix_nano),
         time: TimestampRepr::from_raw(dp.time_unix_nano),
         count: dp.count,
@@ -894,9 +922,8 @@ fn normalize_exp_hist_dp(
 }
 
 fn normalize_summary_dp(dp: &SummaryDataPoint) -> NormalizedSummaryDataPoint {
-    let mut dummy = false;
     NormalizedSummaryDataPoint {
-        attributes: normalize_attrs(&dp.attributes, false, &mut dummy),
+        attributes: normalize_attrs(&dp.attributes, false, None),
         start_time: TimestampRepr::from_raw(dp.start_time_unix_nano),
         time: TimestampRepr::from_raw(dp.time_unix_nano),
         count: dp.count,
@@ -1059,7 +1086,7 @@ fn merge_single_cycle_metric(
 fn normalize_metrics_slice(
     reqs: &[ExportMetricsServiceRequest],
     ids: &mut IdRelabeler,
-    had_sdk_attrs: &mut bool,
+    mut sdk_resource_attrs: Option<&mut Vec<StrippedSdkResourceAttrs>>,
     preserve_exemplars: bool,
 ) -> Vec<NormalizedResourceMetrics> {
     // Merge by (Resource identity, Scope identity).
@@ -1070,16 +1097,18 @@ fn normalize_metrics_slice(
 
     for req in reqs {
         for rm in &req.resource_metrics {
-            let nres = normalize_resource(rm.resource.as_ref(), &rm.schema_url, had_sdk_attrs);
+            let (nres, stripped_sdk) = normalize_resource(rm.resource.as_ref(), &rm.schema_url);
+            let mut emitted_any = false;
             let res_key = nres.identity_key();
-            let (_, scopes) = by_res
-                .entry(res_key)
-                .or_insert_with(|| (nres, BTreeMap::new()));
             for sm in &rm.scope_metrics {
                 let nscope = normalize_scope(sm.scope.as_ref(), &sm.schema_url);
-                if is_sdk_self_telemetry_scope(&nscope.name) {
+                if is_sdk_self_telemetry_scope(&nscope.name) || sm.metrics.is_empty() {
                     continue;
                 }
+                emitted_any = true;
+                let (_, scopes) = by_res
+                    .entry(res_key.clone())
+                    .or_insert_with(|| (nres.clone(), BTreeMap::new()));
                 let scope_key = nscope.identity_key();
                 let (_, metrics_map) = scopes
                     .entry(scope_key)
@@ -1093,6 +1122,9 @@ fn normalize_metrics_slice(
                         metrics_map.insert(name, nm);
                     }
                 }
+            }
+            if emitted_any && let Some(ref mut list) = sdk_resource_attrs {
+                list.push(stripped_sdk);
             }
         }
     }
@@ -1115,7 +1147,6 @@ fn normalize_metrics_slice(
 }
 
 fn normalize_log(rec: &LogRecord, ids: &mut IdRelabeler) -> NormalizedLogRecord {
-    let mut dummy = false;
     NormalizedLogRecord {
         time: TimestampRepr::from_raw(rec.time_unix_nano),
         observed_time: TimestampRepr::from_raw(rec.observed_time_unix_nano),
@@ -1126,7 +1157,7 @@ fn normalize_log(rec: &LogRecord, ids: &mut IdRelabeler) -> NormalizedLogRecord 
         span_id: ids.relabel_span_id(&rec.span_id),
         flags: rec.flags,
         body: normalize_any_value(rec.body.as_ref()),
-        attributes: normalize_attrs(&rec.attributes, false, &mut dummy),
+        attributes: normalize_attrs(&rec.attributes, false, None),
         dropped_attributes_count: rec.dropped_attributes_count,
         raw_time_unix_nano: rec.time_unix_nano,
         raw_observed_time_unix_nano: rec.observed_time_unix_nano,
@@ -1138,27 +1169,25 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
     let mut ids = IdRelabeler::default();
     ids.seed_from_spans(captured);
 
-    let mut had_sdk_resource_attrs = false;
+    let mut sdk_resource_attrs: Vec<StrippedSdkResourceAttrs> = Vec::new();
 
     // 1. Traces: merge by (Resource, Scope) and canonically sort spans.
     let mut traces_by_res: ResourceGroupMap<Vec<NormalizedSpan>> = BTreeMap::new();
 
     for req in &captured.traces {
         for rs in &req.resource_spans {
-            let nres = normalize_resource(
-                rs.resource.as_ref(),
-                &rs.schema_url,
-                &mut had_sdk_resource_attrs,
-            );
+            let (nres, stripped_sdk) = normalize_resource(rs.resource.as_ref(), &rs.schema_url);
+            let mut emitted_any = false;
             let res_key = nres.identity_key();
-            let (_, scopes) = traces_by_res
-                .entry(res_key)
-                .or_insert_with(|| (nres, BTreeMap::new()));
             for ss in &rs.scope_spans {
                 let nscope = normalize_scope(ss.scope.as_ref(), &ss.schema_url);
-                if is_sdk_self_telemetry_scope(&nscope.name) {
+                if is_sdk_self_telemetry_scope(&nscope.name) || ss.spans.is_empty() {
                     continue;
                 }
+                emitted_any = true;
+                let (_, scopes) = traces_by_res
+                    .entry(res_key.clone())
+                    .or_insert_with(|| (nres.clone(), BTreeMap::new()));
                 let scope_key = nscope.identity_key();
                 let (_, spans) = scopes
                     .entry(scope_key)
@@ -1166,6 +1195,9 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
                 for sp in &ss.spans {
                     spans.push(normalize_span(sp, &mut ids));
                 }
+            }
+            if emitted_any {
+                sdk_resource_attrs.push(stripped_sdk);
             }
         }
     }
@@ -1197,21 +1229,14 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
     let metrics = normalize_metrics_slice(
         &captured.metrics,
         &mut ids,
-        &mut had_sdk_resource_attrs,
+        Some(&mut sdk_resource_attrs),
         !multi_cycle,
     );
     let metric_cycles = if multi_cycle {
         captured
             .metrics
             .iter()
-            .map(|req| {
-                normalize_metrics_slice(
-                    std::slice::from_ref(req),
-                    &mut ids,
-                    &mut had_sdk_resource_attrs,
-                    false,
-                )
-            })
+            .map(|req| normalize_metrics_slice(std::slice::from_ref(req), &mut ids, None, false))
             .filter(|cycle| !cycle.is_empty())
             .collect()
     } else {
@@ -1223,20 +1248,18 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
 
     for req in &captured.logs {
         for rl in &req.resource_logs {
-            let nres = normalize_resource(
-                rl.resource.as_ref(),
-                &rl.schema_url,
-                &mut had_sdk_resource_attrs,
-            );
+            let (nres, stripped_sdk) = normalize_resource(rl.resource.as_ref(), &rl.schema_url);
+            let mut emitted_any = false;
             let res_key = nres.identity_key();
-            let (_, scopes) = logs_by_res
-                .entry(res_key)
-                .or_insert_with(|| (nres, BTreeMap::new()));
             for sl in &rl.scope_logs {
                 let nscope = normalize_scope(sl.scope.as_ref(), &sl.schema_url);
-                if is_sdk_self_telemetry_scope(&nscope.name) {
+                if is_sdk_self_telemetry_scope(&nscope.name) || sl.log_records.is_empty() {
                     continue;
                 }
+                emitted_any = true;
+                let (_, scopes) = logs_by_res
+                    .entry(res_key.clone())
+                    .or_insert_with(|| (nres.clone(), BTreeMap::new()));
                 let scope_key = nscope.identity_key();
                 let (_, records) = scopes
                     .entry(scope_key)
@@ -1244,6 +1267,9 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
                 for rec in &sl.log_records {
                     records.push(normalize_log(rec, &mut ids));
                 }
+            }
+            if emitted_any {
+                sdk_resource_attrs.push(stripped_sdk);
             }
         }
     }
@@ -1272,11 +1298,17 @@ pub fn normalize(captured: &CapturedTelemetry, multi_cycle: bool) -> NormalizedT
         .filter(|rl| !rl.scope_logs.is_empty())
         .collect();
 
+    let had_sdk_resource_attrs = !sdk_resource_attrs.is_empty()
+        && sdk_resource_attrs
+            .iter()
+            .all(StrippedSdkResourceAttrs::is_complete);
+
     NormalizedTelemetry {
         traces,
         metrics,
         metric_cycles,
         logs,
+        sdk_resource_attrs,
         had_sdk_resource_attrs,
     }
 }
@@ -1315,6 +1347,8 @@ mod tests {
                     resource: Some(Resource {
                         attributes: vec![
                             kv_str("telemetry.sdk.name", "opentelemetry"),
+                            kv_str("telemetry.sdk.language", "rust"),
+                            kv_str("telemetry.sdk.version", "0.33.1"),
                             kv_str("service.name", "conformance-svc"),
                             kv_str("z.key", "z"),
                             kv_str("a.key", "a"),
@@ -1359,7 +1393,12 @@ mod tests {
             logs: vec![ExportLogsServiceRequest {
                 resource_logs: vec![ResourceLogs {
                     resource: Some(Resource {
-                        attributes: vec![kv_str("service.name", "conformance-svc")],
+                        attributes: vec![
+                            kv_str("telemetry.sdk.name", "opentelemetry"),
+                            kv_str("telemetry.sdk.language", "rust"),
+                            kv_str("telemetry.sdk.version", "0.33.1"),
+                            kv_str("service.name", "conformance-svc"),
+                        ],
                         ..Default::default()
                     }),
                     scope_logs: vec![ScopeLogs {
@@ -1590,5 +1629,115 @@ mod tests {
         };
         assert!(data_points[0].exemplars.is_empty());
         assert_eq!(multi.metric_cycles.len(), 2);
+    }
+
+    #[test]
+    fn normalizer_tracks_strict_sdk_resource_attrs_and_ignores_self_telemetry() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+            metric::Data as MetricData, number_data_point::Value as NumberVal,
+        };
+
+        let make_metric_envelope = |scope: &str, attrs: Vec<KeyValue>| ResourceMetrics {
+            resource: Some(Resource {
+                attributes: attrs,
+                ..Default::default()
+            }),
+            scope_metrics: vec![ScopeMetrics {
+                scope: Some(InstrumentationScope {
+                    name: scope.to_owned(),
+                    ..Default::default()
+                }),
+                metrics: vec![Metric {
+                    name: "m".to_owned(),
+                    data: Some(MetricData::Gauge(Gauge {
+                        data_points: vec![NumberDataPoint {
+                            value: Some(NumberVal::AsInt(1)),
+                            ..Default::default()
+                        }],
+                    })),
+                    ..Default::default()
+                }],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        };
+
+        // 1. Complete telemetry.sdk.* alongside an ignored io.opentelemetry.sdk.* envelope
+        let complete = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![ExportMetricsServiceRequest {
+                resource_metrics: vec![
+                    make_metric_envelope(
+                        "conformance.test",
+                        vec![
+                            kv_str("service.name", "svc"),
+                            kv_str("telemetry.sdk.name", "otlp-mmap"),
+                            kv_str("telemetry.sdk.language", "rust"),
+                            kv_str("telemetry.sdk.version", "0.2.0"),
+                        ],
+                    ),
+                    // Self-telemetry without telemetry.sdk.* must be dropped and ignored.
+                    make_metric_envelope(
+                        "io.opentelemetry.sdk.metrics",
+                        vec![kv_str("service.name", "svc")],
+                    ),
+                ],
+            }],
+        };
+        let norm = normalize(&complete, true);
+        assert!(norm.had_sdk_resource_attrs);
+        assert_eq!(norm.sdk_resource_attrs.len(), 1);
+        assert_eq!(
+            norm.sdk_resource_attrs[0],
+            StrippedSdkResourceAttrs {
+                name: Some("otlp-mmap".to_owned()),
+                language: Some("rust".to_owned()),
+                version: Some("0.2.0".to_owned()),
+            }
+        );
+
+        // 2. Missing telemetry.sdk.version -> had_sdk_resource_attrs == false
+        let partial = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![ExportMetricsServiceRequest {
+                resource_metrics: vec![make_metric_envelope(
+                    "conformance.test",
+                    vec![
+                        kv_str("telemetry.sdk.name", "otlp-mmap"),
+                        kv_str("telemetry.sdk.language", "go"),
+                    ],
+                )],
+            }],
+        };
+        let norm_partial = normalize(&partial, false);
+        assert!(!norm_partial.had_sdk_resource_attrs);
+        assert_eq!(norm_partial.sdk_resource_attrs.len(), 1);
+        assert_eq!(norm_partial.sdk_resource_attrs[0].version, None);
+
+        // 3. Empty version string -> had_sdk_resource_attrs == false
+        let empty_val = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![ExportMetricsServiceRequest {
+                resource_metrics: vec![make_metric_envelope(
+                    "conformance.test",
+                    vec![
+                        kv_str("telemetry.sdk.name", "otlp-mmap"),
+                        kv_str("telemetry.sdk.language", "go"),
+                        kv_str("telemetry.sdk.version", ""),
+                    ],
+                )],
+            }],
+        };
+        assert!(!normalize(&empty_val, false).had_sdk_resource_attrs);
+
+        // 4. Empty telemetry -> empty vec and false
+        let empty_cap = CapturedTelemetry::default();
+        let norm_empty = normalize(&empty_cap, false);
+        assert!(norm_empty.sdk_resource_attrs.is_empty());
+        assert!(!norm_empty.had_sdk_resource_attrs);
     }
 }

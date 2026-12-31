@@ -296,6 +296,24 @@ quirks:
       candidate_equals: "8"
       candidate_must_be_positive_uint: true
 
+  - id: go-f4-sum-reservoir-size
+    language: go
+    classification: spec_optional_or_should
+    scenarios: ["F4"]
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
+    explanation: >-
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Go OTel SDK v1.48.0 sizes Sum reservoirs
+      to runtime.NumCPU() (retaining up to 5 exemplars on Cycle 0), whereas otlp-mmap-collector
+      currently chooses a fixed bounded capacity of 2.
+    match:
+      categories: [exemplar_mismatch]
+      path_contains: "metric_cycles[0][0].scope[conformance.f4@].metric[f4.counter].dp["
+      path_suffixes: [".exemplars.len"]
+      candidate_equals: "2"
+      candidate_must_be_positive_uint: true
+
   - id: go-f4-cumulative-exemplar-reset
     language: go
     classification: spec_optional_or_should
@@ -583,6 +601,26 @@ quirks:
       candidate_equals: "8"
       candidate_must_be_positive_uint: true
 
+  - id: nodejs-f4-sum-exemplars
+    language: nodejs
+    classification: spec_optional_or_should
+    scenarios: ["F4"]
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default TraceBased Sum exemplars)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
+    explanation: >-
+      OTel Metrics SDK states the default ExemplarFilter SHOULD be TraceBased and
+      SimpleFixedSizeExemplarReservoir MAY size to NumCPU or SHOULD default to 1;
+      @opentelemetry/sdk-metrics omits exemplars by default (0 on Cycle 0), whereas
+      otlp-mmap-collector currently populates its bounded Sum reservoir (capacity 2) before
+      resetting to 0 on Cycle 1.
+    match:
+      categories: [exemplar_mismatch]
+      path_contains: "metric_cycles[0][0].scope[conformance.f4@].metric[f4.counter].dp["
+      path_suffixes: [".exemplars.len"]
+      baseline_equals: "0"
+      candidate_equals: "2"
+      candidate_must_be_positive_uint: true
+
   - id: nodejs-h1-otap-exemplars
     language: nodejs
     classification: spec_optional_or_should
@@ -756,6 +794,23 @@ quirks:
       baseline_equals: "NormalizedExpBuckets { offset: 0, bucket_counts: [0] }"
       candidate_equals: "NormalizedExpBuckets { offset: 0, bucket_counts: [] }"
 
+  - id: python-d2-exp-hist-trailing-zeros
+    language: python
+    classification: spec_optional_or_should
+    scenarios: ["D2"]
+    spec_reference: "OTLP Metrics Proto — ExponentialHistogramDataPoint.Buckets trailing zeros"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/metrics/v1/metrics.proto"
+    explanation: >-
+      OTLP ExponentialHistogramDataPoint.Buckets allows equivalent contiguous bucket_counts
+      encodings with or without trailing zeros; Python OTel SDK 1.46.1 pads positive bucket_counts
+      with trailing zeros on Cycle 0 of D2, whereas otlp-mmap-collector trims trailing zero buckets.
+    match:
+      categories: [value_mismatch]
+      path_contains: "metric_cycles[0][0].scope[conformance.d2@].metric[d2.exp_hist].exp_hist["
+      path_suffixes: [".positive"]
+      baseline_contains: "offset: -1, bucket_counts: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0"
+      candidate_equals: "NormalizedExpBuckets { offset: -1, bucket_counts: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }"
+
   - id: python-e4-hist-as-sum-monotonic
     language: python
     classification: upstream_sdk_spec_violation
@@ -825,6 +880,25 @@ quirks:
       path_suffixes: [".exemplars.len"]
       baseline_equals: "20"
       candidate_equals: "8"
+      candidate_must_be_positive_uint: true
+
+  - id: python-f4-sum-reservoir-size
+    language: python
+    classification: spec_optional_or_should
+    scenarios: ["F4"]
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
+    explanation: >-
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Python OTel SDK 1.46.1 uses size 1 for Sum
+      reservoirs (1 exemplar on Cycle 0), whereas otlp-mmap-collector currently chooses a fixed
+      bounded capacity of 2 before resetting to 0 on Cycle 1.
+    match:
+      categories: [exemplar_mismatch]
+      path_contains: "metric_cycles[0][0].scope[conformance.f4@].metric[f4.counter].dp["
+      path_suffixes: [".exemplars.len"]
+      baseline_equals: "1"
+      candidate_equals: "2"
       candidate_must_be_positive_uint: true
 
   # ===========================================================================
@@ -936,6 +1010,24 @@ quirks:
       path_contains: "metric[f3.exp_hist].exp_hist["
       path_suffixes: [".exemplars.len"]
       candidate_equals: "8"
+      candidate_must_be_positive_uint: true
+
+  - id: java-f4-sum-reservoir-size
+    language: java
+    classification: spec_optional_or_should
+    scenarios: ["F4"]
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Default size)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
+    explanation: >-
+      OTel Metrics SDK specifies SimpleFixedSizeExemplarReservoir MAY default to the number of
+      concurrent threads/CPUs or SHOULD otherwise use 1; Java OTel SDK 1.67.0 sizes Sum reservoirs
+      to availableProcessors(), whereas otlp-mmap-collector currently chooses a fixed bounded
+      capacity of 2 on Cycle 0 before resetting to 0 on Cycle 1.
+    match:
+      categories: [exemplar_mismatch]
+      path_contains: "metric_cycles[0][0].scope[conformance.f4@].metric[f4.counter].dp["
+      path_suffixes: [".exemplars.len"]
+      candidate_equals: "2"
       candidate_must_be_positive_uint: true
 
   # ===========================================================================
@@ -1273,6 +1365,25 @@ quirks:
       path_suffixes: [".exemplars.len"]
       baseline_equals: "0"
       candidate_equals: "8"
+
+  - id: rust-f4-sum-reservoir
+    language: rust
+    classification: spec_optional_or_should
+    scenarios: ["F4"]
+    spec_reference: "OTel Metrics SDK — SimpleFixedSizeExemplarReservoir (Sum reservoir)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#simplefixedsizeexemplarreservoir"
+    explanation: >-
+      OTel Metrics SDK states SimpleFixedSizeExemplarReservoir MAY size to NumCPU or SHOULD default
+      to 1; opentelemetry_sdk 0.33.1 hardcodes exemplars: vec![] (0 exemplars on Cycle 0), whereas
+      otlp-mmap-collector currently populates its bounded Sum reservoir (capacity 2) before
+      resetting to 0 on Cycle 1.
+    match:
+      categories: [exemplar_mismatch]
+      path_contains: "metric_cycles[0][0].scope[conformance.f4@].metric[f4.counter].dp["
+      path_suffixes: [".exemplars.len"]
+      baseline_equals: "0"
+      candidate_equals: "2"
+      candidate_must_be_positive_uint: true
 
   - id: rust-g4-log-attr-len-k1
     language: rust
