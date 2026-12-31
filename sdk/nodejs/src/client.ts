@@ -1,3 +1,4 @@
+import { diag } from '@opentelemetry/api';
 import {
   native,
   type NativeMmapWriter,
@@ -119,8 +120,8 @@ export class OtlpMmapClient {
         if (!this.closed) {
           try {
             this.writer.flushMetrics();
-          } catch {
-            // OTel no-throw guarantee
+          } catch (err) {
+            diag.error('otlp-mmap: background metrics flush failed', err);
           }
         }
       }, flushMs);
@@ -134,8 +135,8 @@ export class OtlpMmapClient {
         if (!this.closed) {
           try {
             this.writer.updateHeartbeat();
-          } catch {
-            // OTel no-throw guarantee
+          } catch (err) {
+            diag.error('otlp-mmap: heartbeat update failed', err);
           }
         }
       }, heartbeatMs);
@@ -149,8 +150,10 @@ export class OtlpMmapClient {
   recordDrop(laneIdx: number, payloadBytes = 0): void {
     try {
       this.writer.recordDrop(laneIdx, payloadBytes);
-    } catch {
-      // Ignore if writer is already closed
+    } catch (err) {
+      if (!this.closed) {
+        diag.debug('otlp-mmap: failed to record drop counter', err);
+      }
     }
   }
 
@@ -346,8 +349,8 @@ export class OtlpMmapClient {
     if (this.observableTimer === null && this.observableIntervalMs > 0 && !this.closed) {
       this.observableTimer = setInterval(() => {
         if (!this.closed) {
-          void this.collectObservables().catch(() => {
-            // Prevent unhandled promise rejection in timer (N-11)
+          void this.collectObservables().catch((err) => {
+            diag.error('otlp-mmap: observable collection timer failed', err);
           });
         }
       }, this.observableIntervalMs);
@@ -360,8 +363,8 @@ export class OtlpMmapClient {
     for (const fn of this.observableCollectors) {
       try {
         await fn();
-      } catch {
-        // OTel no-throw guarantee: isolate failing observable collector (N-11)
+      } catch (err) {
+        diag.error('otlp-mmap: observable collector failed', err);
       }
     }
   }

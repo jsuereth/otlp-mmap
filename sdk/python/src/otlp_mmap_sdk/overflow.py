@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Literal, Mapping
+
+logger = logging.getLogger(__name__)
 
 OverflowMode = Literal["drop", "block_timeout", "block"]
 OverflowProfile = Literal["production", "critical"]
@@ -122,7 +125,7 @@ class OverflowConfig:
         dead_collector_ms = cfg.dead_collector_ms
 
         raw_profile = source.get("OTLP_MMAP_OVERFLOW_PROFILE")
-        if raw_profile:
+        if raw_profile and raw_profile.strip():
             norm = raw_profile.strip().lower()
             if norm in ("production", "prod"):
                 p = cls.production()
@@ -130,34 +133,73 @@ class OverflowConfig:
             elif norm == "critical":
                 p = cls.critical()
                 metrics, traces, logs = p.metrics, p.traces, p.logs
+            else:
+                logger.warning(
+                    "Ignoring unknown OTLP_MMAP_OVERFLOW_PROFILE value: %r",
+                    raw_profile,
+                )
 
-        raw_global = _parse_mode(source.get("OTLP_MMAP_OVERFLOW_POLICY"))
-        if raw_global is not None:
-            metrics = traces = logs = raw_global
+        raw_global_str = source.get("OTLP_MMAP_OVERFLOW_POLICY")
+        if raw_global_str and raw_global_str.strip():
+            raw_global = _parse_mode(raw_global_str)
+            if raw_global is not None:
+                metrics = traces = logs = raw_global
+            else:
+                logger.warning(
+                    "Ignoring unknown OTLP_MMAP_OVERFLOW_POLICY value: %r",
+                    raw_global_str,
+                )
 
-        m_pol = _parse_mode(source.get("OTLP_MMAP_METRICS_OVERFLOW_POLICY"))
-        if m_pol is not None:
-            metrics = m_pol
-        t_pol = _parse_mode(source.get("OTLP_MMAP_TRACES_OVERFLOW_POLICY"))
-        if t_pol is not None:
-            traces = t_pol
-        l_pol = _parse_mode(source.get("OTLP_MMAP_LOGS_OVERFLOW_POLICY"))
-        if l_pol is not None:
-            logs = l_pol
+        raw_m = source.get("OTLP_MMAP_METRICS_OVERFLOW_POLICY")
+        if raw_m and raw_m.strip():
+            m_pol = _parse_mode(raw_m)
+            if m_pol is not None:
+                metrics = m_pol
+            else:
+                logger.warning(
+                    "Ignoring unknown OTLP_MMAP_METRICS_OVERFLOW_POLICY value: %r",
+                    raw_m,
+                )
+        raw_t = source.get("OTLP_MMAP_TRACES_OVERFLOW_POLICY")
+        if raw_t and raw_t.strip():
+            t_pol = _parse_mode(raw_t)
+            if t_pol is not None:
+                traces = t_pol
+            else:
+                logger.warning(
+                    "Ignoring unknown OTLP_MMAP_TRACES_OVERFLOW_POLICY value: %r",
+                    raw_t,
+                )
+        raw_l = source.get("OTLP_MMAP_LOGS_OVERFLOW_POLICY")
+        if raw_l and raw_l.strip():
+            l_pol = _parse_mode(raw_l)
+            if l_pol is not None:
+                logs = l_pol
+            else:
+                logger.warning(
+                    "Ignoring unknown OTLP_MMAP_LOGS_OVERFLOW_POLICY value: %r",
+                    raw_l,
+                )
 
         raw_timeout = source.get("OTLP_MMAP_OVERFLOW_TIMEOUT_MS")
         if raw_timeout and raw_timeout.strip():
             try:
                 timeout_ms = int(raw_timeout.strip())
             except ValueError:
-                pass
+                logger.warning(
+                    "Ignoring invalid OTLP_MMAP_OVERFLOW_TIMEOUT_MS value: %r",
+                    raw_timeout,
+                )
 
         raw_dead = source.get("OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS")
         if raw_dead and raw_dead.strip():
             try:
                 dead_collector_ms = int(raw_dead.strip())
             except ValueError:
-                pass
+                logger.warning(
+                    "Ignoring invalid OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS value: %r",
+                    raw_dead,
+                )
 
         return cls(
             metrics=metrics,

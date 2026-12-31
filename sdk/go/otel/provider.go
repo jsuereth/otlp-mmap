@@ -4,11 +4,14 @@ package otel
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	otelapi "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/metric"
@@ -16,6 +19,17 @@ import (
 
 	"github.com/jsuereth/otlp-mmap/sdk/go/mmap"
 )
+
+// handleWriteError routes unexpected non-saturation transport/codec errors to
+// go.opentelemetry.io/otel's user-configurable error handler without spamming
+// during normal ring saturation (mmap.ErrRingFull) or benign shutdown races
+// (mmap.ErrClosed).
+func handleWriteError(err error) {
+	if err == nil || errors.Is(err, mmap.ErrRingFull) || errors.Is(err, mmap.ErrClosed) {
+		return
+	}
+	otelapi.Handle(err)
+}
 
 // Option configures a Provider created via NewProvider.
 type Option func(*providerOptions)
@@ -178,9 +192,18 @@ func (p *Provider) internScope(name, version, schemaURL string, attrs attribute.
 	}
 
 	dict := p.writer.Dict()
-	nameRef, _ := dict.InternString(name)
-	verRef, _ := dict.InternString(version)
-	schemaRef, _ := dict.InternString(schemaURL)
+	nameRef, err := dict.InternString(name)
+	if err != nil {
+		handleWriteError(fmt.Errorf("otlp-mmap: intern scope name %q: %w", name, err))
+	}
+	verRef, err := dict.InternString(version)
+	if err != nil {
+		handleWriteError(fmt.Errorf("otlp-mmap: intern scope version %q: %w", version, err))
+	}
+	schemaRef, err := dict.InternString(schemaURL)
+	if err != nil {
+		handleWriteError(fmt.Errorf("otlp-mmap: intern scope schema_url %q: %w", schemaURL, err))
+	}
 	scopeAttrs, dropped := convertAttrSetWithDrops(dict, attrs)
 	ref, err := dict.WriteScope(mmap.ScopeEntry{
 		ResourceRef:            p.resourceRef,
@@ -191,6 +214,7 @@ func (p *Provider) internScope(name, version, schemaURL string, attrs attribute.
 		Attributes:             scopeAttrs,
 	})
 	if err != nil {
+		handleWriteError(fmt.Errorf("otlp-mmap: write scope %q: %w", name, err))
 		return 0
 	}
 	if len(p.scopes) < maxScopeCache {

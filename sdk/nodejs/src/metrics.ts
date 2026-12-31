@@ -1,5 +1,6 @@
 import {
   context as otelContext,
+  diag,
   ROOT_CONTEXT,
   trace as otelTrace,
   ValueType,
@@ -194,7 +195,11 @@ class MetricRecorder {
                 attrSetRef = this.client.writer.internAttributeSet(
                   attributes as Record<string, unknown>,
                 );
-              } catch {
+              } catch (err) {
+                diag.debug(
+                  'otlp-mmap: failed to intern metric attribute set; falling back to inline attributes',
+                  err,
+                );
                 attrSetRef = 0;
               }
               if (attrSetRef !== 0) {
@@ -282,8 +287,9 @@ class MetricRecorder {
         exemplar,
         attributes: attributes as Record<string, unknown>,
       });
-    } catch {
+    } catch (err) {
       // OTel no-throw guarantee: drop cleanly and increment drop counter (N-07)
+      diag.error('otlp-mmap: failed to record metric measurement', err);
       this.client.recordDrop(0);
     }
   }
@@ -391,8 +397,9 @@ class MmapObservable<T extends Attributes = Attributes>
         this.lastValues.set(key, normalized);
       }
       this.recorder.record(delta, attributes);
-    } catch {
+    } catch (err) {
       // OTel no-throw guarantee: drop cleanly on malformed attributes/getters (N-07)
+      diag.error('otlp-mmap: failed to observe async metric value', err);
       this.recorder.recordDrop();
     }
   }
@@ -407,8 +414,9 @@ class MmapObservable<T extends Attributes = Attributes>
     for (const cb of this.callbacks) {
       try {
         await cb(result);
-      } catch {
+      } catch (err) {
         // OTel no-throw guarantee: isolate failing observable callback (N-11)
+        diag.error('otlp-mmap: observable metric callback failed', err);
       }
     }
   }
@@ -593,8 +601,9 @@ export class MmapMeter implements Meter {
       };
       try {
         await cb(batchResult);
-      } catch {
+      } catch (err) {
         // OTel no-throw guarantee: isolate failing batch callback (N-11)
+        diag.error('otlp-mmap: batch observable metric callback failed', err);
       }
     }
   }

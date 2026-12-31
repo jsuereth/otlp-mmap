@@ -16,6 +16,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * OpenTelemetry Resource SDK defaults and environment variable resolution
@@ -23,6 +25,8 @@ import java.util.function.Function;
  * and {@code OTEL_SERVICE_NAME}).
  */
 final class ResourceDefaults {
+
+    private static final Logger LOG = Logger.getLogger(ResourceDefaults.class.getName());
 
     static final String TELEMETRY_SDK_NAME = "otlp-mmap";
     static final String TELEMETRY_SDK_LANGUAGE = "java";
@@ -43,8 +47,8 @@ final class ResourceDefaults {
                     return propVer.trim();
                 }
             }
-        } catch (IOException ignored) {
-            // Fall through to JAR manifest metadata.
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "Unable to read version.properties; falling back to JAR manifest", e);
         }
         Package pkg = MmapOpenTelemetry.class.getPackage();
         if (pkg != null) {
@@ -156,19 +160,23 @@ final class ResourceDefaults {
             }
             int eq = entry.indexOf('=');
             if (eq <= 0) {
+                LOG.log(Level.WARNING, "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry: {0}", entry);
                 continue;
             }
             String rawKey = entry.substring(0, eq).trim();
             if (rawKey.isEmpty()) {
+                LOG.log(Level.WARNING, "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (empty key): {0}", entry);
                 continue;
             }
             String rawVal = entry.substring(eq + 1).trim();
             String key = percentDecode(rawKey);
             if (key == null || key.isEmpty()) {
+                LOG.log(Level.WARNING, "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (invalid key encoding): {0}", entry);
                 continue;
             }
             String val = percentDecode(rawVal);
             if (val == null) {
+                LOG.log(Level.WARNING, "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (invalid value encoding): {0}", entry);
                 continue;
             }
             out.put(key, val);

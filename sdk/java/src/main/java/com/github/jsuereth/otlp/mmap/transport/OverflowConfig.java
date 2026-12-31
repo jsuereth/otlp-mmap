@@ -2,6 +2,8 @@ package com.github.jsuereth.otlp.mmap.transport;
 
 import java.util.Locale;
 import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 
@@ -10,6 +12,8 @@ import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
  * (ADR-010, ADR-015 / Spec Sections 10.3–10.4).
  */
 public final class OverflowConfig {
+
+    private static final Logger LOG = Logger.getLogger(OverflowConfig.class.getName());
 
     public enum OverflowMode {
         /** Immediate non-blocking drop-newest / tail-drop (0 ns stall). */
@@ -114,13 +118,18 @@ public final class OverflowConfig {
 
     public static OverflowConfig fromEnv(Function<String, String> getenv) {
         Builder b = builder();
-        OverflowProfile profile = OverflowProfile.parse(getenv.apply("OTLP_MMAP_OVERFLOW_PROFILE"));
-        if (profile == OverflowProfile.CRITICAL) {
-            b.allLanes(OverflowMode.BLOCK);
-        } else if (profile == OverflowProfile.PRODUCTION) {
-            b.metricsMode(OverflowMode.BLOCK_TIMEOUT)
-                    .tracesMode(OverflowMode.BLOCK_TIMEOUT)
-                    .logsMode(OverflowMode.DROP);
+        String rawProfile = getenv.apply("OTLP_MMAP_OVERFLOW_PROFILE");
+        if (rawProfile != null && !rawProfile.isBlank()) {
+            OverflowProfile profile = OverflowProfile.parse(rawProfile);
+            if (profile == OverflowProfile.CRITICAL) {
+                b.allLanes(OverflowMode.BLOCK);
+            } else if (profile == OverflowProfile.PRODUCTION) {
+                b.metricsMode(OverflowMode.BLOCK_TIMEOUT)
+                        .tracesMode(OverflowMode.BLOCK_TIMEOUT)
+                        .logsMode(OverflowMode.DROP);
+            } else {
+                LOG.log(Level.WARNING, "Ignoring unknown OTLP_MMAP_OVERFLOW_PROFILE value: {0}", rawProfile);
+            }
         }
 
         String policy = getenv.apply("OTLP_MMAP_OVERFLOW_POLICY");
@@ -128,31 +137,56 @@ public final class OverflowConfig {
             OverflowMode parsed = OverflowMode.parse(policy, null);
             if (parsed != null) {
                 b.allLanes(parsed);
+            } else {
+                LOG.log(Level.WARNING, "Ignoring unknown OTLP_MMAP_OVERFLOW_POLICY value: {0}", policy);
             }
         }
         String mPol = getenv.apply("OTLP_MMAP_METRICS_OVERFLOW_POLICY");
         if (mPol != null && !mPol.isBlank()) {
-            b.metricsMode(OverflowMode.parse(mPol, b.metricsMode));
+            OverflowMode parsed = OverflowMode.parse(mPol, null);
+            if (parsed != null) {
+                b.metricsMode(parsed);
+            } else {
+                LOG.log(Level.WARNING, "Ignoring unknown OTLP_MMAP_METRICS_OVERFLOW_POLICY value: {0}", mPol);
+            }
         }
         String tPol = getenv.apply("OTLP_MMAP_TRACES_OVERFLOW_POLICY");
         if (tPol != null && !tPol.isBlank()) {
-            b.tracesMode(OverflowMode.parse(tPol, b.tracesMode));
+            OverflowMode parsed = OverflowMode.parse(tPol, null);
+            if (parsed != null) {
+                b.tracesMode(parsed);
+            } else {
+                LOG.log(Level.WARNING, "Ignoring unknown OTLP_MMAP_TRACES_OVERFLOW_POLICY value: {0}", tPol);
+            }
         }
         String lPol = getenv.apply("OTLP_MMAP_LOGS_OVERFLOW_POLICY");
         if (lPol != null && !lPol.isBlank()) {
-            b.logsMode(OverflowMode.parse(lPol, b.logsMode));
+            OverflowMode parsed = OverflowMode.parse(lPol, null);
+            if (parsed != null) {
+                b.logsMode(parsed);
+            } else {
+                LOG.log(Level.WARNING, "Ignoring unknown OTLP_MMAP_LOGS_OVERFLOW_POLICY value: {0}", lPol);
+            }
         }
 
         String timeout = getenv.apply("OTLP_MMAP_OVERFLOW_TIMEOUT_MS");
         if (timeout != null && !timeout.isBlank()) {
-            try { b.timeoutMs(Long.parseLong(timeout.trim())); } catch (NumberFormatException ignored) {}
+            try {
+                b.timeoutMs(Long.parseLong(timeout.trim()));
+            } catch (NumberFormatException e) {
+                LOG.log(Level.WARNING, "Ignoring invalid OTLP_MMAP_OVERFLOW_TIMEOUT_MS value: {0}", timeout);
+            }
         }
         String deadMs = getenv.apply("OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS");
         if (deadMs == null || deadMs.isBlank()) {
             deadMs = getenv.apply("OTLP_MMAP_DEAD_COLLECTOR_MS");
         }
         if (deadMs != null && !deadMs.isBlank()) {
-            try { b.deadCollectorMs(Long.parseLong(deadMs.trim())); } catch (NumberFormatException ignored) {}
+            try {
+                b.deadCollectorMs(Long.parseLong(deadMs.trim()));
+            } catch (NumberFormatException e) {
+                LOG.log(Level.WARNING, "Ignoring invalid OTLP_MMAP_OVERFLOW_DEAD_COLLECTOR_MS value: {0}", deadMs);
+            }
         }
         return b.build();
     }

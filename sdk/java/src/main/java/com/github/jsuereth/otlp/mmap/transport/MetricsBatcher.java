@@ -16,6 +16,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 
@@ -30,6 +32,7 @@ import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
  */
 public final class MetricsBatcher implements AutoCloseable {
 
+    private static final Logger LOG = Logger.getLogger(MetricsBatcher.class.getName());
     private static final int DEFAULT_FAST_BATCH_CAP = 128;
 
     private final LaneWriter metricsLane;
@@ -345,16 +348,18 @@ public final class MetricsBatcher implements AutoCloseable {
             if (fallbackSuppressDepth.get() == 0) {
                 flushFallback(true);
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
             // Never kill the daemon scheduler thread
+            LOG.log(Level.WARNING, "Background metrics batch flush failed", e);
         }
     }
 
     private void flushQuietly() {
         try {
             flush();
-        } catch (Exception ignored) {
+        } catch (Exception e) {
             // Never fail shutdown hook
+            LOG.log(Level.WARNING, "Shutdown metrics batch flush failed", e);
         }
     }
 
@@ -454,9 +459,11 @@ public final class MetricsBatcher implements AutoCloseable {
                         metricsLane.writeEncoded(CODEC_BINARY, fallbackScratch, 0L, len);
                     }
                 } catch (WireException oversized) {
+                    LOG.log(Level.FINE, "Dropping oversized single metric row", oversized);
                     metricsLane.recordDrop(maxFrameSize);
                 }
             } else {
+                LOG.log(Level.WARNING, "Dropping metrics batch due to wire encoding error", e);
                 metricsLane.recordDrop(maxFrameSize);
             }
         }

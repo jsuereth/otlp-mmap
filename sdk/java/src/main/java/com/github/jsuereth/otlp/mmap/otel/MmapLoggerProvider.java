@@ -33,6 +33,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class MmapLoggerProvider implements LoggerProvider {
 
+    private static final java.util.logging.Logger LOG =
+            java.util.logging.Logger.getLogger(MmapLoggerProvider.class.getName());
+    private final RateLimitedLogger writeErrLog = new RateLimitedLogger(LOG);
+
     public static final int MAX_SCOPES = 4_096;
 
     private final MmapFile mmapFile;
@@ -122,6 +126,9 @@ public final class MmapLoggerProvider implements LoggerProvider {
                 }
                 return created;
             } catch (WireException | IllegalStateException e) {
+                if (!mmapFile.isClosed()) {
+                    writeErrLog.logWarning("Failed to register logger scope " + name, e);
+                }
                 mmapFile.logsLane().recordDrop(0);
                 return droppingLogger;
             }
@@ -398,6 +405,9 @@ public final class MmapLoggerProvider implements LoggerProvider {
                 }
                 emitGeneral(p);
             } catch (WireException | IllegalStateException e) {
+                if (!p.mmapFile.isClosed()) {
+                    p.writeErrLog.logWarning("Failed to emit log record", e);
+                }
                 p.mmapFile.logsLane().recordDrop(0);
             } finally {
                 releaseIfPooled();

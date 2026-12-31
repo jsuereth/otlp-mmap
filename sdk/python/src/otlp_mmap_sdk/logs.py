@@ -7,6 +7,7 @@ Dual-compatible with:
 
 from __future__ import annotations
 
+import logging
 import threading
 import traceback
 from typing import Any, Mapping
@@ -30,6 +31,7 @@ LogRecord = otel_logs.LogRecord
 SeverityNumber = otel_logs.SeverityNumber
 
 _MAX_CACHED_LOGGERS = 4096
+logger = logging.getLogger(__name__)
 _MAX_STACKTRACE_CHARS = 1024
 _MAX_EXCEPTION_MESSAGE_CHARS = 512
 _TRUNCATION_MARKER = "\n... (truncated) ...\n"
@@ -274,6 +276,7 @@ class MmapLogger(otel_logs.Logger):
                 attrs=merged_attrs,
             )
         except Exception:
+            logger.exception("Failed to emit log record")
             self._client.record_sdk_drop(3)
 
 
@@ -361,6 +364,7 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
                 min_severity=self._min_severity,
             )
         except Exception:
+            logger.exception("Failed to emit log record")
             self._client.record_sdk_drop(3)
             return MmapLogger(
                 self._client,
@@ -377,6 +381,7 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
             self._client.flush()
             return True
         except Exception:
+            logger.exception("Failed to force-flush MmapLoggerProvider")
             return False
 
     def shutdown(self) -> None:
@@ -386,4 +391,4 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
             else:
                 self._client.flush()
         except Exception:
-            pass
+            logger.exception("Failed to shut down MmapLoggerProvider")

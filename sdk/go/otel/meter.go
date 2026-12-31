@@ -2,10 +2,12 @@ package otel
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	otelapi "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/embedded"
@@ -103,9 +105,13 @@ func (mp *MeterProvider) registerCallback(fn metric.Callback, instruments ...met
 
 func invokeCallbackSafely(ctx context.Context, fn metric.Callback, obs metric.Observer) {
 	defer func() {
-		_ = recover()
+		if r := recover(); r != nil {
+			otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback panic: %v", r))
+		}
 	}()
-	_ = fn(ctx, obs)
+	if err := fn(ctx, obs); err != nil {
+		otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback error: %w", err))
+	}
 }
 
 func (mp *MeterProvider) collectCallbacks(ctx context.Context) {
@@ -231,7 +237,9 @@ func (p *Provider) recordInt64(ctx context.Context, metricRef uint32, val int64,
 			meas.SpanContext = spanContextToWire(sc)
 		}
 	}
-	_ = p.writer.WriteMeasurement(meas)
+	if err := p.writer.WriteMeasurement(meas); err != nil {
+		handleWriteError(err)
+	}
 }
 
 func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val float64, set attribute.Set) {
@@ -262,7 +270,9 @@ func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val floa
 			meas.SpanContext = spanContextToWire(sc)
 		}
 	}
-	_ = p.writer.WriteMeasurement(meas)
+	if err := p.writer.WriteMeasurement(meas); err != nil {
+		handleWriteError(err)
+	}
 }
 
 // --- Synchronous Instruments ---

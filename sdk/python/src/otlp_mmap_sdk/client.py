@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -18,6 +19,7 @@ _SCALAR_TYPES = (str, bool, int, float, bytes)
 _MAX_CANONICAL_SEQ_LEN = 64
 _CANONICAL_NAN_BYTES = struct.pack(">d", float("nan"))
 _PID_SUFFIX_RE = re.compile(r"\.pid-\d+$")
+logger = logging.getLogger(__name__)
 
 VALID_FORK_STRATEGIES: tuple[str, ...] = ("noop", "reopen_per_pid")
 
@@ -383,6 +385,9 @@ class OtlpMmapClient:
             self.reopen_after_fork()
             return not self._shutdown
         except Exception:
+            logger.exception(
+                "Failed to reopen OTLP-MMAP client after fork; disabling telemetry in child"
+            )
             self._sdk_dropped_count += 1
             self._shutdown = True
             return False
@@ -468,7 +473,7 @@ class OtlpMmapClient:
                 try:
                     cb(new_epoch)
                 except Exception:
-                    pass
+                    logger.exception("Error in OTLP-MMAP client fork reopen listener")
 
         return new_path
 
@@ -503,6 +508,7 @@ class OtlpMmapClient:
                 attributes=attributes,
             )
         except Exception:
+            logger.exception("Failed to register instrumentation scope %r", name)
             self.record_sdk_drop()
             return 0
 
@@ -539,6 +545,7 @@ class OtlpMmapClient:
                 return BoundAttributeSet(ref, writer_epoch=epoch, attributes=attributes)
             return ref
         except Exception:
+            logger.exception("Failed to intern metric attribute set")
             self.record_sdk_drop(1)
             return 0
 
@@ -601,6 +608,10 @@ class OtlpMmapClient:
                 return ref, None
         except Exception:
             # DictionaryFull or conversion failure: fall back to inline attrs cleanly (P-01).
+            logger.debug(
+                "Falling back to inline metric attributes after AttributeSet interning error",
+                exc_info=True,
+            )
             return None, attributes
 
     def stats(self) -> dict[str, Any]:
@@ -624,7 +635,7 @@ class OtlpMmapClient:
         try:
             self._writer.flush()
         except Exception:
-            pass
+            logger.exception("Failed to flush OTLP-MMAP writer")
 
     def shutdown(self) -> None:
         # Fork safety (P-04): an unreopened forked child must NEVER acquire inherited
@@ -643,7 +654,7 @@ class OtlpMmapClient:
         try:
             self._writer.shutdown()
         except Exception:
-            pass
+            logger.exception("Failed to shut down OTLP-MMAP writer")
 
     def __enter__(self) -> OtlpMmapClient:
         return self

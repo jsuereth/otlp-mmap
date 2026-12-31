@@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 
@@ -62,6 +64,9 @@ import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
  * <p>Uses a daemon thread for asynchronous observable instruments so the JVM exits cleanly after {@code main}.
  */
 public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
+
+    private static final Logger LOG = Logger.getLogger(MmapMeterProvider.class.getName());
+    private final RateLimitedLogger writeErrLog = new RateLimitedLogger(LOG);
 
     public static final int MAX_SCOPES = 4_096;
     public static final int MAX_TRACKED_ASYNC_SERIES = 4_096;
@@ -142,8 +147,8 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                 ranAny = true;
                 try {
                     cb.run();
-                } catch (Exception ignored) {
-                    // Keep collecting remaining callbacks
+                } catch (Exception e) {
+                    LOG.log(Level.WARNING, "Exception thrown by async metric callback", e);
                 }
             }
             if (ranAny && !mmapFile.isClosed()) {
@@ -232,6 +237,9 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                     scopeRef, nameRef, descRef, unitRef, 0L,
                     temporality, aggFlags, aggConfig, new int[0], List.of()));
         } catch (WireException | IllegalStateException e) {
+            if (!closed.get() && !mmapFile.isClosed()) {
+                writeErrLog.logWarning("Failed to register metric " + name, e);
+            }
             mmapFile.metricsLane().recordDrop(0);
             return 0;
         }
@@ -292,6 +300,9 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                         metricRef, nowNs, isDouble, valueBits, false, attrSetRef, exemplar, inlineAttrs));
             }
         } catch (WireException | IllegalStateException e) {
+            if (!closed.get() && !mmapFile.isClosed()) {
+                writeErrLog.logWarning("Failed to record metric measurement", e);
+            }
             mmapFile.metricsLane().recordDrop(0);
         }
     }
@@ -448,6 +459,9 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                 }
                 return created;
             } catch (WireException | IllegalStateException e) {
+                if (!closed.get() && !mmapFile.isClosed()) {
+                    writeErrLog.logWarning("Failed to register meter scope " + name, e);
+                }
                 mmapFile.metricsLane().recordDrop(0);
                 return MeterProvider.noop().get(name);
             }

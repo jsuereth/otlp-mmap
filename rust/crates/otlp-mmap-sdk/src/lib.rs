@@ -11,6 +11,7 @@
 //! - Bounded Codec `0x02` Metrics micro-batcher (`<= 2 ms` flush + `Drop`/shutdown flush)
 
 use ahash::AHashMap;
+use opentelemetry::{otel_error, otel_warn};
 use otlp_mmap_core::codec01::{
     LinkRecordWrite, LogEventWrite, MeasurementWrite, MetricValue, SpanEventBodyWrite,
     SpanEventWrite, encode_log_event, encode_measurement, encode_span_event,
@@ -261,7 +262,11 @@ impl MetricsBatchState {
                 writer.notify_collector();
                 r
             }
-            Err(_) => {
+            Err(err) => {
+                otel_warn!(
+                    name: "OtlpMmap.Metrics.BatchEncodeFailed",
+                    error = err.to_string().as_str()
+                );
                 writer.record_drop(SignalKind::Metrics, 0);
                 Err(RingWriteError::MessageTooLarge {
                     frame_len: self.scratch.len(),
@@ -295,16 +300,25 @@ impl SdkInner {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(handle) = self.flush_thread.lock().take() {
-            let _ = handle.join();
+        if let Some(handle) = self.flush_thread.lock().take()
+            && handle.join().is_err()
+        {
+            otel_error!(
+                name: "OtlpMmap.Shutdown.FlushThreadPanicked",
+                message = "OTLP-MMAP background metrics flush thread panicked"
+            );
         }
         self.writer.mark_draining();
-        let _ = self.metrics_batch.lock().flush(&self.writer);
+        if let Err(err) = self.metrics_batch.lock().flush(&self.writer) {
+            otel::log_ring_write_error("metrics", err);
+        }
         self.writer.close();
     }
 
     fn flush_metrics(&self) {
-        let _ = self.metrics_batch.lock().flush(&self.writer);
+        if let Err(err) = self.metrics_batch.lock().flush(&self.writer) {
+            otel::log_ring_write_error("metrics", err);
+        }
     }
 
     fn intern_key(&self, key: &str) -> Result<u32, CoreError> {
@@ -475,7 +489,9 @@ impl OtlpMmapSdk {
                     if sd.load(Ordering::Acquire) {
                         break;
                     }
-                    let _ = mb.lock().flush(&w);
+                    if let Err(err) = mb.lock().flush(&w) {
+                        otel::log_ring_write_error("metrics", err);
+                    }
                     heartbeat_ticks += 1;
                     if heartbeat_ticks >= 500 {
                         w.update_heartbeat();
@@ -887,7 +903,7 @@ impl Drop for Span {
         if !self.ended {
             self.ended = true;
             let mut buf = [0u8; 128];
-            if let Ok(len) = encode_span_event(
+            match encode_span_event(
                 &mut buf,
                 &SpanEventWrite {
                     scope_ref: self.scope_ref,
@@ -901,7 +917,18 @@ impl Drop for Span {
                     },
                 },
             ) {
-                let _ = self.inner.write_trace_frame(&buf[..len]);
+                Ok(len) => {
+                    if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                        otel::log_ring_write_error("traces", err);
+                    }
+                }
+                Err(err) => {
+                    otel_warn!(
+                        name: "OtlpMmap.Traces.EncodeFailed",
+                        event = "drop_end_span",
+                        error = err.to_string().as_str()
+                    );
+                }
             }
         }
     }
