@@ -33,6 +33,7 @@ from otlp_mmap_sdk.metrics import (
     MmapUpDownCounter,
 )
 from otlp_mmap_sdk._version import __version__
+from otlp_mmap_sdk.overflow import OverflowConfig, OverflowMode, OverflowProfile
 from otlp_mmap_sdk.resource import (
     TELEMETRY_SDK_LANGUAGE,
     TELEMETRY_SDK_NAME,
@@ -64,6 +65,7 @@ class OtlpMmapSdk:
         min_log_severity: SeverityNumber | int = 0,
         fork_strategy: str | None = None,
         per_pid_path: bool | None = None,
+        overflow: OverflowConfig | str | None = None,
     ) -> None:
         self.client = OtlpMmapClient(
             path,
@@ -78,6 +80,7 @@ class OtlpMmapSdk:
             max_cached_attr_sets=max_cached_attr_sets,
             fork_strategy=fork_strategy,
             per_pid_path=per_pid_path,
+            overflow=overflow,
         )
         self.tracer_provider = MmapTracerProvider(self.client, owns_client=False)
         self.meter_provider = MmapMeterProvider(
@@ -161,6 +164,9 @@ __all__ = [
     "MmapUpDownCounter",
     "OtlpMmapClient",
     "OtlpMmapSdk",
+    "OverflowConfig",
+    "OverflowMode",
+    "OverflowProfile",
     "SeverityNumber",
     "TELEMETRY_SDK_LANGUAGE",
     "TELEMETRY_SDK_NAME",

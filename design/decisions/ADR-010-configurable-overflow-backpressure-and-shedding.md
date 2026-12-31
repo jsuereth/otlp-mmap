@@ -1,9 +1,9 @@
 # ADR-010: Configurable Overflow Backpressure, Variable Blocking Levels, and Adaptive Watermark Shedding
 
-- **Status**: Partially Superseded (Sections 1–3, 5 Accepted; Section 4 SDK-side watermark shedding superseded by #191)
+- **Status**: Partially Superseded (Sections 2, 3, 5 Accepted; Section 1 defaults updated and Section 4 SDK-side watermark shedding superseded by [ADR-015](ADR-015-ringbuffer-overflow-and-overwrite-chunks.md))
 - **Date**: 2026-12-12 (Accepted 2026-12-13)
 - **Specification Reference**: [`spec/OTLP_MMAP_SPEC.md`](../../spec/OTLP_MMAP_SPEC.md) (Sections 2.1, 4, 4.1, 5.2, 6, 10.3, 10.4)
-- **Related ADRs**: [ADR-001](ADR-001-failure-domain-and-crash-loss-model.md), [ADR-002](ADR-002-hybrid-spsc-aeron-mpsc-ringbuffer.md), [ADR-009](ADR-009-per-node-daemonset-csi-and-sigbus-isolation.md)
+- **Related ADRs**: [ADR-001](ADR-001-failure-domain-and-crash-loss-model.md), [ADR-002](ADR-002-hybrid-spsc-aeron-mpsc-ringbuffer.md), [ADR-009](ADR-009-per-node-daemonset-csi-and-sigbus-isolation.md), [ADR-015](ADR-015-ringbuffer-overflow-and-overwrite-chunks.md)
 - **Security Reference**: [`design/THREAT_MODEL.md`](../THREAT_MODEL.md) (`R-02`, `R-08`, `R-10`)
 
 ---
@@ -40,6 +40,8 @@ However, our 4-pod concurrent flood benchmarks (`demos/node-daemon/results.json`
 Support **all four producer overflow behaviors (Options 1, 2, 3, and 5)** as **first-class, per-lane configurable policies** across all 5 SDKs, paired with **Option 4 (Collector per-file backpressure + Metrics priority slot)** so lossless configurations hold end-to-end.
 
 ### 1. Unified Producer Configuration Surface (Global + Per-Lane)
+
+> **Updated by [ADR-015](ADR-015-ringbuffer-overflow-and-overwrite-chunks.md)**: Starting in `v0.3.0`, SDKs default to the named **`Production`** overflow profile (`metrics`/`traces` = `block_timeout` `2 ms`, `logs` = `drop` in `v0.3.0` and seqlocked SPSC chunk `overwrite` in `v0.4.0`), add the **`Critical`** profile (`block` on all 3 lanes) via `OTLP_MMAP_OVERFLOW_PROFILE`, and remove `shed` from the producer transport surface. See [ADR-015](ADR-015-ringbuffer-overflow-and-overwrite-chunks.md) for the authoritative configuration surface and precedence rules.
 
 Every OTLP-MMAP SDK **MUST** expose the following configuration knobs (both programmatically and via environment variables), with per-lane overrides inheriting the global default when unset:
 
@@ -92,7 +94,7 @@ Reserve three fields in File Header CL2 (`offsets 136..148`, carved from `_pad_c
 
 ### 4. Configurable Adaptive Watermark Shedding (`shed_watermark_pct`) — No Hard-Coded Assumptions
 
-> **Superseded by #191**: SDK-side watermark shedding (`OTLP_MMAP_SHED_*` env vars, `OVERFLOW_POLICY=shed`, and per-SDK watermark/severity/trace-sample shedding logic) has been removed prior to `v0.3.0` and superseded by #191 (collector-config-driven multi-signal shedding). The wire header slot (`shed_frames` at CL1 offset `112`) and collector self-observability metric (`otlp_mmap.collector.producer.shed_frames`) remain reserved and 0-initialized for future Phase 2 cooperative shedding.
+> **Superseded by [ADR-015](ADR-015-ringbuffer-overflow-and-overwrite-chunks.md) (#191)**: SDK-side watermark shedding (`OTLP_MMAP_SHED_*` env vars, `OVERFLOW_POLICY=shed`, and per-SDK watermark/severity/trace-sample shedding logic) has been removed prior to `v0.3.0` and superseded by [ADR-015](ADR-015-ringbuffer-overflow-and-overwrite-chunks.md) (strictly `block`/`drop`/`overwrite` on the producer ring, named `Production` and `Critical` profiles, and downstream semantic filtering deferred to OpenTelemetry Telemetry Policy / collector configuration). The wire header slot (`shed_frames` at CL1 offset `112`) and collector self-observability metric (`otlp_mmap.collector.producer.shed_frames`) remain reserved and 0-initialized.
 
 Shedding **MUST NOT** bake in fixed assumptions that Metrics outrank Logs/Traces or that `DEBUG`/`INFO` logs are always expendable (for example, `INFO`-level audit logs or head-sampled traces are frequently higher priority than metrics). Instead, shedding is strictly user-configured:
 - Estimate fill ratio from `(local_tail - cached_head) / capacity` (refreshing `cached_head` only if the cached estimate meets or exceeds the watermark).

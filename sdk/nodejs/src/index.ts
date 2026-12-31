@@ -33,6 +33,10 @@ export {
   type NativeMmapWriter,
   type NativeWriterOptions,
   type NativeWriterStats,
+  type NativeOverflowConfig,
+  type NativeOverflowConfigInput,
+  type OverflowMode,
+  type OverflowProfile,
   type NativeLaneConfig,
   type NativeSpanContext,
   type NativeMetricRefInput,
@@ -44,6 +48,8 @@ export {
   type NativeAttributesInput,
 } from './native.js';
 export {
+  OverflowConfig,
+  type OverflowConfigOptions,
   type OtlpMmapConfig,
   type ResourceConfig,
   type SizingPreset,
