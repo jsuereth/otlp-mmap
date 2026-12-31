@@ -1358,7 +1358,8 @@ async fn otlp_exporter_honors_retry_info_delay_and_spec_status_codes() {
         );
     }
 
-    // 5. Large RetryInfo delay (30s) MUST remain immediately shutdown-cancellable.
+    // 5. Large RetryInfo delay (30s) within the batch timeout MUST remain immediately
+    //    shutdown-cancellable.
     calls.store(0, Ordering::SeqCst);
     responses.lock().push_back(Err(status_with_retry_info(
         tonic::Code::Unavailable,
@@ -1370,6 +1371,7 @@ async fn otlp_exporter_honors_retry_info_delay_and_spec_status_codes() {
     let notify = Arc::new(Notify::new());
     let exporter_sd = OtlpGrpcExporter::new(format!("http://{addr}"), 3)
         .unwrap()
+        .with_timeout(Duration::from_secs(60))
         .with_shutdown(Arc::clone(&shutdown), Arc::clone(&notify));
     let cancel_task = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1392,6 +1394,288 @@ async fn otlp_exporter_honors_retry_info_delay_and_spec_status_codes() {
         t_sd.elapsed()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn otlp_exporter_enforces_single_batch_deadline_across_retries() {
+    use otlp_mmap_collector::OtlpGrpcExporter;
+    use prost::Message;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestRpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<TestAny>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestAny {
+        #[prost(string, tag = "1")]
+        type_url: String,
+        #[prost(bytes = "vec", tag = "2")]
+        value: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestRetryInfo {
+        #[prost(message, optional, tag = "1")]
+        retry_delay: Option<TestDuration>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestDuration {
+        #[prost(int64, tag = "1")]
+        seconds: i64,
+        #[prost(int32, tag = "2")]
+        nanos: i32,
+    }
+
+    fn status_with_retry_info(code: tonic::Code, msg: &str, secs: i64, nanos: i32) -> Status {
+        let info = TestRetryInfo {
+            retry_delay: Some(TestDuration {
+                seconds: secs,
+                nanos,
+            }),
+        };
+        let rpc_status = TestRpcStatus {
+            code: code as i32,
+            message: msg.to_owned(),
+            details: vec![TestAny {
+                type_url: "type.googleapis.com/google.rpc.RetryInfo".to_owned(),
+                value: info.encode_to_vec(),
+            }],
+        };
+        Status::with_details(code, msg, rpc_status.encode_to_vec().into())
+    }
+
+    fn parse_grpc_timeout_header(raw: &str) -> Duration {
+        let (num_str, unit) = raw.split_at(raw.len() - 1);
+        let val: u64 = num_str.parse().unwrap();
+        match unit {
+            "n" => Duration::from_nanos(val),
+            "u" => Duration::from_micros(val),
+            "m" => Duration::from_millis(val),
+            "S" => Duration::from_secs(val),
+            "M" => Duration::from_secs(val * 60),
+            "H" => Duration::from_secs(val * 3600),
+            other => panic!("unexpected grpc-timeout unit {other:?} in {raw:?}"),
+        }
+    }
+
+    #[derive(Clone)]
+    struct DeadlineTestServer {
+        delay: Arc<Mutex<Duration>>,
+        status: Arc<Mutex<Status>>,
+        calls: Arc<AtomicUsize>,
+        observed_timeouts: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    impl DeadlineTestServer {
+        async fn handle(&self, meta: &tonic::metadata::MetadataMap) -> Status {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(raw) = meta.get("grpc-timeout").and_then(|v| v.to_str().ok()) {
+                self.observed_timeouts
+                    .lock()
+                    .push(parse_grpc_timeout_header(raw));
+            }
+            let delay = *self.delay.lock();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.status.lock().clone()
+        }
+    }
+
+    #[tonic::async_trait]
+    impl MetricsService for DeadlineTestServer {
+        async fn export(
+            &self,
+            request: Request<ExportMetricsServiceRequest>,
+        ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+            Err(self.handle(request.metadata()).await)
+        }
+    }
+
+    #[tonic::async_trait]
+    impl TraceService for DeadlineTestServer {
+        async fn export(
+            &self,
+            request: Request<ExportTraceServiceRequest>,
+        ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+            Err(self.handle(request.metadata()).await)
+        }
+    }
+
+    #[tonic::async_trait]
+    impl LogsService for DeadlineTestServer {
+        async fn export(
+            &self,
+            request: Request<ExportLogsServiceRequest>,
+        ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+            Err(self.handle(request.metadata()).await)
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = DeadlineTestServer {
+        delay: Arc::new(Mutex::new(Duration::ZERO)),
+        status: Arc::new(Mutex::new(Status::unavailable("overloaded"))),
+        calls: Arc::new(AtomicUsize::new(0)),
+        observed_timeouts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let sm = srv.clone();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(MetricsServiceServer::new(sm.clone()))
+            .add_service(TraceServiceServer::new(sm.clone()))
+            .add_service(LogsServiceServer::new(sm))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    // Warm up TCP/HTTP2 connection so initial connect latency doesn't skew tight timing checks.
+    let warmup = OtlpGrpcExporter::new(format!("http://{addr}"), 0)
+        .unwrap()
+        .with_timeout(Duration::from_secs(2));
+    let _ = warmup
+        .export_metrics(ExportMetricsServiceRequest::default())
+        .await;
+
+    // 1. Slow Unavailable across retries with timeout = 200ms, max_retries = 5:
+    //    Total elapsed MUST stay bounded near 200ms (not 6 * timeout) AND per-attempt
+    //    `grpc-timeout` metadata MUST shrink on subsequent retries.
+    srv.calls.store(0, Ordering::SeqCst);
+    srv.observed_timeouts.lock().clear();
+    *srv.delay.lock() = Duration::from_millis(60);
+    *srv.status.lock() = Status::unavailable("transient overload");
+
+    let exporter = OtlpGrpcExporter::new(format!("http://{addr}"), 5)
+        .unwrap()
+        .with_timeout(Duration::from_millis(200));
+    let t0 = Instant::now();
+    let err = exporter
+        .export_metrics(ExportMetricsServiceRequest::default())
+        .await
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    let attempts = srv.calls.load(Ordering::SeqCst);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "single batch deadline must bound total retry elapsed time near 200ms, took {elapsed:?} across {attempts} attempts (err={err})"
+    );
+    assert!(
+        (1..6).contains(&attempts),
+        "deadline must stop retries before exhausting all 6 attempts, got {attempts}"
+    );
+    let timeouts = srv.observed_timeouts.lock().clone();
+    assert!(
+        !timeouts.is_empty(),
+        "expected grpc-timeout metadata header on outgoing requests"
+    );
+    for &hdr in &timeouts {
+        assert!(
+            hdr <= Duration::from_millis(200),
+            "grpc-timeout header {hdr:?} exceeded batch timeout 200ms"
+        );
+    }
+    if timeouts.len() >= 2 {
+        assert!(
+            timeouts[1] < timeouts[0],
+            "retry grpc-timeout {:?} must be strictly less than initial {:?}",
+            timeouts[1],
+            timeouts[0]
+        );
+    }
+
+    // 2. Fast Unavailable across all 3 signals (metrics, traces, logs) with timeout = 200ms,
+    //    max_retries = 5: backoff sleeps MUST NOT push total elapsed past the batch deadline.
+    *srv.delay.lock() = Duration::ZERO;
+    *srv.status.lock() = Status::unavailable("fast unavailable");
+    for signal in ["metrics", "traces", "logs"] {
+        srv.calls.store(0, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let res = match signal {
+            "metrics" => {
+                exporter
+                    .export_metrics(ExportMetricsServiceRequest::default())
+                    .await
+            }
+            "traces" => {
+                exporter
+                    .export_traces(ExportTraceServiceRequest::default())
+                    .await
+            }
+            "logs" => {
+                exporter
+                    .export_logs(ExportLogsServiceRequest::default())
+                    .await
+            }
+            _ => unreachable!(),
+        };
+        let elapsed = t0.elapsed();
+        let err = res.unwrap_err();
+        let attempts = srv.calls.load(Ordering::SeqCst);
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "OTLP {signal} retry waits must not exceed 200ms batch deadline, took {elapsed:?} across {attempts} attempts (err={err})"
+        );
+        assert!(
+            attempts < 6,
+            "OTLP {signal} must abort before 6 attempts when backoff exceeds remaining deadline, got {attempts}"
+        );
+    }
+
+    // 3. RetryInfo delay exceeding remaining deadline MUST abort immediately without sleeping.
+    srv.calls.store(0, Ordering::SeqCst);
+    *srv.delay.lock() = Duration::ZERO;
+    *srv.status.lock() = status_with_retry_info(tonic::Code::Unavailable, "throttled", 5, 0);
+    let exporter_ri = OtlpGrpcExporter::new(format!("http://{addr}"), 5)
+        .unwrap()
+        .with_timeout(Duration::from_millis(250));
+    let t0 = Instant::now();
+    let err = exporter_ri
+        .export_traces(ExportTraceServiceRequest::default())
+        .await
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        srv.calls.load(Ordering::SeqCst),
+        1,
+        "must not retry when RetryInfo delay exceeds remaining budget"
+    );
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "must abort immediately without sleeping when RetryInfo (5s) >= remaining (250ms), took {elapsed:?} (err={err})"
+    );
+    assert!(
+        err.to_string().contains("deadline"),
+        "expected deadline error message, got: {err}"
+    );
+
+    // 4. Hanging server MUST time out at the batch deadline without retrying past it.
+    srv.calls.store(0, Ordering::SeqCst);
+    *srv.delay.lock() = Duration::from_secs(2);
+    *srv.status.lock() = Status::unavailable("never reached");
+    let t0 = Instant::now();
+    let err = exporter
+        .export_logs(ExportLogsServiceRequest::default())
+        .await
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    assert_eq!(srv.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(450),
+        "hanging server must time out once at ~200ms batch deadline, took {elapsed:?} (err={err})"
+    );
 
     server.abort();
 }
