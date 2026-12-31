@@ -160,6 +160,7 @@ class BumpVersionTests(unittest.TestCase):
                 "demos/vs-pure-sdk/nodejs-server/package.json",
                 "demos/vs-pure-sdk/nodejs-server/package-lock.json",
                 "SECURITY.md",
+                "docs/kubernetes-deployment.md",
                 "spec/telemetry/registry/manifest.yaml",
                 "rust/crates/otlp-mmap-collector/src/observability_generated.rs",
             ]
@@ -167,6 +168,26 @@ class BumpVersionTests(unittest.TestCase):
                 text = (tmp_root / rel).read_text(encoding="utf-8")
                 self.assertNotIn("0.2.0", text, f"Stale 0.2.0 left behind in {rel}")
                 self.assertNotIn("0.2.x", text, f"Stale 0.2.x left behind in {rel}")
+
+            # Verify Helm OCI and attestation commands in docs/kubernetes-deployment.md & RELEASING.md
+            k8s_doc_text = (tmp_root / "docs/kubernetes-deployment.md").read_text(encoding="utf-8")
+            self.assertIn(
+                "oci://ghcr.io/jsuereth/charts/otlp-mmap-collector \\\n  --version 0.3.0",
+                k8s_doc_text,
+            )
+            releasing_text = (tmp_root / "RELEASING.md").read_text(encoding="utf-8")
+            self.assertIn(
+                "helm pull oci://ghcr.io/jsuereth/charts/otlp-mmap-collector --version 0.3.0",
+                releasing_text,
+            )
+            self.assertIn(
+                "gh attestation verify oci://ghcr.io/jsuereth/charts/otlp-mmap-collector:0.3.0 --repo jsuereth/otlp-mmap",
+                releasing_text,
+            )
+            self.assertIn(
+                "gh release download v0.3.0 --repo jsuereth/otlp-mmap",
+                releasing_text,
+            )
 
             # Semantic verification of Java equivalence runner POM (both runner + SDK dep)
             pom_tree = ET.parse(tmp_root / "tests/equivalence/runners/java/pom.xml")
@@ -311,6 +332,16 @@ class BumpVersionTests(unittest.TestCase):
                 "spec/telemetry/registry/manifest.yaml",
                 "schema_url: https://jsuereth.github.io/otlp-mmap/schemas/0.2.0",
                 "schema_url: https://jsuereth.github.io/otlp-mmap/schemas/0.1.0",
+            ),
+            (
+                "docs/kubernetes-deployment.md",
+                "oci://ghcr.io/jsuereth/charts/otlp-mmap-collector \\\n  --version 0.2.0",
+                "oci://ghcr.io/jsuereth/charts/otlp-mmap-collector \\\n  --version 0.1.0",
+            ),
+            (
+                "RELEASING.md",
+                "oci://ghcr.io/jsuereth/charts/otlp-mmap-collector:0.2.0",
+                "oci://ghcr.io/jsuereth/charts/otlp-mmap-collector:0.1.0",
             ),
             (
                 "rust/crates/otlp-mmap-collector/src/observability_generated.rs",

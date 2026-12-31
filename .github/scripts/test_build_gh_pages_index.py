@@ -565,6 +565,90 @@ class BuildGhPagesIndexTests(unittest.TestCase):
         _assert_relative_links_exist(self, out_dir, out_dir / "conformance/index.html")
         _assert_relative_links_exist(self, out_dir, out_dir / "telemetry/index.html")
 
+    def test_maven_stage_gets_sha256_and_sha512_checksums_and_catches_corruption(self) -> None:
+        """Staged Maven repo with only md5/sha1 gets sha256 & sha512 for every artifact & metadata."""
+        maven_stage = self.tmp / "maven-stage-mvn-deploy"
+        ver_dir = maven_stage / pages.GROUP_PATH / "0.3.0"
+        jar_bytes = b"staged-jar-0.3.0"
+        pom_bytes = b"<project><version>0.3.0</version></project>"
+        jar = _write_file(ver_dir / "otlp-mmap-sdk-0.3.0.jar", jar_bytes)
+        pom = _write_file(ver_dir / "otlp-mmap-sdk-0.3.0.pom", pom_bytes)
+        # Simulate default `mvn deploy` which emits only bare .md5 and .sha1 without newlines.
+        for path, data in ((jar, jar_bytes), (pom, pom_bytes)):
+            for algo in ("md5", "sha1"):
+                _write_file(path.with_name(f"{path.name}.{algo}"), hashlib.new(algo, data).hexdigest())
+
+        out_dir = self.tmp / "out-maven-checksums"
+        pages.build_site(
+            repo="jsuereth/otlp-mmap",
+            out_dir=out_dir,
+            version="v0.3.0",
+            maven_stage=maven_stage,
+            offline=True,
+            retry_delay=0.0,
+        )
+
+        out_art_dir = out_dir / "maven" / pages.GROUP_PATH
+        for target in (
+            out_art_dir / "maven-metadata.xml",
+            out_art_dir / "0.3.0" / "otlp-mmap-sdk-0.3.0.jar",
+            out_art_dir / "0.3.0" / "otlp-mmap-sdk-0.3.0.pom",
+        ):
+            payload = target.read_bytes()
+            for algo in ("md5", "sha1", "sha256", "sha512"):
+                sidecar = target.with_name(f"{target.name}.{algo}")
+                self.assertTrue(sidecar.is_file(), f"Missing {sidecar}")
+                self.assertEqual(
+                    sidecar.read_text(encoding="utf-8").strip(),
+                    hashlib.new(algo, payload).hexdigest(),
+                )
+
+        # Corrupting a pre-existing checksum sidecar must fail loudly.
+        _write_file(jar.with_name(f"{jar.name}.sha1"), "0" * 40)
+        with self.assertRaisesRegex(ValueError, "Maven sha1 checksum mismatch"):
+            pages.build_site(
+                repo="jsuereth/otlp-mmap",
+                out_dir=self.tmp / "out-maven-bad",
+                version="v0.3.0",
+                maven_stage=maven_stage,
+                offline=True,
+                retry_delay=0.0,
+            )
+
+    def test_pep503_computes_sha256_fallback_when_release_missing_checksums_file(self) -> None:
+        """Even if a historical release lacks SHA256SUMS.txt, PEP 503 links still include #sha256=."""
+        live_root = self.tmp / "live-no-sums"
+        whl_bytes = b"wheel-without-sha256sums-entry"
+        whl_name = "otlp_mmap_sdk-0.1.0-py3-none-any.whl"
+        _write_file(live_root / "releases" / "v0.1.0" / whl_name, whl_bytes)
+        out_dir = self.tmp / "out-pep503-fallback"
+
+        with _LocalStaticServer(live_root) as srv:
+            releases = [
+                {
+                    "tag_name": "v0.1.0",
+                    "draft": False,
+                    "assets": [
+                        {
+                            "name": whl_name,
+                            "browser_download_url": f"{srv.base_url}/releases/v0.1.0/{whl_name}",
+                        }
+                    ],
+                }
+            ]
+            with mock.patch.object(pages, "fetch_json", return_value=releases):
+                pages.build_site(
+                    repo="jsuereth/otlp-mmap",
+                    out_dir=out_dir,
+                    version="v0.1.0",
+                    pages_base_url=srv.base_url,
+                    retry_delay=0.0,
+                )
+
+        expected_sha = hashlib.sha256(whl_bytes).hexdigest()
+        pypi_sdk = (out_dir / "pypi/simple/otlp-mmap-sdk/index.html").read_text(encoding="utf-8")
+        self.assertIn(f"{whl_name}#sha256={expected_sha}", pypi_sdk)
+
 
 if __name__ == "__main__":
     unittest.main()

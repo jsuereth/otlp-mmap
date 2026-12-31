@@ -174,10 +174,21 @@ One DaemonSet Pod per node runs three containers in the infrastructure namespace
 
 The Helm chart renders an OpenTelemetry `1.0` Declarative Configuration `ConfigMap` (`<release>-otlp-mmap-collector-config`), mounts it read-only at `/etc/otlp-mmap/config.yaml`, and attaches a `checksum/config` pod annotation so `helm upgrade` rolls the DaemonSet cleanly whenever configuration changes.
 
-Install into `observability` (or any custom namespace via `-n <namespace>`):
+Install the published chart directly from GitHub Container Registry (OCI) into `observability` (or any custom namespace via `-n <namespace>`):
 
 ```bash
-helm install otlp-mmap deploy/helm/otlp-mmap-collector \
+helm upgrade --install otlp-mmap oci://ghcr.io/jsuereth/charts/otlp-mmap-collector \
+  --version 0.2.0 \
+  --namespace observability \
+  --create-namespace \
+  --set collector.endpoint=http://otel-collector.observability.svc.cluster.local:4317 \
+  --set collector.exportProtocol=otap
+```
+
+To install from a local repository checkout instead:
+
+```bash
+helm upgrade --install otlp-mmap deploy/helm/otlp-mmap-collector \
   --namespace observability \
   --create-namespace \
   --set collector.endpoint=http://otel-collector.observability.svc.cluster.local:4317 \
@@ -248,7 +259,15 @@ collector:
           min_severity: warn
 ```
 
-Apply with `helm upgrade --install otlp-mmap deploy/helm/otlp-mmap-collector -n observability --create-namespace -f values.yaml`.
+Apply with the published OCI chart (or pass `deploy/helm/otlp-mmap-collector` when installing from a local checkout):
+
+```bash
+helm upgrade --install otlp-mmap oci://ghcr.io/jsuereth/charts/otlp-mmap-collector \
+  --version 0.2.0 \
+  --namespace observability \
+  --create-namespace \
+  -f values.yaml
+```
 
 ### Option 2B: Install with Kustomize
 

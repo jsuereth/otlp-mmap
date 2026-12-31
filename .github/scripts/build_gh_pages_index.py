@@ -73,6 +73,12 @@ SECTION_FALLBACK_FILES: dict[str, tuple[str, ...]] = {
 }
 
 
+MAVEN_CHECKSUM_ALGOS: tuple[str, ...] = ("md5", "sha1", "sha256", "sha512")
+MAVEN_CHECKSUM_SUFFIXES: frozenset[str] = frozenset(f".{algo}" for algo in MAVEN_CHECKSUM_ALGOS) | {
+    ".asc"
+}
+
+
 def sha256_file(path: pathlib.Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -83,9 +89,42 @@ def sha256_file(path: pathlib.Path) -> str:
 
 def write_checksums(path: pathlib.Path) -> None:
     data = path.read_bytes()
-    for algo in ("md5", "sha1", "sha256"):
+    for algo in MAVEN_CHECKSUM_ALGOS:
         digest = hashlib.new(algo, data).hexdigest()
         path.with_name(f"{path.name}.{algo}").write_text(digest + "\n", encoding="utf-8")
+
+
+def ensure_maven_checksums(maven_root: pathlib.Path) -> list[pathlib.Path]:
+    """Verify existing and generate missing md5/sha1/sha256/sha512 files for all Maven artifacts.
+
+    `mvn deploy` writes `.md5` and `.sha1` by default, omitting `.sha256` and
+    `.sha512`. This ensures 100% checksum coverage across staged artifacts,
+    historical release artifacts, and `maven-metadata.xml` while failing loudly
+    if any pre-existing checksum sidecar disagrees with the artifact bytes.
+    """
+    if not maven_root.is_dir():
+        return []
+
+    verified_artifacts: list[pathlib.Path] = []
+    for path in sorted(maven_root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() in MAVEN_CHECKSUM_SUFFIXES:
+            continue
+        data = path.read_bytes()
+        for algo in MAVEN_CHECKSUM_ALGOS:
+            expected = hashlib.new(algo, data).hexdigest()
+            sidecar = path.with_name(f"{path.name}.{algo}")
+            if sidecar.is_file():
+                raw = sidecar.read_text(encoding="utf-8").strip()
+                recorded = raw.split()[0].lower() if raw else ""
+                if recorded != expected:
+                    raise ValueError(
+                        f"Maven {algo} checksum mismatch for {path.name}: "
+                        f"recorded {recorded!r}, expected {expected!r}"
+                    )
+            else:
+                sidecar.write_text(expected + "\n", encoding="utf-8")
+        verified_artifacts.append(path)
+    return verified_artifacts
 
 
 def parse_sha256sums(text: str) -> dict[str, str]:
@@ -817,7 +856,10 @@ def write_landing_page(
      <a href="https://github.com/{html.escape(repo)}/releases">Releases</a>{conformance_nav}{telemetry_nav}</p>
 {conformance_section}{telemetry_section}
   <h2>Collector (Docker / GHCR)</h2>
-  <pre><code>docker pull ghcr.io/{html.escape(owner)}/otlp-mmap-collector:{html.escape(tag)}</code></pre>
+  <pre><code>docker pull ghcr.io/{html.escape(owner.lower())}/otlp-mmap-collector:{html.escape(tag)}</code></pre>
+
+  <h2>Kubernetes Helm Chart (GHCR OCI)</h2>
+  <pre><code>helm upgrade --install otlp-mmap oci://ghcr.io/{html.escape(owner.lower())}/charts/otlp-mmap-collector --version {html.escape(ver_clean)} --namespace observability --create-namespace</code></pre>
 
   <h2>Go</h2>
   <pre><code>go get github.com/{html.escape(repo)}/sdk/go@{html.escape(tag)}</code></pre>
@@ -927,10 +969,13 @@ def build_site(
                 if not asset_name or not dl_url:
                     continue
 
-                # 1. PEP 503 wheel/sdist entries
+                # 1. PEP 503 wheel/sdist entries (always carry #sha256= fragment)
                 for pkg, pat in PYPI_PACKAGES.items():
                     if pat.match(asset_name):
-                        pkg_links[pkg].append((asset_name, dl_url, sums.get(asset_name)))
+                        digest = sums.get(asset_name)
+                        if not digest:
+                            digest = hashlib.sha256(download_bytes(dl_url, token)).hexdigest()
+                        pkg_links[pkg].append((asset_name, dl_url, digest))
 
                 # 2. Historical Maven artifacts from previous releases
                 if asset_name.startswith(f"{ARTIFACT_ID}-{ver_clean}") and asset_name.endswith(
@@ -940,7 +985,16 @@ def build_site(
                     target = ver_dir / asset_name
                     if not target.exists():
                         ver_dir.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(download_bytes(dl_url, token))
+                        payload = download_bytes(dl_url, token)
+                        expected_sha = sums.get(asset_name)
+                        if expected_sha:
+                            actual_sha = hashlib.sha256(payload).hexdigest()
+                            if actual_sha != expected_sha:
+                                raise ValueError(
+                                    f"Historical Maven asset {asset_name} SHA-256 mismatch: "
+                                    f"got {actual_sha}, expected {expected_sha}"
+                                )
+                        target.write_bytes(payload)
                         write_checksums(target)
                     maven_versions.append(ver_clean)
 
@@ -1020,6 +1074,7 @@ def build_site(
             resolved_version = "v0.2.0"
 
     write_maven_metadata(artifact_dir, maven_versions)
+    ensure_maven_checksums(maven_out)
     write_pep503_index(out_dir / "pypi" / "simple", pkg_links)
 
     has_mirrored_svg = mirror_latest_conformance_svg(out_dir, conformance_versions)

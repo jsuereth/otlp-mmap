@@ -537,7 +537,12 @@ def sync_all(
                     rf"(ghcr\.io/jsuereth/otlp-mmap-(?:collector|csi-driver):)v{ANY_VER}",
                     rf"\g<1>{tag}",
                     5,
-                )
+                ),
+                (
+                    rf"(oci://ghcr\.io/jsuereth/charts/otlp-mmap-collector(?:\s*\\\r?\n\s*|\s+)--version\s+){ANY_VER}",
+                    rf"\g<1>{version}",
+                    2,
+                ),
             ],
         ),
         (
@@ -603,7 +608,22 @@ def sync_all(
                 (
                     rf"(ghcr\.io/jsuereth/otlp-mmap-(?:collector|csi-driver):)v{ANY_VER}",
                     rf"\g<1>{tag}",
-                    4,
+                    6,
+                ),
+                (
+                    rf"(oci://ghcr\.io/jsuereth/charts/otlp-mmap-collector(?:\s*\\\r?\n\s*|\s+)--version\s+){ANY_VER}",
+                    rf"\g<1>{version}",
+                    1,
+                ),
+                (
+                    rf"(oci://ghcr\.io/jsuereth/charts/otlp-mmap-collector:){ANY_VER}",
+                    rf"\g<1>{version}",
+                    1,
+                ),
+                (
+                    rf"(otlp-mmap-collector-){ANY_VER}(\.tgz)",
+                    rf"\g<1>{version}\g<2>",
+                    2,
                 ),
                 (rf"(github\.com/jsuereth/otlp-mmap/sdk/go@)v{ANY_VER}", rf"\g<1>{tag}", 1),
                 (
@@ -612,9 +632,9 @@ def sync_all(
                     1,
                 ),
                 (
-                    rf"(otlp-mmap-sdk/){ANY_VER}(/otlp-mmap-sdk-){ANY_VER}(\.jar)",
+                    rf"(otlp-mmap-sdk/){ANY_VER}(/otlp-mmap-sdk-){ANY_VER}(\.jar(?:\.sha(?:256|512))?)",
                     rf"\g<1>{version}\g<2>{version}\g<3>",
-                    1,
+                    3,
                 ),
                 (rf"(otlp-mmap-sdk==){ANY_VER}", rf"\g<1>{version}", 1),
                 (
@@ -623,6 +643,7 @@ def sync_all(
                     1,
                 ),
                 (rf"(releases/tag/)v{ANY_VER}", rf"\g<1>{tag}", 1),
+                (rf"(gh release download )v{ANY_VER}", rf"\g<1>{tag}", 1),
             ],
         ),
     ]
