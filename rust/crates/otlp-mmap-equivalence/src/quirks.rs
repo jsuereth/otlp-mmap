@@ -1208,6 +1208,16 @@ pending:
             "rust-g4-log-attr-len-k2",
             "rust-g4-log-attr-count-limit",
             "rust-g4-log-dropped-attrs-count",
+            // Reclassified under strict RFC 2119 MUST-only audit:
+            // - trace.proto marks Span.flags as [Optional] (and RANDOM bit is SHOULD)
+            // - metrics/sdk.md#instrument-selection-criteria marks wildcard globbing as MAY
+            // - common/README.md#attribute-collections marks duplicate key overwrite as SHOULD
+            "python-span-flags-local",
+            "python-span-flags-random-local",
+            "python-span-flags-remote",
+            "java-e1-case-sensitive-glob-missing",
+            "java-e1-case-sensitive-glob-renamed",
+            "rust-c8-duplicate-key-merged-sum",
         ] {
             assert_eq!(
                 by_id(id).classification,
@@ -1216,20 +1226,15 @@ pending:
             );
         }
 
-        // Genuine normative MUST violations (12, including go-b5-{event,link}-attr-len-limit, python-span-flags-* & nodejs-c7-stale-async-gauge)
+        // Genuine normative RFC 2119 MUST / triggered conditional MUST violations (7)
         for id in [
             "go-b5-event-attr-len-limit",
             "go-b5-link-attr-len-limit",
             "nodejs-c7-stale-async-gauge",
-            "python-span-flags-local",
-            "python-span-flags-random-local",
-            "python-span-flags-remote",
             "python-b2-link-tracestate",
             "python-e4-hist-as-sum-monotonic",
-            "java-e1-case-sensitive-glob-missing",
-            "java-e1-case-sensitive-glob-renamed",
             "rust-c8-duplicate-key-split",
-            "rust-c8-duplicate-key-merged-sum",
+            "rust-f1-always-on-no-exemplars",
         ] {
             assert_eq!(
                 by_id(id).classification,

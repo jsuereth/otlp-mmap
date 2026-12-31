@@ -34,9 +34,11 @@ Conformance results, the visual matrix, upstream reference SDK quirks, pending f
 
 ## Understanding Result Categories
 
-- **Pass**: OTLP-MMAP output matches the language's official OpenTelemetry SDK after canonical normalization and satisfies all normative OpenTelemetry specification assertions.
-- **Pass (SDK Quirk)**: OTLP-MMAP satisfies 100% of normative OpenTelemetry specification assertions, and every difference against the official reference SDK is verified as either an **Upstream SDK Spec Violation** (the reference SDK violates a normative OpenTelemetry `MUST` requirement that OTLP-MMAP obeys) or a **Spec SHOULD / Optional** choice (an implementation-defined detail such as event eviction order, default reservoir capacity, or optional trace-flag bits). Quirks never mask normative violations or runtime errors.
-- **Pending**: Tracked OpenTelemetry features that are not yet implemented in `otlp-mmap-collector`, each linked to a GitHub issue until completed.
+Under RFC 2119, **only `MUST` / `MUST NOT` / `REQUIRED` / `SHALL` requirements determine OpenTelemetry specification compliance**; `SHOULD`, `MAY`, and unspecified behaviors are optional behavioral differences and are never treated as compliance failures.
+
+- **Pass**: OTLP-MMAP output matches the language's official OpenTelemetry SDK after canonical normalization and satisfies all normative OpenTelemetry `MUST` specification assertions.
+- **Pass (SDK Quirk)**: OTLP-MMAP satisfies 100% of normative OpenTelemetry `MUST` specification assertions, and every difference against the official reference SDK is verified as either an **Upstream SDK Spec Violation** (the reference SDK violates an unconditional or triggered conditional OpenTelemetry `MUST` / `MUST NOT` requirement that OTLP-MMAP obeys) or a **Spec SHOULD / Optional** behavioral difference (a non-compliance divergence where the specification uses `SHOULD`, `MAY`, `[Optional]`, or leaves behavior unspecified — such as event eviction order, default exemplar reservoir sizing, negative histogram `sum`, `NaN`/`±Inf` handling, optional `Span.flags` bits, or case-sensitive wildcard View globbing). Quirks never mask normative violations or runtime errors.
+- **Pending**: Tracked OpenTelemetry `MUST` features that are not yet implemented in `otlp-mmap-collector`, each linked to a GitHub issue until completed.
 - **Fail**: An unexpected semantic divergence, normative specification violation, or runtime error. Active scenarios must have zero failures.
 
 All tracked pending features and verified upstream reference SDK quirks are maintained declaratively in [`tests/equivalence/conformance.yaml`](../tests/equivalence/conformance.yaml), which drives both test evaluation and the tables published on GitHub Pages.

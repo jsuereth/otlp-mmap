@@ -1743,7 +1743,7 @@ fn run_normative_assertions(
                     "normative.B3.ok_precedence",
                     "STATUS_CODE_OK with empty message",
                     format!("{} ({:?})", sp.status_code, sp.status_message),
-                    "Ok must take precedence over Error/Unset and clear status message",
+                    "StatusCode::Ok MUST ignore/clear description (trace/api.md#set-status MUST) and otlp-mmap honors Ok finality over Error/Unset (SHOULD)",
                 );
             }
             if let Some(sp) = spans.iter().find(|s| s.name == "b3.error_stays") {
@@ -1753,7 +1753,7 @@ fn run_normative_assertions(
                     "normative.B3.error_stays",
                     "STATUS_CODE_ERROR (\"retry failed\")",
                     format!("{} ({:?})", sp.status_code, sp.status_message),
-                    "Unset must not overwrite Error and latest Error description must win",
+                    "otlp-mmap preserves Error over Unset (trace/api.md#set-status SHOULD) and applies last-write-wins for repeated Error descriptions",
                 );
             }
             if let Some(sp) = spans.iter().find(|s| s.name == "b3.unset_only") {
@@ -1763,7 +1763,7 @@ fn run_normative_assertions(
                     "normative.B3.unset_only",
                     "STATUS_CODE_UNSET with empty message",
                     format!("{} ({:?})", sp.status_code, sp.status_message),
-                    "Unset must ignore status message",
+                    "StatusCode::Unset MUST ignore status description (trace/api.md#set-status MUST)",
                 );
             }
         }
@@ -1918,9 +1918,9 @@ fn run_normative_assertions(
                             diffs,
                             finite,
                             &format!("normative.{}.{}.finite", scenario.id, m.name),
-                            "finite number (NaN ignored)",
+                            "finite number (NaN discarded)",
                             format!("{:?}", dp.value),
-                            "NaN measurements MUST be ignored and never poison Sum values",
+                            "otlp-mmap-collector discards NaN measurements (metrics/sdk.md#numerical-limits-handling permits implementation-defined handling; MUST NOT throw)",
                         );
                     }
                 }
@@ -1935,9 +1935,9 @@ fn run_normative_assertions(
                             diffs,
                             finite,
                             &format!("normative.C3.{}.finite", m.name),
-                            "finite number (NaN ignored)",
+                            "finite number (NaN discarded)",
                             format!("{:?}", dp.value),
-                            "NaN measurements MUST be ignored by Gauge",
+                            "otlp-mmap-collector discards NaN measurements on Gauge (metrics/sdk.md#numerical-limits-handling permits implementation-defined handling; MUST NOT throw)",
                         );
                     }
                 }
@@ -1954,9 +1954,9 @@ fn run_normative_assertions(
                             diffs,
                             finite_ok,
                             &format!("normative.C4.{}.finite", m.name),
-                            "finite sum/min/max (NaN/±Inf ignored)",
+                            "finite sum/min/max (NaN/±Inf discarded)",
                             format!("sum={:?}, min={:?}, max={:?}", dp.sum, dp.min, dp.max),
-                            "non-finite histogram measurements MUST be ignored",
+                            "otlp-mmap-collector discards non-finite histogram measurements (metrics/sdk.md#histogram-aggregations SHOULD)",
                         );
                         if let Some(min_v) = dp.min
                             && min_v < 0.0
@@ -1967,7 +1967,7 @@ fn run_normative_assertions(
                                 &format!("normative.C4.{}.sum", m.name),
                                 "None",
                                 format!("{:?}", dp.sum),
-                                "histogram sum MUST be omitted when negative values are recorded",
+                                "otlp-mmap-collector omits histogram sum when negative values are recorded (metrics/sdk.md#histogram-aggregations SHOULD NOT)",
                             );
                         }
                     }
@@ -1987,9 +1987,9 @@ fn run_normative_assertions(
                             diffs,
                             finite_ok,
                             &format!("normative.C5.{}.finite", m.name),
-                            "finite sum/min/max (NaN/±Inf ignored)",
+                            "finite sum/min/max (NaN/±Inf discarded)",
                             format!("sum={:?}, min={:?}, max={:?}", dp.sum, dp.min, dp.max),
-                            "non-finite exponential histogram measurements MUST be ignored",
+                            "otlp-mmap-collector discards non-finite exponential histogram measurements (metrics/sdk.md#histogram-aggregations SHOULD)",
                         );
                         assert_norm(
                             diffs,
@@ -2006,7 +2006,7 @@ fn run_normative_assertions(
                                 &format!("normative.C5.{}.negative.sum", m.name),
                                 "None",
                                 format!("{:?}", dp.sum),
-                                "exponential histogram sum MUST be omitted when negative values are recorded",
+                                "otlp-mmap-collector omits exponential histogram sum when negative values are recorded (metrics/sdk.md#histogram-aggregations SHOULD NOT)",
                             );
                             let neg_total: u64 = dp.negative.bucket_counts.iter().sum();
                             assert_norm(
@@ -2442,7 +2442,7 @@ fn run_normative_assertions(
                     "normative.F3.f3.explicit_hist.exemplars",
                     "4",
                     actual.to_string(),
-                    "AlignedHistogramBucketExemplarReservoir must retain 1 exemplar per hit ExplicitBucketHistogram bucket (4 hit buckets)",
+                    "otlp-mmap-collector uses AlignedHistogramBucketExemplarReservoir (metrics/sdk.md#exemplar-defaults SHOULD), retaining 1 exemplar per hit ExplicitBucketHistogram bucket (4 hit buckets)",
                 );
             }
             if let Some(m) = find_metric(cand, "f3.exp_hist") {
@@ -2489,7 +2489,7 @@ fn run_normative_assertions(
                     "normative.F4.reset",
                     "cycle1 > 0, final_cycle == 0",
                     format!("cycle1={first_ex}, final_cycle={last_ex}"),
-                    "exemplars must reset unconditionally to 0 after export in Cumulative mode",
+                    "otlp-mmap-collector resets exemplar reservoirs to 0 after Cumulative export (metrics/sdk.md#simplefixedsizeexemplarreservoir SHOULD)",
                 );
             }
         }

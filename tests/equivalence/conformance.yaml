@@ -475,12 +475,14 @@ quirks:
     language: nodejs
     classification: spec_optional_or_should
     scenarios: ["F1_always_on"]
-    spec_reference: "OTel Metrics SDK — ExemplarFilter (AlwaysOn filter)"
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (Default exemplar opt-in SHOULD)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
     explanation: >-
-      @opentelemetry/sdk-metrics omits exemplars (0 exemplars on sampled, unsampled, and traceless
-      series), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1 exemplar per series under
-      exemplar_filter: always_on (including traceless exemplars with empty trace_id/span_id).
+      OTel Metrics SDK states Exemplar sampling SHOULD be turned on by default; the Node.js
+      reference harness uses default @opentelemetry/sdk-metrics MeterProvider configuration (which
+      omits exemplars by default, 0 exemplars), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1
+      exemplar per series under exemplar_filter: always_on (including traceless exemplars with
+      empty trace_id/span_id).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f1.exemplar.counter].dp["
@@ -605,15 +607,16 @@ quirks:
   # ===========================================================================
   - id: python-span-flags-local
     language: python
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["*"]
-    spec_reference: "OTLP Trace Proto — Span.flags (W3C SAMPLED bit 0x01)"
+    spec_reference: "OTLP Trace Proto — Span.flags ([Optional] W3C SAMPLED bit 0x01)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto"
     explanation: >-
-      OTLP Span.flags encodes the 8-bit W3C Trace Context trace-flags in bits 0-7 (SAMPLED bit 0x01
-      for sampled spans); opentelemetry-sdk 1.46.1 emits Span.flags = 256 (HAS_IS_REMOTE without
-      W3C SAMPLED bit 0x01), whereas OTLP specifies 257 (HAS_IS_REMOTE | SAMPLED) for sampled local
-      spans whose parent did not set RANDOM.
+      OTLP trace.proto defines Span.flags bits 0-7 as W3C Trace Context trace-flags and marks
+      Span.flags as [Optional] (only zeroing high bits 10-31 is MUST); opentelemetry-sdk 1.46.1
+      emits Span.flags = 256 (HAS_IS_REMOTE without low 8-bit W3C trace flags), whereas otlp-mmap
+      populates 257 (HAS_IS_REMOTE | SAMPLED) for sampled local spans whose parent did not set
+      RANDOM.
     match:
       categories: [value_mismatch]
       path_contains: "traces["
@@ -623,15 +626,16 @@ quirks:
 
   - id: python-span-flags-random-local
     language: python
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["*"]
-    spec_reference: "OTLP Trace Proto — Span.flags (W3C SAMPLED | RANDOM bits 0x03; trace/sdk.md#random-trace-flag)"
+    spec_reference: "OTLP Trace Proto & Trace SDK — Span.flags ([Optional]) & Random trace flag (SHOULD)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto"
     explanation: >-
-      OTLP Span.flags encodes the 8-bit W3C Trace Context trace-flags in bits 0-7;
-      opentelemetry-sdk 1.46.1 OTLP span exporter emits Span.flags = 256 (HAS_IS_REMOTE without
-      low 8-bit W3C trace flags), whereas OTLP specifies 259 (HAS_IS_REMOTE | SAMPLED | RANDOM)
-      for newly generated random root spans and their children.
+      OTLP trace.proto marks Span.flags as [Optional] and trace/sdk.md#random-trace-flag specifies
+      setting the W3C Level 2 RANDOM flag (0x02) as SHOULD; opentelemetry-sdk 1.46.1 OTLP span
+      exporter emits Span.flags = 256 (HAS_IS_REMOTE without low 8-bit W3C trace flags), whereas
+      otlp-mmap populates 259 (HAS_IS_REMOTE | SAMPLED | RANDOM) for newly generated random root
+      spans and their children.
     match:
       categories: [value_mismatch]
       path_contains: "traces["
@@ -641,15 +645,15 @@ quirks:
 
   - id: python-span-flags-remote
     language: python
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["*"]
-    spec_reference: "OTLP Trace Proto — Span.flags (W3C SAMPLED bit 0x01 with remote parent)"
+    spec_reference: "OTLP Trace Proto — Span.flags ([Optional] W3C SAMPLED bit 0x01 with remote parent)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto"
     explanation: >-
-      OTLP Span.flags encodes the 8-bit W3C Trace Context trace-flags in bits 0-7 (SAMPLED bit 0x01
-      for sampled spans); opentelemetry-sdk 1.46.1 emits Span.flags = 768 (HAS_IS_REMOTE |
-      IS_REMOTE without W3C SAMPLED bit 0x01), whereas OTLP specifies 769 (HAS_IS_REMOTE |
-      IS_REMOTE | SAMPLED).
+      OTLP trace.proto defines Span.flags bits 0-7 as W3C Trace Context trace-flags and marks
+      Span.flags as [Optional] (only zeroing high bits 10-31 is MUST); opentelemetry-sdk 1.46.1
+      emits Span.flags = 768 (HAS_IS_REMOTE | IS_REMOTE without low 8-bit W3C trace flags), whereas
+      otlp-mmap populates 769 (HAS_IS_REMOTE | IS_REMOTE | SAMPLED).
     match:
       categories: [value_mismatch]
       path_contains: "traces["
@@ -763,8 +767,9 @@ quirks:
     spec_reference: "OTel Metrics SDK — Sum Aggregation monotonicity on Histogram View override"
     spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#sum-aggregation"
     explanation: >-
-      OTel Metrics SDK Sum Aggregation table specifies Histogram instruments map to Monotonic
-      SumType (is_monotonic=true); Python OTel SDK 1.46.1 sets is_monotonic=false when overriding a
+      OTel Metrics SDK (metrics/sdk.md#aggregation) states the SDK MUST provide Sum Aggregation,
+      whose normative SumType table specifies Histogram instruments map to Monotonic
+      (is_monotonic=true); Python OTel SDK 1.46.1 sets is_monotonic=false when overriding a
       Histogram with Sum aggregation, whereas otlp-mmap-collector emits is_monotonic=true.
     match:
       categories: [value_mismatch]
@@ -850,16 +855,16 @@ quirks:
 
   - id: java-e1-case-sensitive-glob-missing
     language: java
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["E1"]
-    spec_reference: "OTel Metrics API & SDK — Case-insensitive Instrument name View selection"
+    spec_reference: "OTel Metrics SDK — Optional wildcard View selection (metrics/sdk.md#instrument-selection-criteria)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#instrument-selection-criteria"
     explanation: >-
-      OTel Metrics API (metrics/api.md#instrument-name-syntax) defines instrument names as
-      case-insensitive ASCII strings, while metrics/sdk.md states View selectors MAY support
-      wildcard globbing; Java OTel SDK 1.67.0 implements wildcard globbing case-sensitively and
-      fails to match/rename HTTP.Server.Duration under "http.server.*", whereas otlp-mmap-collector
-      matches case-insensitively.
+      OTel Metrics SDK (metrics/sdk.md#instrument-selection-criteria) states SDKs MAY support
+      wildcard pattern matching for View name selection and imposes no MUST requirement for
+      case-insensitive wildcard matching; Java OTel SDK 1.67.0 matches wildcards case-sensitively
+      and leaves HTTP.Server.Duration unmatched under "http.server.*", whereas otlp-mmap-collector
+      matches wildcards case-insensitively.
     match:
       categories: [missing_in_candidate]
       path_contains: "metric[HTTP.Server.Duration]"
@@ -868,16 +873,16 @@ quirks:
 
   - id: java-e1-case-sensitive-glob-renamed
     language: java
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["E1"]
-    spec_reference: "OTel Metrics API & SDK — Case-insensitive Instrument name View selection"
+    spec_reference: "OTel Metrics SDK — Optional wildcard View selection (metrics/sdk.md#instrument-selection-criteria)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#instrument-selection-criteria"
     explanation: >-
-      OTel Metrics API (metrics/api.md#instrument-name-syntax) defines instrument names as
-      case-insensitive ASCII strings, while metrics/sdk.md states View selectors MAY support
-      wildcard globbing; otlp-mmap-collector matches case-insensitively and renames
-      HTTP.Server.Duration to http.server.renamed, whereas Java OTel SDK 1.67.0 leaves it
-      unrenamed.
+      OTel Metrics SDK (metrics/sdk.md#instrument-selection-criteria) states SDKs MAY support
+      wildcard pattern matching for View name selection and imposes no MUST requirement for
+      case-insensitive wildcard matching; otlp-mmap-collector matches case-insensitively and
+      renames HTTP.Server.Duration to http.server.renamed, whereas Java OTel SDK 1.67.0 matches
+      wildcards case-sensitively and leaves it unrenamed.
     match:
       categories: [extra_in_candidate]
       path_contains: "metric[http.server.renamed]"
@@ -1104,14 +1109,14 @@ quirks:
     language: rust
     classification: upstream_sdk_spec_violation
     scenarios: ["C8"]
-    spec_reference: "OTel Common — Attribute Collections (Unique keys & overwrite)"
+    spec_reference: "OTel Common — Attribute Collections (Unique keys MUST)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-collections"
     explanation: >-
-      OTel Attribute Collections specify implementations MUST by default enforce unique keys and
-      SHOULD overwrite duplicate keys (last-write-wins); opentelemetry_sdk 0.33.1 sort_and_dedup
-      uses Vec::dedup_by (keeping k=first) and retains both raw and deduped keys, exporting a
-      separate Int(2) series, whereas otlp-mmap-sdk applies last-write-wins deduplication into
-      k=second.
+      OTel Attribute Collections specify implementations MUST by default enforce that exported
+      attribute collections contain only unique keys; opentelemetry_sdk 0.33.1 inserts both raw
+      duplicate keys ([k=first, k=second]) and Vec::dedup_by output (k=first) into its trackers
+      map, leaking duplicate keys on OTLP export and emitting a separate Int(2) series, whereas
+      otlp-mmap-sdk enforces unique keys with last-write-wins deduplication into k=second.
     match:
       categories: [missing_in_candidate]
       path_contains: 'metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"first"}}'
@@ -1120,14 +1125,15 @@ quirks:
 
   - id: rust-c8-duplicate-key-merged-sum
     language: rust
-    classification: upstream_sdk_spec_violation
+    classification: spec_optional_or_should
     scenarios: ["C8"]
-    spec_reference: "OTel Common — Attribute Collections (Unique keys & overwrite)"
+    spec_reference: "OTel Common — Attribute Collections (Duplicate key overwrite SHOULD)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md#attribute-collections"
     explanation: >-
-      OTel Attribute Collections specify implementations MUST by default enforce unique keys and
-      SHOULD overwrite duplicate keys (last-write-wins); otlp-mmap-sdk merges [k=first, k=second]
-      into k=second (2 + 3 = Int(5)), whereas opentelemetry_sdk 0.33.1 leaves it split at Int(3).
+      OTel Attribute Collections (common/README.md#attribute-collections) specify setting a
+      duplicate key SHOULD overwrite the existing attribute's value (last-write-wins is SHOULD,
+      not MUST); otlp-mmap-sdk merges [k=first, k=second] into k=second (2 + 3 = Int(5)), whereas
+      opentelemetry_sdk 0.33.1 keeps k=first via Vec::dedup_by and leaves k=second at Int(3).
     match:
       categories: [value_mismatch]
       path_contains: 'metric[c8.attrs.counter].dp[[{"key":"k","value":{"type":"String","value":"second"}}]]'
@@ -1171,14 +1177,17 @@ quirks:
 
   - id: rust-f1-always-on-no-exemplars
     language: rust
-    classification: spec_optional_or_should
+    classification: upstream_sdk_spec_violation
     scenarios: ["F1_always_on"]
-    spec_reference: "OTel Metrics SDK — ExemplarFilter (AlwaysOn filter)"
+    spec_reference: "OTel Metrics SDK — ExemplarFilter (MUST support AlwaysOn filter)"
     spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#exemplarfilter"
     explanation: >-
-      opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar recording (hardcoding
-      exemplars: vec![]), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1 exemplar per series
-      under exemplar_filter: always_on (sampled, unsampled, and traceless).
+      OTel Metrics SDK (metrics/sdk.md#exemplar & #exemplarfilter, Status: Stable) states a Metric
+      SDK MUST provide a mechanism to sample Exemplars and MUST support AlwaysOn, AlwaysOff, and
+      TraceBased filters; opentelemetry_sdk 0.33.1 has not yet implemented metric exemplar
+      recording (hardcoding exemplars: vec![]), whereas otlp-mmap-sdk + otlp-mmap-collector emit 1
+      exemplar per series under explicit exemplar_filter: always_on (sampled, unsampled, and
+      traceless).
     match:
       categories: [exemplar_mismatch]
       path_contains: "metric[f1.exemplar.counter].dp["
