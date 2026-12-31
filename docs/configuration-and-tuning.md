@@ -61,7 +61,9 @@ When running `otlp-mmap-collector` with a declarative YAML file (`--config <path
   - `override`: Replaces matching entity types declared in the collector config while preserving unrelated SDK entities.
   - `sdk_only`: Exports SDK resources unchanged.
 - **Metric Views & Cardinality Limits (`meter_provider.views`, `cardinality_limits`, `exemplar_filter`)**: Drop or rename instruments, switch to `base2_exponential_bucket_histogram`, filter attribute keys, override temporality (`cumulative`, `delta`, `low_memory`), cap series cardinality, and filter exemplars (`trace_based`, `always_on`, `always_off`).
-- **Attribute & Signal Limits (`attribute_limits`, `tracer_provider.limits`, `logger_provider.limits`)**: Enforce UTF-8-safe value length truncation and attribute, event, and link count caps across OTLP and OTAP exports.
+- **Attribute & Signal Limits (`attribute_limits`, `tracer_provider.limits`, `logger_provider.limits`)**: Enforce Unicode character length truncation for strings, nesting depth limits (`64`) for nested arrays and maps, and attribute, event, and link count caps across OTLP and OTAP exports (without truncating log bodies or resource attributes). For binary (`bytes`) attributes exceeding `attribute_value_length_limit`, configure `distribution.otlp_mmap.oversized_bytes_policy`:
+  - `redact` *(default)*: Replaces oversized binary values with an empty value (and logs a warning) to prevent emitting corrupted binary payloads.
+  - `truncate`: Truncates byte slices to `attribute_value_length_limit` bytes to match literal OpenTelemetry byte-array truncation.
 - **Logger Configurator (`logger_provider.logger_configurator/development`)**: Filter logs per instrumentation scope glob by `enabled`, `minimum_severity`, and `trace_based` correlation.
 
 See [Deploying the Collector](deploying-the-collector.md) for the embedded default configuration and full YAML examples.

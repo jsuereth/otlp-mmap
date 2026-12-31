@@ -19,14 +19,15 @@ pub use compiled::{
     BearerTokenFileAuthConfig, CardinalityLimits, CompiledEntitySpec, CompiledKeyFilter,
     CompiledLanePolicy, CompiledLoggerConfigurator, CompiledLoggerRule, CompiledNamedPolicy,
     CompiledPolicyEngine, CompiledPolicyRule, CompiledView, CompiledViewSelector, CompiledViewSet,
-    DefaultHistogramAggregation, EffectiveFilePolicy, EntityResourceMerger, ExemplarContext,
-    ExemplarFilter, ExporterAuthConfig, GrpcTlsConfig, HeaderPriorityPrecedence, InstrumentFamily,
-    LaneBackpressureMode, LogLimits, MAX_SAFE_ACTIVE_FILES, MAX_SAFE_ATTR_COUNT,
-    MAX_SAFE_ATTR_VALUE_BYTES, MAX_SAFE_BATCH_SIZE, MAX_SAFE_EVENTS_PER_SPAN,
-    MAX_SAFE_LINKS_PER_SPAN, MAX_SAFE_QUEUE_CAP, MAX_SAFE_SERIES_PER_METRIC, RedactedHeaders,
-    ResolvedLoggerConfig, ResolvedMetricStream, ResourceMergeMode, SignalExporterSpec, SpanLimits,
-    StsAuthConfig, StsGrantType, TemporalityPreference, TraceSamplerPolicy,
-    ViewAggregationOverride, deterministic_trace_keep, truncate_utf8,
+    DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT, DefaultHistogramAggregation, EffectiveFilePolicy,
+    EntityResourceMerger, ExemplarContext, ExemplarFilter, ExporterAuthConfig, GrpcTlsConfig,
+    HeaderPriorityPrecedence, InstrumentFamily, LaneBackpressureMode, LogLimits,
+    MAX_SAFE_ACTIVE_FILES, MAX_SAFE_ATTR_COUNT, MAX_SAFE_ATTR_VALUE_BYTES, MAX_SAFE_BATCH_SIZE,
+    MAX_SAFE_EVENTS_PER_SPAN, MAX_SAFE_LINKS_PER_SPAN, MAX_SAFE_QUEUE_CAP,
+    MAX_SAFE_SERIES_PER_METRIC, OversizedBytesPolicy, RedactedHeaders, ResolvedLoggerConfig,
+    ResolvedMetricStream, ResourceMergeMode, SignalExporterSpec, SpanLimits, StsAuthConfig,
+    StsGrantType, TemporalityPreference, TraceSamplerPolicy, ViewAggregationOverride,
+    deterministic_trace_keep, truncate_chars, truncate_utf8,
 };
 pub use glob::GlobPattern;
 

@@ -1,8 +1,9 @@
 #![deny(unsafe_code)]
 
 use crate::compact::{
-    CompactAttr, CompactAttrVec, CompactEvent, CompactLink, CompactResource, CompactResourceSpans,
-    CompactScope, CompactScopeSpans, CompactSpan, CompactStr, CompactTracesBatch,
+    AttributeValueLimits, CompactAttrVec, CompactEvent, CompactLink, CompactResource,
+    CompactResourceSpans, CompactScope, CompactScopeSpans, CompactSpan, CompactStr,
+    CompactTracesBatch, collect_compact_attrs_dedup_capped,
 };
 use crate::config::{
     CompiledLanePolicy, EntityResourceMerger, LaneBackpressureMode, SpanLimits, TraceSamplerPolicy,
@@ -488,8 +489,7 @@ impl ActiveSpans {
                 trace_state,
                 ..
             } => {
-                let attrs =
-                    collect_tlv_attrs(ev.body.attrs(), dict, lim.attribute_value_length_limit);
+                let attrs = collect_tlv_attrs(ev.body.attrs(), dict, span_value_limits(lim));
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
                 };
@@ -553,8 +553,7 @@ impl ActiveSpans {
                 dropped_attributes_count,
                 ..
             } => {
-                let attrs =
-                    collect_tlv_attrs(ev.body.attrs(), dict, lim.attribute_value_length_limit);
+                let attrs = collect_tlv_attrs(ev.body.attrs(), dict, span_value_limits(lim));
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
                 };
@@ -598,7 +597,7 @@ impl ActiveSpans {
                     ev.body.attrs(),
                     dict,
                     lim.event_attribute_count_limit,
-                    lim.attribute_value_length_limit,
+                    span_value_limits(lim),
                 );
                 let Some(span) = self.get_or_insert_inflight(key, ev.scope_ref, now) else {
                     return;
@@ -650,20 +649,7 @@ impl ActiveSpans {
             let ts = batch.timestamp_ns(row);
             let name = batch.name(row);
             let meta = batch.row_meta_low4(row);
-            let attrs: CompactAttrVec = batch
-                .csr
-                .row_attrs(row)
-                .flatten()
-                .filter(|a| a.key_ref != 0)
-                .map(|a| {
-                    CompactAttr::from_tlv_view_with_limit(
-                        &a,
-                        dict,
-                        lim.attribute_value_length_limit,
-                    )
-                })
-                .filter(|a| !a.key.is_empty())
-                .collect();
+            let val_limits = span_value_limits(lim);
 
             let aux_for_row = if batch.has_aux_row(row) {
                 aux_entries.iter().find(|a| a.row_idx() as usize == row)
@@ -673,6 +659,12 @@ impl ActiveSpans {
 
             match kind {
                 SpanEventKind::StartSpan => {
+                    let (attrs, _) = collect_compact_attrs_dedup_capped(
+                        batch.csr.row_attrs(row),
+                        dict,
+                        usize::MAX,
+                        val_limits,
+                    );
                     let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
                         continue;
                     };
@@ -747,6 +739,12 @@ impl ActiveSpans {
                     span.last_updated = now;
                 }
                 SpanEventKind::UpdateAttributes => {
+                    let (attrs, _) = collect_compact_attrs_dedup_capped(
+                        batch.csr.row_attrs(row),
+                        dict,
+                        usize::MAX,
+                        val_limits,
+                    );
                     let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
                         continue;
                     };
@@ -786,16 +784,15 @@ impl ActiveSpans {
                     span.last_updated = now;
                 }
                 SpanEventKind::AddEvent => {
+                    let (event_attrs, extra_dropped) = collect_compact_attrs_dedup_capped(
+                        batch.csr.row_attrs(row),
+                        dict,
+                        lim.event_attribute_count_limit,
+                        val_limits,
+                    );
                     let Some(span) = self.get_or_insert_inflight(key, scope_ref, now) else {
                         continue;
                     };
-                    let mut event_attrs = attrs;
-                    let mut extra_dropped = 0u32;
-                    if event_attrs.len() > lim.event_attribute_count_limit {
-                        extra_dropped =
-                            (event_attrs.len() - lim.event_attribute_count_limit) as u32;
-                        event_attrs.truncate(lim.event_attribute_count_limit);
-                    }
                     let dropped = match aux_for_row {
                         Some(TraceAuxView::DroppedAttrsAux {
                             dropped_attributes_count,
@@ -950,18 +947,22 @@ impl ActiveSpans {
     }
 }
 
+#[inline]
+fn span_value_limits(lim: SpanLimits) -> AttributeValueLimits {
+    AttributeValueLimits {
+        max_len: lim.attribute_value_length_limit,
+        max_depth: lim.attribute_value_depth_limit,
+        oversized_bytes_policy: lim.oversized_bytes_policy,
+    }
+}
+
 fn collect_tlv_attrs(
     iter: Option<TlvAttrIter<'_>>,
     dict: &DictionaryReader,
-    max_val_len: Option<usize>,
+    val_limits: AttributeValueLimits,
 ) -> CompactAttrVec {
     match iter {
-        Some(it) => it
-            .flatten()
-            .filter(|a| a.key_ref != 0)
-            .map(|a| CompactAttr::from_tlv_view_with_limit(&a, dict, max_val_len))
-            .filter(|a| !a.key.is_empty())
-            .collect(),
+        Some(it) => collect_compact_attrs_dedup_capped(it, dict, usize::MAX, val_limits).0,
         None => CompactAttrVec::new(),
     }
 }
@@ -970,27 +971,12 @@ fn collect_tlv_attrs_capped(
     iter: Option<TlvAttrIter<'_>>,
     dict: &DictionaryReader,
     max_count: usize,
-    max_val_len: Option<usize>,
+    val_limits: AttributeValueLimits,
 ) -> (CompactAttrVec, u32) {
-    let mut out = CompactAttrVec::new();
-    let mut dropped = 0u32;
-    if let Some(it) = iter {
-        for a in it.flatten() {
-            if a.key_ref == 0 {
-                continue;
-            }
-            let attr = CompactAttr::from_tlv_view_with_limit(&a, dict, max_val_len);
-            if attr.key.is_empty() {
-                continue;
-            }
-            if out.len() < max_count {
-                out.push(attr);
-            } else {
-                dropped = dropped.saturating_add(1);
-            }
-        }
+    match iter {
+        Some(it) => collect_compact_attrs_dedup_capped(it, dict, max_count, val_limits),
+        None => (CompactAttrVec::new(), 0),
     }
-    (out, dropped)
 }
 
 fn link_view_to_compact(
@@ -998,23 +984,12 @@ fn link_view_to_compact(
     dict: &DictionaryReader,
     lim: SpanLimits,
 ) -> CompactLink {
-    let mut attributes = CompactAttrVec::new();
-    let mut extra_dropped = 0u32;
-    for a in link.attrs().flatten() {
-        if a.key_ref == 0 {
-            continue;
-        }
-        let attr =
-            CompactAttr::from_tlv_view_with_limit(&a, dict, lim.attribute_value_length_limit);
-        if attr.key.is_empty() {
-            continue;
-        }
-        if attributes.len() < lim.link_attribute_count_limit {
-            attributes.push(attr);
-        } else {
-            extra_dropped = extra_dropped.saturating_add(1);
-        }
-    }
+    let (attributes, extra_dropped) = collect_compact_attrs_dedup_capped(
+        link.attrs(),
+        dict,
+        lim.link_attribute_count_limit,
+        span_value_limits(lim),
+    );
     CompactLink {
         trace_id: link.trace_id,
         span_id: link.span_id,
@@ -2247,5 +2222,216 @@ mod tests {
         assert_eq!(sp.links[0].dropped_attributes_count, 0);
         assert_eq!(sp.links[0].attributes.len(), 1);
         assert_eq!(sp.links[0].attributes[0].key, "valid.key");
+    }
+
+    #[test]
+    fn duplicate_event_and_link_attributes_dedup_last_write_wins_before_count_limit_codec01_and_codec02()
+     {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoVal;
+
+        let (_dir, writer, reader, scope_ref, _) = test_dict();
+        let d = writer.dict();
+        let k1 = d.intern_string("dup.key").unwrap();
+        let k2 = d.intern_string("keep.key").unwrap();
+        let k3 = d.intern_string("drop.key").unwrap();
+        let dict = reader.dict();
+        let now = Instant::now();
+
+        let limits = SpanLimits {
+            event_attribute_count_limit: 2,
+            link_attribute_count_limit: 2,
+            attribute_count_limit: 2,
+            ..SpanLimits::default()
+        };
+        let mut spans = ActiveSpans::with_policies(
+            64,
+            64,
+            Duration::from_secs(60),
+            limits,
+            TraceSamplerPolicy::AlwaysOn,
+            CompiledLanePolicy::default(),
+            Arc::new(EntityResourceMerger::default()),
+        );
+
+        let attrs = [
+            TlvAttrRef::new(k1 as u64, AnyValueRef::String("v1")),
+            TlvAttrRef::new(k2 as u64, AnyValueRef::String("ok")),
+            TlvAttrRef::new(k1 as u64, AnyValueRef::String("v2")),
+            TlvAttrRef::new(k3 as u64, AnyValueRef::String("drop-a")),
+            TlvAttrRef::new(k3 as u64, AnyValueRef::String("drop-b")),
+        ];
+
+        // 1. Codec 0x01: StartSpan + AddEvent + AddLink + EndSpan
+        let (tid1, sid1) = make_key(701);
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid1,
+                span_id: sid1,
+                timestamp_ns: 100,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "c01-dedup",
+                    trace_state: None,
+                    attrs: &attrs,
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid1,
+                span_id: sid1,
+                timestamp_ns: 110,
+                body: SpanEventBodyWrite::AddEvent {
+                    dropped_attributes_count: None,
+                    name: "ev1",
+                    attrs: &attrs,
+                },
+            },
+        );
+        let link_rec = LinkRecordWrite {
+            trace_id: [0xAB; 16],
+            span_id: [0xCD; 8],
+            flags: 1,
+            dropped_attributes_count: 0,
+            trace_state: "",
+            attrs: &attrs,
+        };
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid1,
+                span_id: sid1,
+                timestamp_ns: 120,
+                body: SpanEventBodyWrite::AddLink {
+                    links: std::slice::from_ref(&link_rec),
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid1,
+                span_id: sid1,
+                timestamp_ns: 200,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 1,
+                    dropped_counts: None,
+                    status_message: None,
+                },
+            },
+        );
+        let s1 = take_single_span(&mut spans, dict);
+
+        // 2. Codec 0x02: StartSpan + AddEvent + AddLink + EndSpan
+        let (tid2, sid2) = make_key(702);
+        let mut tb = TracesBatchBuilder::new(8192);
+        tb.push_row(
+            100,
+            scope_ref,
+            1,
+            "c02-dedup",
+            tid2,
+            sid2,
+            SpanEventKind::StartSpan,
+            1,
+            &attrs,
+            None,
+        )
+        .unwrap();
+        tb.push_row(
+            110,
+            scope_ref,
+            0,
+            "ev2",
+            tid2,
+            sid2,
+            SpanEventKind::AddEvent,
+            0,
+            &attrs,
+            None,
+        )
+        .unwrap();
+        tb.push_row(
+            120,
+            scope_ref,
+            0,
+            "",
+            tid2,
+            sid2,
+            SpanEventKind::AddLink,
+            0,
+            &[],
+            Some(TraceAuxWrite::LinksAux {
+                row_idx: 2,
+                links: std::slice::from_ref(&link_rec),
+            }),
+        )
+        .unwrap();
+        tb.push_row(
+            200,
+            scope_ref,
+            0,
+            "",
+            tid2,
+            sid2,
+            SpanEventKind::EndSpan,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+        apply_c02(&mut spans, dict, now, &tb);
+        let s2 = take_single_span(&mut spans, dict);
+
+        for (label, sp) in [("c01", &s1), ("c02", &s2)] {
+            // Span attrs
+            assert_eq!(sp.attributes.len(), 2, "{label} span attrs");
+            assert_eq!(sp.dropped_attributes_count, 1, "{label} span dropped");
+            assert_eq!(
+                sp.attributes[0].value.as_ref().unwrap().value,
+                Some(ProtoVal::StringValue("v2".into()))
+            );
+            // Event attrs
+            assert_eq!(sp.events.len(), 1);
+            assert_eq!(sp.events[0].attributes.len(), 2, "{label} event attrs");
+            assert_eq!(
+                sp.events[0].dropped_attributes_count, 1,
+                "{label} event dropped"
+            );
+            assert_eq!(sp.events[0].attributes[0].key, "dup.key");
+            assert_eq!(
+                sp.events[0].attributes[0].value.as_ref().unwrap().value,
+                Some(ProtoVal::StringValue("v2".into()))
+            );
+            // Link attrs
+            assert_eq!(sp.links.len(), 1);
+            assert_eq!(sp.links[0].attributes.len(), 2, "{label} link attrs");
+            assert_eq!(
+                sp.links[0].dropped_attributes_count, 1,
+                "{label} link dropped"
+            );
+            assert_eq!(sp.links[0].attributes[0].key, "dup.key");
+            assert_eq!(
+                sp.links[0].attributes[0].value.as_ref().unwrap().value,
+                Some(ProtoVal::StringValue("v2".into()))
+            );
+        }
     }
 }

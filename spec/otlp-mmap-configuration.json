@@ -69,6 +69,15 @@
         }
       }
     },
+    "LoggerProvider": {
+      "type": "object",
+      "properties": {
+        "logger_configurator": {
+          "$ref": "upstream/opentelemetry-configuration/opentelemetry_configuration.json#/$defs/ExperimentalLoggerConfigurator",
+          "description": "Stable alias for logger_configurator/development.\nCannot be specified together with logger_configurator/development.\n"
+        }
+      }
+    },
     "OtapGrpcExporter": {
       "type": [
         "object",
@@ -343,6 +352,13 @@
             "null"
           ],
           "description": "Enable opt-in deterministic collector-side trace_id post-sampling.\nIf omitted or null, false is used.\n"
+        },
+        "oversized_bytes_policy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Policy for handling AnyValue::Bytes attributes exceeding attribute_value_length_limit.\nSupported values: redact (default, replaces oversized byte blobs with Empty to prevent emitting corrupted binary payloads), truncate (truncates to attribute_value_length_limit bytes).\nIf omitted or null, redact is used.\n"
         },
         "shutdown_drain_grace_ms": {
           "type": [

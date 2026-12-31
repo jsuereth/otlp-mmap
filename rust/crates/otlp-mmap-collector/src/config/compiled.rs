@@ -8,7 +8,7 @@
 //! completely allocation-free.
 
 use super::glob::GlobPattern;
-use super::loader::YamlNode;
+use super::loader::{YamlNode, parse_yaml12_i64};
 use super::schema;
 use crate::compact::{CompactAnyValue, CompactAttr, CompactEntityRef, CompactResource, CompactStr};
 use crate::exporter::{ExportProtocol, OtlpCompression};
@@ -256,6 +256,22 @@ impl Default for SignalExporterSpec {
 // UTF-8 Safe Attribute Truncation & Signal Limits
 // ---------------------------------------------------------------------------
 
+/// Default maximum nesting depth for `Array` / `KvList` attribute values per OTel `common/README.md`.
+pub const DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT: usize = 64;
+
+/// Policy for handling `AnyValue::Bytes` attributes whose byte length exceeds
+/// `attribute_value_length_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OversizedBytesPolicy {
+    /// Replace oversized byte blobs with `Empty` to prevent emitting corrupted binary
+    /// payloads (such as truncated protobufs or ciphertexts) and emit a warning.
+    #[default]
+    Redact,
+    /// Truncate byte slices to `attribute_value_length_limit` bytes (literal OTel
+    /// `common/README.md` byte-array truncation).
+    Truncate,
+}
+
 /// Truncates `s` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character.
 #[inline]
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -269,9 +285,24 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Truncates `s` to at most `max_chars` Unicode scalar values (`char`s), preserving valid
+/// UTF-8 code-point boundaries per OTel `common/README.md#attribute`.
+#[inline]
+pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    if s.len() <= max_chars {
+        return s;
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpanLimits {
     pub attribute_value_length_limit: Option<usize>,
+    pub attribute_value_depth_limit: usize,
+    pub oversized_bytes_policy: OversizedBytesPolicy,
     pub attribute_count_limit: usize,
     pub event_count_limit: usize,
     pub link_count_limit: usize,
@@ -283,6 +314,8 @@ impl Default for SpanLimits {
     fn default() -> Self {
         Self {
             attribute_value_length_limit: None,
+            attribute_value_depth_limit: DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT,
+            oversized_bytes_policy: OversizedBytesPolicy::Redact,
             attribute_count_limit: 128,
             event_count_limit: 128,
             link_count_limit: 128,
@@ -295,6 +328,8 @@ impl Default for SpanLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogLimits {
     pub attribute_value_length_limit: Option<usize>,
+    pub attribute_value_depth_limit: usize,
+    pub oversized_bytes_policy: OversizedBytesPolicy,
     pub attribute_count_limit: usize,
 }
 
@@ -302,6 +337,8 @@ impl Default for LogLimits {
     fn default() -> Self {
         Self {
             attribute_value_length_limit: None,
+            attribute_value_depth_limit: DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT,
+            oversized_bytes_policy: OversizedBytesPolicy::Redact,
             attribute_count_limit: 128,
         }
     }
@@ -799,17 +836,23 @@ impl TraceSamplerPolicy {
     }
 }
 
-/// Deterministic `trace_id` sampling check matching OTel low-64-bit threshold semantics.
+/// Deterministic `trace_id` sampling check implementing OpenTelemetry's 56-bit big-endian
+/// `TraceIdRatioBased` / W3C Trace Context Level 2 randomness threshold (`trace/sdk.md`):
+///
+/// Extracts the lower 56 bits (`trace_id[9..16]`) as a big-endian unsigned integer `R in [0, 2^56)`
+/// and compares `R >= T` where rejection threshold `T = round((1.0 - rate) * 2^56)`.
+/// Guarantees monotonic nested sampling (`p1 <= p2 => kept(p1) subset of kept(p2)`).
 #[inline]
 pub fn deterministic_trace_keep(trace_id: &[u8; 16], rate: f64) -> bool {
+    const MAX_THRESHOLD: u64 = 1u64 << 56;
+    if !rate.is_finite() || rate <= 0.0 {
+        return false;
+    }
     if rate >= 1.0 {
         return true;
     }
-    if rate <= 0.0 {
-        return false;
-    }
-    let lo = u64::from_le_bytes([
-        trace_id[8],
+    let randomness = u64::from_be_bytes([
+        0,
         trace_id[9],
         trace_id[10],
         trace_id[11],
@@ -818,9 +861,8 @@ pub fn deterministic_trace_keep(trace_id: &[u8; 16], rate: f64) -> bool {
         trace_id[14],
         trace_id[15],
     ]);
-    let bucket = lo % 10_000;
-    let threshold = (rate * 10_000.0).floor() as u64;
-    bucket < threshold
+    let threshold = (((1.0 - rate) * (MAX_THRESHOLD as f64)).round() as u64).min(MAX_THRESHOLD);
+    randomness >= threshold
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,6 +1484,18 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         .unwrap_or_default();
     let shared_sdk_config = dist.shared_sdk_config.unwrap_or(false);
     let allow_post_sampling = dist.allow_collector_post_sampling.unwrap_or(false);
+    let oversized_bytes_policy = match dist
+        .oversized_bytes_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("redact") => OversizedBytesPolicy::Redact,
+        Some("truncate") => OversizedBytesPolicy::Truncate,
+        Some(other) => bail!(
+            "invalid distribution.otlp_mmap.oversized_bytes_policy '{other}' (expected 'redact' or 'truncate')"
+        ),
+    };
     let shutdown_drain_grace = Duration::from_millis(dist.shutdown_drain_grace_ms.unwrap_or(0));
 
     let unknown_root_keys: Vec<&str> = schema
@@ -1491,6 +1545,16 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
         if schema.instrumentation_development.is_some() {
             tracing::warn!(
                 "`instrumentation/development` is an in-process SDK setting and is ignored by otlp-mmap-collector (set distribution.otlp_mmap.shared_sdk_config: true to silence)"
+            );
+        }
+        if schema
+            .resource
+            .as_ref()
+            .is_some_and(|r| r.detection_development.is_some())
+        {
+            tracing::warn!(
+                section = "resource.detection/development",
+                "`resource.detection/development` configures process-local resource detectors that are not executed by otlp-mmap-collector (set distribution.otlp_mmap.shared_sdk_config: true when sharing this config with in-process SDKs)"
             );
         }
     }
@@ -1694,6 +1758,8 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
     // Tracer Provider
     let mut trace_limits = SpanLimits {
         attribute_value_length_limit: global_val_len,
+        attribute_value_depth_limit: DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT,
+        oversized_bytes_policy,
         attribute_count_limit: global_attr_count,
         ..SpanLimits::default()
     };
@@ -1713,6 +1779,8 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
                         .or(global_val_len),
                     MAX_SAFE_ATTR_VALUE_BYTES,
                 ),
+                attribute_value_depth_limit: DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT,
+                oversized_bytes_policy,
                 attribute_count_limit: clamp_limit(
                     "tracer_provider.limits.attribute_count_limit",
                     lim.attribute_count_limit
@@ -1784,6 +1852,8 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
     // Logger Provider
     let mut log_limits = LogLimits {
         attribute_value_length_limit: global_val_len,
+        attribute_value_depth_limit: DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT,
+        oversized_bytes_policy,
         attribute_count_limit: global_attr_count,
     };
     let mut logger_configurator = CompiledLoggerConfigurator::default();
@@ -1802,6 +1872,8 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
                         .or(global_val_len),
                     MAX_SAFE_ATTR_VALUE_BYTES,
                 ),
+                attribute_value_depth_limit: DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT,
+                oversized_bytes_policy,
                 attribute_count_limit: clamp_limit(
                     "logger_provider.limits.attribute_count_limit",
                     lim.attribute_count_limit
@@ -1812,8 +1884,16 @@ pub fn compile_config(schema: schema::OtelConfigSchema) -> Result<CollectorConfi
                 ),
             };
         }
-        if let Some(lc) = lp.logger_configurator_development {
-            logger_configurator = compile_logger_configurator(lc)?;
+        match (lp.logger_configurator, lp.logger_configurator_development) {
+            (Some(_), Some(_)) => {
+                bail!(
+                    "logger_provider cannot specify both `logger_configurator` and `logger_configurator/development`; specify only one"
+                );
+            }
+            (Some(lc), None) | (None, Some(lc)) => {
+                logger_configurator = compile_logger_configurator(lc)?;
+            }
+            (None, None) => {}
         }
         if lp.processors.len() > 1 {
             bail!(
@@ -3311,59 +3391,117 @@ fn compile_attr_entry(entry: schema::AttributeNameValue) -> Result<CompactAttr> 
     let key = Arc::new(entry.name);
     let value = match entry.r#type {
         Some(schema::AttributeType::String) => {
-            CompactAnyValue::String(yaml_node_to_string(&entry.value))
+            CompactAnyValue::String(parse_attr_string(&key, &entry.value)?)
         }
         Some(schema::AttributeType::Bool) => {
-            let b = match &entry.value {
-                YamlNode::Bool(b) => *b,
-                YamlNode::Str(s) => s.trim().eq_ignore_ascii_case("true"),
-                other => bail!("attribute '{}' expects bool, got {other:?}", key),
-            };
-            CompactAnyValue::Bool(b)
+            CompactAnyValue::Bool(parse_attr_bool(&key, &entry.value)?)
         }
         Some(schema::AttributeType::Int) => {
-            let i = match &entry.value {
-                YamlNode::Int(i) => *i,
-                YamlNode::UInt(u) => i64::try_from(*u)?,
-                YamlNode::Str(s) => s.trim().parse::<i64>()?,
-                other => bail!("attribute '{}' expects int, got {other:?}", key),
-            };
-            CompactAnyValue::Int(i)
+            CompactAnyValue::Int(parse_attr_i64(&key, &entry.value)?)
         }
         Some(schema::AttributeType::Double) => {
-            let d = match &entry.value {
-                YamlNode::Float(f) => *f,
-                YamlNode::Int(i) => *i as f64,
-                YamlNode::UInt(u) => *u as f64,
-                YamlNode::Str(s) => s.trim().parse::<f64>()?,
-                other => bail!("attribute '{}' expects double, got {other:?}", key),
-            };
-            if !d.is_finite() {
-                bail!("attribute '{}' double value must be finite", key);
-            }
-            CompactAnyValue::Double(d)
+            CompactAnyValue::Double(parse_attr_f64(&key, &entry.value)?)
         }
-        Some(
-            schema::AttributeType::StringArray
-            | schema::AttributeType::BoolArray
-            | schema::AttributeType::IntArray
-            | schema::AttributeType::DoubleArray,
-        )
-        | None => yaml_node_to_compact_value(&entry.value),
+        Some(schema::AttributeType::StringArray) => {
+            let items = expect_attr_seq(&key, "string_array", &entry.value)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(CompactAnyValue::String(parse_attr_string(&key, item)?));
+            }
+            CompactAnyValue::Array(out)
+        }
+        Some(schema::AttributeType::BoolArray) => {
+            let items = expect_attr_seq(&key, "bool_array", &entry.value)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(CompactAnyValue::Bool(parse_attr_bool(&key, item)?));
+            }
+            CompactAnyValue::Array(out)
+        }
+        Some(schema::AttributeType::IntArray) => {
+            let items = expect_attr_seq(&key, "int_array", &entry.value)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(CompactAnyValue::Int(parse_attr_i64(&key, item)?));
+            }
+            CompactAnyValue::Array(out)
+        }
+        Some(schema::AttributeType::DoubleArray) => {
+            let items = expect_attr_seq(&key, "double_array", &entry.value)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(CompactAnyValue::Double(parse_attr_f64(&key, item)?));
+            }
+            CompactAnyValue::Array(out)
+        }
+        None => yaml_node_to_compact_value(&entry.value),
     };
     Ok(CompactAttr { key, value })
 }
 
-fn yaml_node_to_string(node: &YamlNode) -> String {
+fn expect_attr_seq<'a>(
+    key: &str,
+    expected_type: &str,
+    node: &'a YamlNode,
+) -> Result<&'a [YamlNode]> {
     match node {
-        YamlNode::Null => String::new(),
-        YamlNode::Bool(b) => b.to_string(),
-        YamlNode::Int(i) => i.to_string(),
-        YamlNode::UInt(u) => u.to_string(),
-        YamlNode::Float(f) => f.to_string(),
-        YamlNode::Str(s) => s.clone(),
-        other => format!("{other:?}"),
+        YamlNode::Seq(items) => Ok(items.as_slice()),
+        other => bail!("attribute '{key}' expects {expected_type} sequence, got {other:?}"),
     }
+}
+
+fn parse_attr_string(key: &str, node: &YamlNode) -> Result<String> {
+    match node {
+        YamlNode::Null => Ok(String::new()),
+        YamlNode::Bool(b) => Ok(b.to_string()),
+        YamlNode::Int(i) => Ok(i.to_string()),
+        YamlNode::UInt(u) => Ok(u.to_string()),
+        YamlNode::Float(f) => Ok(f.to_string()),
+        YamlNode::Str(s) => Ok(s.clone()),
+        other => bail!("attribute '{key}' expects string scalar, got {other:?}"),
+    }
+}
+
+fn parse_attr_bool(key: &str, node: &YamlNode) -> Result<bool> {
+    match node {
+        YamlNode::Bool(b) => Ok(*b),
+        YamlNode::Str(s) => match s.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => bail!(
+                "attribute '{key}' expects bool (YAML boolean or exact \"true\"/\"false\"), got string {s:?}"
+            ),
+        },
+        other => bail!("attribute '{key}' expects bool, got {other:?}"),
+    }
+}
+
+fn parse_attr_i64(key: &str, node: &YamlNode) -> Result<i64> {
+    match node {
+        YamlNode::Int(i) => Ok(*i),
+        YamlNode::UInt(u) => i64::try_from(*u)
+            .map_err(|_| anyhow::anyhow!("attribute '{key}' int value {u} overflows i64")),
+        YamlNode::Str(s) => parse_yaml12_i64(s.trim())
+            .ok_or_else(|| anyhow::anyhow!("attribute '{key}' expects int, got string {s:?}")),
+        other => bail!("attribute '{key}' expects int, got {other:?}"),
+    }
+}
+
+fn parse_attr_f64(key: &str, node: &YamlNode) -> Result<f64> {
+    let d = match node {
+        YamlNode::Float(f) => *f,
+        YamlNode::Int(i) => *i as f64,
+        YamlNode::UInt(u) => *u as f64,
+        YamlNode::Str(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| anyhow::anyhow!("attribute '{key}' expects double, got string {s:?}"))?,
+        other => bail!("attribute '{key}' expects double, got {other:?}"),
+    };
+    if !d.is_finite() {
+        bail!("attribute '{key}' double value must be finite");
+    }
+    Ok(d)
 }
 
 fn yaml_node_to_compact_value(node: &YamlNode) -> CompactAnyValue {

@@ -1454,13 +1454,13 @@ pub struct LoggerProvider {
     /// If omitted, default values as described in LogRecordLimits are used.
     #[serde(default)]
     pub limits: Option<LogRecordLimits>,
+    /// Stable alias for logger_configurator/development.
+    /// Cannot be specified together with logger_configurator/development.
+    #[serde(default)]
+    pub logger_configurator: Option<ExperimentalLoggerConfigurator>,
     /// Configure loggers.
     /// If omitted, all loggers use default values as described in ExperimentalLoggerConfig.
-    #[serde(
-        default,
-        rename = "logger_configurator/development",
-        alias = "logger_configurator"
-    )]
+    #[serde(default, rename = "logger_configurator/development")]
     pub logger_configurator_development: Option<ExperimentalLoggerConfigurator>,
     /// Configure log record processors.
     /// Property is required and must be non-null.
@@ -1900,6 +1900,11 @@ pub struct OtlpMmapDistribution {
     /// Configure shared-memory mmap input discovery and policy rules.
     #[serde(default)]
     pub input: Option<OtlpMmapInput>,
+    /// Policy for handling AnyValue::Bytes attributes exceeding attribute_value_length_limit.
+    /// Supported values: redact (default, replaces oversized byte blobs with Empty to prevent emitting corrupted binary payloads), truncate (truncates to attribute_value_length_limit bytes).
+    /// If omitted or null, redact is used.
+    #[serde(default)]
+    pub oversized_bytes_policy: Option<String>,
     /// Named file-level and lane-level priority, backpressure, and shedding policies.
     #[serde(default, deserialize_with = "deserialize_map_or_null")]
     pub policies: BTreeMap<String, OtlpMmapPolicy>,
