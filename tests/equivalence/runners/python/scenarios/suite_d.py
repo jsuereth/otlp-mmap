@@ -5,7 +5,9 @@ Strictly uses standard OpenTelemetry Python APIs (zero otlp_mmap imports).
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
+
+from opentelemetry.metrics import CallbackOptions, Observation
 
 from .registry import Descriptor, FlushFunc, register
 
@@ -55,21 +57,49 @@ def scenario_d2(_tp: Any, mp: Any, _lp: Any, flush: FlushFunc) -> None:
 
 
 def scenario_d3(_tp: Any, mp: Any, _lp: Any, flush: FlushFunc) -> None:
-    """D3: LowMemory Temporality (sync Counter & Histogram -> DELTA, UpDownCounter -> CUMULATIVE)."""
+    """D3: LowMemory Temporality across all 6 sync & async metric instruments."""
     meter = mp.get_meter("conformance.d3")
 
     ctr = meter.create_counter("d3.lowmem.counter")
     hist = meter.create_histogram("d3.lowmem.hist")
     ud = meter.create_up_down_counter("d3.lowmem.updown")
     attrs = {"tier": "lowmem"}
+    state = {"cycle": 1}
+
+    def obs_ctr_cb(_options: CallbackOptions) -> Iterable[Observation]:
+        if state["cycle"] == 1:
+            return [Observation(100, attributes=attrs)]
+        if state["cycle"] == 2:
+            return [Observation(130, attributes=attrs)]
+        return []
+
+    def obs_ud_cb(_options: CallbackOptions) -> Iterable[Observation]:
+        if state["cycle"] == 1:
+            return [Observation(50, attributes=attrs)]
+        if state["cycle"] == 2:
+            return [Observation(35, attributes=attrs)]
+        return []
+
+    def obs_gauge_cb(_options: CallbackOptions) -> Iterable[Observation]:
+        if state["cycle"] == 1:
+            return [Observation(10, attributes=attrs)]
+        if state["cycle"] == 2:
+            return [Observation(20, attributes=attrs)]
+        return []
+
+    meter.create_observable_counter("d3.lowmem.obs_counter", callbacks=[obs_ctr_cb])
+    meter.create_observable_up_down_counter("d3.lowmem.obs_updown", callbacks=[obs_ud_cb])
+    meter.create_observable_gauge("d3.lowmem.obs_gauge", callbacks=[obs_gauge_cb])
 
     # Cycle 1
+    state["cycle"] = 1
     ctr.add(4, attributes=attrs)
     hist.record(25.0, attributes=attrs)
     ud.add(10, attributes=attrs)
     flush()
 
     # Cycle 2
+    state["cycle"] = 2
     ctr.add(6, attributes=attrs)
     hist.record(75.0, attributes=attrs)
     ud.add(-3, attributes=attrs)

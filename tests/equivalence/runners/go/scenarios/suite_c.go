@@ -147,7 +147,8 @@ func scenarioC5(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProv
 	return nil
 }
 
-// C6: Async ObservableCounter (100 -> 130 -> 130) & ObservableUpDownCounter (50 -> 35 -> 45) across 3 cycles.
+// C6: Async ObservableCounter & ObservableUpDownCounter with static {src: "proc"} and
+// disappearing/reappearing {src: "ephemeral"} series across 3 cycles.
 func scenarioC6(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProvider, _ log.LoggerProvider, flush FlushFunc) error {
 	meter := mp.Meter("conformance.c6")
 
@@ -160,12 +161,27 @@ func scenarioC6(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProv
 		return err
 	}
 
-	var counterVal atomic.Int64
-	var upDownVal atomic.Int64
+	var cycle atomic.Int64
+	procAttrs := metric.WithAttributes(attribute.String("src", "proc"))
+	ephAttrs := metric.WithAttributes(attribute.String("src", "ephemeral"))
 
 	reg, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		o.ObserveInt64(obsCounter, counterVal.Load(), metric.WithAttributes(attribute.String("src", "proc")))
-		o.ObserveInt64(obsUpDown, upDownVal.Load(), metric.WithAttributes(attribute.String("src", "proc")))
+		switch cycle.Load() {
+		case 1:
+			o.ObserveInt64(obsCounter, 100, procAttrs)
+			o.ObserveInt64(obsUpDown, 50, procAttrs)
+			o.ObserveInt64(obsCounter, 10, ephAttrs)
+			o.ObserveInt64(obsUpDown, 5, ephAttrs)
+		case 2:
+			o.ObserveInt64(obsCounter, 130, procAttrs)
+			o.ObserveInt64(obsUpDown, 35, procAttrs)
+			// ephemeral intentionally omitted in Cycle 2
+		case 3:
+			o.ObserveInt64(obsCounter, 130, procAttrs)
+			o.ObserveInt64(obsUpDown, 45, procAttrs)
+			o.ObserveInt64(obsCounter, 25, ephAttrs)
+			o.ObserveInt64(obsUpDown, 2, ephAttrs)
+		}
 		return nil
 	}, obsCounter, obsUpDown)
 	if err != nil {
@@ -173,23 +189,20 @@ func scenarioC6(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProv
 	}
 	defer func() { _ = reg.Unregister() }()
 
-	// Cycle 1: 100, 50
-	counterVal.Store(100)
-	upDownVal.Store(50)
+	// Cycle 1: proc=(100, 50), ephemeral=(10, 5)
+	cycle.Store(1)
 	if err := flush(ctx); err != nil {
 		return err
 	}
 
-	// Cycle 2: 130, 35
-	counterVal.Store(130)
-	upDownVal.Store(35)
+	// Cycle 2: proc=(130, 35), ephemeral omitted
+	cycle.Store(2)
 	if err := flush(ctx); err != nil {
 		return err
 	}
 
-	// Cycle 3: 130 (unchanged), 45
-	counterVal.Store(130)
-	upDownVal.Store(45)
+	// Cycle 3: proc=(130, 45), ephemeral=(25, 2) reappears
+	cycle.Store(3)
 	return flush(ctx)
 }
 

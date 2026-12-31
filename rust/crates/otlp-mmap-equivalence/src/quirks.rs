@@ -1222,10 +1222,12 @@ pending:
             );
         }
 
-        // Genuine normative MUST violations (12, including go-b5-{event,link}-attr-len-limit, python-span-flags-* & nodejs-c7-stale-async-gauge)
+        // Genuine normative MUST violations (including nodejs-c6/c7 stale async series)
         for id in [
             "go-b5-event-attr-len-limit",
             "go-b5-link-attr-len-limit",
+            "nodejs-c6-stale-async-counter",
+            "nodejs-c6-stale-async-updown",
             "nodejs-c7-stale-async-gauge",
             "python-span-flags-local",
             "python-span-flags-random-local",
@@ -1334,5 +1336,40 @@ pending:
                 "Cycle 1 stale exemplars must never be masked for {lang}"
             );
         }
+    }
+
+    #[test]
+    fn nodejs_c6_stale_async_quirks_match_only_cycle1_and_never_mask_cycle0_or_cycle2() {
+        let c1_ctr = DiffItem {
+            path: r#"metric_cycles[1][0].scope[conformance.c6@].metric[c6.async.counter].dp[[{"key":"src","value":{"type":"String","value":"ephemeral"}}]]"#
+                .to_owned(),
+            category: DiffCategory::MissingInCandidate,
+            baseline: "Int(10)".to_owned(),
+            candidate: "<missing series>".to_owned(),
+            note: "metric data point missing in candidate".to_owned(),
+        };
+        let c1_ud = DiffItem {
+            path: r#"metric_cycles[1][0].scope[conformance.c6@].metric[c6.async.updown].dp[[{"key":"src","value":{"type":"String","value":"ephemeral"}}]]"#
+                .to_owned(),
+            category: DiffCategory::MissingInCandidate,
+            baseline: "Int(5)".to_owned(),
+            candidate: "<missing series>".to_owned(),
+            note: "metric data point missing in candidate".to_owned(),
+        };
+        let c2_missing_bug = DiffItem {
+            path: r#"metric_cycles[2][0].scope[conformance.c6@].metric[c6.async.counter].dp[[{"key":"src","value":{"type":"String","value":"ephemeral"}}]]"#
+                .to_owned(),
+            baseline: "Int(25)".to_owned(),
+            ..c1_ctr.clone()
+        };
+        let (rem, matched) =
+            apply_baseline_quirks("nodejs", "C6", vec![c1_ctr, c1_ud, c2_missing_bug.clone()]);
+        assert_eq!(matched.len(), 2);
+        assert!(
+            matched
+                .iter()
+                .all(|m| m.kind == QuirkKind::UpstreamSdkSpecViolation)
+        );
+        assert_eq!(rem, vec![c2_missing_bug]);
     }
 }

@@ -424,6 +424,42 @@ quirks:
       candidate_must_not_contain: "NaN"
       candidate_must_be_finite: true
 
+  - id: nodejs-c6-stale-async-counter
+    language: nodejs
+    classification: upstream_sdk_spec_violation
+    scenarios: ["C6"]
+    spec_reference: "OTel Metrics SDK — MetricReader (Unobserved asynchronous series)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#metricreader"
+    explanation: >-
+      OTel Metrics SDK specifies that asynchronous instruments MUST only emit data points with
+      measurements recorded since the previous collection; @opentelemetry/sdk-metrics v2.12.1
+      merges previous cumulative accumulations in TemporalMetricProcessor and retains the stale
+      unobserved ObservableCounter series (src=ephemeral, Int(10)) in Cycle 2, whereas
+      otlp-mmap-collector omits vanished series.
+    match:
+      categories: [missing_in_candidate]
+      path_contains: 'metric_cycles[1][0].scope[conformance.c6@].metric[c6.async.counter].dp[[{"key":"src","value":{"type":"String","value":"ephemeral"}}]]'
+      baseline_equals: "Int(10)"
+      candidate_equals: "<missing series>"
+
+  - id: nodejs-c6-stale-async-updown
+    language: nodejs
+    classification: upstream_sdk_spec_violation
+    scenarios: ["C6"]
+    spec_reference: "OTel Metrics SDK — MetricReader (Unobserved asynchronous series)"
+    spec_url: "https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#metricreader"
+    explanation: >-
+      OTel Metrics SDK specifies that asynchronous instruments MUST only emit data points with
+      measurements recorded since the previous collection; @opentelemetry/sdk-metrics v2.12.1
+      merges previous cumulative accumulations in TemporalMetricProcessor and retains the stale
+      unobserved ObservableUpDownCounter series (src=ephemeral, Int(5)) in Cycle 2, whereas
+      otlp-mmap-collector omits vanished series.
+    match:
+      categories: [missing_in_candidate]
+      path_contains: 'metric_cycles[1][0].scope[conformance.c6@].metric[c6.async.updown].dp[[{"key":"src","value":{"type":"String","value":"ephemeral"}}]]'
+      baseline_equals: "Int(5)"
+      candidate_equals: "<missing series>"
+
   - id: nodejs-c7-stale-async-gauge
     language: nodejs
     classification: upstream_sdk_spec_violation

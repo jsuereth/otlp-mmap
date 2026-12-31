@@ -146,35 +146,47 @@ final class SuiteC {
         }
     }
 
-    // C6: Async ObservableCounter (100 -> 130 -> 130) & ObservableUpDownCounter (50 -> 35 -> 45) across 3 cycles.
+    // C6: Async ObservableCounter & ObservableUpDownCounter with static {src: "proc"} and
+    // disappearing/reappearing {src: "ephemeral"} series across 3 cycles.
     private static void scenarioC6(OpenTelemetry otel, Runnable flush) {
         Meter meter = otel.getMeterProvider().get("conformance.c6");
 
         ObservableLongMeasurement obsCounter = meter.counterBuilder("c6.async.counter").buildObserver();
         ObservableLongMeasurement obsUpDown = meter.upDownCounterBuilder("c6.async.updown").buildObserver();
 
-        AtomicLong counterVal = new AtomicLong();
-        AtomicLong upDownVal = new AtomicLong();
+        AtomicLong cycle = new AtomicLong();
         Attributes proc = Attributes.of(AttributeKey.stringKey("src"), "proc");
+        Attributes ephemeral = Attributes.of(AttributeKey.stringKey("src"), "ephemeral");
 
         BatchCallback reg = meter.batchCallback(() -> {
-            obsCounter.record(counterVal.get(), proc);
-            obsUpDown.record(upDownVal.get(), proc);
+            long c = cycle.get();
+            if (c == 1L) {
+                obsCounter.record(100L, proc);
+                obsUpDown.record(50L, proc);
+                obsCounter.record(10L, ephemeral);
+                obsUpDown.record(5L, ephemeral);
+            } else if (c == 2L) {
+                obsCounter.record(130L, proc);
+                obsUpDown.record(35L, proc);
+                // ephemeral intentionally omitted in Cycle 2
+            } else if (c == 3L) {
+                obsCounter.record(130L, proc);
+                obsUpDown.record(45L, proc);
+                obsCounter.record(25L, ephemeral);
+                obsUpDown.record(2L, ephemeral);
+            }
         }, obsCounter, obsUpDown);
         try {
-            // Cycle 1: 100, 50
-            counterVal.set(100L);
-            upDownVal.set(50L);
+            // Cycle 1: proc=(100, 50), ephemeral=(10, 5)
+            cycle.set(1L);
             flush.run();
 
-            // Cycle 2: 130, 35
-            counterVal.set(130L);
-            upDownVal.set(35L);
+            // Cycle 2: proc=(130, 35), ephemeral omitted
+            cycle.set(2L);
             flush.run();
 
-            // Cycle 3: 130 (unchanged), 45
-            counterVal.set(130L);
-            upDownVal.set(45L);
+            // Cycle 3: proc=(130, 45), ephemeral=(25, 2) reappears
+            cycle.set(3L);
             flush.run();
         } finally {
             reg.close();

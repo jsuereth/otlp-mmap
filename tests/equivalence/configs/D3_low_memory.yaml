@@ -1,4 +1,5 @@
-# Scenario D3: LowMemory temporality preference (sync Counter/Histogram -> Delta, UpDownCounter -> Cumulative).
+# Scenario D3: LowMemory temporality preference across all 6 metric instruments
+# (sync Counter/Histogram -> Delta; sync UpDownCounter & async ObservableCounter/UpDownCounter -> Cumulative; async ObservableGauge -> Gauge).
 file_format: "1.0"
 
 meter_provider:

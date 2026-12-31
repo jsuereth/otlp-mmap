@@ -2451,8 +2451,12 @@ fn run_normative_assertions(
                 aligned.len().to_string(),
                 "C6 must produce 3 aligned async observation cycles",
             );
-            let expected_cycles = [(0usize, 100_i64, 50_i64), (1, 130, 35), (2, 130, 45)];
-            for (ci, exp_ctr, exp_ud) in expected_cycles {
+            let expected_cycles = [
+                (0usize, 100_i64, 50_i64, Some((10_i64, 5_i64))),
+                (1, 130, 35, None),
+                (2, 130, 45, Some((25, 2))),
+            ];
+            for (ci, exp_ctr, exp_ud, exp_eph) in expected_cycles {
                 let Some(cycle) = aligned.get(ci) else {
                     continue;
                 };
@@ -2479,6 +2483,17 @@ fn run_normative_assertions(
                             format!("Int({exp_ctr})"),
                             format!("{proc_val:?}"),
                             "c6.async.counter proc series must match expected cumulative value",
+                        );
+                        let eph_val =
+                            find_number_dp(data_points, "src", "ephemeral").map(|dp| &dp.value);
+                        let exp_eph_ctr = exp_eph.map(|(c, _)| NormalizedNumber::Int(c));
+                        assert_norm(
+                            diffs,
+                            eph_val == exp_eph_ctr.as_ref(),
+                            &format!("normative.C6.cycle[{ci}].counter.ephemeral"),
+                            format!("{exp_eph_ctr:?}"),
+                            format!("{eph_val:?}"),
+                            "c6.async.counter ephemeral series must be 10 -> absent -> 25 across cycles",
                         );
                     }
                     other => assert_norm(
@@ -2513,6 +2528,17 @@ fn run_normative_assertions(
                             format!("Int({exp_ud})"),
                             format!("{proc_val:?}"),
                             "c6.async.updown proc series must match expected cumulative value",
+                        );
+                        let eph_val =
+                            find_number_dp(data_points, "src", "ephemeral").map(|dp| &dp.value);
+                        let exp_eph_ud = exp_eph.map(|(_, u)| NormalizedNumber::Int(u));
+                        assert_norm(
+                            diffs,
+                            eph_val == exp_eph_ud.as_ref(),
+                            &format!("normative.C6.cycle[{ci}].updown.ephemeral"),
+                            format!("{exp_eph_ud:?}"),
+                            format!("{eph_val:?}"),
+                            "c6.async.updown ephemeral series must be 5 -> absent -> 2 across cycles",
                         );
                     }
                     other => assert_norm(
@@ -3113,9 +3139,151 @@ fn run_normative_assertions(
                         "d3.lowmem.updown must be present in both cycles",
                     );
                 }
+
+                // d3.lowmem.obs_counter: CUMULATIVE monotonic, 100 -> 130, sticky start_time
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.obs_counter").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.obs_counter").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        t0 == "CUMULATIVE" && t1 == "CUMULATIVE" && *m0 && *m1,
+                        "normative.D3.d3.lowmem.obs_counter.temporality",
+                        "CUMULATIVE monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "LowMemory preference: async ObservableCounter -> CUMULATIVE",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(100))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(130)),
+                        "normative.D3.d3.lowmem.obs_counter.values",
+                        "100 -> 130",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.obs_counter must emit CUMULATIVE values 100 -> 130",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano == d0.raw_start_time_unix_nano,
+                            "normative.D3.d3.lowmem.obs_counter.sticky_start_time",
+                            d0.raw_start_time_unix_nano.to_string(),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "CUMULATIVE async ObservableCounter start_time_unix_nano must remain sticky",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.obs_counter",
+                        "Sum in C1 and C2",
+                        "missing",
+                        "d3.lowmem.obs_counter must be present in both cycles",
+                    );
+                }
+
+                // d3.lowmem.obs_updown: CUMULATIVE non-monotonic, 50 -> 35, sticky start_time
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.obs_updown").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.obs_updown").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        t0 == "CUMULATIVE" && t1 == "CUMULATIVE" && !*m0 && !*m1,
+                        "normative.D3.d3.lowmem.obs_updown.temporality",
+                        "CUMULATIVE non-monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "LowMemory preference: async ObservableUpDownCounter -> CUMULATIVE",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(50))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(35)),
+                        "normative.D3.d3.lowmem.obs_updown.values",
+                        "50 -> 35",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.obs_updown must emit CUMULATIVE values 50 -> 35",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano == d0.raw_start_time_unix_nano,
+                            "normative.D3.d3.lowmem.obs_updown.sticky_start_time",
+                            d0.raw_start_time_unix_nano.to_string(),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "CUMULATIVE async ObservableUpDownCounter start_time_unix_nano must remain sticky",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.obs_updown",
+                        "Sum in C1 and C2",
+                        "missing",
+                        "d3.lowmem.obs_updown must be present in both cycles",
+                    );
+                }
+
+                // d3.lowmem.obs_gauge: Gauge, 10 -> 20
+                if let (
+                    Some(NormalizedMetricData::Gauge { data_points: dps0 }),
+                    Some(NormalizedMetricData::Gauge { data_points: dps1 }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.obs_gauge").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.obs_gauge").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(10))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(20)),
+                        "normative.D3.d3.lowmem.obs_gauge.values",
+                        "10 -> 20",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.obs_gauge must emit Gauge values 10 -> 20",
+                    );
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.obs_gauge",
+                        "Gauge in C1 and C2",
+                        "missing",
+                        "d3.lowmem.obs_gauge must be present in both cycles",
+                    );
+                }
             }
 
-            // On any raw idle cycles strictly between C1 and C2, DELTA metrics must not re-emit.
+            // On any raw idle cycles strictly between C1 and C2, neither DELTA nor async metrics must re-emit.
             let c1_raw_idx = cand.metric_cycles.iter().position(|c| {
                 find_metric_in_cycle(c, "d3.lowmem.counter").is_some_and(|m| match &m.data {
                     NormalizedMetricData::Sum { data_points, .. } => {
@@ -3151,13 +3319,20 @@ fn run_normative_assertions(
                         .flat_map(|rm| &rm.scope_metrics)
                         .flat_map(|sm| &sm.metrics)
                         .any(metric_is_delta);
+                    let has_async = [
+                        "d3.lowmem.obs_counter",
+                        "d3.lowmem.obs_updown",
+                        "d3.lowmem.obs_gauge",
+                    ]
+                    .iter()
+                    .any(|name| find_metric_in_cycle(idle, name).is_some());
                     assert_norm(
                         diffs,
-                        !has_delta,
-                        &format!("normative.D3.idle[{offset}].no_delta"),
-                        "0 DELTA metrics",
-                        format!("has_delta={has_delta}"),
-                        "idle ticks between C1 and C2 must not re-emit DELTA metrics",
+                        !has_delta && !has_async,
+                        &format!("normative.D3.idle[{offset}].no_delta_or_async"),
+                        "0 DELTA and 0 async metrics",
+                        format!("has_delta={has_delta}, has_async={has_async}"),
+                        "idle ticks between C1 and C2 must not re-emit DELTA or unobserved async metrics",
                     );
                 }
             }

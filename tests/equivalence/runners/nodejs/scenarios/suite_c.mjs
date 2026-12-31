@@ -119,7 +119,8 @@ async function scenarioC5(_tp, mp) {
   }
 }
 
-// C6: Async ObservableCounter (100 -> 130 -> 130) & ObservableUpDownCounter (50 -> 35 -> 45) across 3 cycles.
+// C6: Async ObservableCounter & ObservableUpDownCounter with static {src: "proc"} and
+// disappearing/reappearing {src: "ephemeral"} series across 3 cycles.
 async function scenarioC6(_tp, mp, _lp, flush) {
   const meter = mp.getMeter('conformance.c6');
 
@@ -130,29 +131,38 @@ async function scenarioC6(_tp, mp, _lp, flush) {
     valueType: ValueType.INT,
   });
 
-  let counterVal = 0;
-  let upDownVal = 0;
+  let cycle = 0;
 
   const cb = (batchResult) => {
-    batchResult.observe(obsCounter, counterVal, { src: 'proc' });
-    batchResult.observe(obsUpDown, upDownVal, { src: 'proc' });
+    if (cycle === 1) {
+      batchResult.observe(obsCounter, 100, { src: 'proc' });
+      batchResult.observe(obsUpDown, 50, { src: 'proc' });
+      batchResult.observe(obsCounter, 10, { src: 'ephemeral' });
+      batchResult.observe(obsUpDown, 5, { src: 'ephemeral' });
+    } else if (cycle === 2) {
+      batchResult.observe(obsCounter, 130, { src: 'proc' });
+      batchResult.observe(obsUpDown, 35, { src: 'proc' });
+      // ephemeral intentionally omitted in Cycle 2
+    } else if (cycle === 3) {
+      batchResult.observe(obsCounter, 130, { src: 'proc' });
+      batchResult.observe(obsUpDown, 45, { src: 'proc' });
+      batchResult.observe(obsCounter, 25, { src: 'ephemeral' });
+      batchResult.observe(obsUpDown, 2, { src: 'ephemeral' });
+    }
   };
   meter.addBatchObservableCallback(cb, [obsCounter, obsUpDown]);
 
   try {
-    // Cycle 1: 100, 50
-    counterVal = 100;
-    upDownVal = 50;
+    // Cycle 1: proc=(100, 50), ephemeral=(10, 5)
+    cycle = 1;
     await flush();
 
-    // Cycle 2: 130, 35
-    counterVal = 130;
-    upDownVal = 35;
+    // Cycle 2: proc=(130, 35), ephemeral omitted
+    cycle = 2;
     await flush();
 
-    // Cycle 3: 130 (unchanged), 45
-    counterVal = 130;
-    upDownVal = 45;
+    // Cycle 3: proc=(130, 45), ephemeral=(25, 2) reappears
+    cycle = 3;
     await flush();
   } finally {
     meter.removeBatchObservableCallback(cb, [obsCounter, obsUpDown]);

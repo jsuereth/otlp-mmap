@@ -98,32 +98,57 @@ def scenario_c5(_tp: Any, mp: Any, _lp: Any, _flush: FlushFunc) -> None:
 
 
 def scenario_c6(_tp: Any, mp: Any, _lp: Any, flush: FlushFunc) -> None:
-    """C6: Async ObservableCounter (100 -> 130 -> 130) & ObservableUpDownCounter (50 -> 35 -> 45)."""
+    """C6: Async ObservableCounter & ObservableUpDownCounter with proc + ephemeral series."""
     meter = mp.get_meter("conformance.c6")
-    state = {"counter": 100, "updown": 50}
+    state = {"cycle": 1}
 
     def counter_cb(_options: CallbackOptions) -> Iterable[Observation]:
-        return [Observation(state["counter"], attributes={"src": "proc"})]
+        c = state["cycle"]
+        if c == 1:
+            return [
+                Observation(100, attributes={"src": "proc"}),
+                Observation(10, attributes={"src": "ephemeral"}),
+            ]
+        if c == 2:
+            # ephemeral intentionally omitted in Cycle 2
+            return [Observation(130, attributes={"src": "proc"})]
+        if c == 3:
+            return [
+                Observation(130, attributes={"src": "proc"}),
+                Observation(25, attributes={"src": "ephemeral"}),
+            ]
+        return []
 
     def updown_cb(_options: CallbackOptions) -> Iterable[Observation]:
-        return [Observation(state["updown"], attributes={"src": "proc"})]
+        c = state["cycle"]
+        if c == 1:
+            return [
+                Observation(50, attributes={"src": "proc"}),
+                Observation(5, attributes={"src": "ephemeral"}),
+            ]
+        if c == 2:
+            # ephemeral intentionally omitted in Cycle 2
+            return [Observation(35, attributes={"src": "proc"})]
+        if c == 3:
+            return [
+                Observation(45, attributes={"src": "proc"}),
+                Observation(2, attributes={"src": "ephemeral"}),
+            ]
+        return []
 
     meter.create_observable_counter("c6.async.counter", callbacks=[counter_cb])
     meter.create_observable_up_down_counter("c6.async.updown", callbacks=[updown_cb])
 
-    # Cycle 1: 100, 50
-    state["counter"] = 100
-    state["updown"] = 50
+    # Cycle 1: proc=(100, 50), ephemeral=(10, 5)
+    state["cycle"] = 1
     flush()
 
-    # Cycle 2: 130, 35
-    state["counter"] = 130
-    state["updown"] = 35
+    # Cycle 2: proc=(130, 35), ephemeral omitted
+    state["cycle"] = 2
     flush()
 
-    # Cycle 3: 130 (unchanged), 45
-    state["counter"] = 130
-    state["updown"] = 45
+    # Cycle 3: proc=(130, 45), ephemeral=(25, 2) reappears
+    state["cycle"] = 3
     flush()
 
 
