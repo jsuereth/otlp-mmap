@@ -141,6 +141,10 @@ fn record_measurement(
     }
 
     let canonical = canonicalize_metric_attrs(attributes);
+    if canonical.is_empty() {
+        inner.write_metric_measurement(metric_ref, time_unix_nano, value, None, span_context, &[]);
+        return;
+    }
     if let Some(attr_set_ref) = inner.intern_canonical_attr_set(&canonical) {
         inner.write_metric_measurement(
             metric_ref,

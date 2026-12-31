@@ -119,6 +119,9 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 		attrs := make([]mmap.Attr, 0, n)
 		var dropped uint32
 		record.WalkAttributes(func(kv attribute.KeyValue) bool {
+			if kv.Key == "" {
+				return true
+			}
 			if a, err := convertKeyValue(dict, kv); err == nil {
 				attrs = append(attrs, a)
 			} else {

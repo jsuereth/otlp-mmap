@@ -364,7 +364,9 @@ impl CompactResource {
         let attributes = entry
             .attributes
             .iter()
+            .filter(|a| a.key_ref != 0)
             .map(|a| CompactAttr::from_owned_tlv(a, dict))
+            .filter(|a| !a.key.is_empty())
             .collect();
         let entity_refs = entry
             .entity_refs
@@ -428,7 +430,9 @@ impl CompactScope {
         let attributes = entry
             .attributes
             .iter()
+            .filter(|a| a.key_ref != 0)
             .map(|a| CompactAttr::from_owned_tlv(a, dict))
+            .filter(|a| !a.key.is_empty())
             .collect();
         (
             Self {

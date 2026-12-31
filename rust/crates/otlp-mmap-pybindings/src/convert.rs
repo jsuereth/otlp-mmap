@@ -252,6 +252,9 @@ pub(crate) fn intern_attrs(
 ) -> Result<Vec<OwnedTlvAttr>, DictError> {
     let mut out = Vec::with_capacity(attrs.len());
     for (k, v) in attrs {
+        if k.is_empty() {
+            continue;
+        }
         let kr = dict.intern_string(k)?;
         out.push(OwnedTlvAttr {
             key_ref: kr as u64,
@@ -483,6 +486,9 @@ pub(crate) fn py_to_raw_attrs(
                 continue;
             }
             let key = py_key_to_string(&k, budget)?;
+            if key.is_empty() {
+                continue;
+            }
             out.push((key, py_to_raw_value(&v, 0, budget)?));
         }
         return Ok(out);
@@ -500,6 +506,9 @@ pub(crate) fn py_to_raw_attrs(
                 continue;
             }
             let key = py_key_to_string(&k, budget)?;
+            if key.is_empty() {
+                continue;
+            }
             out.push((key, py_to_raw_value(&v, 0, budget)?));
         }
         return Ok(out);
@@ -513,6 +522,9 @@ pub(crate) fn py_to_raw_attrs(
             continue;
         }
         let key = py_key_to_string(&k, budget)?;
+        if key.is_empty() {
+            continue;
+        }
         out.push((key, py_to_raw_value(&v, 0, budget)?));
     }
     Ok(out)

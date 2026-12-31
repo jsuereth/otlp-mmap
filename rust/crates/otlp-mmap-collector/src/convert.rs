@@ -111,7 +111,9 @@ pub fn resource_entry_to_proto(
     let attributes = entry
         .attributes
         .iter()
+        .filter(|a| a.key_ref != 0)
         .map(|a| owned_tlv_attr_to_proto(a, dict))
+        .filter(|kv| !kv.key.is_empty())
         .collect();
     let entity_refs = entry
         .entity_refs
@@ -170,7 +172,9 @@ pub fn scope_entry_to_proto(entry: &ScopeEntry, dict: &DictionaryReader) -> (Pro
     let attributes = entry
         .attributes
         .iter()
+        .filter(|a| a.key_ref != 0)
         .map(|a| owned_tlv_attr_to_proto(a, dict))
+        .filter(|kv| !kv.key.is_empty())
         .collect();
     let scope = ProtoScope {
         name,

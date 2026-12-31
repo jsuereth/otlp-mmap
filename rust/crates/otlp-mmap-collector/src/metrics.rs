@@ -1051,6 +1051,19 @@ struct ProbeAttr<'a> {
 }
 
 /// Pushes a filtered-out attribute into a bounded stack buffer with last-write-wins key dedup.
+/// Returns `true` iff `key_ref` resolves to a valid non-empty Dictionary v2 string.
+/// Uses the wait-free L1 string cache on warm paths (0 atomics, 0 heap allocations).
+#[inline]
+fn is_non_empty_key_ref(key_ref: u32, dict: &DictionaryReader) -> bool {
+    if key_ref == 0 {
+        return false;
+    }
+    if let Some(s) = dict.get_string_l1(key_ref) {
+        return !s.is_empty();
+    }
+    dict.get_string(key_ref).is_ok_and(|s| !s.is_empty())
+}
+
 #[inline]
 fn push_filtered_probe<'a, const N: usize>(
     buf: &mut [ProbeAttr<'a>; N],
@@ -1324,6 +1337,9 @@ impl MetricTable {
             let Ok(k) = u32::try_from(a.key_ref) else {
                 continue;
             };
+            if !is_non_empty_key_ref(k, dict) {
+                continue;
+            }
             if self.key_allowed(k, dict) {
                 attrs.push(a.clone());
             } else if let Some(existing) = filtered.iter_mut().find(|f| f.key_ref == a.key_ref) {
@@ -2045,6 +2061,9 @@ fn record_into_single_table<'a, I>(
                 let Ok(k) = u32::try_from(attr.key_ref) else {
                     continue;
                 };
+                if !is_non_empty_key_ref(k, dict) {
+                    continue;
+                }
                 let pa = ProbeAttr {
                     key_ref: k,
                     value: ProbeVal::from_view(&attr.value),
@@ -2073,7 +2092,7 @@ fn record_into_single_table<'a, I>(
                 let Ok(k) = u32::try_from(attr.key_ref) else {
                     continue;
                 };
-                if !table.key_allowed(k, dict) {
+                if !is_non_empty_key_ref(k, dict) || !table.key_allowed(k, dict) {
                     continue;
                 }
                 if count >= STACK_PROBE_CAP {
@@ -2119,6 +2138,9 @@ fn record_into_single_table<'a, I>(
                 let Ok(k) = u32::try_from(attr.key_ref) else {
                     continue;
                 };
+                if !is_non_empty_key_ref(k, dict) {
+                    continue;
+                }
                 let pa = ProbeAttr {
                     key_ref: k,
                     value: ProbeVal::from_owned(&attr.value),
@@ -2135,6 +2157,9 @@ fn record_into_single_table<'a, I>(
             let Ok(k) = u32::try_from(attr.key_ref) else {
                 continue;
             };
+            if !is_non_empty_key_ref(k, dict) {
+                continue;
+            }
             let pa = ProbeAttr {
                 key_ref: k,
                 value: ProbeVal::from_view(&attr.value),
@@ -2155,6 +2180,7 @@ fn record_into_single_table<'a, I>(
         if let Some(ref aset) = aset_arc {
             for attr in &aset.attributes {
                 if let Ok(k) = u32::try_from(attr.key_ref)
+                    && is_non_empty_key_ref(k, dict)
                     && table.key_allowed(k, dict)
                 {
                     vec_buf.push(ProbeAttr {
@@ -2167,6 +2193,7 @@ fn record_into_single_table<'a, I>(
         for item in inline_attrs {
             let Ok(attr) = item else { return };
             if let Ok(k) = u32::try_from(attr.key_ref)
+                && is_non_empty_key_ref(k, dict)
                 && table.key_allowed(k, dict)
             {
                 vec_buf.push(ProbeAttr {
@@ -2224,6 +2251,9 @@ fn record_into_multi_tables<'a, I>(
             let Ok(k) = u32::try_from(attr.key_ref) else {
                 continue;
             };
+            if !is_non_empty_key_ref(k, dict) {
+                continue;
+            }
             if raw_count >= STACK_PROBE_CAP {
                 break;
             }
@@ -2281,7 +2311,9 @@ fn record_into_multi_tables<'a, I>(
     let mut raw_inline: Vec<ProbeAttr<'_>> = Vec::with_capacity(inline_len);
     for item in inline_attrs {
         let Ok(attr) = item else { return };
-        if let Ok(k) = u32::try_from(attr.key_ref) {
+        if let Ok(k) = u32::try_from(attr.key_ref)
+            && is_non_empty_key_ref(k, dict)
+        {
             raw_inline.push(ProbeAttr {
                 key_ref: k,
                 value: ProbeVal::from_view(&attr.value),
@@ -2304,6 +2336,9 @@ fn record_into_multi_tables<'a, I>(
                     let Ok(k) = u32::try_from(attr.key_ref) else {
                         continue;
                     };
+                    if !is_non_empty_key_ref(k, dict) {
+                        continue;
+                    }
                     let pa = ProbeAttr {
                         key_ref: k,
                         value: ProbeVal::from_owned(&attr.value),
@@ -2332,6 +2367,7 @@ fn record_into_multi_tables<'a, I>(
             if let Some(ref aset) = aset_arc {
                 for attr in &aset.attributes {
                     if let Ok(k) = u32::try_from(attr.key_ref)
+                        && is_non_empty_key_ref(k, dict)
                         && table.key_allowed(k, dict)
                     {
                         vec_buf.push(ProbeAttr {
@@ -2743,7 +2779,9 @@ fn harvest_table(
     let metadata = meta
         .metadata_attrs
         .iter()
+        .filter(|a| a.key_ref != 0)
         .map(|a| owned_tlv_attr_to_proto(a, dict))
+        .filter(|kv| !kv.key.is_empty())
         .collect();
 
     let metric = Metric {
@@ -6275,5 +6313,131 @@ meter_provider:
         };
         assert_eq!(summary.data_points[0].count, 2);
         assert_eq!(summary.data_points[0].time_unix_nano, 5_000);
+    }
+
+    #[test]
+    fn defensive_guard_drops_empty_metric_attr_keys_on_inline_and_attr_set() {
+        use otlp_mmap_core::dict_codec::AttributeSetEntry;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metrics_empty_key.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+
+        let k_valid = d.intern_string("valid.key").unwrap();
+        let m_name = d.intern_string("guarded.sum").unwrap();
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: m_name,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+        let metric_ref = d
+            .write_metric_ref(&MetricRefEntry {
+                scope_ref,
+                name_ref: m_name,
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: AggregationConfig::Sum { is_monotonic: true },
+                is_async: false,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![
+                    OwnedTlvAttr {
+                        key_ref: 0,
+                        value: OwnedAnyValue::String("drop-meta".into()),
+                    },
+                    OwnedTlvAttr {
+                        key_ref: k_valid as u64,
+                        value: OwnedAnyValue::String(String::new()),
+                    },
+                ],
+            })
+            .unwrap();
+        let aset_ref = d
+            .write_attribute_set(&AttributeSetEntry {
+                attributes: vec![
+                    OwnedTlvAttr {
+                        key_ref: 0,
+                        value: OwnedAnyValue::String("drop-aset".into()),
+                    },
+                    OwnedTlvAttr {
+                        key_ref: k_valid as u64,
+                        value: OwnedAnyValue::String(String::new()),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1_000);
+
+        // 1. AttributeSet with key_ref=0 + valid key -> merges with inline sample having same valid key!
+        record_one(
+            &mut storage,
+            dict,
+            metric_ref,
+            2_000,
+            MetricValue::Int(4),
+            Some(aset_ref),
+            None,
+            &[],
+        );
+        let inline_mixed = [
+            TlvAttrRef::new(0, AnyValueRef::String("drop-inline")),
+            TlvAttrRef::new(k_valid as u64, AnyValueRef::String("")),
+        ];
+        record_one(
+            &mut storage,
+            dict,
+            metric_ref,
+            3_000,
+            MetricValue::Int(6),
+            None,
+            None,
+            &inline_mixed,
+        );
+
+        let exported = storage.export_otlp(dict, 4_000).unwrap();
+        let m = extract_metric(&exported, "guarded.sum");
+        assert_eq!(m.metadata.len(), 1);
+        assert_eq!(m.metadata[0].key, "valid.key");
+
+        let Data::Sum(sum) = m.data.as_ref().unwrap() else {
+            panic!("expected Sum");
+        };
+        assert_eq!(
+            sum.data_points.len(),
+            1,
+            "attr_set and inline series must coalesce after dropping empty key"
+        );
+        assert_eq!(
+            sum.data_points[0].value,
+            Some(number_data_point::Value::AsInt(10))
+        );
+        assert_eq!(sum.data_points[0].attributes.len(), 1);
+        assert_eq!(sum.data_points[0].attributes[0].key, "valid.key");
+        assert_eq!(
+            sum.data_points[0].attributes[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.value.as_ref()),
+            Some(&ProtoValue::StringValue(String::new()))
+        );
     }
 }

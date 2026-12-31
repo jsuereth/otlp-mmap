@@ -136,7 +136,7 @@ class MmapSpan(Span):
             return self._recording
 
     def set_attribute(self, key: str, value: otel_types.AttributeValue) -> None:
-        if not self._same_writer_epoch():
+        if not key or value is None or not self._same_writer_epoch():
             return
         try:
             with self._lock:
@@ -307,7 +307,9 @@ class MmapSpan(Span):
                 "exception.escaped": str(escaped),
             }
             if attributes:
-                merged.update(attributes)
+                for k, v in attributes.items():
+                    if k and v is not None:
+                        merged[k] = v
             self.add_event("exception", attributes=merged, timestamp=timestamp)
         except Exception:
             self._client.record_sdk_drop(2)

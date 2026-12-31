@@ -438,6 +438,9 @@ impl OtlpMmapSdk {
         );
         let mut res_attrs = Vec::with_capacity(resolved_attrs.len());
         for (k, v) in resolved_attrs {
+            if k.is_empty() {
+                continue;
+            }
             let kr = d.intern_string(&k)?;
             res_attrs.push(OwnedTlvAttr {
                 key_ref: kr as u64,
@@ -517,9 +520,17 @@ impl OtlpMmapSdk {
     }
 
     /// Interns a canonical sorted `AttributeSet` (`entry_kind = 5`) into Dictionary v2,
-    /// returning its `attr_set_ref: u32` for O(1) steady-state metric recording.
+    /// returning its `attr_set_ref: u32` for O(1) steady-state metric recording (`0` if empty
+    /// after dropping invalid empty keys).
     pub fn intern_attribute_set(&self, attrs: &[(&str, AttrValue)]) -> Result<u32, CoreError> {
-        let mut sorted: Vec<(&str, &AttrValue)> = attrs.iter().map(|(k, v)| (*k, v)).collect();
+        let mut sorted: Vec<(&str, &AttrValue)> = attrs
+            .iter()
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(k, v)| (*k, v))
+            .collect();
+        if sorted.is_empty() {
+            return Ok(0);
+        }
         sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
         let mut cache_key = Vec::with_capacity(sorted.len());
@@ -641,6 +652,9 @@ impl Tracer {
         let start_ns = now_unix_nanos();
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             let kr = self.inner.intern_key(k)?;
             resolved.push((kr, v));
         }
@@ -720,7 +734,13 @@ impl Span {
     pub fn set_attributes(&self, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             resolved.push((self.inner.intern_key(k)?, v));
+        }
+        if resolved.is_empty() {
+            return Ok(());
         }
         let tlv_refs: Vec<TlvAttrRef<'_>> = resolved
             .iter()
@@ -748,6 +768,9 @@ impl Span {
     pub fn add_event(&self, name: &str, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             resolved.push((self.inner.intern_key(k)?, v));
         }
         let tlv_refs: Vec<TlvAttrRef<'_>> = resolved
@@ -777,6 +800,9 @@ impl Span {
     pub fn add_link(&self, ctx: SpanContext, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             resolved.push((self.inner.intern_key(k)?, v));
         }
         let tlv_refs: Vec<TlvAttrRef<'_>> = resolved
@@ -985,6 +1011,9 @@ impl Counter {
     pub fn add(&self, value: i64, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             resolved.push((self.inner.intern_key(k)?, v));
         }
         self.inner.write_metric_measurement(
@@ -1003,7 +1032,7 @@ impl Counter {
             self.metric_ref,
             now_unix_nanos(),
             MetricValue::Int(value),
-            Some(attr_set_ref),
+            (attr_set_ref != 0).then_some(attr_set_ref),
             &[],
         )?;
         Ok(())
@@ -1020,6 +1049,9 @@ impl Gauge {
     pub fn record(&self, value: f64, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             resolved.push((self.inner.intern_key(k)?, v));
         }
         self.inner.write_metric_measurement(
@@ -1037,7 +1069,7 @@ impl Gauge {
             self.metric_ref,
             now_unix_nanos(),
             MetricValue::Double(value),
-            Some(attr_set_ref),
+            (attr_set_ref != 0).then_some(attr_set_ref),
             &[],
         )?;
         Ok(())
@@ -1054,6 +1086,9 @@ impl Histogram {
     pub fn record(&self, value: f64, attrs: &[(&str, AttrValue)]) -> Result<(), CoreError> {
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             resolved.push((self.inner.intern_key(k)?, v));
         }
         self.inner.write_metric_measurement(
@@ -1071,7 +1106,7 @@ impl Histogram {
             self.metric_ref,
             now_unix_nanos(),
             MetricValue::Double(value),
-            Some(attr_set_ref),
+            (attr_set_ref != 0).then_some(attr_set_ref),
             &[],
         )?;
         Ok(())
@@ -1106,6 +1141,9 @@ impl Logger {
         };
         let mut resolved = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
             resolved.push((self.inner.intern_key(k)?, v));
         }
         let tlv_refs: Vec<TlvAttrRef<'_>> = resolved

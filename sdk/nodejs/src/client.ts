@@ -24,6 +24,7 @@ function matchesAttrSnapshot(
   let count = 0;
   for (const k in attrs) {
     if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    if (k.length === 0) continue;
     const v = attrs[k];
     if (v === undefined || v === null) continue;
     if (count >= keys.length || keys[count] !== k || !Object.is(v, vals[count])) {
@@ -39,6 +40,7 @@ export function canonicalScopeAttrsKey(attrs?: Record<string, unknown>): string 
   const keys: string[] = [];
   for (const k in attrs) {
     if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    if (k.length === 0) continue;
     const v = attrs[k];
     if (v === undefined || v === null) continue;
     keys.push(k);
@@ -258,6 +260,7 @@ export class OtlpMmapClient {
 
     for (const key in attrs) {
       if (!Object.prototype.hasOwnProperty.call(attrs, key)) continue;
+      if (key.length === 0) continue;
       const val = attrs[key];
       if (val === undefined || val === null) continue;
 

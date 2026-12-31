@@ -146,6 +146,9 @@ impl InFlightSpan {
 
         if let Some(ref mut idx_map) = self.attr_index {
             for kv in incoming {
+                if kv.key.is_empty() {
+                    continue;
+                }
                 if let Some(&idx) = idx_map.get(&kv.key) {
                     self.attributes[idx].value = kv.value;
                 } else if self.attributes.len() < max_attrs {
@@ -158,6 +161,9 @@ impl InFlightSpan {
             }
         } else {
             for kv in incoming {
+                if kv.key.is_empty() {
+                    continue;
+                }
                 if let Some(existing) = self
                     .attributes
                     .iter_mut()
@@ -648,6 +654,7 @@ impl ActiveSpans {
                 .csr
                 .row_attrs(row)
                 .flatten()
+                .filter(|a| a.key_ref != 0)
                 .map(|a| {
                     CompactAttr::from_tlv_view_with_limit(
                         &a,
@@ -655,6 +662,7 @@ impl ActiveSpans {
                         lim.attribute_value_length_limit,
                     )
                 })
+                .filter(|a| !a.key.is_empty())
                 .collect();
 
             let aux_for_row = if batch.has_aux_row(row) {
@@ -950,7 +958,9 @@ fn collect_tlv_attrs(
     match iter {
         Some(it) => it
             .flatten()
+            .filter(|a| a.key_ref != 0)
             .map(|a| CompactAttr::from_tlv_view_with_limit(&a, dict, max_val_len))
+            .filter(|a| !a.key.is_empty())
             .collect(),
         None => CompactAttrVec::new(),
     }
@@ -966,8 +976,15 @@ fn collect_tlv_attrs_capped(
     let mut dropped = 0u32;
     if let Some(it) = iter {
         for a in it.flatten() {
+            if a.key_ref == 0 {
+                continue;
+            }
+            let attr = CompactAttr::from_tlv_view_with_limit(&a, dict, max_val_len);
+            if attr.key.is_empty() {
+                continue;
+            }
             if out.len() < max_count {
-                out.push(CompactAttr::from_tlv_view_with_limit(&a, dict, max_val_len));
+                out.push(attr);
             } else {
                 dropped = dropped.saturating_add(1);
             }
@@ -984,12 +1001,16 @@ fn link_view_to_compact(
     let mut attributes = CompactAttrVec::new();
     let mut extra_dropped = 0u32;
     for a in link.attrs().flatten() {
+        if a.key_ref == 0 {
+            continue;
+        }
+        let attr =
+            CompactAttr::from_tlv_view_with_limit(&a, dict, lim.attribute_value_length_limit);
+        if attr.key.is_empty() {
+            continue;
+        }
         if attributes.len() < lim.link_attribute_count_limit {
-            attributes.push(CompactAttr::from_tlv_view_with_limit(
-                &a,
-                dict,
-                lim.attribute_value_length_limit,
-            ));
+            attributes.push(attr);
         } else {
             extra_dropped = extra_dropped.saturating_add(1);
         }
@@ -2075,5 +2096,156 @@ mod tests {
         );
         assert!(spans.recently_ended.contains(&make_key(10_000 + overflow)));
         assert!(spans.recently_ended.contains(&make_key(10_000 + total - 1)));
+    }
+
+    #[test]
+    fn defensive_guard_drops_empty_attribute_keys_without_incrementing_dropped_count() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("traces_empty_key.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+        let k_valid = d.intern_string("valid.key").unwrap();
+        let scope_name = d.intern_string("test.scope").unwrap();
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![
+                    otlp_mmap_core::tlv::OwnedTlvAttr {
+                        key_ref: 0,
+                        value: otlp_mmap_core::tlv::OwnedAnyValue::String("drop-res".into()),
+                    },
+                    otlp_mmap_core::tlv::OwnedTlvAttr {
+                        key_ref: k_valid as u64,
+                        value: otlp_mmap_core::tlv::OwnedAnyValue::String(String::new()),
+                    },
+                ],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: scope_name,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![
+                    otlp_mmap_core::tlv::OwnedTlvAttr {
+                        key_ref: 0,
+                        value: otlp_mmap_core::tlv::OwnedAnyValue::String("drop-scope".into()),
+                    },
+                    otlp_mmap_core::tlv::OwnedTlvAttr {
+                        key_ref: k_valid as u64,
+                        value: otlp_mmap_core::tlv::OwnedAnyValue::String(String::new()),
+                    },
+                ],
+            })
+            .unwrap();
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let now = Instant::now();
+        let mut spans = ActiveSpans::new(64, Duration::from_secs(60));
+        let (tid, sid) = make_key(777);
+
+        let mixed = [
+            TlvAttrRef::new(0, AnyValueRef::String("drop")),
+            TlvAttrRef::new(k_valid as u64, AnyValueRef::String("")),
+        ];
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 100,
+                body: SpanEventBodyWrite::StartSpan {
+                    span_kind: 1,
+                    flags: 1,
+                    parent_span_id: None,
+                    dropped_attributes_count: None,
+                    name: "guarded",
+                    trace_state: None,
+                    attrs: &mixed,
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 110,
+                body: SpanEventBodyWrite::AddEvent {
+                    dropped_attributes_count: None,
+                    name: "ev",
+                    attrs: &mixed,
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 0,
+                body: SpanEventBodyWrite::AddLink {
+                    links: &[LinkRecordWrite {
+                        trace_id: [9u8; 16],
+                        span_id: [8u8; 8],
+                        flags: 1,
+                        dropped_attributes_count: 0,
+                        trace_state: "",
+                        attrs: &mixed,
+                    }],
+                },
+            },
+        );
+        apply_c01(
+            &mut spans,
+            dict,
+            now,
+            &SpanEventWrite {
+                scope_ref,
+                trace_id: tid,
+                span_id: sid,
+                timestamp_ns: 200,
+                body: SpanEventBodyWrite::EndSpan {
+                    status_code: 1,
+                    dropped_counts: None,
+                    status_message: None,
+                },
+            },
+        );
+
+        let req = spans.take_completed_otlp(dict).unwrap();
+        let res = req.resource_spans[0].resource.as_ref().unwrap();
+        assert_eq!(res.dropped_attributes_count, 0);
+        assert_eq!(res.attributes.len(), 1);
+        assert_eq!(res.attributes[0].key, "valid.key");
+
+        let scope = req.resource_spans[0].scope_spans[0].scope.as_ref().unwrap();
+        assert_eq!(scope.dropped_attributes_count, 0);
+        assert_eq!(scope.attributes.len(), 1);
+        assert_eq!(scope.attributes[0].key, "valid.key");
+
+        let sp = &req.resource_spans[0].scope_spans[0].spans[0];
+        assert_eq!(sp.dropped_attributes_count, 0);
+        assert_eq!(sp.attributes.len(), 1);
+        assert_eq!(sp.attributes[0].key, "valid.key");
+        assert_eq!(sp.events[0].dropped_attributes_count, 0);
+        assert_eq!(sp.events[0].attributes.len(), 1);
+        assert_eq!(sp.events[0].attributes[0].key, "valid.key");
+        assert_eq!(sp.links[0].dropped_attributes_count, 0);
+        assert_eq!(sp.links[0].attributes.len(), 1);
+        assert_eq!(sp.links[0].attributes[0].key, "valid.key");
     }
 }

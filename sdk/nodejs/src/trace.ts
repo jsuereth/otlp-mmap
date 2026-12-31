@@ -223,7 +223,7 @@ export class MmapSpan implements Span {
   }
 
   setAttribute(key: string, value: AttributeValue): this {
-    if (this.ended) return this;
+    if (this.ended || !key || value === undefined || value === null) return this;
     try {
       const keyRef = this.client.internStringCached(key);
       this.client.writer.setAttributeFast(this.scopeRef, this._idBuf, keyRef, value);

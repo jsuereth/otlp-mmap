@@ -614,7 +614,9 @@ inline std::vector<TlvAttr> js_to_attrs(napi_env env, napi_value v, MmapWriter* 
         napi_value val = nullptr;
         check_napi(env, napi_get_property(env, v, k, &val), "get_property failed");
         if (is_null_or_undef(env, val)) continue;
-        pairs.emplace_back(to_string(env, k), val);
+        std::string ks = to_string(env, k);
+        if (ks.empty()) continue;
+        pairs.emplace_back(std::move(ks), val);
     }
     std::sort(pairs.begin(), pairs.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -920,6 +922,7 @@ inline uint16_t encode_js_attrs_direct(ByteWriter& w, napi_env env, napi_value v
         }
         if (count >= 65535) throw ProtocolError("Attribute count exceeds 65535");
         uint32_t key_ref = intern_js_string(writer, env, k);
+        if (key_ref == 0) continue;
         encode_js_tlv_attr_direct(w, env, key_ref, false, val, writer);
         ++count;
     }
@@ -2198,6 +2201,9 @@ napi_value js_set_attribute_fast(napi_env env, napi_callback_info info) {
         key_ref = to_u32_typed(env, argv[2], kt);
     } else {
         key_ref = intern_js_string(w, env, argv[2]);
+    }
+    if (key_ref == 0) {
+        return make_u32(env, static_cast<uint32_t>(WriteStatus::Ok));
     }
 
     ScratchGuard scratch;

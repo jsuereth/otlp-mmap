@@ -275,12 +275,16 @@ impl EventCollector {
         let mut attributes = CompactAttrVec::new();
         let mut extra_dropped = 0u32;
         for a in view.attrs().flatten() {
+            if a.key_ref == 0 {
+                continue;
+            }
+            let attr =
+                CompactAttr::from_tlv_view_with_limit(&a, dict, lim.attribute_value_length_limit);
+            if attr.key.is_empty() {
+                continue;
+            }
             if attributes.len() < lim.attribute_count_limit {
-                attributes.push(CompactAttr::from_tlv_view_with_limit(
-                    &a,
-                    dict,
-                    lim.attribute_value_length_limit,
-                ));
+                attributes.push(attr);
             } else {
                 extra_dropped = extra_dropped.saturating_add(1);
             }
@@ -364,12 +368,19 @@ impl EventCollector {
             let mut attributes = CompactAttrVec::new();
             let mut extra_dropped = 0u32;
             for a in batch.csr.row_attrs(row).flatten() {
+                if a.key_ref == 0 {
+                    continue;
+                }
+                let attr = CompactAttr::from_tlv_view_with_limit(
+                    &a,
+                    dict,
+                    lim.attribute_value_length_limit,
+                );
+                if attr.key.is_empty() {
+                    continue;
+                }
                 if attributes.len() < lim.attribute_count_limit {
-                    attributes.push(CompactAttr::from_tlv_view_with_limit(
-                        &a,
-                        dict,
-                        lim.attribute_value_length_limit,
-                    ));
+                    attributes.push(attr);
                 } else {
                     extra_dropped = extra_dropped.saturating_add(1);
                 }
@@ -609,5 +620,105 @@ mod tests {
             recs[1].flags, 0x00,
             "Codec 0x02 LogRecord.flags must be masked to 8-bit W3C trace flags"
         );
+    }
+
+    #[test]
+    fn defensive_guard_drops_empty_log_attr_keys_and_preserves_nested_kvlist_body() {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
+        use otlp_mmap_core::tlv::TlvAttrRef;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("log_empty_key.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+        let k_valid = d.intern_string("valid.key").unwrap();
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let sname = d.intern_string("test.logger").unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: sname,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let mut collector = EventCollector::new(64);
+
+        let body_kvs = [TlvAttrRef::new(0, AnyValueRef::String("nested-empty-ok"))];
+        let attrs = [
+            TlvAttrRef::new(0, AnyValueRef::String("drop-top-level")),
+            TlvAttrRef::new(k_valid as u64, AnyValueRef::String("")),
+        ];
+
+        let mut buf = [0u8; 512];
+        let n = encode_log_event(
+            &mut buf,
+            &LogEventWrite {
+                scope_ref,
+                time_unix_nano: 1_000,
+                observed_time_unix_nano: Some(1_000),
+                severity_number: 9,
+                severity_text: Some("INFO"),
+                event_name_ref: None,
+                dropped_attributes_count: None,
+                span_context: None,
+                body: Some(AnyValueRef::KvList(&body_kvs)),
+                attrs: &attrs,
+            },
+        )
+        .unwrap();
+        collector.record_log_view(&decode_log_event(&buf[..n]).unwrap(), dict);
+
+        let mut lb = LogsBatchBuilder::new(4096);
+        lb.push_row(
+            2_000,
+            scope_ref,
+            0,
+            9,
+            AnyValueRef::KvList(&body_kvs),
+            Some(2_000),
+            Some("INFO"),
+            None,
+            None,
+            &attrs,
+        )
+        .unwrap();
+        let mut soa_buf = [0u8; 4096];
+        let soa_len = lb.finish(&mut soa_buf).unwrap();
+        collector.record_logs_batch(&decode_logs_batch(&soa_buf[..soa_len]).unwrap(), dict);
+
+        let batch = collector.take_batch_otlp(dict).unwrap();
+        let recs = &batch.resource_logs[0].scope_logs[0].log_records;
+        assert_eq!(recs.len(), 2);
+        for rec in recs {
+            assert_eq!(rec.dropped_attributes_count, 0);
+            assert_eq!(rec.attributes.len(), 1);
+            assert_eq!(rec.attributes[0].key, "valid.key");
+            assert_eq!(
+                rec.attributes[0]
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.value.as_ref()),
+                Some(&ProtoValue::StringValue(String::new()))
+            );
+            let Some(ProtoValue::KvlistValue(kv)) =
+                rec.body.as_ref().and_then(|b| b.value.as_ref())
+            else {
+                panic!("expected KvlistValue body");
+            };
+            assert_eq!(kv.values.len(), 1);
+            assert_eq!(kv.values[0].key, "");
+        }
     }
 }

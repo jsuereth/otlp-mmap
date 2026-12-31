@@ -941,3 +941,311 @@ fn otel_provider_writes_default_sdk_resource_attributes_to_dictionary() {
         Some(&OwnedAnyValue::String("rust".to_owned()))
     );
 }
+
+#[tokio::test]
+async fn drops_empty_attribute_keys_and_preserves_empty_values_across_all_signals() {
+    use otlp_mmap_collector::{ActiveSpans, EventCollector, MetricStorage};
+    use otlp_mmap_core::codec01::{decode_log_event, decode_measurement, decode_span_event};
+    use otlp_mmap_core::codec02::decode_metrics_batch;
+    use otlp_mmap_core::file::MmapReader;
+    use otlp_mmap_core::layout::{CodecId, SignalKind};
+    use otlp_mmap_sdk::{AttrValue, OtlpMmapSdk, SdkConfig};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("empty_attr_keys_otel.otlp");
+
+    let provider = OtlpMmapProvider::builder()
+        .with_preset(SizingPreset::Edge2MiB)
+        .with_service_name("empty-key-svc")
+        .with_resource_attributes([
+            KeyValue::new("", "drop-res"),
+            KeyValue::new("res.empty_val", ""),
+        ])
+        .with_observable_interval(Duration::ZERO)
+        .build(&path)
+        .unwrap();
+
+    // 1. Traces: Scope, Span start, Span set_attribute/set_attributes, Event, Link
+    let scope = InstrumentationScope::builder("scope.empty_key")
+        .with_attributes([
+            KeyValue::new("", "drop-scope"),
+            KeyValue::new("scope.empty_val", ""),
+        ])
+        .build();
+    let tracer = provider.tracer_with_scope(scope.clone());
+    let link_sc = SpanContext::new(
+        TraceId::from_bytes([0x11; 16]),
+        SpanId::from_bytes([0x22; 8]),
+        TraceFlags::SAMPLED,
+        false,
+        TraceState::NONE,
+    );
+    let mut span = tracer
+        .span_builder("op.empty_keys")
+        .with_attributes([
+            KeyValue::new("", "drop-start"),
+            KeyValue::new("start.empty_val", ""),
+        ])
+        .start(&tracer);
+    span.set_attribute(KeyValue::new("", "drop-single"));
+    span.set_attributes([
+        KeyValue::new("", "drop-batch"),
+        KeyValue::new("update.empty_val", ""),
+    ]);
+    span.add_event(
+        "ev",
+        vec![
+            KeyValue::new("", "drop-event"),
+            KeyValue::new("ev.empty_val", ""),
+        ],
+    );
+    span.add_link(
+        link_sc,
+        vec![
+            KeyValue::new("", "drop-link"),
+            KeyValue::new("link.empty_val", ""),
+        ],
+    );
+    span.end();
+
+    // 2. Metrics: Sync counter + Async observable counter (empty-only attrs & mixed attrs)
+    let meter = provider.meter_with_scope(scope.clone());
+    let counter = meter.u64_counter("empty.key.counter").build();
+    counter.add(3, &[KeyValue::new("", "drop-metric-only")]);
+    counter.add(
+        5,
+        &[
+            KeyValue::new("", "drop-metric"),
+            KeyValue::new("metric.empty_val", ""),
+        ],
+    );
+    let _obs = meter
+        .u64_observable_counter("empty.key.async_counter")
+        .with_callback(|obs| {
+            obs.observe(
+                7,
+                &[
+                    KeyValue::new("", "drop-async"),
+                    KeyValue::new("async.empty_val", ""),
+                ],
+            );
+        })
+        .build();
+
+    // 3. Logs: top-level empty key dropped, empty value kept, nested Map empty key preserved!
+    let logger = provider.logger_with_scope(scope);
+    let mut rec = logger.create_log_record();
+    rec.set_severity_number(Severity::Info);
+    rec.set_body(AnyValue::Map(Box::new(HashMap::from([
+        (
+            Key::from(""),
+            AnyValue::String("nested-empty-key-ok".into()),
+        ),
+        (Key::from("inner"), AnyValue::String("".into())),
+    ]))));
+    rec.add_attribute("", "drop-log");
+    rec.add_attribute("log.empty_val", "");
+    logger.emit(rec);
+
+    provider.flush();
+    provider.shutdown();
+
+    let mut reader = MmapReader::open(&path).unwrap();
+    let dict = Arc::clone(reader.dict());
+    let mut active_spans = ActiveSpans::new(64, Duration::from_secs(60));
+    let mut log_col = EventCollector::new(64);
+    let mut metrics_store = MetricStorage::new(reader.header().start_time_unix_nano);
+
+    reader
+        .drain_lane(SignalKind::Traces, 64, 65536, |_, _, payload| {
+            let ev = decode_span_event(payload).unwrap();
+            active_spans.apply_event(&ev, &dict, std::time::Instant::now());
+        })
+        .unwrap();
+    reader
+        .drain_lane(SignalKind::Logs, 64, 65536, |_, _, payload| {
+            let ev = decode_log_event(payload).unwrap();
+            log_col.record_log_view(&ev, &dict);
+        })
+        .unwrap();
+    reader
+        .drain_lane(SignalKind::Metrics, 64, 65536, |codec, _, payload| {
+            if codec == CodecId::ColumnarSoa {
+                let b = decode_metrics_batch(payload).unwrap();
+                metrics_store.record_metrics_batch(&b, &dict);
+            } else {
+                let m = decode_measurement(payload).unwrap();
+                metrics_store.record_measurement_view(&m, &dict);
+            }
+        })
+        .unwrap();
+
+    // Verify Resource, Scope, Span, Event, Link
+    let trace_req = active_spans.take_completed_otlp(&dict).unwrap();
+    let rs = &trace_req.resource_spans[0];
+    let res = rs.resource.as_ref().unwrap();
+    assert_eq!(res.dropped_attributes_count, 0);
+    assert!(!res.attributes.iter().any(|kv| kv.key.is_empty()));
+    assert!(res.attributes.iter().any(|kv| {
+        kv.key == "res.empty_val"
+            && kv.value.as_ref().and_then(|v| v.value.as_ref())
+                == Some(&any_value::Value::StringValue(String::new()))
+    }));
+
+    let ss = &rs.scope_spans[0];
+    let sc = ss.scope.as_ref().unwrap();
+    assert_eq!(sc.dropped_attributes_count, 0);
+    assert_eq!(sc.attributes.len(), 1);
+    assert_eq!(sc.attributes[0].key, "scope.empty_val");
+
+    let sp = &ss.spans[0];
+    assert_eq!(sp.dropped_attributes_count, 0);
+    assert!(!sp.attributes.iter().any(|kv| kv.key.is_empty()));
+    assert_eq!(sp.attributes.len(), 2);
+    assert!(sp.attributes.iter().any(|kv| kv.key == "start.empty_val"));
+    assert!(sp.attributes.iter().any(|kv| kv.key == "update.empty_val"));
+
+    assert_eq!(sp.events.len(), 1);
+    assert_eq!(sp.events[0].dropped_attributes_count, 0);
+    assert_eq!(sp.events[0].attributes.len(), 1);
+    assert_eq!(sp.events[0].attributes[0].key, "ev.empty_val");
+
+    assert_eq!(sp.links.len(), 1);
+    assert_eq!(sp.links[0].dropped_attributes_count, 0);
+    assert_eq!(sp.links[0].attributes.len(), 1);
+    assert_eq!(sp.links[0].attributes[0].key, "link.empty_val");
+
+    // Verify Logs + nested Map body preserving "" key
+    let log_req = log_col.take_batch_otlp(&dict).unwrap();
+    let lr = &log_req.resource_logs[0].scope_logs[0].log_records[0];
+    assert_eq!(lr.dropped_attributes_count, 0);
+    assert_eq!(lr.attributes.len(), 1);
+    assert_eq!(lr.attributes[0].key, "log.empty_val");
+    assert_eq!(
+        lr.attributes[0]
+            .value
+            .as_ref()
+            .and_then(|v| v.value.as_ref()),
+        Some(&any_value::Value::StringValue(String::new()))
+    );
+    let Some(any_value::Value::KvlistValue(body_map)) =
+        lr.body.as_ref().and_then(|b| b.value.as_ref())
+    else {
+        panic!("expected KvlistValue log body");
+    };
+    assert!(body_map.values.iter().any(|kv| kv.key.is_empty()));
+
+    // Verify Metrics
+    let metric_req = metrics_store
+        .export_otlp(&dict, 1_700_000_000_000_000_000)
+        .unwrap();
+    let metrics = &metric_req.resource_metrics[0].scope_metrics[0].metrics;
+    for m in metrics {
+        let Some(metric::Data::Sum(sum)) = m.data.as_ref() else {
+            panic!("expected Sum metric");
+        };
+        for dp in &sum.data_points {
+            assert!(!dp.attributes.iter().any(|kv| kv.key.is_empty()));
+        }
+        if m.name == "empty.key.counter" {
+            assert_eq!(sum.data_points.len(), 2);
+            assert!(sum.data_points.iter().any(|dp| dp.attributes.is_empty()
+                && dp.value == Some(number_data_point::Value::AsInt(3))));
+            assert!(sum.data_points.iter().any(|dp| {
+                dp.attributes.len() == 1
+                    && dp.attributes[0].key == "metric.empty_val"
+                    && dp.value == Some(number_data_point::Value::AsInt(5))
+            }));
+        } else if m.name == "empty.key.async_counter" {
+            assert_eq!(sum.data_points.len(), 1);
+            assert_eq!(sum.data_points[0].attributes.len(), 1);
+            assert_eq!(sum.data_points[0].attributes[0].key, "async.empty_val");
+        }
+    }
+
+    // 4. Native OtlpMmapSdk API check
+    let native_path = dir.path().join("empty_attr_keys_native.otlp");
+    let mut sdk_cfg = SdkConfig::with_preset(SizingPreset::Edge2MiB, "native-svc");
+    sdk_cfg.resource_attributes = vec![
+        ("".to_owned(), AttrValue::from("drop-native-res")),
+        ("native.empty_val".to_owned(), AttrValue::from("")),
+    ];
+    let sdk = OtlpMmapSdk::create(&native_path, sdk_cfg).unwrap();
+    assert_eq!(
+        sdk.intern_attribute_set(&[("", AttrValue::from("drop"))])
+            .unwrap(),
+        0
+    );
+    let aset_ref = sdk
+        .intern_attribute_set(&[("", AttrValue::from("drop")), ("k", AttrValue::from(""))])
+        .unwrap();
+    assert_ne!(aset_ref, 0);
+    let n_tracer = sdk.tracer("native.scope", "1.0").unwrap();
+    let n_span = n_tracer
+        .start_span(
+            "native.op",
+            otlp_mmap_sdk::SpanKind::Internal,
+            None,
+            &[("", AttrValue::from("drop")), ("s", AttrValue::from(""))],
+        )
+        .unwrap();
+    n_span
+        .set_attributes(&[("", AttrValue::from("drop-only"))])
+        .unwrap();
+    n_span
+        .add_event(
+            "nev",
+            &[("", AttrValue::from("drop")), ("e", AttrValue::from(""))],
+        )
+        .unwrap();
+    n_span.end().unwrap();
+    let n_meter = sdk.meter("native.scope", "1.0").unwrap();
+    let n_counter = n_meter.u64_counter("native.c", "", "").unwrap();
+    n_counter
+        .add(
+            1,
+            &[("", AttrValue::from("drop")), ("m", AttrValue::from(""))],
+        )
+        .unwrap();
+    n_counter.add_with_attr_set(2, 0).unwrap();
+    let n_logger = sdk.logger("native.scope", "1.0").unwrap();
+    n_logger
+        .emit(
+            None,
+            9,
+            Some("INFO"),
+            Some(&AttrValue::from("ok")),
+            None,
+            &[("", AttrValue::from("drop")), ("l", AttrValue::from(""))],
+        )
+        .unwrap();
+    sdk.shutdown();
+
+    let mut n_reader = MmapReader::open(&native_path).unwrap();
+    let n_dict = Arc::clone(n_reader.dict());
+    let mut n_spans = ActiveSpans::new(64, Duration::from_secs(60));
+    n_reader
+        .drain_lane(SignalKind::Traces, 64, 65536, |_, _, p| {
+            n_spans.apply_event(
+                &decode_span_event(p).unwrap(),
+                &n_dict,
+                std::time::Instant::now(),
+            );
+        })
+        .unwrap();
+    let n_req = n_spans.take_completed_otlp(&n_dict).unwrap();
+    assert!(
+        !n_req.resource_spans[0]
+            .resource
+            .as_ref()
+            .unwrap()
+            .attributes
+            .iter()
+            .any(|kv| kv.key.is_empty())
+    );
+    let n_sp = &n_req.resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(n_sp.attributes.len(), 1);
+    assert_eq!(n_sp.attributes[0].key, "s");
+    assert_eq!(n_sp.events[0].attributes.len(), 1);
+    assert_eq!(n_sp.events[0].attributes[0].key, "e");
+}
