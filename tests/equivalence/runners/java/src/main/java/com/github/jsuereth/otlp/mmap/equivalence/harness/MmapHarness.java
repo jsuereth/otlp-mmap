@@ -11,9 +11,11 @@ import com.github.jsuereth.otlp.mmap.wire.DictionaryCodec;
 import com.github.jsuereth.otlp.mmap.wire.ProtocolConstants;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Properties;
 
 /**
  * Configures and runs scenarios against the OTLP-MMAP Pure Java FFM SDK writing to
@@ -111,6 +113,9 @@ public final class MmapHarness {
             int typeRef = dict.internString("service");
             int kSvcName = dict.internString("service.name");
             int kSvcVer = dict.internString("service.version");
+            int kSdkName = dict.internString("telemetry.sdk.name");
+            int kSdkLang = dict.internString("telemetry.sdk.language");
+            int kSdkVer = dict.internString("telemetry.sdk.version");
 
             DictionaryCodec.EntityRef entityRef = new DictionaryCodec.EntityRef(
                     schemaRef,
@@ -124,7 +129,16 @@ public final class MmapHarness {
                             AnyValue.ofString(SdkResources.DEFAULT_SERVICE_NAME)),
                     new AnyValue.TlvAttr(
                             Integer.toUnsignedLong(kSvcVer),
-                            AnyValue.ofString("1.0.0")));
+                            AnyValue.ofString("1.0.0")),
+                    new AnyValue.TlvAttr(
+                            Integer.toUnsignedLong(kSdkName),
+                            AnyValue.ofString("otlp-mmap")),
+                    new AnyValue.TlvAttr(
+                            Integer.toUnsignedLong(kSdkLang),
+                            AnyValue.ofString("java")),
+                    new AnyValue.TlvAttr(
+                            Integer.toUnsignedLong(kSdkVer),
+                            AnyValue.ofString(resolveJavaSdkVersion())));
 
             int resRef = dict.internResource(new DictionaryCodec.ResourceEntry(
                     schemaRef,
@@ -197,6 +211,29 @@ public final class MmapHarness {
 
             file.flush();
         }
+    }
+
+    private static String resolveJavaSdkVersion() {
+        try (InputStream in = MmapOpenTelemetry.class.getResourceAsStream("version.properties")) {
+            if (in != null) {
+                Properties props = new Properties();
+                props.load(in);
+                String propVer = props.getProperty("version");
+                if (propVer != null && !propVer.isBlank() && !propVer.contains("${")) {
+                    return propVer.trim();
+                }
+            }
+        } catch (IOException ignored) {
+            // Fall through to package metadata.
+        }
+        Package pkg = MmapOpenTelemetry.class.getPackage();
+        if (pkg != null) {
+            String implVer = pkg.getImplementationVersion();
+            if (implVer != null && !implVer.isBlank()) {
+                return implVer.trim();
+            }
+        }
+        return "unknown";
     }
 
     private static void sleepUninterruptibly(long millis) {

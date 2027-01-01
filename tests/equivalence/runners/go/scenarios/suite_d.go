@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
@@ -80,7 +81,9 @@ func scenarioD2(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProv
 	return flush(ctx)
 }
 
-// D3: LowMemory Temporality (sync Counter & Histogram -> DELTA, sync UpDownCounter -> CUMULATIVE).
+// D3: LowMemory Temporality across all 6 instruments:
+// sync Counter & Histogram -> DELTA; sync UpDownCounter, async ObservableCounter &
+// async ObservableUpDownCounter -> CUMULATIVE; async ObservableGauge -> Gauge.
 func scenarioD3(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProvider, _ log.LoggerProvider, flush FlushFunc) error {
 	meter := mp.Meter("conformance.d3")
 
@@ -96,10 +99,42 @@ func scenarioD3(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProv
 	if err != nil {
 		return err
 	}
+	obsCtr, err := meter.Int64ObservableCounter("d3.lowmem.obs_counter")
+	if err != nil {
+		return err
+	}
+	obsUd, err := meter.Int64ObservableUpDownCounter("d3.lowmem.obs_updown")
+	if err != nil {
+		return err
+	}
+	obsGauge, err := meter.Int64ObservableGauge("d3.lowmem.obs_gauge")
+	if err != nil {
+		return err
+	}
 
 	attrs := metric.WithAttributes(attribute.String("tier", "lowmem"))
 
+	var cycle atomic.Int64
+	reg, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		switch cycle.Load() {
+		case 1:
+			o.ObserveInt64(obsCtr, 100, attrs)
+			o.ObserveInt64(obsUd, 50, attrs)
+			o.ObserveInt64(obsGauge, 10, attrs)
+		case 2:
+			o.ObserveInt64(obsCtr, 130, attrs)
+			o.ObserveInt64(obsUd, 35, attrs)
+			o.ObserveInt64(obsGauge, 20, attrs)
+		}
+		return nil
+	}, obsCtr, obsUd, obsGauge)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = reg.Unregister() }()
+
 	// Cycle 1
+	cycle.Store(1)
 	ctr.Add(ctx, 4, attrs)
 	hist.Record(ctx, 25.0, attrs)
 	ud.Add(ctx, 10, attrs)
@@ -108,6 +143,7 @@ func scenarioD3(ctx context.Context, _ trace.TracerProvider, mp metric.MeterProv
 	}
 
 	// Cycle 2
+	cycle.Store(2)
 	ctr.Add(ctx, 6, attrs)
 	hist.Record(ctx, 75.0, attrs)
 	ud.Add(ctx, -3, attrs)

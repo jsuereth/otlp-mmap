@@ -3,7 +3,7 @@ use anyhow::Result;
 use opentelemetry::metrics::MeterProvider;
 use opentelemetry::{Array, KeyValue, StringValue, Value};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// C1: Sync Counter (u64 & f64) across multiple attribute sets + NaN ignored.
 pub fn scenario_c1<MP: MeterProvider>(mp: &MP) -> Result<()> {
@@ -129,48 +129,63 @@ pub fn scenario_c5<MP: MeterProvider>(mp: &MP) -> Result<()> {
     Ok(())
 }
 
-/// C6: Async ObservableCounter (100 -> 130 -> 130) & ObservableUpDownCounter (50 -> 35 -> 45) over 3 cycles.
+/// C6: Async ObservableCounter & ObservableUpDownCounter with static {src: "proc"} and
+/// disappearing/reappearing {src: "ephemeral"} series across 3 cycles.
 pub fn scenario_c6<MP: MeterProvider>(mp: &MP, flush: FlushFn<'_>) -> Result<()> {
     let meter = mp.meter("conformance.c6");
 
-    let counter_val = Arc::new(AtomicU64::new(100));
-    let updown_val = Arc::new(AtomicI64::new(50));
+    let cycle = Arc::new(AtomicI64::new(0));
 
-    let c_clone = Arc::clone(&counter_val);
+    let c_clone = Arc::clone(&cycle);
     let _obs_counter = meter
         .u64_observable_counter("c6.async.counter")
-        .with_callback(move |obs| {
-            obs.observe(
-                c_clone.load(Ordering::Relaxed),
-                &[KeyValue::new("src", "proc")],
-            );
+        .with_callback(move |obs| match c_clone.load(Ordering::Relaxed) {
+            1 => {
+                obs.observe(100, &[KeyValue::new("src", "proc")]);
+                obs.observe(10, &[KeyValue::new("src", "ephemeral")]);
+            }
+            2 => {
+                obs.observe(130, &[KeyValue::new("src", "proc")]);
+                // ephemeral intentionally omitted in Cycle 2
+            }
+            3 => {
+                obs.observe(130, &[KeyValue::new("src", "proc")]);
+                obs.observe(25, &[KeyValue::new("src", "ephemeral")]);
+            }
+            _ => {}
         })
         .build();
 
-    let u_clone = Arc::clone(&updown_val);
+    let u_clone = Arc::clone(&cycle);
     let _obs_updown = meter
         .i64_observable_up_down_counter("c6.async.updown")
-        .with_callback(move |obs| {
-            obs.observe(
-                u_clone.load(Ordering::Relaxed),
-                &[KeyValue::new("src", "proc")],
-            );
+        .with_callback(move |obs| match u_clone.load(Ordering::Relaxed) {
+            1 => {
+                obs.observe(50, &[KeyValue::new("src", "proc")]);
+                obs.observe(5, &[KeyValue::new("src", "ephemeral")]);
+            }
+            2 => {
+                obs.observe(35, &[KeyValue::new("src", "proc")]);
+                // ephemeral intentionally omitted in Cycle 2
+            }
+            3 => {
+                obs.observe(45, &[KeyValue::new("src", "proc")]);
+                obs.observe(2, &[KeyValue::new("src", "ephemeral")]);
+            }
+            _ => {}
         })
         .build();
 
-    // Cycle 1: 100, 50
-    counter_val.store(100, Ordering::Relaxed);
-    updown_val.store(50, Ordering::Relaxed);
+    // Cycle 1: proc=(100, 50), ephemeral=(10, 5)
+    cycle.store(1, Ordering::Relaxed);
     flush()?;
 
-    // Cycle 2: 130, 35
-    counter_val.store(130, Ordering::Relaxed);
-    updown_val.store(35, Ordering::Relaxed);
+    // Cycle 2: proc=(130, 35), ephemeral omitted
+    cycle.store(2, Ordering::Relaxed);
     flush()?;
 
-    // Cycle 3: 130 (unchanged), 45
-    counter_val.store(130, Ordering::Relaxed);
-    updown_val.store(45, Ordering::Relaxed);
+    // Cycle 3: proc=(130, 45), ephemeral=(25, 2) reappears
+    cycle.store(3, Ordering::Relaxed);
     flush()
 }
 

@@ -6,7 +6,7 @@
 //! `--mode mmap`), and `otlp-mmap-collector`, draining all signals cleanly on `SIGTERM`.
 
 use crate::capture::{CaptureProtocol, CaptureServer, CapturedTelemetry};
-use crate::diff::{DiffCategory, DiffItem, compare_scenario};
+use crate::diff::{DiffCategory, DiffItem, compare_scenario_with_language};
 use crate::quirks::{QuirkMatch, apply_baseline_quirks};
 use crate::scenarios::{ScenarioDef, Suite, all_scenarios, find_scenario};
 use anyhow::{Context, Result, bail};
@@ -252,7 +252,8 @@ async fn run_one_scenario(opts: &RunOptions, sc: &ScenarioDef) -> ScenarioReport
         };
 
     // 3. Semantic diff + normative assertions + per-SDK baseline quirk classification.
-    let cmp = compare_scenario(sc, baseline.as_ref(), &candidate);
+    let cmp =
+        compare_scenario_with_language(sc, Some(&opts.language), baseline.as_ref(), &candidate);
     let (remaining_diffs, matched_quirks) = apply_baseline_quirks(&opts.language, sc.id, cmp.diffs);
     let baseline_json = cmp
         .normalized_baseline

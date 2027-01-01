@@ -154,12 +154,27 @@ func runMmapEntitiesA4(path string) error {
 	if err != nil {
 		return err
 	}
+	kSdkName, err := dict.InternString("telemetry.sdk.name")
+	if err != nil {
+		return err
+	}
+	kSdkLang, err := dict.InternString("telemetry.sdk.language")
+	if err != nil {
+		return err
+	}
+	kSdkVer, err := dict.InternString("telemetry.sdk.version")
+	if err != nil {
+		return err
+	}
 
 	resRef, err := dict.WriteResource(mmap.ResourceEntry{
 		SchemaURLRef: schemaRef,
 		Attributes: []mmap.Attr{
 			{KeyRef: uint64(kSvcName), Value: mmap.StringValue(DefaultServiceName)},
 			{KeyRef: uint64(kSvcVer), Value: mmap.StringValue("1.0.0")},
+			{KeyRef: uint64(kSdkName), Value: mmap.StringValue(mmapotel.TelemetrySDKName)},
+			{KeyRef: uint64(kSdkLang), Value: mmap.StringValue(mmapotel.TelemetrySDKLanguage)},
+			{KeyRef: uint64(kSdkVer), Value: mmap.StringValue(mmapotel.TelemetrySDKVersion)},
 		},
 		EntityRefs: []mmap.EntityRef{
 			{

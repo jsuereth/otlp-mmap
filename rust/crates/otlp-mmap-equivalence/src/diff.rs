@@ -8,7 +8,7 @@ use crate::normalize::{
     NormalizedHistogramDataPoint, NormalizedLogRecord, NormalizedMetric, NormalizedMetricData,
     NormalizedNumber, NormalizedNumberDataPoint, NormalizedResource, NormalizedResourceLogs,
     NormalizedResourceMetrics, NormalizedResourceSpans, NormalizedScope, NormalizedSpan,
-    NormalizedTelemetry, TimestampRepr, normalize,
+    NormalizedSummaryDataPoint, NormalizedTelemetry, TimestampRepr, normalize,
 };
 use crate::scenarios::ScenarioDef;
 use serde::{Deserialize, Serialize};
@@ -77,17 +77,44 @@ pub fn compare_scenario(
     baseline: Option<&CapturedTelemetry>,
     candidate: &CapturedTelemetry,
 ) -> ComparisonOutput {
+    compare_scenario_with_language(scenario, None, baseline, candidate)
+}
+
+/// Normalizes captures, runs differential comparison (when Baseline A is present), and
+/// enforces scenario-specific normative OpenTelemetry specification assertions (including
+/// expected `telemetry.sdk.language` when provided) on Candidate B.
+pub fn compare_scenario_with_language(
+    scenario: &ScenarioDef,
+    language: Option<&str>,
+    baseline: Option<&CapturedTelemetry>,
+    candidate: &CapturedTelemetry,
+) -> ComparisonOutput {
     let norm_baseline = baseline.map(|b| normalize(b, scenario.multi_cycle));
     let norm_candidate = normalize(candidate, scenario.multi_cycle);
     let mut diffs = Vec::new();
 
     if let Some(ref base) = norm_baseline {
         compare_traces(scenario, &base.traces, &norm_candidate.traces, &mut diffs);
-        compare_metrics(scenario, &base.metrics, &norm_candidate.metrics, &mut diffs);
+        if scenario.multi_cycle {
+            compare_metric_cycles(
+                scenario,
+                &base.metric_cycles,
+                &norm_candidate.metric_cycles,
+                &mut diffs,
+            );
+        } else {
+            compare_metrics_at(
+                scenario,
+                "metrics",
+                &base.metrics,
+                &norm_candidate.metrics,
+                &mut diffs,
+            );
+        }
         compare_logs(&base.logs, &norm_candidate.logs, &mut diffs);
     }
 
-    run_normative_assertions(scenario, &norm_candidate, &mut diffs);
+    run_normative_assertions(scenario, language, &norm_candidate, &mut diffs);
 
     ComparisonOutput {
         normalized_baseline: norm_baseline,
@@ -569,18 +596,289 @@ fn compare_span(
 }
 
 // ---------------------------------------------------------------------------
-// Metrics Comparison
+// Metrics Comparison & Multi-Cycle Alignment
 // ---------------------------------------------------------------------------
 
-fn compare_metrics(
+fn metric_is_delta(m: &NormalizedMetric) -> bool {
+    match &m.data {
+        NormalizedMetricData::Sum {
+            aggregation_temporality,
+            ..
+        }
+        | NormalizedMetricData::Histogram {
+            aggregation_temporality,
+            ..
+        }
+        | NormalizedMetricData::ExponentialHistogram {
+            aggregation_temporality,
+            ..
+        } => aggregation_temporality == "DELTA",
+        NormalizedMetricData::Gauge { .. }
+        | NormalizedMetricData::Summary { .. }
+        | NormalizedMetricData::Empty => false,
+    }
+}
+
+fn attrs_semantically_eq(a: &[NormalizedAttr], b: &[NormalizedAttr]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.key == y.key && any_value_eq(&x.value, &y.value))
+}
+
+fn resource_semantically_eq(a: &NormalizedResource, b: &NormalizedResource) -> bool {
+    a.schema_url == b.schema_url
+        && a.dropped_attributes_count == b.dropped_attributes_count
+        && a.entity_refs == b.entity_refs
+        && attrs_semantically_eq(&a.attributes, &b.attributes)
+}
+
+fn scope_semantically_eq(a: &NormalizedScope, b: &NormalizedScope) -> bool {
+    a.name == b.name
+        && a.version == b.version
+        && a.schema_url == b.schema_url
+        && a.dropped_attributes_count == b.dropped_attributes_count
+        && attrs_semantically_eq(&a.attributes, &b.attributes)
+}
+
+fn exemplars_semantically_eq(a: &[NormalizedExemplar], b: &[NormalizedExemplar]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.trace_id == y.trace_id
+                && x.span_id == y.span_id
+                && number_eq(&x.value, &y.value)
+                && attrs_semantically_eq(&x.filtered_attributes, &y.filtered_attributes)
+        })
+}
+
+fn number_dps_semantically_eq(
+    a: &[NormalizedNumberDataPoint],
+    b: &[NormalizedNumberDataPoint],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            attrs_semantically_eq(&x.attributes, &y.attributes)
+                && number_eq(&x.value, &y.value)
+                && exemplars_semantically_eq(&x.exemplars, &y.exemplars)
+        })
+}
+
+fn histogram_dps_semantically_eq(
+    a: &[NormalizedHistogramDataPoint],
+    b: &[NormalizedHistogramDataPoint],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            attrs_semantically_eq(&x.attributes, &y.attributes)
+                && x.count == y.count
+                && opt_f64_eq(x.sum, y.sum)
+                && opt_f64_eq(x.min, y.min)
+                && opt_f64_eq(x.max, y.max)
+                && x.bucket_counts == y.bucket_counts
+                && x.explicit_bounds.len() == y.explicit_bounds.len()
+                && x.explicit_bounds
+                    .iter()
+                    .zip(y.explicit_bounds.iter())
+                    .all(|(bx, by)| approx_eq(*bx, *by))
+                && exemplars_semantically_eq(&x.exemplars, &y.exemplars)
+        })
+}
+
+fn exp_histogram_dps_semantically_eq(
+    a: &[NormalizedExpHistogramDataPoint],
+    b: &[NormalizedExpHistogramDataPoint],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            attrs_semantically_eq(&x.attributes, &y.attributes)
+                && x.count == y.count
+                && opt_f64_eq(x.sum, y.sum)
+                && opt_f64_eq(x.min, y.min)
+                && opt_f64_eq(x.max, y.max)
+                && x.scale == y.scale
+                && x.zero_count == y.zero_count
+                && approx_eq(x.zero_threshold, y.zero_threshold)
+                && x.positive == y.positive
+                && x.negative == y.negative
+                && exemplars_semantically_eq(&x.exemplars, &y.exemplars)
+        })
+}
+
+fn summary_dps_semantically_eq(
+    a: &[NormalizedSummaryDataPoint],
+    b: &[NormalizedSummaryDataPoint],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            attrs_semantically_eq(&x.attributes, &y.attributes)
+                && x.count == y.count
+                && approx_eq(x.sum, y.sum)
+                && x.quantiles.len() == y.quantiles.len()
+                && x.quantiles
+                    .iter()
+                    .zip(y.quantiles.iter())
+                    .all(|((q1, v1), (q2, v2))| approx_eq(*q1, *q2) && approx_eq(*v1, *v2))
+        })
+}
+
+fn metric_semantically_eq(a: &NormalizedMetric, b: &NormalizedMetric) -> bool {
+    if a.name != b.name || a.description != b.description || a.unit != b.unit {
+        return false;
+    }
+    match (&a.data, &b.data) {
+        (
+            NormalizedMetricData::Sum {
+                aggregation_temporality: at,
+                is_monotonic: am,
+                data_points: adps,
+            },
+            NormalizedMetricData::Sum {
+                aggregation_temporality: bt,
+                is_monotonic: bm,
+                data_points: bdps,
+            },
+        ) => at == bt && am == bm && number_dps_semantically_eq(adps, bdps),
+        (
+            NormalizedMetricData::Gauge { data_points: adps },
+            NormalizedMetricData::Gauge { data_points: bdps },
+        ) => number_dps_semantically_eq(adps, bdps),
+        (
+            NormalizedMetricData::Histogram {
+                aggregation_temporality: at,
+                data_points: adps,
+            },
+            NormalizedMetricData::Histogram {
+                aggregation_temporality: bt,
+                data_points: bdps,
+            },
+        ) => at == bt && histogram_dps_semantically_eq(adps, bdps),
+        (
+            NormalizedMetricData::ExponentialHistogram {
+                aggregation_temporality: at,
+                data_points: adps,
+            },
+            NormalizedMetricData::ExponentialHistogram {
+                aggregation_temporality: bt,
+                data_points: bdps,
+            },
+        ) => at == bt && exp_histogram_dps_semantically_eq(adps, bdps),
+        (
+            NormalizedMetricData::Summary { data_points: adps },
+            NormalizedMetricData::Summary { data_points: bdps },
+        ) => summary_dps_semantically_eq(adps, bdps),
+        (NormalizedMetricData::Empty, NormalizedMetricData::Empty) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `curr` is a pure non-DELTA carryover of `prev`:
+/// - `curr` is non-empty and contains zero `DELTA` metrics, AND
+/// - every `(Resource, Scope, Metric)` in `curr` exists in `prev` with semantically
+///   identical metadata, data-point attributes, values, histogram stats/buckets, and exemplars
+///   (ignoring dynamic wall-clock timestamps).
+pub(crate) fn is_carryover_of(
+    prev: &[NormalizedResourceMetrics],
+    curr: &[NormalizedResourceMetrics],
+) -> bool {
+    if curr.is_empty() {
+        return false;
+    }
+    let mut saw_metric = false;
+    for crm in curr {
+        let Some(prm) = prev
+            .iter()
+            .find(|p| resource_semantically_eq(&p.resource, &crm.resource))
+        else {
+            return false;
+        };
+        for csm in &crm.scope_metrics {
+            let Some(psm) = prm
+                .scope_metrics
+                .iter()
+                .find(|p| scope_semantically_eq(&p.scope, &csm.scope))
+            else {
+                return false;
+            };
+            for cm in &csm.metrics {
+                saw_metric = true;
+                if metric_is_delta(cm) {
+                    return false;
+                }
+                let Some(pm) = psm.metrics.iter().find(|p| p.name == cm.name) else {
+                    return false;
+                };
+                if !metric_semantically_eq(pm, cm) {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_metric
+}
+
+/// Collapses consecutive non-DELTA carryover cycles (idle periodic cumulative re-exports and
+/// trailing shutdown duplicates) while preserving every `DELTA` export and every changed state.
+pub(crate) fn collapse_carryover_cycles(
+    cycles: &[Vec<NormalizedResourceMetrics>],
+) -> Vec<&Vec<NormalizedResourceMetrics>> {
+    let Some(first) = cycles.first() else {
+        return Vec::new();
+    };
+    let mut kept = vec![first];
+    for curr in &cycles[1..] {
+        if !is_carryover_of(kept[kept.len() - 1], curr) {
+            kept.push(curr);
+        }
+    }
+    kept
+}
+
+fn compare_metric_cycles(
     scenario: &ScenarioDef,
+    base_cycles: &[Vec<NormalizedResourceMetrics>],
+    cand_cycles: &[Vec<NormalizedResourceMetrics>],
+    diffs: &mut Vec<DiffItem>,
+) {
+    let (b_aligned, c_aligned) = if scenario.id.eq_ignore_ascii_case("F4")
+        && base_cycles.len() >= 2
+        && cand_cycles.len() >= 2
+    {
+        (
+            vec![&base_cycles[0], base_cycles.last().unwrap()],
+            vec![&cand_cycles[0], cand_cycles.last().unwrap()],
+        )
+    } else {
+        (
+            collapse_carryover_cycles(base_cycles),
+            collapse_carryover_cycles(cand_cycles),
+        )
+    };
+
+    if b_aligned.len() != c_aligned.len() {
+        diffs.push(DiffItem {
+            path: "metric_cycles.len".to_owned(),
+            category: DiffCategory::CountMismatch,
+            baseline: b_aligned.len().to_string(),
+            candidate: c_aligned.len().to_string(),
+            note: "number of aligned metric export cycles differs".to_owned(),
+        });
+    }
+
+    for (ci, (bc, cc)) in b_aligned.iter().zip(c_aligned.iter()).enumerate() {
+        compare_metrics_at(scenario, &format!("metric_cycles[{ci}]"), bc, cc, diffs);
+    }
+}
+
+fn compare_metrics_at(
+    scenario: &ScenarioDef,
+    prefix: &str,
     base: &[NormalizedResourceMetrics],
     cand: &[NormalizedResourceMetrics],
     diffs: &mut Vec<DiffItem>,
 ) {
     if base.len() != cand.len() {
         diffs.push(DiffItem {
-            path: "metrics.resource_metrics".to_owned(),
+            path: format!("{prefix}.resource_metrics"),
             category: DiffCategory::CountMismatch,
             baseline: base.len().to_string(),
             candidate: cand.len().to_string(),
@@ -588,7 +886,7 @@ fn compare_metrics(
         });
     }
     for (ri, (brm, crm)) in base.iter().zip(cand.iter()).enumerate() {
-        let rpath = format!("metrics[{ri}]");
+        let rpath = format!("{prefix}[{ri}]");
         compare_resource(
             &format!("{rpath}.resource"),
             &brm.resource,
@@ -713,8 +1011,9 @@ fn compare_metric(
     // For E5 (cardinality overflow), verify total sum conservation and overflow presence
     // rather than brittle hash-order-dependent key membership.
     let is_e5 = scenario.id.eq_ignore_ascii_case("E5");
-    // For F3 (randomized reservoir sizing), compare exemplar counts rather than exact sampled values.
-    let is_f3 = scenario.id.eq_ignore_ascii_case("F3");
+    // For F3 & F4 (randomized reservoir sizing), compare exemplar counts rather than exact sampled values.
+    let randomized_reservoir =
+        scenario.id.eq_ignore_ascii_case("F3") || scenario.id.eq_ignore_ascii_case("F4");
 
     match (&base.data, &cand.data) {
         (
@@ -750,14 +1049,14 @@ fn compare_metric(
             if is_e5 {
                 compare_e5_overflow_dps(path, bdps, cdps, diffs);
             } else {
-                compare_number_dps(path, bdps, cdps, is_f3, diffs);
+                compare_number_dps(path, bdps, cdps, randomized_reservoir, diffs);
             }
         }
         (
             NormalizedMetricData::Gauge { data_points: bdps },
             NormalizedMetricData::Gauge { data_points: cdps },
         ) => {
-            compare_number_dps(path, bdps, cdps, is_f3, diffs);
+            compare_number_dps(path, bdps, cdps, randomized_reservoir, diffs);
         }
         (
             NormalizedMetricData::Histogram {
@@ -778,7 +1077,7 @@ fn compare_metric(
                     note: "histogram aggregation_temporality mismatch".to_owned(),
                 });
             }
-            compare_histogram_dps(path, bdps, cdps, is_f3, diffs);
+            compare_histogram_dps(path, bdps, cdps, randomized_reservoir, diffs);
         }
         (
             NormalizedMetricData::ExponentialHistogram {
@@ -799,7 +1098,7 @@ fn compare_metric(
                     note: "exponential histogram aggregation_temporality mismatch".to_owned(),
                 });
             }
-            compare_exp_histogram_dps(path, bdps, cdps, is_f3, diffs);
+            compare_exp_histogram_dps(path, bdps, cdps, randomized_reservoir, diffs);
         }
         _ => {
             diffs.push(DiffItem {
@@ -1446,6 +1745,115 @@ fn find_metric<'a>(t: &'a NormalizedTelemetry, name: &str) -> Option<&'a Normali
     all_metrics(t).into_iter().find(|m| m.name == name)
 }
 
+fn find_metric_in_cycle<'a>(
+    cycle: &'a [NormalizedResourceMetrics],
+    name: &str,
+) -> Option<&'a NormalizedMetric> {
+    cycle
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .find(|m| m.name == name)
+}
+
+fn has_string_attr(attrs: &[NormalizedAttr], key: &str, expected: &str) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.key == key && matches!(&a.value, NormalizedAnyValue::String(s) if s == expected))
+}
+
+fn find_number_dp<'a>(
+    dps: &'a [NormalizedNumberDataPoint],
+    key: &str,
+    val: &str,
+) -> Option<&'a NormalizedNumberDataPoint> {
+    dps.iter()
+        .find(|dp| has_string_attr(&dp.attributes, key, val))
+}
+
+fn find_hist_dp<'a>(
+    dps: &'a [NormalizedHistogramDataPoint],
+    key: &str,
+    val: &str,
+) -> Option<&'a NormalizedHistogramDataPoint> {
+    dps.iter()
+        .find(|dp| has_string_attr(&dp.attributes, key, val))
+}
+
+fn find_exp_hist_dp<'a>(
+    dps: &'a [NormalizedExpHistogramDataPoint],
+    key: &str,
+    val: &str,
+) -> Option<&'a NormalizedExpHistogramDataPoint> {
+    dps.iter()
+        .find(|dp| has_string_attr(&dp.attributes, key, val))
+}
+
+fn assert_sdk_resource_attrs(
+    scenario: &ScenarioDef,
+    language: Option<&str>,
+    cand: &NormalizedTelemetry,
+    diffs: &mut Vec<DiffItem>,
+) {
+    if matches!(scenario.id, "H1_disabled" | "B6_post_sample_off") {
+        return;
+    }
+    if cand.traces.is_empty() && cand.metrics.is_empty() && cand.logs.is_empty() {
+        return;
+    }
+
+    assert_norm(
+        diffs,
+        cand.had_sdk_resource_attrs,
+        "normative.resource.telemetry_sdk",
+        "all emitted resources carry non-empty telemetry.sdk.{name,language,version}",
+        format!("{:?}", cand.sdk_resource_attrs),
+        "every emitted OTLP Resource MUST include telemetry.sdk.name, telemetry.sdk.language, and telemetry.sdk.version",
+    );
+
+    let expected_lang = language
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("unknown"));
+
+    for (idx, attrs) in cand.sdk_resource_attrs.iter().enumerate() {
+        assert_norm(
+            diffs,
+            attrs.name.as_deref() == Some("otlp-mmap"),
+            &format!("normative.resource.telemetry_sdk[{idx}].name"),
+            "otlp-mmap",
+            attrs.name.as_deref().unwrap_or("<missing>"),
+            "telemetry.sdk.name MUST equal 'otlp-mmap'",
+        );
+        assert_norm(
+            diffs,
+            attrs.version.as_deref().is_some_and(|v| !v.is_empty()),
+            &format!("normative.resource.telemetry_sdk[{idx}].version"),
+            "non-empty version",
+            attrs.version.as_deref().unwrap_or("<missing>"),
+            "telemetry.sdk.version MUST be a non-empty string",
+        );
+        if let Some(lang) = expected_lang {
+            assert_norm(
+                diffs,
+                attrs.language.as_deref() == Some(lang),
+                &format!("normative.resource.telemetry_sdk[{idx}].language"),
+                lang,
+                attrs.language.as_deref().unwrap_or("<missing>"),
+                "telemetry.sdk.language MUST match the candidate SDK language",
+            );
+        } else {
+            assert_norm(
+                diffs,
+                attrs.language.as_deref().is_some_and(|v| !v.is_empty()),
+                &format!("normative.resource.telemetry_sdk[{idx}].language"),
+                "non-empty language",
+                attrs.language.as_deref().unwrap_or("<missing>"),
+                "telemetry.sdk.language MUST be a non-empty string",
+            );
+        }
+    }
+}
+
 fn all_logs_with_scope(t: &NormalizedTelemetry) -> Vec<(&str, &NormalizedLogRecord)> {
     t.logs
         .iter()
@@ -1499,9 +1907,12 @@ fn assert_res_attr(
 
 fn run_normative_assertions(
     scenario: &ScenarioDef,
+    language: Option<&str>,
     cand: &NormalizedTelemetry,
     diffs: &mut Vec<DiffItem>,
 ) {
+    assert_sdk_resource_attrs(scenario, language, cand, diffs);
+
     match scenario.id {
         "A3_fill_missing" => {
             if let Some(res) = first_resource(cand) {
@@ -2030,6 +2441,182 @@ fn run_normative_assertions(
                 "expected at least one Base2ExponentialBucketHistogram metric",
             );
         }
+        "C6" => {
+            let aligned = collapse_carryover_cycles(&cand.metric_cycles);
+            assert_norm(
+                diffs,
+                aligned.len() == 3,
+                "normative.C6.aligned_cycles",
+                "3",
+                aligned.len().to_string(),
+                "C6 must produce 3 aligned async observation cycles",
+            );
+            let expected_cycles = [
+                (0usize, 100_i64, 50_i64, Some((10_i64, 5_i64))),
+                (1, 130, 35, None),
+                (2, 130, 45, Some((25, 2))),
+            ];
+            for (ci, exp_ctr, exp_ud, exp_eph) in expected_cycles {
+                let Some(cycle) = aligned.get(ci) else {
+                    continue;
+                };
+                match find_metric_in_cycle(cycle, "c6.async.counter").map(|m| &m.data) {
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality,
+                        is_monotonic,
+                        data_points,
+                    }) => {
+                        assert_norm(
+                            diffs,
+                            aggregation_temporality == "CUMULATIVE" && *is_monotonic,
+                            &format!("normative.C6.cycle[{ci}].counter.meta"),
+                            "CUMULATIVE monotonic Sum",
+                            format!("{aggregation_temporality}, monotonic={is_monotonic}"),
+                            "c6.async.counter must be CUMULATIVE monotonic Sum",
+                        );
+                        let proc_val =
+                            find_number_dp(data_points, "src", "proc").map(|dp| &dp.value);
+                        assert_norm(
+                            diffs,
+                            proc_val == Some(&NormalizedNumber::Int(exp_ctr)),
+                            &format!("normative.C6.cycle[{ci}].counter.proc"),
+                            format!("Int({exp_ctr})"),
+                            format!("{proc_val:?}"),
+                            "c6.async.counter proc series must match expected cumulative value",
+                        );
+                        let eph_val =
+                            find_number_dp(data_points, "src", "ephemeral").map(|dp| &dp.value);
+                        let exp_eph_ctr = exp_eph.map(|(c, _)| NormalizedNumber::Int(c));
+                        assert_norm(
+                            diffs,
+                            eph_val == exp_eph_ctr.as_ref(),
+                            &format!("normative.C6.cycle[{ci}].counter.ephemeral"),
+                            format!("{exp_eph_ctr:?}"),
+                            format!("{eph_val:?}"),
+                            "c6.async.counter ephemeral series must be 10 -> absent -> 25 across cycles",
+                        );
+                    }
+                    other => assert_norm(
+                        diffs,
+                        false,
+                        &format!("normative.C6.cycle[{ci}].counter"),
+                        "Sum",
+                        format!("{other:?}"),
+                        "c6.async.counter must be present as Sum in every cycle",
+                    ),
+                }
+                match find_metric_in_cycle(cycle, "c6.async.updown").map(|m| &m.data) {
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality,
+                        is_monotonic,
+                        data_points,
+                    }) => {
+                        assert_norm(
+                            diffs,
+                            aggregation_temporality == "CUMULATIVE" && !*is_monotonic,
+                            &format!("normative.C6.cycle[{ci}].updown.meta"),
+                            "CUMULATIVE non-monotonic Sum",
+                            format!("{aggregation_temporality}, monotonic={is_monotonic}"),
+                            "c6.async.updown must be CUMULATIVE non-monotonic Sum",
+                        );
+                        let proc_val =
+                            find_number_dp(data_points, "src", "proc").map(|dp| &dp.value);
+                        assert_norm(
+                            diffs,
+                            proc_val == Some(&NormalizedNumber::Int(exp_ud)),
+                            &format!("normative.C6.cycle[{ci}].updown.proc"),
+                            format!("Int({exp_ud})"),
+                            format!("{proc_val:?}"),
+                            "c6.async.updown proc series must match expected cumulative value",
+                        );
+                        let eph_val =
+                            find_number_dp(data_points, "src", "ephemeral").map(|dp| &dp.value);
+                        let exp_eph_ud = exp_eph.map(|(_, u)| NormalizedNumber::Int(u));
+                        assert_norm(
+                            diffs,
+                            eph_val == exp_eph_ud.as_ref(),
+                            &format!("normative.C6.cycle[{ci}].updown.ephemeral"),
+                            format!("{exp_eph_ud:?}"),
+                            format!("{eph_val:?}"),
+                            "c6.async.updown ephemeral series must be 5 -> absent -> 2 across cycles",
+                        );
+                    }
+                    other => assert_norm(
+                        diffs,
+                        false,
+                        &format!("normative.C6.cycle[{ci}].updown"),
+                        "Sum",
+                        format!("{other:?}"),
+                        "c6.async.updown must be present as Sum in every cycle",
+                    ),
+                }
+            }
+        }
+        "C7" => {
+            let aligned = collapse_carryover_cycles(&cand.metric_cycles);
+            assert_norm(
+                diffs,
+                aligned.len() == 2,
+                "normative.C7.aligned_cycles",
+                "2",
+                aligned.len().to_string(),
+                "C7 must produce 2 aligned async gauge cycles",
+            );
+            if let Some(c0) = aligned.first() {
+                if let Some(NormalizedMetricData::Gauge { data_points }) =
+                    find_metric_in_cycle(c0, "c7.async.gauge").map(|m| &m.data)
+                {
+                    let a_val = find_number_dp(data_points, "host", "a").map(|dp| &dp.value);
+                    let b_val = find_number_dp(data_points, "host", "b").map(|dp| &dp.value);
+                    assert_norm(
+                        diffs,
+                        a_val == Some(&NormalizedNumber::Int(10))
+                            && b_val == Some(&NormalizedNumber::Int(20)),
+                        "normative.C7.cycle[0]",
+                        "host=a: Int(10), host=b: Int(20)",
+                        format!("a={a_val:?}, b={b_val:?}"),
+                        "C7 cycle 0 must emit host=a (10) and host=b (20)",
+                    );
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.C7.cycle[0].gauge",
+                        "Gauge",
+                        "missing or wrong kind",
+                        "c7.async.gauge must be present in cycle 0",
+                    );
+                }
+            }
+            if let Some(c1) = aligned.get(1) {
+                if let Some(NormalizedMetricData::Gauge { data_points }) =
+                    find_metric_in_cycle(c1, "c7.async.gauge").map(|m| &m.data)
+                {
+                    let a_val = find_number_dp(data_points, "host", "a").map(|dp| &dp.value);
+                    let b_val = find_number_dp(data_points, "host", "b").map(|dp| &dp.value);
+                    let c_val = find_number_dp(data_points, "host", "c").map(|dp| &dp.value);
+                    assert_norm(
+                        diffs,
+                        a_val == Some(&NormalizedNumber::Int(15))
+                            && b_val.is_none()
+                            && c_val == Some(&NormalizedNumber::Int(30)),
+                        "normative.C7.cycle[1]",
+                        "host=a: Int(15), host=b: absent, host=c: Int(30)",
+                        format!("a={a_val:?}, b={b_val:?}, c={c_val:?}"),
+                        "C7 cycle 1 must emit host=a (15), host=c (30), and omit unobserved host=b",
+                    );
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.C7.cycle[1].gauge",
+                        "Gauge",
+                        "missing or wrong kind",
+                        "c7.async.gauge must be present in cycle 1",
+                    );
+                }
+            }
+        }
         "D1" => {
             assert_norm(
                 diffs,
@@ -2040,6 +2627,7 @@ fn run_normative_assertions(
                 "expected multiple cumulative export cycles",
             );
             let mut first_start: Option<u64> = None;
+            let mut prev_time: Option<u64> = None;
             for cycle in &cand.metric_cycles {
                 for rm in cycle {
                     for sm in &rm.scope_metrics {
@@ -2071,69 +2659,681 @@ fn run_normative_assertions(
                                     } else {
                                         first_start = Some(dp.raw_start_time_unix_nano);
                                     }
+                                    if let Some(pt) = prev_time {
+                                        assert_norm(
+                                            diffs,
+                                            dp.raw_time_unix_nano >= pt,
+                                            "normative.D1.monotonic_time",
+                                            format!(">= {pt}"),
+                                            dp.raw_time_unix_nano.to_string(),
+                                            "cumulative time_unix_nano must be monotonic across cycles",
+                                        );
+                                    }
+                                    prev_time = Some(dp.raw_time_unix_nano);
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        "D2" => {
-            for m in all_metrics(cand) {
-                if let NormalizedMetricData::Sum {
-                    aggregation_temporality,
-                    is_monotonic,
-                    ..
-                } = &m.data
-                {
-                    let expected = if *is_monotonic { "DELTA" } else { "CUMULATIVE" };
+            let aligned = collapse_carryover_cycles(&cand.metric_cycles);
+            assert_norm(
+                diffs,
+                aligned.len() == 2,
+                "normative.D1.aligned_cycles",
+                "2 ([5, 12])",
+                aligned.len().to_string(),
+                "D1 must collapse idle carryover cycles into [5, 12]",
+            );
+            for (ci, expected) in [(0usize, 5_i64), (1, 12)] {
+                if let Some(cycle) = aligned.get(ci) {
+                    let val =
+                        find_metric_in_cycle(cycle, "d1.cumulative.counter").and_then(|m| match &m
+                            .data
+                        {
+                            NormalizedMetricData::Sum { data_points, .. } => {
+                                find_number_dp(data_points, "env", "test").map(|dp| &dp.value)
+                            }
+                            _ => None,
+                        });
                     assert_norm(
                         diffs,
-                        aggregation_temporality == expected,
-                        &format!("normative.D2.{}.temporality", m.name),
-                        expected,
-                        aggregation_temporality.clone(),
-                        "Delta preference: monotonic Sum -> DELTA, UpDownCounter -> CUMULATIVE",
+                        val == Some(&NormalizedNumber::Int(expected)),
+                        &format!("normative.D1.cycle[{ci}].value"),
+                        format!("Int({expected})"),
+                        format!("{val:?}"),
+                        "D1 cumulative counter value must progress 5 -> 12",
                     );
                 }
             }
         }
+        "D2" => {
+            let aligned = collapse_carryover_cycles(&cand.metric_cycles);
+            assert_norm(
+                diffs,
+                aligned.len() == 2,
+                "normative.D2.aligned_cycles",
+                "2 (C1, C3)",
+                aligned.len().to_string(),
+                "D2 must collapse idle Cycle 2 carryover leaving active cycles [C1, C3]",
+            );
+            if aligned.len() == 2 {
+                let c0 = aligned[0];
+                let c1 = aligned[1];
+
+                // d2.delta.counter: DELTA, 5 -> 3, strictly advancing start_time
+                let ctr0 = find_metric_in_cycle(c0, "d2.delta.counter");
+                let ctr1 = find_metric_in_cycle(c1, "d2.delta.counter");
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (ctr0.map(|m| &m.data), ctr1.map(|m| &m.data))
+                {
+                    let dp0 = find_number_dp(dps0, "op", "work");
+                    let dp1 = find_number_dp(dps1, "op", "work");
+                    assert_norm(
+                        diffs,
+                        t0 == "DELTA" && t1 == "DELTA" && *m0 && *m1,
+                        "normative.D2.d2.delta.counter.temporality",
+                        "DELTA monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "d2.delta.counter must be DELTA monotonic Sum in both active cycles",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(5))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(3)),
+                        "normative.D2.d2.delta.counter.values",
+                        "5 -> 3",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d2.delta.counter must reset between cycles (5 -> 3)",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano > d0.raw_start_time_unix_nano,
+                            "normative.D2.d2.delta.counter.advancing_start_time",
+                            format!("> {}", d0.raw_start_time_unix_nano),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "DELTA start_time_unix_nano must strictly advance across cycles",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D2.d2.delta.counter",
+                        "present in C1 and C3",
+                        format!("c0={}, c1={}", ctr0.is_some(), ctr1.is_some()),
+                        "d2.delta.counter must be present in both active cycles",
+                    );
+                }
+
+                // d2.delta.updown: CUMULATIVE, 10 -> 6, sticky start_time
+                let ud0 = find_metric_in_cycle(c0, "d2.delta.updown");
+                let ud1 = find_metric_in_cycle(c1, "d2.delta.updown");
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (ud0.map(|m| &m.data), ud1.map(|m| &m.data))
+                {
+                    let dp0 = find_number_dp(dps0, "op", "work");
+                    let dp1 = find_number_dp(dps1, "op", "work");
+                    assert_norm(
+                        diffs,
+                        t0 == "CUMULATIVE" && t1 == "CUMULATIVE" && !*m0 && !*m1,
+                        "normative.D2.d2.delta.updown.temporality",
+                        "CUMULATIVE non-monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "UpDownCounter under Delta preference must remain CUMULATIVE",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(10))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(6)),
+                        "normative.D2.d2.delta.updown.values",
+                        "10 -> 6",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d2.delta.updown must accumulate 10 -> 6",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano == d0.raw_start_time_unix_nano,
+                            "normative.D2.d2.delta.updown.sticky_start_time",
+                            d0.raw_start_time_unix_nano.to_string(),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "CUMULATIVE UpDownCounter start_time_unix_nano must remain sticky",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D2.d2.delta.updown",
+                        "present in C1 and C3",
+                        format!("c0={}, c1={}", ud0.is_some(), ud1.is_some()),
+                        "d2.delta.updown must be present in both active cycles",
+                    );
+                }
+
+                // d2.exp_hist: DELTA, C1 count=2 & scale < 20, C3 count=1 & scale == 20 restored
+                let eh0 = find_metric_in_cycle(c0, "d2.exp_hist");
+                let eh1 = find_metric_in_cycle(c1, "d2.exp_hist");
+                if let (
+                    Some(NormalizedMetricData::ExponentialHistogram {
+                        aggregation_temporality: t0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::ExponentialHistogram {
+                        aggregation_temporality: t1,
+                        data_points: dps1,
+                    }),
+                ) = (eh0.map(|m| &m.data), eh1.map(|m| &m.data))
+                {
+                    let dp0 = find_exp_hist_dp(dps0, "op", "work");
+                    let dp1 = find_exp_hist_dp(dps1, "op", "work");
+                    assert_norm(
+                        diffs,
+                        t0 == "DELTA" && t1 == "DELTA",
+                        "normative.D2.d2.exp_hist.temporality",
+                        "DELTA",
+                        format!("c0={t0}, c1={t1}"),
+                        "d2.exp_hist must export DELTA temporality",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d0.count == 2 && d0.scale < 20,
+                            "normative.D2.d2.exp_hist.cycle[0]",
+                            "count=2, scale < 20",
+                            format!("count={}, scale={}", d0.count, d0.scale),
+                            "d2.exp_hist cycle 0 must downscale below 20 for [1.0, 1000.0]",
+                        );
+                        assert_norm(
+                            diffs,
+                            d1.count == 1 && d1.scale == 20,
+                            "normative.D2.d2.exp_hist.cycle[1]",
+                            "count=1, scale == 20",
+                            format!("count={}, scale={}", d1.count, d1.scale),
+                            "d2.exp_hist cycle 1 must restore max_scale=20 on DELTA reset",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D2.d2.exp_hist",
+                        "ExponentialHistogram in C1 and C3",
+                        format!("c0={}, c1={}", eh0.is_some(), eh1.is_some()),
+                        "d2.exp_hist must be present in both active cycles",
+                    );
+                }
+            }
+
+            // Raw idle-cycle verification between C1 and C3
+            let c1_raw_idx = cand.metric_cycles.iter().position(|c| {
+                find_metric_in_cycle(c, "d2.delta.counter").is_some_and(|m| match &m.data {
+                    NormalizedMetricData::Sum { data_points, .. } => {
+                        find_number_dp(data_points, "op", "work")
+                            .is_some_and(|dp| dp.value == NormalizedNumber::Int(5))
+                    }
+                    _ => false,
+                })
+            });
+            let c3_raw_idx = c1_raw_idx.and_then(|start| {
+                cand.metric_cycles
+                    .iter()
+                    .enumerate()
+                    .skip(start + 1)
+                    .find_map(|(i, c)| {
+                        let is_c3 = find_metric_in_cycle(c, "d2.delta.counter").is_some_and(|m| {
+                            match &m.data {
+                                NormalizedMetricData::Sum { data_points, .. } => {
+                                    find_number_dp(data_points, "op", "work")
+                                        .is_some_and(|dp| dp.value == NormalizedNumber::Int(3))
+                                }
+                                _ => false,
+                            }
+                        });
+                        is_c3.then_some(i)
+                    })
+            });
+            if let (Some(i1), Some(i3)) = (c1_raw_idx, c3_raw_idx) {
+                let mid = &cand.metric_cycles[i1 + 1..i3];
+                let valid_idle_count =
+                    mid.iter()
+                        .filter(|c| {
+                            let no_ctr = find_metric_in_cycle(c, "d2.delta.counter").is_none();
+                            let no_exp = find_metric_in_cycle(c, "d2.exp_hist").is_none();
+                            let ud_persists = find_metric_in_cycle(c, "d2.delta.updown")
+                                .is_some_and(|m| match &m.data {
+                                    NormalizedMetricData::Sum { data_points, .. } => {
+                                        find_number_dp(data_points, "op", "work")
+                                            .is_some_and(|dp| dp.value == NormalizedNumber::Int(10))
+                                    }
+                                    _ => false,
+                                });
+                            no_ctr && no_exp && ud_persists
+                        })
+                        .count();
+                assert_norm(
+                    diffs,
+                    valid_idle_count >= 1,
+                    "normative.D2.idle_cycle_omission",
+                    ">= 1 idle cycle between C1 and C3 with DELTA metrics absent and updown=10",
+                    format!(
+                        "mid_cycles={}, valid_idle_cycles={valid_idle_count}",
+                        mid.len()
+                    ),
+                    "idle Cycle 2 must omit DELTA metrics (d2.delta.counter, d2.exp_hist) while retaining CUMULATIVE d2.delta.updown=10",
+                );
+            } else {
+                assert_norm(
+                    diffs,
+                    false,
+                    "normative.D2.raw_cycle_bounds",
+                    "raw C1 (counter=5) followed by C3 (counter=3)",
+                    format!("c1_idx={c1_raw_idx:?}, c3_idx={c3_raw_idx:?}"),
+                    "expected raw C1 and C3 cycles in D2",
+                );
+            }
+        }
         "D3" => {
-            for m in all_metrics(cand) {
-                match &m.data {
-                    NormalizedMetricData::Sum {
-                        aggregation_temporality,
-                        is_monotonic,
-                        ..
-                    } => {
-                        let expected = if *is_monotonic { "DELTA" } else { "CUMULATIVE" };
+            let aligned = collapse_carryover_cycles(&cand.metric_cycles);
+            assert_norm(
+                diffs,
+                aligned.len() == 2,
+                "normative.D3.aligned_cycles",
+                "2 (C1, C2)",
+                aligned.len().to_string(),
+                "D3 must produce 2 aligned active cycles",
+            );
+            if aligned.len() == 2 {
+                let c0 = aligned[0];
+                let c1 = aligned[1];
+
+                // d3.lowmem.counter: DELTA, 4 -> 6, advancing start_time
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.counter").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.counter").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        t0 == "DELTA" && t1 == "DELTA" && *m0 && *m1,
+                        "normative.D3.d3.lowmem.counter.temporality",
+                        "DELTA monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "LowMemory preference: sync Counter -> DELTA",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(4))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(6)),
+                        "normative.D3.d3.lowmem.counter.values",
+                        "4 -> 6",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.counter must emit DELTA values 4 -> 6",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
                         assert_norm(
                             diffs,
-                            aggregation_temporality == expected,
-                            &format!("normative.D3.{}.temporality", m.name),
-                            expected,
-                            aggregation_temporality.clone(),
-                            "LowMemory preference: sync Counter -> DELTA, UpDownCounter -> CUMULATIVE",
+                            d1.raw_start_time_unix_nano > d0.raw_start_time_unix_nano,
+                            "normative.D3.d3.lowmem.counter.advancing_start_time",
+                            format!("> {}", d0.raw_start_time_unix_nano),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "DELTA sync Counter start_time_unix_nano must strictly advance",
                         );
                     }
-                    NormalizedMetricData::Histogram {
-                        aggregation_temporality,
-                        ..
-                    }
-                    | NormalizedMetricData::ExponentialHistogram {
-                        aggregation_temporality,
-                        ..
-                    } => {
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.counter",
+                        "Sum in C1 and C2",
+                        "missing",
+                        "d3.lowmem.counter must be present in both cycles",
+                    );
+                }
+
+                // d3.lowmem.hist: DELTA, (count=1, sum=25) -> (count=1, sum=75), advancing start_time
+                if let (
+                    Some(NormalizedMetricData::Histogram {
+                        aggregation_temporality: t0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Histogram {
+                        aggregation_temporality: t1,
+                        data_points: dps1,
+                    }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.hist").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.hist").map(|m| &m.data),
+                ) {
+                    let dp0 = find_hist_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_hist_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        t0 == "DELTA" && t1 == "DELTA",
+                        "normative.D3.d3.lowmem.hist.temporality",
+                        "DELTA",
+                        format!("c0={t0}, c1={t1}"),
+                        "LowMemory preference: sync Histogram -> DELTA",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
                         assert_norm(
                             diffs,
-                            aggregation_temporality == "DELTA",
-                            &format!("normative.D3.{}.temporality", m.name),
-                            "DELTA",
-                            aggregation_temporality.clone(),
-                            "LowMemory preference: sync Histogram -> DELTA",
+                            d0.count == 1
+                                && opt_f64_eq(d0.sum, Some(25.0))
+                                && d1.count == 1
+                                && opt_f64_eq(d1.sum, Some(75.0)),
+                            "normative.D3.d3.lowmem.hist.values",
+                            "(count=1, sum=25.0) -> (count=1, sum=75.0)",
+                            format!(
+                                "(count={}, sum={:?}) -> (count={}, sum={:?})",
+                                d0.count, d0.sum, d1.count, d1.sum
+                            ),
+                            "d3.lowmem.hist must reset between cycles",
+                        );
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano > d0.raw_start_time_unix_nano,
+                            "normative.D3.d3.lowmem.hist.advancing_start_time",
+                            format!("> {}", d0.raw_start_time_unix_nano),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "DELTA sync Histogram start_time_unix_nano must strictly advance",
                         );
                     }
-                    _ => {}
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.hist",
+                        "Histogram in C1 and C2",
+                        "missing",
+                        "d3.lowmem.hist must be present in both cycles",
+                    );
+                }
+
+                // d3.lowmem.updown: CUMULATIVE, 10 -> 7, sticky start_time
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.updown").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.updown").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        t0 == "CUMULATIVE" && t1 == "CUMULATIVE" && !*m0 && !*m1,
+                        "normative.D3.d3.lowmem.updown.temporality",
+                        "CUMULATIVE non-monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "LowMemory preference: sync UpDownCounter -> CUMULATIVE",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(10))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(7)),
+                        "normative.D3.d3.lowmem.updown.values",
+                        "10 -> 7",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.updown must accumulate 10 -> 7",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano == d0.raw_start_time_unix_nano,
+                            "normative.D3.d3.lowmem.updown.sticky_start_time",
+                            d0.raw_start_time_unix_nano.to_string(),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "CUMULATIVE sync UpDownCounter start_time_unix_nano must remain sticky",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.updown",
+                        "Sum in C1 and C2",
+                        "missing",
+                        "d3.lowmem.updown must be present in both cycles",
+                    );
+                }
+
+                // d3.lowmem.obs_counter: CUMULATIVE monotonic, 100 -> 130, sticky start_time
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.obs_counter").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.obs_counter").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        t0 == "CUMULATIVE" && t1 == "CUMULATIVE" && *m0 && *m1,
+                        "normative.D3.d3.lowmem.obs_counter.temporality",
+                        "CUMULATIVE monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "LowMemory preference: async ObservableCounter -> CUMULATIVE",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(100))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(130)),
+                        "normative.D3.d3.lowmem.obs_counter.values",
+                        "100 -> 130",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.obs_counter must emit CUMULATIVE values 100 -> 130",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano == d0.raw_start_time_unix_nano,
+                            "normative.D3.d3.lowmem.obs_counter.sticky_start_time",
+                            d0.raw_start_time_unix_nano.to_string(),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "CUMULATIVE async ObservableCounter start_time_unix_nano must remain sticky",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.obs_counter",
+                        "Sum in C1 and C2",
+                        "missing",
+                        "d3.lowmem.obs_counter must be present in both cycles",
+                    );
+                }
+
+                // d3.lowmem.obs_updown: CUMULATIVE non-monotonic, 50 -> 35, sticky start_time
+                if let (
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t0,
+                        is_monotonic: m0,
+                        data_points: dps0,
+                    }),
+                    Some(NormalizedMetricData::Sum {
+                        aggregation_temporality: t1,
+                        is_monotonic: m1,
+                        data_points: dps1,
+                    }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.obs_updown").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.obs_updown").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        t0 == "CUMULATIVE" && t1 == "CUMULATIVE" && !*m0 && !*m1,
+                        "normative.D3.d3.lowmem.obs_updown.temporality",
+                        "CUMULATIVE non-monotonic",
+                        format!("c0=({t0},{m0}), c1=({t1},{m1})"),
+                        "LowMemory preference: async ObservableUpDownCounter -> CUMULATIVE",
+                    );
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(50))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(35)),
+                        "normative.D3.d3.lowmem.obs_updown.values",
+                        "50 -> 35",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.obs_updown must emit CUMULATIVE values 50 -> 35",
+                    );
+                    if let (Some(d0), Some(d1)) = (dp0, dp1) {
+                        assert_norm(
+                            diffs,
+                            d1.raw_start_time_unix_nano == d0.raw_start_time_unix_nano,
+                            "normative.D3.d3.lowmem.obs_updown.sticky_start_time",
+                            d0.raw_start_time_unix_nano.to_string(),
+                            d1.raw_start_time_unix_nano.to_string(),
+                            "CUMULATIVE async ObservableUpDownCounter start_time_unix_nano must remain sticky",
+                        );
+                    }
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.obs_updown",
+                        "Sum in C1 and C2",
+                        "missing",
+                        "d3.lowmem.obs_updown must be present in both cycles",
+                    );
+                }
+
+                // d3.lowmem.obs_gauge: Gauge, 10 -> 20
+                if let (
+                    Some(NormalizedMetricData::Gauge { data_points: dps0 }),
+                    Some(NormalizedMetricData::Gauge { data_points: dps1 }),
+                ) = (
+                    find_metric_in_cycle(c0, "d3.lowmem.obs_gauge").map(|m| &m.data),
+                    find_metric_in_cycle(c1, "d3.lowmem.obs_gauge").map(|m| &m.data),
+                ) {
+                    let dp0 = find_number_dp(dps0, "tier", "lowmem");
+                    let dp1 = find_number_dp(dps1, "tier", "lowmem");
+                    assert_norm(
+                        diffs,
+                        dp0.map(|d| &d.value) == Some(&NormalizedNumber::Int(10))
+                            && dp1.map(|d| &d.value) == Some(&NormalizedNumber::Int(20)),
+                        "normative.D3.d3.lowmem.obs_gauge.values",
+                        "10 -> 20",
+                        format!("{:?} -> {:?}", dp0.map(|d| &d.value), dp1.map(|d| &d.value)),
+                        "d3.lowmem.obs_gauge must emit Gauge values 10 -> 20",
+                    );
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.D3.d3.lowmem.obs_gauge",
+                        "Gauge in C1 and C2",
+                        "missing",
+                        "d3.lowmem.obs_gauge must be present in both cycles",
+                    );
+                }
+            }
+
+            // On any raw idle cycles strictly between C1 and C2, neither DELTA nor async metrics must re-emit.
+            let c1_raw_idx = cand.metric_cycles.iter().position(|c| {
+                find_metric_in_cycle(c, "d3.lowmem.counter").is_some_and(|m| match &m.data {
+                    NormalizedMetricData::Sum { data_points, .. } => {
+                        find_number_dp(data_points, "tier", "lowmem")
+                            .is_some_and(|dp| dp.value == NormalizedNumber::Int(4))
+                    }
+                    _ => false,
+                })
+            });
+            let c2_raw_idx = c1_raw_idx.and_then(|start| {
+                cand.metric_cycles
+                    .iter()
+                    .enumerate()
+                    .skip(start + 1)
+                    .find_map(|(i, c)| {
+                        let is_c2 =
+                            find_metric_in_cycle(c, "d3.lowmem.counter").is_some_and(|m| match &m
+                                .data
+                            {
+                                NormalizedMetricData::Sum { data_points, .. } => {
+                                    find_number_dp(data_points, "tier", "lowmem")
+                                        .is_some_and(|dp| dp.value == NormalizedNumber::Int(6))
+                                }
+                                _ => false,
+                            });
+                        is_c2.then_some(i)
+                    })
+            });
+            if let (Some(i1), Some(i2)) = (c1_raw_idx, c2_raw_idx) {
+                for (offset, idle) in cand.metric_cycles[i1 + 1..i2].iter().enumerate() {
+                    let has_delta = idle
+                        .iter()
+                        .flat_map(|rm| &rm.scope_metrics)
+                        .flat_map(|sm| &sm.metrics)
+                        .any(metric_is_delta);
+                    let has_async = [
+                        "d3.lowmem.obs_counter",
+                        "d3.lowmem.obs_updown",
+                        "d3.lowmem.obs_gauge",
+                    ]
+                    .iter()
+                    .any(|name| find_metric_in_cycle(idle, name).is_some());
+                    assert_norm(
+                        diffs,
+                        !has_delta && !has_async,
+                        &format!("normative.D3.idle[{offset}].no_delta_or_async"),
+                        "0 DELTA and 0 async metrics",
+                        format!("has_delta={has_delta}, has_async={has_async}"),
+                        "idle ticks between C1 and C2 must not re-emit DELTA or unobserved async metrics",
+                    );
                 }
             }
         }
@@ -2467,30 +3667,92 @@ fn run_normative_assertions(
                 cand.metric_cycles.len().to_string(),
                 "F4 requires at least 2 cumulative export cycles",
             );
+            let mut first_start: Option<u64> = None;
+            for cycle in &cand.metric_cycles {
+                if let Some(NormalizedMetricData::Sum { data_points, .. }) =
+                    find_metric_in_cycle(cycle, "f4.counter").map(|m| &m.data)
+                    && let Some(dp) = find_number_dp(data_points, "op", "read")
+                {
+                    if let Some(prev) = first_start {
+                        assert_norm(
+                            diffs,
+                            dp.raw_start_time_unix_nano == prev,
+                            "normative.F4.sticky_start_time",
+                            prev.to_string(),
+                            dp.raw_start_time_unix_nano.to_string(),
+                            "F4 cumulative start_time_unix_nano must stay sticky across cycles",
+                        );
+                    } else {
+                        first_start = Some(dp.raw_start_time_unix_nano);
+                    }
+                }
+            }
             if cand.metric_cycles.len() >= 2 {
-                let first_ex: usize = cand.metric_cycles[0]
-                    .iter()
-                    .flat_map(|rm| &rm.scope_metrics)
-                    .flat_map(|sm| &sm.metrics)
-                    .map(count_metric_exemplars)
-                    .sum();
-                let last_ex: usize = cand
+                let first_dp = find_metric_in_cycle(&cand.metric_cycles[0], "f4.counter").and_then(
+                    |m| match &m.data {
+                        NormalizedMetricData::Sum { data_points, .. } => {
+                            find_number_dp(data_points, "op", "read")
+                        }
+                        _ => None,
+                    },
+                );
+                let last_dp = cand
                     .metric_cycles
                     .last()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|rm| &rm.scope_metrics)
-                    .flat_map(|sm| &sm.metrics)
-                    .map(count_metric_exemplars)
-                    .sum();
-                assert_norm(
-                    diffs,
-                    first_ex > 0 && last_ex == 0,
-                    "normative.F4.reset",
-                    "cycle1 > 0, final_cycle == 0",
-                    format!("cycle1={first_ex}, final_cycle={last_ex}"),
-                    "exemplars must reset unconditionally to 0 after export in Cumulative mode",
-                );
+                    .and_then(|c| find_metric_in_cycle(c, "f4.counter"))
+                    .and_then(|m| match &m.data {
+                        NormalizedMetricData::Sum { data_points, .. } => {
+                            find_number_dp(data_points, "op", "read")
+                        }
+                        _ => None,
+                    });
+                if let Some(dp0) = first_dp {
+                    let all_traced = !dp0.exemplars.is_empty()
+                        && dp0
+                            .exemplars
+                            .iter()
+                            .all(|ex| !ex.trace_id.is_empty() && !ex.span_id.is_empty());
+                    assert_norm(
+                        diffs,
+                        dp0.value == NormalizedNumber::Int(5) && all_traced,
+                        "normative.F4.cycle[0]",
+                        "value=Int(5), exemplars >= 1 with trace_id/span_id",
+                        format!("value={:?}, exemplars={:?}", dp0.value, dp0.exemplars),
+                        "F4 cycle 0 must have value 5 and >= 1 trace-correlated exemplar",
+                    );
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.F4.cycle[0]",
+                        "f4.counter op=read",
+                        "missing",
+                        "f4.counter op=read must be present in cycle 0",
+                    );
+                }
+                if let Some(dp_last) = last_dp {
+                    assert_norm(
+                        diffs,
+                        dp_last.value == NormalizedNumber::Int(5) && dp_last.exemplars.is_empty(),
+                        "normative.F4.reset",
+                        "value=Int(5), final_cycle exemplars == 0",
+                        format!(
+                            "value={:?}, final_cycle_exemplars={}",
+                            dp_last.value,
+                            dp_last.exemplars.len()
+                        ),
+                        "exemplars must reset unconditionally to 0 after export in Cumulative mode",
+                    );
+                } else {
+                    assert_norm(
+                        diffs,
+                        false,
+                        "normative.F4.reset",
+                        "f4.counter op=read",
+                        "missing",
+                        "f4.counter op=read must be present in final cycle",
+                    );
+                }
             }
         }
         "G3" => {
@@ -2665,33 +3927,35 @@ mod tests {
     };
     use opentelemetry_proto::tonic::resource::v1::Resource;
 
+    fn kv_str(key: &str, val: &str) -> KeyValue {
+        KeyValue {
+            key: key.to_owned(),
+            key_strindex: 0,
+            value: Some(AnyValue {
+                value: Some(ProtoAnyVal::StringValue(val.to_owned())),
+            }),
+        }
+    }
+
+    fn sdk_resource(sdk_name: &str, sdk_lang: &str) -> Resource {
+        Resource {
+            attributes: vec![
+                kv_str("service.name", "conformance-svc"),
+                kv_str("telemetry.sdk.name", sdk_name),
+                kv_str("telemetry.sdk.language", sdk_lang),
+                kv_str("telemetry.sdk.version", "0.2.0"),
+            ],
+            ..Default::default()
+        }
+    }
+
     fn make_sum_capture(val: f64, sdk_name: &str) -> CapturedTelemetry {
         CapturedTelemetry {
             traces: vec![],
             logs: vec![],
             metrics: vec![ExportMetricsServiceRequest {
                 resource_metrics: vec![ResourceMetrics {
-                    resource: Some(Resource {
-                        attributes: vec![
-                            KeyValue {
-                                key: "service.name".to_owned(),
-                                key_strindex: 0,
-                                value: Some(AnyValue {
-                                    value: Some(ProtoAnyVal::StringValue(
-                                        "conformance-svc".to_owned(),
-                                    )),
-                                }),
-                            },
-                            KeyValue {
-                                key: "telemetry.sdk.name".to_owned(),
-                                key_strindex: 0,
-                                value: Some(AnyValue {
-                                    value: Some(ProtoAnyVal::StringValue(sdk_name.to_owned())),
-                                }),
-                            },
-                        ],
-                        ..Default::default()
-                    }),
+                    resource: Some(sdk_resource(sdk_name, "rust")),
                     scope_metrics: vec![ScopeMetrics {
                         scope: Some(InstrumentationScope {
                             name: "test.meter".to_owned(),
@@ -2770,7 +4034,7 @@ mod tests {
                 logs: vec![],
                 metrics: vec![ExportMetricsServiceRequest {
                     resource_metrics: vec![ResourceMetrics {
-                        resource: Some(Resource::default()),
+                        resource: Some(sdk_resource("otlp-mmap", "rust")),
                         scope_metrics: vec![ScopeMetrics {
                             scope: Some(InstrumentationScope {
                                 name: "conformance.f3".to_owned(),
@@ -2910,6 +4174,7 @@ mod tests {
                 logs: vec![],
                 metrics: vec![ExportMetricsServiceRequest {
                     resource_metrics: vec![ResourceMetrics {
+                        resource: Some(sdk_resource("otlp-mmap", "rust")),
                         scope_metrics: vec![ScopeMetrics {
                             scope: Some(InstrumentationScope {
                                 name: "conformance.e5".to_owned(),
@@ -2944,5 +4209,331 @@ mod tests {
                 .iter()
                 .all(|d| d.category == DiffCategory::NormativeViolation)
         );
+    }
+
+    #[test]
+    fn sdk_resource_attrs_enforcement_catches_missing_or_mismatched_values() {
+        let sc = find_scenario("C1").unwrap();
+        let valid = make_sum_capture(10.0, "otlp-mmap");
+        let ok = compare_scenario_with_language(sc, Some("rust"), None, &valid);
+        assert!(ok.diffs.is_empty(), "unexpected diffs: {:?}", ok.diffs);
+
+        // Wrong language -> NormativeViolation
+        let wrong_lang = compare_scenario_with_language(sc, Some("go"), None, &valid);
+        assert!(
+            wrong_lang
+                .diffs
+                .iter()
+                .any(|d| d.category == DiffCategory::NormativeViolation
+                    && d.path.contains("telemetry_sdk[0].language")),
+            "expected language violation, got {:?}",
+            wrong_lang.diffs
+        );
+
+        // Wrong telemetry.sdk.name -> NormativeViolation
+        let wrong_name = make_sum_capture(10.0, "opentelemetry");
+        let bad_name = compare_scenario_with_language(sc, Some("rust"), None, &wrong_name);
+        assert!(
+            bad_name
+                .diffs
+                .iter()
+                .any(|d| d.category == DiffCategory::NormativeViolation
+                    && d.path.contains("telemetry_sdk[0].name")),
+            "expected name violation, got {:?}",
+            bad_name.diffs
+        );
+
+        // Missing telemetry.sdk.* -> NormativeViolation
+        let missing = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![ExportMetricsServiceRequest {
+                resource_metrics: vec![ResourceMetrics {
+                    resource: Some(Resource {
+                        attributes: vec![kv_str("service.name", "conformance-svc")],
+                        ..Default::default()
+                    }),
+                    scope_metrics: vec![ScopeMetrics {
+                        scope: Some(InstrumentationScope {
+                            name: "conformance.c1".to_owned(),
+                            ..Default::default()
+                        }),
+                        metrics: vec![Metric {
+                            name: "c1.int.counter".to_owned(),
+                            data: Some(MetricData::Sum(Sum {
+                                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                                is_monotonic: true,
+                                data_points: vec![NumberDataPoint {
+                                    value: Some(NumberVal::AsInt(5)),
+                                    ..Default::default()
+                                }],
+                            })),
+                            ..Default::default()
+                        }],
+                        schema_url: String::new(),
+                    }],
+                    schema_url: String::new(),
+                }],
+            }],
+        };
+        let bad_missing = compare_scenario_with_language(sc, Some("rust"), None, &missing);
+        assert!(
+            bad_missing
+                .diffs
+                .iter()
+                .any(|d| d.category == DiffCategory::NormativeViolation
+                    && d.path == "normative.resource.telemetry_sdk"),
+            "expected missing telemetry.sdk.* violation, got {:?}",
+            bad_missing.diffs
+        );
+    }
+
+    #[test]
+    fn carryover_collapsing_filters_cumulative_carryover_and_preserves_delta_and_changes() {
+        let make_batch = |metrics: Vec<Metric>| ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(sdk_resource("otlp-mmap", "go")),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        name: "conformance.d3".to_owned(),
+                        ..Default::default()
+                    }),
+                    metrics,
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        let make_sum = |name: &str, temp: AggregationTemporality, mono: bool, v: i64| Metric {
+            name: name.to_owned(),
+            data: Some(MetricData::Sum(Sum {
+                aggregation_temporality: temp as i32,
+                is_monotonic: mono,
+                data_points: vec![NumberDataPoint {
+                    attributes: vec![kv_str("tier", "lowmem")],
+                    start_time_unix_nano: 1_760_000_000_000_000_000,
+                    time_unix_nano: 1_760_000_001_000_000_000,
+                    value: Some(NumberVal::AsInt(v)),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        };
+
+        let c1 = make_batch(vec![
+            make_sum("d3.lowmem.counter", AggregationTemporality::Delta, true, 4),
+            make_sum(
+                "d3.lowmem.updown",
+                AggregationTemporality::Cumulative,
+                false,
+                10,
+            ),
+        ]);
+        // Pure cumulative carryover (subset of c1, zero DELTA) -> MUST collapse
+        let idle = make_batch(vec![make_sum(
+            "d3.lowmem.updown",
+            AggregationTemporality::Cumulative,
+            false,
+            10,
+        )]);
+        // Buggy idle DELTA re-emission (even with same value) -> MUST NOT collapse
+        let buggy_delta = make_batch(vec![
+            make_sum("d3.lowmem.counter", AggregationTemporality::Delta, true, 4),
+            make_sum(
+                "d3.lowmem.updown",
+                AggregationTemporality::Cumulative,
+                false,
+                10,
+            ),
+        ]);
+        // Cycle 2 changed values -> MUST NOT collapse
+        let c2 = make_batch(vec![
+            make_sum("d3.lowmem.counter", AggregationTemporality::Delta, true, 6),
+            make_sum(
+                "d3.lowmem.updown",
+                AggregationTemporality::Cumulative,
+                false,
+                7,
+            ),
+        ]);
+        // Shutdown cumulative carryover -> MUST collapse
+        let shutdown_dup = make_batch(vec![make_sum(
+            "d3.lowmem.updown",
+            AggregationTemporality::Cumulative,
+            false,
+            7,
+        )]);
+
+        let cap = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![c1.clone(), idle, c2, shutdown_dup],
+        };
+        let norm = normalize(&cap, true);
+        assert_eq!(norm.metric_cycles.len(), 4);
+        assert!(is_carryover_of(
+            &norm.metric_cycles[0],
+            &norm.metric_cycles[1]
+        ));
+        assert!(!is_carryover_of(
+            &norm.metric_cycles[0],
+            &norm.metric_cycles[2]
+        ));
+        assert!(is_carryover_of(
+            &norm.metric_cycles[2],
+            &norm.metric_cycles[3]
+        ));
+        let collapsed = collapse_carryover_cycles(&norm.metric_cycles);
+        assert_eq!(collapsed.len(), 2);
+
+        let buggy_cap = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![c1, buggy_delta],
+        };
+        let norm_buggy = normalize(&buggy_cap, true);
+        assert!(!is_carryover_of(
+            &norm_buggy.metric_cycles[0],
+            &norm_buggy.metric_cycles[1]
+        ));
+        assert_eq!(
+            collapse_carryover_cycles(&norm_buggy.metric_cycles).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn multi_cycle_diff_catches_intermediate_cycle_mismatch_and_aligns_f4_endpoints() {
+        use opentelemetry_proto::tonic::metrics::v1::Exemplar;
+
+        let make_c7_batch = |pts: &[(&str, i64)], sdk: &str| ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(sdk_resource(sdk, "go")),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        name: "conformance.c7".to_owned(),
+                        ..Default::default()
+                    }),
+                    metrics: vec![Metric {
+                        name: "c7.async.gauge".to_owned(),
+                        data: Some(MetricData::Gauge(
+                            opentelemetry_proto::tonic::metrics::v1::Gauge {
+                                data_points: pts
+                                    .iter()
+                                    .map(|(h, v)| NumberDataPoint {
+                                        attributes: vec![kv_str("host", h)],
+                                        value: Some(NumberVal::AsInt(*v)),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                            },
+                        )),
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+
+        // Intermediate Cycle 0 differs (host=b is 99 instead of 20) even though Cycle 1 matches!
+        let base_c7 = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![
+                make_c7_batch(&[("a", 10), ("b", 20)], "opentelemetry"),
+                make_c7_batch(&[("a", 15), ("c", 30)], "opentelemetry"),
+            ],
+        };
+        let cand_c7 = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![
+                make_c7_batch(&[("a", 10), ("b", 99)], "otlp-mmap"),
+                make_c7_batch(&[("a", 15), ("c", 30)], "otlp-mmap"),
+            ],
+        };
+        let sc_c7 = find_scenario("C7").unwrap();
+        let out_c7 = compare_scenario_with_language(sc_c7, Some("go"), Some(&base_c7), &cand_c7);
+        assert!(
+            out_c7
+                .diffs
+                .iter()
+                .any(|d| d.path.starts_with("metric_cycles[0]")
+                    && d.category == DiffCategory::ValueMismatch),
+            "expected Cycle 0 value mismatch, got {:?}",
+            out_c7.diffs
+        );
+
+        // F4 [first, last] alignment: baseline with 0 exemplars in both cycles (like Node/Rust)
+        // vs candidate with 2 exemplars in Cycle 0 and 0 in Cycles 1..2 -> aligns to 2 cycles (no CountMismatch).
+        let make_f4_batch = |ex_count: usize, sdk: &str| ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(sdk_resource(sdk, "rust")),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        name: "conformance.f4".to_owned(),
+                        ..Default::default()
+                    }),
+                    metrics: vec![Metric {
+                        name: "f4.counter".to_owned(),
+                        data: Some(MetricData::Sum(Sum {
+                            aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                            is_monotonic: true,
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![kv_str("op", "read")],
+                                start_time_unix_nano: 1_760_000_000_000_000_000,
+                                time_unix_nano: 1_760_000_001_000_000_000,
+                                value: Some(NumberVal::AsInt(5)),
+                                exemplars: (0..ex_count)
+                                    .map(|_| Exemplar {
+                                        trace_id: vec![1; 16],
+                                        span_id: vec![2; 8],
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+
+        let base_f4 = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![
+                make_f4_batch(0, "opentelemetry"),
+                make_f4_batch(0, "opentelemetry"),
+            ],
+        };
+        let cand_f4 = CapturedTelemetry {
+            traces: vec![],
+            logs: vec![],
+            metrics: vec![
+                make_f4_batch(2, "otlp-mmap"),
+                make_f4_batch(0, "otlp-mmap"),
+                make_f4_batch(0, "otlp-mmap"),
+            ],
+        };
+        let sc_f4 = find_scenario("F4").unwrap();
+        let out_f4 = compare_scenario_with_language(sc_f4, Some("rust"), Some(&base_f4), &cand_f4);
+        assert!(
+            !out_f4
+                .diffs
+                .iter()
+                .any(|d| d.category == DiffCategory::CountMismatch),
+            "F4 endpoint alignment must not produce CountMismatch, got {:?}",
+            out_f4.diffs
+        );
+        assert_eq!(out_f4.diffs.len(), 1);
+        assert!(out_f4.diffs[0].path.starts_with("metric_cycles[0]"));
+        assert_eq!(out_f4.diffs[0].category, DiffCategory::ExemplarMismatch);
+        assert_eq!(out_f4.diffs[0].baseline, "0");
+        assert_eq!(out_f4.diffs[0].candidate, "2");
     }
 }

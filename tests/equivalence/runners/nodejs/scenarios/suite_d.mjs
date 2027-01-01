@@ -44,26 +44,57 @@ async function scenarioD2(_tp, mp, _lp, flush) {
   await flush();
 }
 
-// D3: LowMemory Temporality (sync Counter & Histogram -> DELTA, sync UpDownCounter -> CUMULATIVE).
+// D3: LowMemory Temporality across all 6 instruments:
+// sync Counter & Histogram -> DELTA; sync UpDownCounter, async ObservableCounter &
+// async ObservableUpDownCounter -> CUMULATIVE; async ObservableGauge -> Gauge.
 async function scenarioD3(_tp, mp, _lp, flush) {
   const meter = mp.getMeter('conformance.d3');
 
   const ctr = meter.createCounter('d3.lowmem.counter', { valueType: ValueType.INT });
   const hist = meter.createHistogram('d3.lowmem.hist', { valueType: ValueType.DOUBLE });
   const ud = meter.createUpDownCounter('d3.lowmem.updown', { valueType: ValueType.INT });
+  const obsCtr = meter.createObservableCounter('d3.lowmem.obs_counter', {
+    valueType: ValueType.INT,
+  });
+  const obsUd = meter.createObservableUpDownCounter('d3.lowmem.obs_updown', {
+    valueType: ValueType.INT,
+  });
+  const obsGauge = meter.createObservableGauge('d3.lowmem.obs_gauge', {
+    valueType: ValueType.INT,
+  });
   const attrs = { tier: 'lowmem' };
 
-  // Cycle 1
-  ctr.add(4, attrs, ROOT_CONTEXT);
-  hist.record(25.0, attrs, ROOT_CONTEXT);
-  ud.add(10, attrs, ROOT_CONTEXT);
-  await flush();
+  let cycle = 0;
+  const cb = (batchResult) => {
+    if (cycle === 1) {
+      batchResult.observe(obsCtr, 100, attrs);
+      batchResult.observe(obsUd, 50, attrs);
+      batchResult.observe(obsGauge, 10, attrs);
+    } else if (cycle === 2) {
+      batchResult.observe(obsCtr, 130, attrs);
+      batchResult.observe(obsUd, 35, attrs);
+      batchResult.observe(obsGauge, 20, attrs);
+    }
+  };
+  meter.addBatchObservableCallback(cb, [obsCtr, obsUd, obsGauge]);
 
-  // Cycle 2
-  ctr.add(6, attrs, ROOT_CONTEXT);
-  hist.record(75.0, attrs, ROOT_CONTEXT);
-  ud.add(-3, attrs, ROOT_CONTEXT);
-  await flush();
+  try {
+    // Cycle 1
+    cycle = 1;
+    ctr.add(4, attrs, ROOT_CONTEXT);
+    hist.record(25.0, attrs, ROOT_CONTEXT);
+    ud.add(10, attrs, ROOT_CONTEXT);
+    await flush();
+
+    // Cycle 2
+    cycle = 2;
+    ctr.add(6, attrs, ROOT_CONTEXT);
+    hist.record(75.0, attrs, ROOT_CONTEXT);
+    ud.add(-3, attrs, ROOT_CONTEXT);
+    await flush();
+  } finally {
+    meter.removeBatchObservableCallback(cb, [obsCtr, obsUd, obsGauge]);
+  }
 }
 
 export const suiteDScenarios = [
