@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from otlp_mmap_sdk import (
     OverflowConfig,
     parse_otel_resource_attributes,
 )
+from otlp_mmap_sdk._ratelimit import DEFAULT_ERROR_LOG_BURST, RateLimitedLogger
 
 
 def test_async_callback_exception_logged_via_standard_logging(
@@ -110,3 +112,45 @@ def test_span_and_log_write_exceptions_logged_via_standard_logging(
         rec.name == "otlp_mmap_sdk.logs" and rec.levelno >= logging.ERROR
         for rec in caplog.records
     ), f"Expected logs ERROR log record, got: {caplog.records}"
+
+
+def test_repeated_hot_path_errors_are_rate_limited(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    mmap_path = str(tmp_path / "py-rate-limit.otlp")
+
+    def failing_cb(_options):
+        raise RuntimeError("repeat-python-boom")
+
+    with caplog.at_level(logging.WARNING, logger="otlp_mmap_sdk"):
+        with OtlpMmapSdk(
+            mmap_path,
+            preset="edge",
+            async_collect_interval_secs=None,
+        ) as sdk:
+            meter = sdk.meter_provider.get_meter("py-rl-test")
+            meter.create_observable_gauge("failing.repeat.gauge", callbacks=[failing_cb])
+            for _ in range(30):
+                sdk.force_flush()
+
+    cb_errors = [
+        rec
+        for rec in caplog.records
+        if rec.name == "otlp_mmap_sdk.metrics" and rec.levelno >= logging.ERROR
+    ]
+    assert len(cb_errors) == DEFAULT_ERROR_LOG_BURST, (
+        f"Expected repeated callback errors capped at burst={DEFAULT_ERROR_LOG_BURST}, "
+        f"got {len(cb_errors)}"
+    )
+
+    caplog.clear()
+    test_logger = logging.getLogger("otlp_mmap_sdk.test_rl_window")
+    rl = RateLimitedLogger(test_logger, interval_secs=0.025, burst=2)
+    with caplog.at_level(logging.WARNING, logger="otlp_mmap_sdk.test_rl_window"):
+        for _ in range(10):
+            rl.warning("hot error")
+        assert len(caplog.records) == 2
+        time.sleep(0.04)
+        rl.warning("hot error")
+        assert len(caplog.records) == 3
+        assert "suppressed 8 similar errors" in caplog.records[2].getMessage()

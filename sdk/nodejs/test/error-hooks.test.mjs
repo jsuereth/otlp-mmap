@@ -10,6 +10,10 @@ import {
   MmapTracerProvider,
   parseOtelResourceAttributes,
 } from '../dist/index.js';
+import {
+  DEFAULT_ERROR_LOG_BURST,
+  DiagRateLimiter,
+} from '../dist/ratelimit.js';
 
 function createCapturingDiagLogger() {
   const entries = [];
@@ -150,6 +154,59 @@ test('Node.js SDK does not spam diag on normal ring saturation', async () => {
       0,
       `expected zero diag logs during normal ring saturation, got ${JSON.stringify(entries)}`,
     );
+  } finally {
+    diag.disable();
+    if (client) {
+      await client.shutdown();
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Node.js SDK rate-limits repeated hot-path callback and write errors', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'otlp-mmap-diag-rl-'));
+  const mmapPath = join(tmpDir, 'rl.otlp');
+  const { entries, logger } = createCapturingDiagLogger();
+
+  diag.setLogger(logger, { logLevel: DiagLogLevel.DEBUG, suppressOverrideMessage: true });
+  entries.length = 0;
+  let client;
+  try {
+    client = new OtlpMmapClient({
+      path: mmapPath,
+      preset: 'edge',
+      observableIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+    });
+    const meterProvider = new MmapMeterProvider(client);
+    const meter = meterProvider.getMeter('rl-test');
+    const failingGauge = meter.createObservableGauge('failing.repeat.gauge');
+    failingGauge.addCallback(() => {
+      throw new Error('repeat-node-boom');
+    });
+
+    for (let i = 0; i < 30; i++) {
+      await meterProvider.forceFlush();
+    }
+
+    const cbErrors = entries.filter((e) => e.level === 'error');
+    assert.equal(
+      cbErrors.length,
+      DEFAULT_ERROR_LOG_BURST,
+      `expected repeated callback errors capped at burst=${DEFAULT_ERROR_LOG_BURST}, got ${cbErrors.length}`,
+    );
+
+    // Verify DiagRateLimiter reports suppressed count after window elapses
+    entries.length = 0;
+    const rl = new DiagRateLimiter(25, 2);
+    for (let i = 0; i < 10; i++) {
+      rl.error('hot error');
+    }
+    assert.equal(entries.length, 2, 'only initial burst should pass within window');
+    await new Promise((r) => setTimeout(r, 40));
+    rl.error('hot error');
+    assert.equal(entries.length, 3, 'one message should pass after window elapses');
+    assert.match(entries[2].msg, /suppressed 8 similar errors/);
   } finally {
     diag.disable();
     if (client) {

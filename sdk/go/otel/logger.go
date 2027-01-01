@@ -91,7 +91,7 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 			ev.HasEventName = true
 			ev.EventNameRef = ref
 		} else if err != nil {
-			handleWriteError(err)
+			l.provider.handleWriteError(err)
 		}
 	}
 
@@ -115,7 +115,7 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 			ev.HasBody = true
 			ev.Body = wireBody
 		} else {
-			handleWriteError(err)
+			l.provider.handleWriteError(err)
 		}
 	}
 
@@ -144,6 +144,6 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 		return
 	}
 	if err := l.provider.writer.WriteLogEvent(&ev); err != nil {
-		handleWriteError(err)
+		l.provider.handleWriteError(err)
 	}
 }

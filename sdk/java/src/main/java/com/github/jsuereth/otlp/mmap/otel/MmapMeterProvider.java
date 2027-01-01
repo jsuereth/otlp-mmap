@@ -35,6 +35,7 @@ import io.opentelemetry.context.Context;
 import com.github.jsuereth.otlp.mmap.transport.DictionaryStore;
 import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 import com.github.jsuereth.otlp.mmap.transport.MmapFile;
+import com.github.jsuereth.otlp.mmap.transport.RateLimitedLogger;
 import com.github.jsuereth.otlp.mmap.wire.AnyValue;
 import com.github.jsuereth.otlp.mmap.wire.Codec02;
 import com.github.jsuereth.otlp.mmap.wire.DictionaryCodec;
@@ -52,7 +53,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
-import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
@@ -67,6 +67,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
 
     private static final Logger LOG = Logger.getLogger(MmapMeterProvider.class.getName());
     private final RateLimitedLogger writeErrLog = new RateLimitedLogger(LOG);
+    private final RateLimitedLogger callbackErrLog = new RateLimitedLogger(LOG);
 
     public static final int MAX_SCOPES = 4_096;
     public static final int MAX_TRACKED_ASYNC_SERIES = 4_096;
@@ -148,7 +149,7 @@ public final class MmapMeterProvider implements MeterProvider, AutoCloseable {
                 try {
                     cb.run();
                 } catch (Exception e) {
-                    LOG.log(Level.WARNING, "Exception thrown by async metric callback", e);
+                    callbackErrLog.logWarning("Exception thrown by async metric callback", e);
                 }
             }
             if (ranAny && !mmapFile.isClosed()) {

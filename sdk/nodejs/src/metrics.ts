@@ -1,6 +1,5 @@
 import {
   context as otelContext,
-  diag,
   ROOT_CONTEXT,
   trace as otelTrace,
   ValueType,
@@ -149,6 +148,14 @@ class MetricRecorder {
     this.client.recordDrop(0);
   }
 
+  reportWriteError(message: string, err: unknown): void {
+    this.client.writeErrDiag.error(message, err);
+  }
+
+  reportCallbackError(message: string, err: unknown): void {
+    this.client.callbackErrDiag.error(message, err);
+  }
+
   record(value: number, attributes?: Attributes, ctx?: Context): void {
     // Reject non-finite values on integer instruments (N-10)
     if (!this.isDouble && !Number.isFinite(value)) return;
@@ -196,7 +203,7 @@ class MetricRecorder {
                   attributes as Record<string, unknown>,
                 );
               } catch (err) {
-                diag.debug(
+                this.client.writeErrDiag.debug(
                   'otlp-mmap: failed to intern metric attribute set; falling back to inline attributes',
                   err,
                 );
@@ -289,7 +296,7 @@ class MetricRecorder {
       });
     } catch (err) {
       // OTel no-throw guarantee: drop cleanly and increment drop counter (N-07)
-      diag.error('otlp-mmap: failed to record metric measurement', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to record metric measurement', err);
       this.client.recordDrop(0);
     }
   }
@@ -399,7 +406,7 @@ class MmapObservable<T extends Attributes = Attributes>
       this.recorder.record(delta, attributes);
     } catch (err) {
       // OTel no-throw guarantee: drop cleanly on malformed attributes/getters (N-07)
-      diag.error('otlp-mmap: failed to observe async metric value', err);
+      this.recorder.reportWriteError('otlp-mmap: failed to observe async metric value', err);
       this.recorder.recordDrop();
     }
   }
@@ -416,7 +423,7 @@ class MmapObservable<T extends Attributes = Attributes>
         await cb(result);
       } catch (err) {
         // OTel no-throw guarantee: isolate failing observable callback (N-11)
-        diag.error('otlp-mmap: observable metric callback failed', err);
+        this.recorder.reportCallbackError('otlp-mmap: observable metric callback failed', err);
       }
     }
   }
@@ -603,7 +610,7 @@ export class MmapMeter implements Meter {
         await cb(batchResult);
       } catch (err) {
         // OTel no-throw guarantee: isolate failing batch callback (N-11)
-        diag.error('otlp-mmap: batch observable metric callback failed', err);
+        this.client.callbackErrDiag.error('otlp-mmap: batch observable metric callback failed', err);
       }
     }
   }

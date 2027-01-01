@@ -1,10 +1,10 @@
-import { diag } from '@opentelemetry/api';
 import {
   native,
   type NativeMmapWriter,
   type NativeOverflowConfig,
   type NativeWriterStats,
 } from './native.js';
+import { DiagRateLimiter } from './ratelimit.js';
 import { resolveResourceAttributes } from './resource.js';
 import type { OtlpMmapConfig } from './types.js';
 
@@ -71,6 +71,10 @@ export class OtlpMmapClient {
   readonly writer: NativeMmapWriter;
   readonly resourceRef: number;
   readonly path: string;
+  /** @internal Rate-limited diagnostic logger for repeated hot-path write/timer errors. */
+  readonly writeErrDiag = new DiagRateLimiter();
+  /** @internal Rate-limited diagnostic logger for repeated async metric callback errors. */
+  readonly callbackErrDiag = new DiagRateLimiter();
 
   private readonly scopeCache = new Map<string, number>();
   private readonly keyRefCache = new Map<string, number>();
@@ -121,7 +125,7 @@ export class OtlpMmapClient {
           try {
             this.writer.flushMetrics();
           } catch (err) {
-            diag.error('otlp-mmap: background metrics flush failed', err);
+            this.writeErrDiag.error('otlp-mmap: background metrics flush failed', err);
           }
         }
       }, flushMs);
@@ -136,7 +140,7 @@ export class OtlpMmapClient {
           try {
             this.writer.updateHeartbeat();
           } catch (err) {
-            diag.error('otlp-mmap: heartbeat update failed', err);
+            this.writeErrDiag.error('otlp-mmap: heartbeat update failed', err);
           }
         }
       }, heartbeatMs);
@@ -152,7 +156,7 @@ export class OtlpMmapClient {
       this.writer.recordDrop(laneIdx, payloadBytes);
     } catch (err) {
       if (!this.closed) {
-        diag.debug('otlp-mmap: failed to record drop counter', err);
+        this.writeErrDiag.debug('otlp-mmap: failed to record drop counter', err);
       }
     }
   }
@@ -350,7 +354,7 @@ export class OtlpMmapClient {
       this.observableTimer = setInterval(() => {
         if (!this.closed) {
           void this.collectObservables().catch((err) => {
-            diag.error('otlp-mmap: observable collection timer failed', err);
+            this.callbackErrDiag.error('otlp-mmap: observable collection timer failed', err);
           });
         }
       }, this.observableIntervalMs);
@@ -364,7 +368,7 @@ export class OtlpMmapClient {
       try {
         await fn();
       } catch (err) {
-        diag.error('otlp-mmap: observable collector failed', err);
+        this.callbackErrDiag.error('otlp-mmap: observable collector failed', err);
       }
     }
   }

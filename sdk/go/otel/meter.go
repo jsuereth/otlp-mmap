@@ -33,6 +33,8 @@ type MeterProvider struct {
 	embedded.MeterProvider
 	provider *Provider
 
+	cbErrLimiter *errorRateLimiter
+
 	cbMu     sync.Mutex
 	nextCBID uint64
 	cbs      map[uint64]*callbackEntry
@@ -43,8 +45,9 @@ type MeterProvider struct {
 
 func newMeterProvider(p *Provider, observableInterval time.Duration) *MeterProvider {
 	mp := &MeterProvider{
-		provider: p,
-		cbs:      make(map[uint64]*callbackEntry),
+		provider:     p,
+		cbErrLimiter: newDefaultErrorRateLimiter(),
+		cbs:          make(map[uint64]*callbackEntry),
 	}
 	if observableInterval > 0 {
 		mp.stopCh = make(chan struct{})
@@ -103,14 +106,26 @@ func (mp *MeterProvider) registerCallback(fn metric.Callback, instruments ...met
 	return &callbackRegistration{mp: mp, id: id}, nil
 }
 
-func invokeCallbackSafely(ctx context.Context, fn metric.Callback, obs metric.Observer) {
+func (mp *MeterProvider) invokeCallbackSafely(ctx context.Context, fn metric.Callback, obs metric.Observer) {
 	defer func() {
 		if r := recover(); r != nil {
-			otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback panic: %v", r))
+			if ok, sup := mp.cbErrLimiter.allow(); ok {
+				if sup > 0 {
+					otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback panic: %v (suppressed %d similar errors)", r, sup))
+				} else {
+					otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback panic: %v", r))
+				}
+			}
 		}
 	}()
 	if err := fn(ctx, obs); err != nil {
-		otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback error: %w", err))
+		if ok, sup := mp.cbErrLimiter.allow(); ok {
+			if sup > 0 {
+				otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback error: %w (suppressed %d similar errors)", err, sup))
+			} else {
+				otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback error: %w", err))
+			}
+		}
 	}
 }
 
@@ -137,7 +152,7 @@ func (mp *MeterProvider) collectCallbacks(ctx context.Context) {
 			provider: mp.provider,
 			allowed:  e.instruments,
 		}
-		invokeCallbackSafely(ctx, e.fn, obs)
+		mp.invokeCallbackSafely(ctx, e.fn, obs)
 	}
 }
 
@@ -238,7 +253,7 @@ func (p *Provider) recordInt64(ctx context.Context, metricRef uint32, val int64,
 		}
 	}
 	if err := p.writer.WriteMeasurement(meas); err != nil {
-		handleWriteError(err)
+		p.handleWriteError(err)
 	}
 }
 
@@ -271,7 +286,7 @@ func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val floa
 		}
 	}
 	if err := p.writer.WriteMeasurement(meas); err != nil {
-		handleWriteError(err)
+		p.handleWriteError(err)
 	}
 }
 

@@ -183,7 +183,7 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 		copy(ev.TraceID[:], traceID[:])
 		copy(ev.SpanID[:], spanID[:])
 		if err := t.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
-			handleWriteError(err)
+			t.tp.provider.handleWriteError(err)
 		}
 
 		if links := cfg.Links(); len(links) > 0 {
@@ -268,7 +268,7 @@ func (s *span) SetName(name string) {
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
 	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
-		handleWriteError(err)
+		s.tracer.tp.provider.handleWriteError(err)
 	}
 }
 
@@ -302,7 +302,7 @@ func (s *span) SetAttributes(kv ...attribute.KeyValue) {
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
 	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
-		handleWriteError(err)
+		s.tracer.tp.provider.handleWriteError(err)
 	}
 }
 
@@ -346,7 +346,7 @@ func (s *span) SetStatus(code codes.Code, description string) {
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
 	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
-		handleWriteError(err)
+		s.tracer.tp.provider.handleWriteError(err)
 	}
 }
 
@@ -384,7 +384,7 @@ func (s *span) AddEvent(name string, options ...trace.EventOption) {
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
 	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
-		handleWriteError(err)
+		s.tracer.tp.provider.handleWriteError(err)
 	}
 }
 
@@ -464,7 +464,7 @@ func (s *span) emitLinks(links []trace.Link) {
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
 	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
-		handleWriteError(err)
+		s.tracer.tp.provider.handleWriteError(err)
 	}
 }
 
@@ -502,6 +502,6 @@ func (s *span) End(options ...trace.SpanEndOption) {
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
 	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
-		handleWriteError(err)
+		s.tracer.tp.provider.handleWriteError(err)
 	}
 }

@@ -67,11 +67,14 @@ impl OtlpMmapInstrumentProvider {
         let name_ref = match d.intern_string(name) {
             Ok(r) => r,
             Err(err) => {
-                otel_error!(
-                    name: "OtlpMmap.Metrics.RegisterFailed",
-                    metric_name = name,
-                    error = err.to_string().as_str()
-                );
+                if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                    otel_error!(
+                        name: "OtlpMmap.Metrics.RegisterFailed",
+                        metric_name = name,
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
                 return None;
             }
         };
@@ -79,11 +82,14 @@ impl OtlpMmapInstrumentProvider {
             Some(s) if !s.is_empty() => match d.intern_string(s) {
                 Ok(r) => r,
                 Err(err) => {
-                    otel_error!(
-                        name: "OtlpMmap.Metrics.RegisterFailed",
-                        metric_name = name,
-                        error = err.to_string().as_str()
-                    );
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_error!(
+                            name: "OtlpMmap.Metrics.RegisterFailed",
+                            metric_name = name,
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
                     return None;
                 }
             },
@@ -93,11 +99,14 @@ impl OtlpMmapInstrumentProvider {
             Some(s) if !s.is_empty() => match d.intern_string(s) {
                 Ok(r) => r,
                 Err(err) => {
-                    otel_error!(
-                        name: "OtlpMmap.Metrics.RegisterFailed",
-                        metric_name = name,
-                        error = err.to_string().as_str()
-                    );
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_error!(
+                            name: "OtlpMmap.Metrics.RegisterFailed",
+                            metric_name = name,
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
                     return None;
                 }
             },
@@ -117,11 +126,14 @@ impl OtlpMmapInstrumentProvider {
         }) {
             Ok(r) => Some(r),
             Err(err) => {
-                otel_error!(
-                    name: "OtlpMmap.Metrics.RegisterFailed",
-                    metric_name = name,
-                    error = err.to_string().as_str()
-                );
+                if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                    otel_error!(
+                        name: "OtlpMmap.Metrics.RegisterFailed",
+                        metric_name = name,
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
                 None
             }
         }

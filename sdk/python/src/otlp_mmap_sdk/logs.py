@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - fallback for opentelemetry-api < 1.46
 
     HAS_PUBLIC_LOGS_API = False
 
+from otlp_mmap_sdk._ratelimit import RateLimitedLogger
 from otlp_mmap_sdk.client import OtlpMmapClient, _canonical_attr_key
 
 LogRecord = otel_logs.LogRecord
@@ -150,11 +151,13 @@ class MmapLogger(otel_logs.Logger):
         self._can_reregister = can_reregister and scope_ref > 0
         self._writer_epoch = client.writer_epoch
         self._lock = threading.Lock()
+        self._err_log = RateLimitedLogger(logger)
         self._min_severity = _severity_to_int(min_severity)
         client._register_fork_listener(self)
 
     def _on_after_fork_in_child(self) -> None:
         self._lock = threading.Lock()
+        self._err_log.reset_lock_after_fork()
 
     def _resolve_scope_ref(self) -> int:
         client = self._client
@@ -276,7 +279,7 @@ class MmapLogger(otel_logs.Logger):
                 attrs=merged_attrs,
             )
         except Exception:
-            logger.exception("Failed to emit log record")
+            self._err_log.exception("Failed to emit log record")
             self._client.record_sdk_drop(3)
 
 
@@ -297,10 +300,12 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
         self._max_cached_loggers = max(0, max_cached_loggers)
         self._loggers: dict[tuple[str, str, str, Any], MmapLogger] = {}
         self._lock = threading.Lock()
+        self._err_log = RateLimitedLogger(logger)
         client._register_fork_listener(self)
 
     def _on_after_fork_in_child(self) -> None:
         self._lock = threading.Lock()
+        self._err_log.reset_lock_after_fork()
 
     def get_logger(
         self,
@@ -364,7 +369,7 @@ class MmapLoggerProvider(otel_logs.LoggerProvider):
                 min_severity=self._min_severity,
             )
         except Exception:
-            logger.exception("Failed to emit log record")
+            self._err_log.exception("Failed to emit log record")
             self._client.record_sdk_drop(3)
             return MmapLogger(
                 self._client,

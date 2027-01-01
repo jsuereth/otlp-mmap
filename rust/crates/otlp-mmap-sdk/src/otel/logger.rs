@@ -159,10 +159,13 @@ impl OtelLogger for OtlpMmapLogger {
                 Ok(r) if r != 0 => Some(r),
                 Ok(_) => None,
                 Err(err) => {
-                    otel_warn!(
-                        name: "OtlpMmap.Logs.InternEventNameFailed",
-                        error = err.to_string().as_str()
-                    );
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Logs.InternEventNameFailed",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
                     None
                 }
             },
@@ -195,10 +198,13 @@ impl OtelLogger for OtlpMmapLogger {
             Some(b) => match otel_log_any_to_owned_any(d, b, 0) {
                 Ok(v) => Some(v),
                 Err(err) => {
-                    otel_warn!(
-                        name: "OtlpMmap.Logs.ConvertBodyFailed",
-                        error = err.to_string().as_str()
-                    );
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Logs.ConvertBodyFailed",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
                     None
                 }
             },
@@ -247,14 +253,17 @@ impl OtelLogger for OtlpMmapLogger {
             ) {
                 Ok(len) => {
                     if let Err(err) = self.inner.write_log_frame(&buf[..len]) {
-                        log_ring_write_error("logs", err);
+                        log_ring_write_error("logs", err, &self.inner.write_err_limiter);
                     }
                 }
                 Err(err) => {
-                    otel_warn!(
-                        name: "OtlpMmap.Logs.EncodeFailed",
-                        error = err.to_string().as_str()
-                    );
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Logs.EncodeFailed",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
                 }
             },
         );

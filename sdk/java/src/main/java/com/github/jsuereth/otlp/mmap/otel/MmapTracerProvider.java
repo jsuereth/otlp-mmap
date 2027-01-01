@@ -16,6 +16,7 @@ import io.opentelemetry.context.Context;
 import com.github.jsuereth.otlp.mmap.transport.DictionaryStore;
 import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 import com.github.jsuereth.otlp.mmap.transport.MmapFile;
+import com.github.jsuereth.otlp.mmap.transport.RateLimitedLogger;
 import com.github.jsuereth.otlp.mmap.wire.AnyValue;
 import com.github.jsuereth.otlp.mmap.wire.Codec01;
 import com.github.jsuereth.otlp.mmap.wire.DictionaryCodec;

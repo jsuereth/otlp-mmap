@@ -31,9 +31,11 @@ pub use otlp_mmap_core::layout::{FileConfig, FilePriority, SizingPreset};
 pub use otlp_mmap_core::tlv::SpanContext;
 
 pub mod otel;
+mod ratelimit;
 mod resource;
 
 use parking_lot::Mutex;
+use ratelimit::ErrorRateLimiter;
 pub use resource::{TELEMETRY_SDK_LANGUAGE, TELEMETRY_SDK_NAME, TELEMETRY_SDK_VERSION};
 use std::cell::RefCell;
 use std::path::Path;
@@ -245,7 +247,11 @@ impl MetricsBatchState {
         }
     }
 
-    pub(crate) fn flush(&mut self, writer: &MmapWriter) -> Result<(), RingWriteError> {
+    pub(crate) fn flush(
+        &mut self,
+        writer: &MmapWriter,
+        err_limiter: &ErrorRateLimiter,
+    ) -> Result<(), RingWriteError> {
         if self.builder.is_empty() {
             return Ok(());
         }
@@ -263,10 +269,13 @@ impl MetricsBatchState {
                 r
             }
             Err(err) => {
-                otel_warn!(
-                    name: "OtlpMmap.Metrics.BatchEncodeFailed",
-                    error = err.to_string().as_str()
-                );
+                if let Some(suppressed) = err_limiter.try_acquire() {
+                    otel_warn!(
+                        name: "OtlpMmap.Metrics.BatchEncodeFailed",
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
                 writer.record_drop(SignalKind::Metrics, 0);
                 Err(RingWriteError::MessageTooLarge {
                     frame_len: self.scratch.len(),
@@ -285,6 +294,7 @@ struct SdkInner {
     use_columnar_metrics: bool,
     metrics_batch: Arc<Mutex<MetricsBatchState>>,
     attr_set_cache: Mutex<AHashMap<Vec<(u32, String)>, u32>>,
+    write_err_limiter: Arc<ErrorRateLimiter>,
     shutdown: Arc<AtomicBool>,
     flush_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -309,15 +319,23 @@ impl SdkInner {
             );
         }
         self.writer.mark_draining();
-        if let Err(err) = self.metrics_batch.lock().flush(&self.writer) {
-            otel::log_ring_write_error("metrics", err);
+        if let Err(err) = self
+            .metrics_batch
+            .lock()
+            .flush(&self.writer, &self.write_err_limiter)
+        {
+            otel::log_ring_write_error("metrics", err, &self.write_err_limiter);
         }
         self.writer.close();
     }
 
     fn flush_metrics(&self) {
-        if let Err(err) = self.metrics_batch.lock().flush(&self.writer) {
-            otel::log_ring_write_error("metrics", err);
+        if let Err(err) = self
+            .metrics_batch
+            .lock()
+            .flush(&self.writer, &self.write_err_limiter)
+        {
+            otel::log_ring_write_error("metrics", err, &self.write_err_limiter);
         }
     }
 
@@ -373,12 +391,12 @@ impl SdkInner {
             ) {
                 Ok(true) => {
                     if batch.builder.len() >= batch.batch_rows {
-                        batch.flush(&self.writer)?;
+                        batch.flush(&self.writer, &self.write_err_limiter)?;
                     }
                     return Ok(());
                 }
                 Ok(false) => {
-                    batch.flush(&self.writer)?;
+                    batch.flush(&self.writer, &self.write_err_limiter)?;
                     if batch
                         .builder
                         .try_push(
@@ -473,11 +491,13 @@ impl OtlpMmapSdk {
             metrics_max_frame,
             config.metrics_batch_rows,
         )));
+        let write_err_limiter = Arc::new(ErrorRateLimiter::with_defaults());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let flush_thread = if config.use_columnar_metrics {
             let w = Arc::clone(&writer);
             let mb = Arc::clone(&metrics_batch);
+            let wl = Arc::clone(&write_err_limiter);
             let sd = Arc::clone(&shutdown);
             let interval = config
                 .metrics_flush_interval
@@ -489,8 +509,8 @@ impl OtlpMmapSdk {
                     if sd.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Err(err) = mb.lock().flush(&w) {
-                        otel::log_ring_write_error("metrics", err);
+                    if let Err(err) = mb.lock().flush(&w, &wl) {
+                        otel::log_ring_write_error("metrics", err, &wl);
                     }
                     heartbeat_ticks += 1;
                     if heartbeat_ticks >= 500 {
@@ -510,6 +530,7 @@ impl OtlpMmapSdk {
                 use_columnar_metrics: config.use_columnar_metrics,
                 metrics_batch,
                 attr_set_cache: Mutex::new(AHashMap::with_capacity(64)),
+                write_err_limiter,
                 shutdown,
                 flush_thread: Mutex::new(flush_thread),
             }),
@@ -919,15 +940,18 @@ impl Drop for Span {
             ) {
                 Ok(len) => {
                     if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
-                        otel::log_ring_write_error("traces", err);
+                        otel::log_ring_write_error("traces", err, &self.inner.write_err_limiter);
                     }
                 }
                 Err(err) => {
-                    otel_warn!(
-                        name: "OtlpMmap.Traces.EncodeFailed",
-                        event = "drop_end_span",
-                        error = err.to_string().as_str()
-                    );
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Traces.EncodeFailed",
+                            event = "drop_end_span",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
                 }
             }
         }

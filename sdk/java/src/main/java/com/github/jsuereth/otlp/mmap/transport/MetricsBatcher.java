@@ -35,6 +35,8 @@ public final class MetricsBatcher implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(MetricsBatcher.class.getName());
     private static final int DEFAULT_FAST_BATCH_CAP = 128;
 
+    private final RateLimitedLogger rateLimitedLog = new RateLimitedLogger(LOG);
+
     private final LaneWriter metricsLane;
     private final int maxFrameSize;
     private final int fastBatchCap;
@@ -350,7 +352,7 @@ public final class MetricsBatcher implements AutoCloseable {
             }
         } catch (Exception e) {
             // Never kill the daemon scheduler thread
-            LOG.log(Level.WARNING, "Background metrics batch flush failed", e);
+            rateLimitedLog.logWarning("Background metrics batch flush failed", e);
         }
     }
 
@@ -359,7 +361,7 @@ public final class MetricsBatcher implements AutoCloseable {
             flush();
         } catch (Exception e) {
             // Never fail shutdown hook
-            LOG.log(Level.WARNING, "Shutdown metrics batch flush failed", e);
+            rateLimitedLog.logWarning("Shutdown metrics batch flush failed", e);
         }
     }
 
@@ -459,11 +461,11 @@ public final class MetricsBatcher implements AutoCloseable {
                         metricsLane.writeEncoded(CODEC_BINARY, fallbackScratch, 0L, len);
                     }
                 } catch (WireException oversized) {
-                    LOG.log(Level.FINE, "Dropping oversized single metric row", oversized);
+                    rateLimitedLog.log(Level.FINE, "Dropping oversized single metric row", oversized);
                     metricsLane.recordDrop(maxFrameSize);
                 }
             } else {
-                LOG.log(Level.WARNING, "Dropping metrics batch due to wire encoding error", e);
+                rateLimitedLog.logWarning("Dropping metrics batch due to wire encoding error", e);
                 metricsLane.recordDrop(maxFrameSize);
             }
         }

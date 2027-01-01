@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	otelapi "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
@@ -172,6 +173,53 @@ func TestErrorHandlerHooks(t *testing.T) {
 		errs := rec.snapshot()
 		if len(errs) != 2 {
 			t.Errorf("expected 2 malformed OTEL_RESOURCE_ATTRIBUTES errors via otel.Handle; got %d: %v", len(errs), errs)
+		}
+	})
+
+	t.Run("repeated hot-path write errors are rate limited", func(t *testing.T) {
+		rec.reset()
+		pRL, err := NewProvider(filepath.Join(t.TempDir(), "rl.otlp"), WithConfig(cfg), WithObservableInterval(0))
+		if err != nil {
+			t.Fatalf("NewProvider: %v", err)
+		}
+		defer func() { _ = pRL.Shutdown(context.Background()) }()
+
+		tr := pRL.TracerProvider().Tracer("rl-test")
+		bigName := strings.Repeat("x", 1024)
+		for i := 0; i < 40; i++ {
+			_, sp := tr.Start(context.Background(), bigName)
+			sp.End()
+		}
+		errs := rec.snapshot()
+		if len(errs) != int(defaultErrorLogBurst) {
+			t.Errorf("expected repeated write errors to be capped at burst=%d; got %d", defaultErrorLogBurst, len(errs))
+		}
+	})
+
+	t.Run("rate limiter window reports suppressed count and is zero-alloc when suppressed", func(t *testing.T) {
+		rec.reset()
+		rl := newErrorRateLimiter(25*time.Millisecond, 2)
+		sentinel := errors.New("repeated-error")
+		for i := 0; i < 10; i++ {
+			rl.handle(sentinel)
+		}
+		if got := len(rec.snapshot()); got != 2 {
+			t.Fatalf("expected 2 burst errors, got %d", got)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			rl.handle(sentinel)
+		})
+		if allocs != 0 {
+			t.Fatalf("suppressed errorRateLimiter.handle allocs = %.2f, want 0", allocs)
+		}
+		time.Sleep(40 * time.Millisecond)
+		rl.handle(sentinel)
+		errs := rec.snapshot()
+		if len(errs) != 3 {
+			t.Fatalf("expected 3 errors after window elapsed, got %d", len(errs))
+		}
+		if !strings.Contains(errs[2].Error(), "suppressed ") {
+			t.Errorf("expected suppressed count annotation after window; got %q", errs[2].Error())
 		}
 	})
 }

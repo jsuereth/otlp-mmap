@@ -2,6 +2,7 @@ package com.github.jsuereth.otlp.mmap.otel;
 
 import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 import com.github.jsuereth.otlp.mmap.transport.OverflowConfig;
+import com.github.jsuereth.otlp.mmap.transport.RateLimitedLogger;
 import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
@@ -148,6 +149,66 @@ final class ErrorHandlerLoggingTest {
         } finally {
             tracerLogger.removeHandler(handler);
             tracerLogger.setUseParentHandlers(prevUseParent);
+        }
+    }
+
+    @Test
+    void repeatedAsyncCallbackExceptionsAreRateLimited(@TempDir Path tmpDir) throws Exception {
+        Logger meterLogger = Logger.getLogger(MmapMeterProvider.class.getName());
+        CapturingHandler handler = new CapturingHandler();
+        boolean prevUseParent = meterLogger.getUseParentHandlers();
+        meterLogger.setUseParentHandlers(false);
+        meterLogger.addHandler(handler);
+
+        Path mmapPath = tmpDir.resolve("java-rate-limit.otlp");
+        try (MmapOpenTelemetry otel = MmapOpenTelemetry.builder(mmapPath)
+                .config(MmapConfig.edge2MiB())
+                .asyncMetricIntervalMs(60_000L)
+                .build()) {
+            Meter meter = otel.getMeterProvider().get("rate-limit-test");
+            try (var failingGauge = meter.gaugeBuilder("failing.repeat.gauge")
+                    .ofLongs()
+                    .buildWithCallback(obs -> {
+                        throw new IllegalStateException("repeat-boom");
+                    })) {
+                assertNotNull(failingGauge);
+                for (int i = 0; i < 30; i++) {
+                    otel.flush();
+                }
+            }
+            assertEquals(
+                    RateLimitedLogger.DEFAULT_RATE_LIMIT_BURST,
+                    handler.records.size(),
+                    "Expected repeated callback errors to be capped at burst limit, got: " + handler.records.size());
+        } finally {
+            meterLogger.removeHandler(handler);
+            meterLogger.setUseParentHandlers(prevUseParent);
+        }
+    }
+
+    @Test
+    void rateLimitedLoggerReportsSuppressedCountAfterWindow() throws Exception {
+        Logger logger = Logger.getLogger("com.github.jsuereth.otlp.mmap.test.RateLimitWindow");
+        CapturingHandler handler = new CapturingHandler();
+        boolean prevUseParent = logger.getUseParentHandlers();
+        logger.setUseParentHandlers(false);
+        logger.addHandler(handler);
+        try {
+            RateLimitedLogger rl = new RateLimitedLogger(logger, java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(25L), 2);
+            for (int i = 0; i < 10; i++) {
+                rl.logWarning("hot error", null);
+            }
+            assertEquals(2, handler.records.size(), "Only initial burst should pass within window");
+
+            Thread.sleep(40L);
+            rl.logWarning("hot error", null);
+            assertEquals(3, handler.records.size(), "One error should pass after window elapses");
+            assertTrue(
+                    handler.records.get(2).getMessage().contains("suppressed 8 similar errors"),
+                    "Expected suppressed count in resumed log message, got: " + handler.records.get(2).getMessage());
+        } finally {
+            logger.removeHandler(handler);
+            logger.setUseParentHandlers(prevUseParent);
         }
     }
 }

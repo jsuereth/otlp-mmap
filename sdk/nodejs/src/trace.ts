@@ -1,6 +1,5 @@
 import {
   context as otelContext,
-  diag,
   ROOT_CONTEXT,
   trace as otelTrace,
   SpanKind,
@@ -192,7 +191,7 @@ export class MmapSpan implements Span {
       }
     } catch (err) {
       // OTel no-throw guarantee: populate valid IDs and record drop cleanly (N-07)
-      diag.error('otlp-mmap: failed to start span', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to start span', err);
       try {
         if (parentIdBuf !== undefined) {
           parentIdBuf.copy(this._idBuf, 0, 0, 16);
@@ -230,7 +229,7 @@ export class MmapSpan implements Span {
       const keyRef = this.client.internStringCached(key);
       this.client.writer.setAttributeFast(this.scopeRef, this._idBuf, keyRef, value);
     } catch (err) {
-      diag.error('otlp-mmap: failed to set span attribute', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to set span attribute', err);
       this.client.recordDrop(1);
     }
     return this;
@@ -260,7 +259,7 @@ export class MmapSpan implements Span {
         );
       }
     } catch (err) {
-      diag.error('otlp-mmap: failed to set span attributes', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to set span attributes', err);
       this.client.recordDrop(1);
     }
     return this;
@@ -313,7 +312,7 @@ export class MmapSpan implements Span {
         this.client.writer.addEventFast(this.scopeRef, this._idBuf, name, tsNs);
       }
     } catch (err) {
-      diag.error('otlp-mmap: failed to add span event', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to add span event', err);
       this.client.recordDrop(1);
     }
     return this;
@@ -336,7 +335,7 @@ export class MmapSpan implements Span {
         links: links.map(linkToNative),
       });
     } catch (err) {
-      diag.error('otlp-mmap: failed to add span links', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to add span links', err);
       this.client.recordDrop(1);
     }
     return this;
@@ -362,7 +361,7 @@ export class MmapSpan implements Span {
           this.statusMessage,
         );
       } catch (err) {
-        diag.error('otlp-mmap: failed to set span status', err);
+        this.client.writeErrDiag.error('otlp-mmap: failed to set span status', err);
         this.client.recordDrop(1);
       }
     }
@@ -374,7 +373,7 @@ export class MmapSpan implements Span {
     try {
       this.client.writer.updateNameFast(this.scopeRef, this._idBuf, name);
     } catch (err) {
-      diag.error('otlp-mmap: failed to update span name', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to update span name', err);
       this.client.recordDrop(1);
     }
     return this;
@@ -397,7 +396,7 @@ export class MmapSpan implements Span {
         endNs,
       );
     } catch (err) {
-      diag.error('otlp-mmap: failed to end span', err);
+      this.client.writeErrDiag.error('otlp-mmap: failed to end span', err);
       this.client.recordDrop(1);
     }
   }

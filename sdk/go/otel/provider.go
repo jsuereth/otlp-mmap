@@ -20,17 +20,6 @@ import (
 	"github.com/jsuereth/otlp-mmap/sdk/go/mmap"
 )
 
-// handleWriteError routes unexpected non-saturation transport/codec errors to
-// go.opentelemetry.io/otel's user-configurable error handler without spamming
-// during normal ring saturation (mmap.ErrRingFull) or benign shutdown races
-// (mmap.ErrClosed).
-func handleWriteError(err error) {
-	if err == nil || errors.Is(err, mmap.ErrRingFull) || errors.Is(err, mmap.ErrClosed) {
-		return
-	}
-	otelapi.Handle(err)
-}
-
 // Option configures a Provider created via NewProvider.
 type Option func(*providerOptions)
 
@@ -103,8 +92,30 @@ type Provider struct {
 	meterProvider  *MeterProvider
 	loggerProvider *LoggerProvider
 
+	writeErrLimiter *errorRateLimiter
+
 	closed    atomic.Bool
 	closeOnce sync.Once
+}
+
+// handleWriteError routes unexpected non-saturation transport/codec errors to
+// go.opentelemetry.io/otel's user-configurable error handler with lock-free
+// rate limiting, avoiding spam during normal ring saturation (mmap.ErrRingFull),
+// benign shutdown races (mmap.ErrClosed), or sustained write error bursts.
+func (p *Provider) handleWriteError(err error) {
+	if err == nil || errors.Is(err, mmap.ErrRingFull) || errors.Is(err, mmap.ErrClosed) {
+		return
+	}
+	p.writeErrLimiter.handle(err)
+}
+
+func (p *Provider) handleFormattedWriteError(suppressed int64, format string, args ...any) {
+	err := fmt.Errorf(format, args...)
+	if suppressed > 0 {
+		otelapi.Handle(fmt.Errorf("%w (suppressed %d similar errors)", err, suppressed))
+		return
+	}
+	otelapi.Handle(err)
 }
 
 // NewProvider initializes a new OTLP-MMAP v2 file at path and returns a Provider
@@ -152,10 +163,11 @@ func NewProvider(path string, opts ...Option) (*Provider, error) {
 	}
 
 	p := &Provider{
-		writer:      w,
-		resourceRef: resRef,
-		attrSets:    newAttrSetCache(dict, cfg.MaxAttrSetCache),
-		scopes:      make(map[scopeKey]uint32, 16),
+		writer:          w,
+		resourceRef:     resRef,
+		attrSets:        newAttrSetCache(dict, cfg.MaxAttrSetCache),
+		scopes:          make(map[scopeKey]uint32, 16),
+		writeErrLimiter: newDefaultErrorRateLimiter(),
 	}
 	p.tracerProvider = newTracerProvider(p)
 	p.meterProvider = newMeterProvider(p, o.observableInterval)
@@ -194,15 +206,21 @@ func (p *Provider) internScope(name, version, schemaURL string, attrs attribute.
 	dict := p.writer.Dict()
 	nameRef, err := dict.InternString(name)
 	if err != nil {
-		handleWriteError(fmt.Errorf("otlp-mmap: intern scope name %q: %w", name, err))
+		if ok, sup := p.writeErrLimiter.allow(); ok {
+			p.handleFormattedWriteError(sup, "otlp-mmap: intern scope name %q: %w", name, err)
+		}
 	}
 	verRef, err := dict.InternString(version)
 	if err != nil {
-		handleWriteError(fmt.Errorf("otlp-mmap: intern scope version %q: %w", version, err))
+		if ok, sup := p.writeErrLimiter.allow(); ok {
+			p.handleFormattedWriteError(sup, "otlp-mmap: intern scope version %q: %w", version, err)
+		}
 	}
 	schemaRef, err := dict.InternString(schemaURL)
 	if err != nil {
-		handleWriteError(fmt.Errorf("otlp-mmap: intern scope schema_url %q: %w", schemaURL, err))
+		if ok, sup := p.writeErrLimiter.allow(); ok {
+			p.handleFormattedWriteError(sup, "otlp-mmap: intern scope schema_url %q: %w", schemaURL, err)
+		}
 	}
 	scopeAttrs, dropped := convertAttrSetWithDrops(dict, attrs)
 	ref, err := dict.WriteScope(mmap.ScopeEntry{
@@ -214,7 +232,9 @@ func (p *Provider) internScope(name, version, schemaURL string, attrs attribute.
 		Attributes:             scopeAttrs,
 	})
 	if err != nil {
-		handleWriteError(fmt.Errorf("otlp-mmap: write scope %q: %w", name, err))
+		if ok, sup := p.writeErrLimiter.allow(); ok {
+			p.handleFormattedWriteError(sup, "otlp-mmap: write scope %q: %w", name, err)
+		}
 		return 0
 	}
 	if len(p.scopes) < maxScopeCache {

@@ -190,3 +190,79 @@ fn oversized_span_logs_warn_and_ring_saturation_does_not_spam() {
         provider.shutdown();
     });
 }
+
+#[test]
+fn repeated_hot_path_errors_and_panics_are_rate_limited() {
+    with_captured_tracing(|events| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rust-rl-hooks.otlp");
+
+        let mut cfg = FileConfig::from_preset(SizingPreset::Edge2MiB);
+        cfg.traces.num_spsc_shards = 0;
+        cfg.traces.mpsc_capacity = 4096;
+        cfg.traces.max_frame_size = 256;
+
+        let provider = OtlpMmapProvider::builder()
+            .with_file_config(cfg)
+            .with_overflow_config(OverflowConfig::drop_all())
+            .with_observable_interval(Duration::ZERO)
+            .build(&path)
+            .unwrap();
+
+        let meter = provider.meter("rust-rl-test");
+        let _failing = meter
+            .u64_observable_gauge("failing.repeat.gauge")
+            .with_callback(|_obs| {
+                panic!("repeat-rust-boom");
+            })
+            .build();
+
+        for _ in 0..30 {
+            provider.flush();
+        }
+
+        let panic_events = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                ev.level == Level::ERROR
+                    && ev
+                        .fields
+                        .iter()
+                        .any(|(k, v)| k == "name" && v == "OtlpMmap.Meter.CallbackPanic")
+            })
+            .count();
+        assert_eq!(
+            panic_events, 5,
+            "expected repeated callback panics to be capped at burst=5"
+        );
+
+        events.lock().unwrap().clear();
+        let tracer = provider.tracer("rust-rl-trace");
+        let big = "x".repeat(1024);
+        for _ in 0..30 {
+            let mut sp = tracer.start(big.clone());
+            sp.end();
+        }
+        let trace_warns = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                ev.level == Level::WARN
+                    && ev.fields.iter().any(|(k, v)| {
+                        k == "name"
+                            && (v == "OtlpMmap.Traces.EncodeFailed"
+                                || v == "OtlpMmap.RingWrite.MessageTooLarge")
+                    })
+            })
+            .count();
+        assert_eq!(
+            trace_warns, 5,
+            "expected repeated oversized trace errors to be capped at burst=5"
+        );
+
+        provider.shutdown();
+    });
+}
