@@ -23,8 +23,8 @@ use crate::auth::{AuthProvider, CachedAuthHeader};
 use crate::compact::{CompactLogsBatch, CompactTracesBatch};
 use crate::config::{GrpcTlsConfig, RedactedHeaders};
 use crate::exporter::{
-    MAX_BACKOFF, OtlpCompression, RetryDecision, classify_grpc_status,
-    is_oversized_resource_exhausted_msg, is_status_retryable, jittered_backoff,
+    DEFAULT_EXPORT_TIMEOUT, MAX_BACKOFF, OtlpCompression, RetryDecision, classify_grpc_status,
+    is_oversized_resource_exhausted_msg, is_status_retryable, jittered_backoff, remaining_budget,
 };
 use crate::observability::{CollectorMetrics, OtlpMmapExportProtocol, OtlpMmapSignal};
 use crate::otap_views::{ProtoLogsView, ProtoMetricsView, ProtoTracesView};
@@ -62,7 +62,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 pub use otel_arrow_dfe_pdata::OtapArrowRecords;
 pub use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::{
@@ -71,8 +71,6 @@ pub use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::{
 };
 
 const STREAM_CHANNEL_CAPACITY: usize = 16;
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Arrow IPC compression algorithm applied to OTAP [`BatchArrowRecords`] payloads.
@@ -173,6 +171,14 @@ pub enum OtapError {
     #[error("timed out waiting for OTAP acknowledgment of batch {batch_id}")]
     AckTimeout { batch_id: i64 },
 
+    /// Overall batch export deadline elapsed (or the next retry delay would exceed it).
+    #[error("OTAP {signal} export deadline ({timeout:?}) exceeded: {cause}")]
+    DeadlineExceeded {
+        signal: &'static str,
+        timeout: Duration,
+        cause: String,
+    },
+
     /// Export retry was cancelled because the collector is shutting down.
     #[error("OTAP {signal} export cancelled during shutdown: {cause}")]
     Cancelled { signal: &'static str, cause: String },
@@ -215,6 +221,7 @@ pub fn is_otap_error_retryable(err: &OtapError) -> bool {
         | OtapError::OtapEncode(_)
         | OtapError::OtapPdata(_)
         | OtapError::UnknownBatchStatusCode { .. }
+        | OtapError::DeadlineExceeded { .. }
         | OtapError::Cancelled { .. } => false,
     }
 }
@@ -442,7 +449,6 @@ struct OtapStreamSession {
     encoder: OtapEncoder,
     tx: mpsc::Sender<BatchArrowRecords>,
     responses: tonic::Streaming<BatchStatus>,
-    ack_timeout: Duration,
     auth_generation: u64,
 }
 
@@ -456,8 +462,7 @@ impl OtapStreamSession {
         auth_header: Option<&CachedAuthHeader>,
         encoder: OtapEncoder,
         first_bar: BatchArrowRecords,
-        connect_timeout: Duration,
-        ack_timeout: Duration,
+        deadline: tokio::time::Instant,
     ) -> std::result::Result<(Self, BatchStatus), OtapError> {
         let first_batch_id = first_bar.batch_id;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -505,7 +510,15 @@ impl OtapStreamSession {
             };
             Ok::<_, OtapError>(responses)
         };
-        let responses = tokio::time::timeout(connect_timeout.max(ack_timeout), open_fut)
+        let Some(remaining) = remaining_budget(deadline) else {
+            return Err(OtapError::GrpcStatus(tonic::Status::deadline_exceeded(
+                format!(
+                    "OTAP {} export deadline exceeded before opening stream",
+                    signal.as_str()
+                ),
+            )));
+        };
+        let responses = tokio::time::timeout(remaining, open_fut)
             .await
             .map_err(|_| {
                 OtapError::GrpcStatus(tonic::Status::deadline_exceeded(format!(
@@ -517,28 +530,38 @@ impl OtapStreamSession {
             encoder,
             tx,
             responses,
-            ack_timeout,
             auth_generation,
         };
-        let status = session.await_ack(first_batch_id).await?;
+        let status = session.await_ack(first_batch_id, deadline).await?;
         Ok((session, status))
     }
 
     async fn send_and_ack(
         &mut self,
         bar: BatchArrowRecords,
+        deadline: tokio::time::Instant,
     ) -> std::result::Result<BatchStatus, OtapError> {
         let batch_id = bar.batch_id;
-        self.tx
-            .send(bar)
+        let Some(remaining) = remaining_budget(deadline) else {
+            return Err(OtapError::AckTimeout { batch_id });
+        };
+        tokio::time::timeout(remaining, self.tx.send(bar))
             .await
+            .map_err(|_| OtapError::AckTimeout { batch_id })?
             .map_err(|_| OtapError::OutboundStreamClosed { batch_id })?;
 
-        self.await_ack(batch_id).await
+        self.await_ack(batch_id, deadline).await
     }
 
-    async fn await_ack(&mut self, batch_id: i64) -> std::result::Result<BatchStatus, OtapError> {
-        let next_msg = tokio::time::timeout(self.ack_timeout, self.responses.message())
+    async fn await_ack(
+        &mut self,
+        batch_id: i64,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<BatchStatus, OtapError> {
+        let Some(remaining) = remaining_budget(deadline) else {
+            return Err(OtapError::AckTimeout { batch_id });
+        };
+        let next_msg = tokio::time::timeout(remaining, self.responses.message())
             .await
             .map_err(|_| OtapError::AckTimeout { batch_id })?;
 
@@ -591,6 +614,7 @@ impl OtapStreamSession {
 /// shutdown-cancellable retry sleeps (`R-12`), and non-loopback plaintext warnings (`R-16`).
 pub struct OtapGrpcExporter {
     endpoint: String,
+    tonic_endpoint: Box<Endpoint>,
     channel: Channel,
     ipc_compression: IpcCompression,
     grpc_compression: OtlpCompression,
@@ -598,7 +622,6 @@ pub struct OtapGrpcExporter {
     auth: Option<Arc<AuthProvider>>,
     max_retries: usize,
     initial_backoff: Duration,
-    connect_timeout: Duration,
     ack_timeout: Duration,
     shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
     metrics: Option<Arc<CollectorMetrics>>,
@@ -629,13 +652,33 @@ impl OtapGrpcExporter {
         ipc_compression: IpcCompression,
         tls: &GrpcTlsConfig,
     ) -> Result<Self> {
+        Self::new_with_tls_and_timeout(
+            endpoint,
+            max_retries,
+            ipc_compression,
+            tls,
+            DEFAULT_EXPORT_TIMEOUT,
+        )
+    }
+
+    /// Creates a lazy-connecting OTAP/gRPC streaming exporter with explicit TLS/mTLS configuration
+    /// (`R-16`) and configured overall per-batch export timeout (used for both transport
+    /// `connect_timeout` and per-batch stream open/ack/retry deadlines).
+    pub fn new_with_tls_and_timeout(
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        ipc_compression: IpcCompression,
+        tls: &GrpcTlsConfig,
+        timeout: Duration,
+    ) -> Result<Self> {
         // Do NOT set a unary `.timeout(...)` on the transport Endpoint because OTAP keeps
-        // bidirectional streams open across batches; per-batch acks are bounded by `ack_timeout`.
-        let (endpoint, ep) =
-            build_tonic_endpoint(endpoint, tls, "OTAP", DEFAULT_CONNECT_TIMEOUT, None)?;
+        // bidirectional streams open across batches; derive `connect_timeout` directly from the
+        // configured batch `timeout` so connection establishment matches the batch budget.
+        let (endpoint, ep) = build_tonic_endpoint(endpoint, tls, "OTAP", Some(timeout), None)?;
         let channel = ep.connect_lazy();
         Ok(Self {
             endpoint,
+            tonic_endpoint: Box::new(ep),
             channel,
             ipc_compression,
             grpc_compression: OtlpCompression::None,
@@ -643,8 +686,7 @@ impl OtapGrpcExporter {
             auth: None,
             max_retries,
             initial_backoff: Duration::from_millis(50),
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            ack_timeout: DEFAULT_ACK_TIMEOUT,
+            ack_timeout: timeout,
             shutdown: None,
             metrics: None,
             metrics_stream: Mutex::new(None),
@@ -688,9 +730,15 @@ impl OtapGrpcExporter {
         self
     }
 
-    /// Overrides the per-batch server acknowledgment timeout (useful for tests or custom SLAs).
+    /// Overrides the overall per-batch export timeout (including connection establishment,
+    /// stream open, acknowledgment, and all retry attempts/waits per OpenTelemetry
+    /// `specification/protocol/exporter.md`), updating the underlying lazy transport
+    /// `connect_timeout` to match.
     pub fn with_ack_timeout(mut self, timeout: Duration) -> Self {
         self.ack_timeout = timeout;
+        let ep = (*self.tonic_endpoint).connect_timeout(timeout);
+        self.channel = ep.connect_lazy();
+        self.tonic_endpoint = Box::new(ep);
         self
     }
 
@@ -704,6 +752,12 @@ impl OtapGrpcExporter {
     #[must_use]
     pub const fn ipc_compression(&self) -> IpcCompression {
         self.ipc_compression
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown
+            .as_ref()
+            .is_some_and(|(flag, _)| flag.load(Ordering::Acquire))
     }
 
     async fn sleep_or_cancelled(&self, dur: Duration) -> bool {
@@ -733,9 +787,42 @@ impl OtapGrpcExporter {
     where
         F: FnMut(&mut OtapEncoder) -> std::result::Result<BatchArrowRecords, OtapError>,
     {
-        let mut guard = slot.lock().await;
+        let batch_timeout = self.ack_timeout;
+        let deadline = tokio::time::Instant::now() + batch_timeout;
+
+        let mut guard = match tokio::time::timeout_at(deadline, slot.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(OtapError::DeadlineExceeded {
+                    signal: signal.as_str(),
+                    timeout: batch_timeout,
+                    cause: "timed out waiting for OTAP stream lock".to_owned(),
+                }
+                .into());
+            }
+        };
         let mut auth_header = match &self.auth {
-            Some(provider) => Some(provider.current_header().await?),
+            Some(provider) => {
+                if remaining_budget(deadline).is_none() {
+                    return Err(OtapError::DeadlineExceeded {
+                        signal: signal.as_str(),
+                        timeout: batch_timeout,
+                        cause: "deadline exceeded before auth header fetch".to_owned(),
+                    }
+                    .into());
+                }
+                match tokio::time::timeout_at(deadline, provider.current_header()).await {
+                    Ok(res) => Some(res?),
+                    Err(_) => {
+                        return Err(OtapError::DeadlineExceeded {
+                            signal: signal.as_str(),
+                            timeout: batch_timeout,
+                            cause: "timed out fetching auth header".to_owned(),
+                        }
+                        .into());
+                    }
+                }
+            }
             None => None,
         };
         let mut auth_refreshed = false;
@@ -750,12 +837,21 @@ impl OtapGrpcExporter {
                     .is_some_and(|session| session.auth_generation != hdr.generation)
                 && let Some(old_session) = guard.take()
             {
-                let _ = old_session.close().await;
+                let _ = tokio::time::timeout_at(deadline, old_session.close()).await;
+            }
+
+            if remaining_budget(deadline).is_none() {
+                return Err(OtapError::DeadlineExceeded {
+                    signal: signal.as_str(),
+                    timeout: batch_timeout,
+                    cause: "batch export deadline reached before send attempt".to_owned(),
+                }
+                .into());
             }
 
             let send_res = if let Some(session) = guard.as_mut() {
                 match encode(&mut session.encoder) {
-                    Ok(bar) => session.send_and_ack(bar).await,
+                    Ok(bar) => session.send_and_ack(bar, deadline).await,
                     Err(err) => Err(err),
                 }
             } else {
@@ -770,8 +866,7 @@ impl OtapGrpcExporter {
                             auth_header.as_ref(),
                             encoder,
                             first_bar,
-                            self.connect_timeout,
-                            self.ack_timeout,
+                            deadline,
                         )
                         .await
                         {
@@ -799,16 +894,45 @@ impl OtapGrpcExporter {
                         && let Some(provider) = &self.auth
                     {
                         let failed_gen = auth_header.as_ref().map_or(0, |h| h.generation);
-                        if let Ok(Some(fresh)) =
-                            provider.refresh_on_unauthenticated(failed_gen).await
+                        if remaining_budget(deadline).is_none() {
+                            return Err(OtapError::DeadlineExceeded {
+                                signal: signal.as_str(),
+                                timeout: batch_timeout,
+                                cause: err.to_string(),
+                            }
+                            .into());
+                        }
+                        match tokio::time::timeout_at(
+                            deadline,
+                            provider.refresh_on_unauthenticated(failed_gen),
+                        )
+                        .await
                         {
-                            auth_header = Some(fresh);
-                            auth_refreshed = true;
-                            continue;
+                            Ok(Ok(Some(fresh))) => {
+                                auth_header = Some(fresh);
+                                auth_refreshed = true;
+                                continue;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                return Err(OtapError::DeadlineExceeded {
+                                    signal: signal.as_str(),
+                                    timeout: batch_timeout,
+                                    cause: format!("timed out refreshing auth after {err}"),
+                                }
+                                .into());
+                            }
                         }
                     }
 
                     if attempt < self.max_retries && is_otap_error_retryable(&err) {
+                        if self.is_shutdown() {
+                            return Err(OtapError::Cancelled {
+                                signal: signal.as_str(),
+                                cause: err.to_string(),
+                            }
+                            .into());
+                        }
                         let retry_delay = match &err {
                             OtapError::GrpcStatus(status) => match classify_grpc_status(status) {
                                 RetryDecision::Retry { retry_delay } => retry_delay,
@@ -817,9 +941,35 @@ impl OtapGrpcExporter {
                             _ => None,
                         };
                         let delay = retry_delay.unwrap_or_else(|| jittered_backoff(backoff));
+                        let Some(remaining) = remaining_budget(deadline) else {
+                            return Err(OtapError::DeadlineExceeded {
+                                signal: signal.as_str(),
+                                timeout: batch_timeout,
+                                cause: err.to_string(),
+                            }
+                            .into());
+                        };
+                        if delay >= remaining {
+                            return Err(OtapError::DeadlineExceeded {
+                                signal: signal.as_str(),
+                                timeout: batch_timeout,
+                                cause: format!(
+                                    "retry delay ({delay:?}) exceeds remaining deadline ({remaining:?}): {err}"
+                                ),
+                            }
+                            .into());
+                        }
                         if self.sleep_or_cancelled(delay).await {
                             return Err(OtapError::Cancelled {
                                 signal: signal.as_str(),
+                                cause: err.to_string(),
+                            }
+                            .into());
+                        }
+                        if remaining_budget(deadline).is_none() {
+                            return Err(OtapError::DeadlineExceeded {
+                                signal: signal.as_str(),
+                                timeout: batch_timeout,
                                 cause: err.to_string(),
                             }
                             .into());
@@ -1336,6 +1486,11 @@ mod tests {
         assert!(is_otap_error_retryable(&OtapError::AckTimeout {
             batch_id: 1
         }));
+        assert!(!is_otap_error_retryable(&OtapError::DeadlineExceeded {
+            signal: "metrics",
+            timeout: Duration::from_millis(200),
+            cause: "deadline reached".to_owned(),
+        }));
         assert!(is_otap_error_retryable(&OtapError::InboundStreamClosed {
             batch_id: 1
         }));
@@ -1573,5 +1728,49 @@ mod tests {
         assert_eq!(lr.span_id, vec![0xBB; 8]);
         assert_eq!(lr.event_name, "http.access");
         assert_eq!(lr.attributes.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn otap_connect_timeout_is_derived_from_configured_export_timeout() {
+        use crate::config::SignalExporterSpec;
+        use crate::exporter::{ExportProtocol, TelemetryExporter};
+
+        let default_exp =
+            OtapGrpcExporter::new("http://127.0.0.1:4317", 3, IpcCompression::Zstd).unwrap();
+        assert_eq!(default_exp.ack_timeout, DEFAULT_EXPORT_TIMEOUT);
+        assert_eq!(
+            default_exp.tonic_endpoint.get_connect_timeout(),
+            Some(DEFAULT_EXPORT_TIMEOUT)
+        );
+
+        let short_exp = default_exp.with_ack_timeout(Duration::from_millis(250));
+        assert_eq!(short_exp.ack_timeout, Duration::from_millis(250));
+        assert_eq!(
+            short_exp.tonic_endpoint.get_connect_timeout(),
+            Some(Duration::from_millis(250))
+        );
+
+        let long_exp = short_exp.with_ack_timeout(Duration::from_secs(30));
+        assert_eq!(long_exp.ack_timeout, Duration::from_secs(30));
+        assert_eq!(
+            long_exp.tonic_endpoint.get_connect_timeout(),
+            Some(Duration::from_secs(30))
+        );
+
+        let spec = SignalExporterSpec {
+            endpoint: "http://127.0.0.1:4317".to_owned(),
+            protocol: ExportProtocol::Otap,
+            timeout: Duration::from_secs(25),
+            ..SignalExporterSpec::default()
+        };
+        let TelemetryExporter::Otap(from_spec) = TelemetryExporter::from_spec(&spec, 2).unwrap()
+        else {
+            panic!("expected OTAP exporter");
+        };
+        assert_eq!(from_spec.ack_timeout, Duration::from_secs(25));
+        assert_eq!(
+            from_spec.tonic_endpoint.get_connect_timeout(),
+            Some(Duration::from_secs(25))
+        );
     }
 }

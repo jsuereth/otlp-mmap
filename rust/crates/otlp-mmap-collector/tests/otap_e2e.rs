@@ -1087,3 +1087,352 @@ meter_provider:
         panic!("expected Sum");
     }
 }
+
+#[tokio::test]
+async fn otap_exporter_enforces_single_batch_deadline_across_retries() {
+    use prost::Message;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestRpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<TestAny>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestAny {
+        #[prost(string, tag = "1")]
+        type_url: String,
+        #[prost(bytes = "vec", tag = "2")]
+        value: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestRetryInfo {
+        #[prost(message, optional, tag = "1")]
+        retry_delay: Option<TestDuration>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct TestDuration {
+        #[prost(int64, tag = "1")]
+        seconds: i64,
+        #[prost(int32, tag = "2")]
+        nanos: i32,
+    }
+
+    fn status_with_retry_info(code: tonic::Code, msg: &str, secs: i64, nanos: i32) -> Status {
+        let info = TestRetryInfo {
+            retry_delay: Some(TestDuration {
+                seconds: secs,
+                nanos,
+            }),
+        };
+        let rpc_status = TestRpcStatus {
+            code: code as i32,
+            message: msg.to_owned(),
+            details: vec![TestAny {
+                type_url: "type.googleapis.com/google.rpc.RetryInfo".to_owned(),
+                value: info.encode_to_vec(),
+            }],
+        };
+        Status::with_details(code, msg, rpc_status.encode_to_vec().into())
+    }
+
+    #[derive(Clone)]
+    enum OtapMode {
+        /// Delay before returning an in-stream `BatchStatus::Unavailable`.
+        SlowUnavailable(Duration),
+        /// Immediately reject the stream with a gRPC status (e.g. carrying `RetryInfo`).
+        ImmediateGrpcStatus(Status),
+        /// Hang before sending HTTP/2 response headers.
+        HangOnOpen(Duration),
+        /// Accept the first batch (keeping the stream open), then delay and reject subsequent
+        /// batches with `BatchStatus::Unavailable`.
+        AcceptFirstThenSlowUnavailable(Duration),
+    }
+
+    #[derive(Clone)]
+    struct DeadlineOtapService {
+        mode: Arc<Mutex<OtapMode>>,
+        streams_opened: Arc<AtomicUsize>,
+        batches_seen: Arc<AtomicUsize>,
+    }
+
+    impl DeadlineOtapService {
+        async fn serve_stream(
+            &self,
+            request: Request<Streaming<BatchArrowRecords>>,
+        ) -> Result<Response<ReceiverStream<Result<BatchStatus, Status>>>, Status> {
+            self.streams_opened.fetch_add(1, Ordering::SeqCst);
+            let mode = self.mode.lock().clone();
+            match mode {
+                OtapMode::ImmediateGrpcStatus(status) => Err(status),
+                OtapMode::HangOnOpen(dur) => {
+                    tokio::time::sleep(dur).await;
+                    Err(Status::unavailable("late open failure"))
+                }
+                OtapMode::SlowUnavailable(dur) => {
+                    let mut inbound = request.into_inner();
+                    let (tx, rx) = mpsc::channel(8);
+                    let batches_seen = Arc::clone(&self.batches_seen);
+                    tokio::spawn(async move {
+                        if let Some(Ok(bar)) = inbound.next().await {
+                            batches_seen.fetch_add(1, Ordering::SeqCst);
+                            if !dur.is_zero() {
+                                tokio::time::sleep(dur).await;
+                            }
+                            let _ = tx
+                                .send(Ok(BatchStatus {
+                                    batch_id: bar.batch_id,
+                                    status_code: StatusCode::Unavailable as i32,
+                                    status_message: "transient overload".to_owned(),
+                                }))
+                                .await;
+                        }
+                    });
+                    Ok(Response::new(ReceiverStream::new(rx)))
+                }
+                OtapMode::AcceptFirstThenSlowUnavailable(dur) => {
+                    let mut inbound = request.into_inner();
+                    let (tx, rx) = mpsc::channel(8);
+                    let batches_seen = Arc::clone(&self.batches_seen);
+                    tokio::spawn(async move {
+                        while let Some(Ok(bar)) = inbound.next().await {
+                            let seen = batches_seen.fetch_add(1, Ordering::SeqCst);
+                            if seen == 0 {
+                                let _ = tx
+                                    .send(Ok(BatchStatus {
+                                        batch_id: bar.batch_id,
+                                        status_code: StatusCode::Ok as i32,
+                                        status_message: String::new(),
+                                    }))
+                                    .await;
+                            } else {
+                                tokio::time::sleep(dur).await;
+                                let _ = tx
+                                    .send(Ok(BatchStatus {
+                                        batch_id: bar.batch_id,
+                                        status_code: StatusCode::Unavailable as i32,
+                                        status_message: "second batch transient failure".to_owned(),
+                                    }))
+                                    .await;
+                                break;
+                            }
+                        }
+                    });
+                    Ok(Response::new(ReceiverStream::new(rx)))
+                }
+            }
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ArrowMetricsService for DeadlineOtapService {
+        type ArrowMetricsStream = ReceiverStream<Result<BatchStatus, Status>>;
+        async fn arrow_metrics(
+            &self,
+            request: Request<Streaming<BatchArrowRecords>>,
+        ) -> Result<Response<Self::ArrowMetricsStream>, Status> {
+            self.serve_stream(request).await
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ArrowTracesService for DeadlineOtapService {
+        type ArrowTracesStream = ReceiverStream<Result<BatchStatus, Status>>;
+        async fn arrow_traces(
+            &self,
+            request: Request<Streaming<BatchArrowRecords>>,
+        ) -> Result<Response<Self::ArrowTracesStream>, Status> {
+            self.serve_stream(request).await
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ArrowLogsService for DeadlineOtapService {
+        type ArrowLogsStream = ReceiverStream<Result<BatchStatus, Status>>;
+        async fn arrow_logs(
+            &self,
+            request: Request<Streaming<BatchArrowRecords>>,
+        ) -> Result<Response<Self::ArrowLogsStream>, Status> {
+            self.serve_stream(request).await
+        }
+    }
+
+    fn sample_trace_req() -> ExportTraceServiceRequest {
+        ExportTraceServiceRequest {
+            resource_spans: vec![opentelemetry_proto::tonic::trace::v1::ResourceSpans {
+                resource: Some(opentelemetry_proto::tonic::resource::v1::Resource::default()),
+                scope_spans: vec![opentelemetry_proto::tonic::trace::v1::ScopeSpans {
+                    scope: Some(
+                        opentelemetry_proto::tonic::common::v1::InstrumentationScope::default(),
+                    ),
+                    spans: vec![opentelemetry_proto::tonic::trace::v1::Span {
+                        trace_id: vec![0x11; 16],
+                        span_id: vec![0x22; 8],
+                        name: "deadline-span".to_owned(),
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = DeadlineOtapService {
+        mode: Arc::new(Mutex::new(OtapMode::SlowUnavailable(Duration::ZERO))),
+        streams_opened: Arc::new(AtomicUsize::new(0)),
+        batches_seen: Arc::new(AtomicUsize::new(0)),
+    };
+    let sm = svc.clone();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(ArrowMetricsServiceServer::new(sm.clone()))
+            .add_service(ArrowTracesServiceServer::new(sm.clone()))
+            .add_service(ArrowLogsServiceServer::new(sm))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    // Warm up TCP/HTTP2 channel before measuring tight deadlines.
+    let warmup = OtapGrpcExporter::new(format!("http://{addr}"), 0, IpcCompression::None)
+        .unwrap()
+        .with_ack_timeout(Duration::from_secs(2));
+    let _ = warmup.export_traces(sample_trace_req()).await;
+
+    // 1. Repeated Unavailable across retries with timeout = 200ms, max_retries = 5:
+    //    Total elapsed MUST stay bounded near 200ms (not 6 * timeout).
+    svc.streams_opened.store(0, Ordering::SeqCst);
+    svc.batches_seen.store(0, Ordering::SeqCst);
+    *svc.mode.lock() = OtapMode::SlowUnavailable(Duration::from_millis(60));
+    let exporter = OtapGrpcExporter::new(format!("http://{addr}"), 5, IpcCompression::None)
+        .unwrap()
+        .with_ack_timeout(Duration::from_millis(200));
+    let t0 = Instant::now();
+    let err = exporter
+        .export_traces(sample_trace_req())
+        .await
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    let opened = svc.streams_opened.load(Ordering::SeqCst);
+    assert!(
+        matches!(
+            err.downcast_ref::<OtapError>(),
+            Some(OtapError::DeadlineExceeded { .. })
+        ),
+        "expected OtapError::DeadlineExceeded, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "OTAP batch deadline must bound total retry time near 200ms, took {elapsed:?} across {opened} attempts"
+    );
+    assert!(
+        (1..6).contains(&opened),
+        "OTAP must stop retrying before all 6 attempts when deadline elapses, got {opened}"
+    );
+
+    // 2. RetryInfo delay (5s) exceeding remaining budget (250ms) MUST abort immediately without sleeping.
+    svc.streams_opened.store(0, Ordering::SeqCst);
+    *svc.mode.lock() = OtapMode::ImmediateGrpcStatus(status_with_retry_info(
+        tonic::Code::Unavailable,
+        "throttled",
+        5,
+        0,
+    ));
+    let exporter_ri = OtapGrpcExporter::new(format!("http://{addr}"), 5, IpcCompression::None)
+        .unwrap()
+        .with_ack_timeout(Duration::from_millis(250));
+    let t0 = Instant::now();
+    let err = exporter_ri
+        .export_metrics(ExportMetricsServiceRequest::default())
+        .await
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(
+            err.downcast_ref::<OtapError>(),
+            Some(OtapError::DeadlineExceeded { .. })
+        ),
+        "expected OtapError::DeadlineExceeded, got {err:?}"
+    );
+    assert_eq!(
+        svc.streams_opened.load(Ordering::SeqCst),
+        1,
+        "OTAP must not retry when RetryInfo delay exceeds remaining budget"
+    );
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "OTAP must abort immediately without sleeping when RetryInfo (5s) >= remaining (250ms), took {elapsed:?}"
+    );
+
+    // 3. Hanging stream open MUST be bounded by configured batch timeout (200ms) and MUST NOT
+    //    retry after the batch deadline expires.
+    svc.streams_opened.store(0, Ordering::SeqCst);
+    *svc.mode.lock() = OtapMode::HangOnOpen(Duration::from_secs(2));
+    let exporter_hang = OtapGrpcExporter::new(format!("http://{addr}"), 3, IpcCompression::None)
+        .unwrap()
+        .with_ack_timeout(Duration::from_millis(200));
+    let t0 = Instant::now();
+    let err = exporter_hang
+        .export_logs(ExportLogsServiceRequest::default())
+        .await
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(
+            err.downcast_ref::<OtapError>(),
+            Some(OtapError::DeadlineExceeded { .. })
+        ),
+        "expected OtapError::DeadlineExceeded, got {err:?}"
+    );
+    assert_eq!(svc.streams_opened.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(450),
+        "OTAP stream open must time out once at ~200ms batch deadline, took {elapsed:?}"
+    );
+
+    // 4. Existing open stream `send_and_ack` + reconnect retry MUST share a single batch deadline.
+    svc.streams_opened.store(0, Ordering::SeqCst);
+    svc.batches_seen.store(0, Ordering::SeqCst);
+    *svc.mode.lock() = OtapMode::AcceptFirstThenSlowUnavailable(Duration::from_millis(110));
+    let exporter_open = OtapGrpcExporter::new(format!("http://{addr}"), 5, IpcCompression::None)
+        .unwrap()
+        .with_ack_timeout(Duration::from_millis(220));
+    // First batch opens the persistent stream and succeeds.
+    exporter_open
+        .export_traces(sample_trace_req())
+        .await
+        .unwrap();
+    assert_eq!(svc.streams_opened.load(Ordering::SeqCst), 1);
+
+    // Second batch uses `send_and_ack` on the open stream, fails after 110ms, and any retry is
+    // bounded by the remaining ~110ms of the single 220ms batch deadline.
+    let t0 = Instant::now();
+    let err = exporter_open
+        .export_traces(sample_trace_req())
+        .await
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(
+            err.downcast_ref::<OtapError>(),
+            Some(OtapError::DeadlineExceeded { .. })
+        ),
+        "expected OtapError::DeadlineExceeded on second batch, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "OTAP open-stream send_and_ack + reconnect must stay bounded by 220ms batch deadline, took {elapsed:?}"
+    );
+
+    exporter_open.shutdown().await.unwrap();
+    server.abort();
+}
