@@ -25,10 +25,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tonic::Request;
 use tonic::codec::CompressionEncoding;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 /// Canonical protobuf `Any.type_url` for `google.rpc.RetryInfo`.
 const RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
+
+/// Default overall per-batch export timeout matching the OpenTelemetry OTLP exporter
+/// specification (`OTEL_EXPORTER_OTLP_TIMEOUT = 10s`).
+pub(crate) const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on exponential retry backoff when no server `RetryInfo` is present.
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(2);
@@ -167,16 +171,16 @@ impl TelemetryExporter {
         max_retries: usize,
         auth: Option<Arc<AuthProvider>>,
     ) -> Result<Self> {
-        let mut exp = Self::new_with_tls(
+        let mut exp = Self::new_with_tls_and_timeout(
             spec.protocol,
             &spec.endpoint,
             max_retries,
             spec.otap_ipc_compression,
             &spec.tls,
+            spec.timeout,
         )?
         .with_otlp_compression(spec.otlp_compression)
         .with_otap_grpc_compression(spec.otap_grpc_compression)
-        .with_timeout(spec.timeout)
         .with_headers(spec.headers.clone());
         if let Some(provider) = auth {
             exp = exp.with_auth(provider);
@@ -208,18 +212,43 @@ impl TelemetryExporter {
         otap_ipc_compression: IpcCompression,
         tls: &GrpcTlsConfig,
     ) -> Result<Self> {
+        Self::new_with_tls_and_timeout(
+            protocol,
+            endpoint,
+            max_retries,
+            otap_ipc_compression,
+            tls,
+            DEFAULT_EXPORT_TIMEOUT,
+        )
+    }
+
+    /// Creates a lazy-connecting exporter for the selected `protocol` with explicit TLS/mTLS
+    /// config (`R-16`) and configured overall per-batch export timeout (used for both transport
+    /// `connect_timeout` and per-batch retry deadlines).
+    pub fn new_with_tls_and_timeout(
+        protocol: ExportProtocol,
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        otap_ipc_compression: IpcCompression,
+        tls: &GrpcTlsConfig,
+        timeout: Duration,
+    ) -> Result<Self> {
         match protocol {
-            ExportProtocol::Otlp => Ok(Self::Otlp(OtlpGrpcExporter::new_with_tls(
+            ExportProtocol::Otlp => Ok(Self::Otlp(OtlpGrpcExporter::new_with_tls_and_timeout(
                 endpoint,
                 max_retries,
                 tls,
+                timeout,
             )?)),
-            ExportProtocol::Otap => Ok(Self::Otap(Box::new(OtapGrpcExporter::new_with_tls(
-                endpoint,
-                max_retries,
-                otap_ipc_compression,
-                tls,
-            )?))),
+            ExportProtocol::Otap => Ok(Self::Otap(Box::new(
+                OtapGrpcExporter::new_with_tls_and_timeout(
+                    endpoint,
+                    max_retries,
+                    otap_ipc_compression,
+                    tls,
+                    timeout,
+                )?,
+            ))),
         }
     }
 
@@ -354,6 +383,7 @@ impl TelemetryExporter {
 #[derive(Clone)]
 pub struct OtlpGrpcExporter {
     endpoint: String,
+    tonic_endpoint: Box<Endpoint>,
     channel: Channel,
     compression: OtlpCompression,
     timeout: Duration,
@@ -377,18 +407,31 @@ impl OtlpGrpcExporter {
         max_retries: usize,
         tls: &GrpcTlsConfig,
     ) -> Result<Self> {
+        Self::new_with_tls_and_timeout(endpoint, max_retries, tls, DEFAULT_EXPORT_TIMEOUT)
+    }
+
+    /// Creates a lazy-connecting OTLP/gRPC exporter with explicit TLS/mTLS configuration (`R-16`)
+    /// and configured overall per-batch export timeout (derived for transport `connect_timeout`
+    /// as well as per-batch retry deadlines).
+    pub fn new_with_tls_and_timeout(
+        endpoint: impl Into<String>,
+        max_retries: usize,
+        tls: &GrpcTlsConfig,
+        timeout: Duration,
+    ) -> Result<Self> {
         // Do NOT set a static transport-level `.timeout(...)` on the Endpoint because
         // `OtlpGrpcExporter` enforces a single overall batch deadline across retries via
         // `tokio::time::timeout_at(deadline, ...)` and per-attempt `Request::set_timeout(remaining)`.
-        // Setting a fixed 10s endpoint timeout would silently cap callers using `with_timeout(> 10s)`.
-        let (endpoint, ep) =
-            build_tonic_endpoint(endpoint, tls, "OTLP", Duration::from_secs(5), None)?;
+        // Derive `connect_timeout` directly from the configured export `timeout` so connection
+        // establishment is neither prematurely capped below nor allowed to outlive the batch budget.
+        let (endpoint, ep) = build_tonic_endpoint(endpoint, tls, "OTLP", Some(timeout), None)?;
         let channel = ep.connect_lazy();
         Ok(Self {
             endpoint,
+            tonic_endpoint: Box::new(ep),
             channel,
             compression: OtlpCompression::None,
-            timeout: Duration::from_secs(10),
+            timeout,
             headers: RedactedHeaders::default(),
             auth: None,
             max_retries,
@@ -399,10 +442,14 @@ impl OtlpGrpcExporter {
     }
 
     /// Configures the overall per-batch export timeout across all retry attempts and waits
-    /// (OpenTelemetry `specification/protocol/exporter.md`).
+    /// (OpenTelemetry `specification/protocol/exporter.md`), updating the underlying lazy
+    /// transport `connect_timeout` to match.
     #[must_use]
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        let ep = (*self.tonic_endpoint).connect_timeout(timeout);
+        self.channel = ep.connect_lazy();
+        self.tonic_endpoint = Box::new(ep);
         self
     }
 
@@ -1389,6 +1436,46 @@ mod tests {
         assert!(
             output.contains("rejected_log_records=7"),
             "output: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_is_derived_from_configured_export_timeout() {
+        let default_exp = OtlpGrpcExporter::new("http://127.0.0.1:4317", 3).unwrap();
+        assert_eq!(default_exp.timeout, DEFAULT_EXPORT_TIMEOUT);
+        assert_eq!(
+            default_exp.tonic_endpoint.get_connect_timeout(),
+            Some(DEFAULT_EXPORT_TIMEOUT)
+        );
+
+        let short_exp = default_exp.clone().with_timeout(Duration::from_millis(250));
+        assert_eq!(short_exp.timeout, Duration::from_millis(250));
+        assert_eq!(
+            short_exp.tonic_endpoint.get_connect_timeout(),
+            Some(Duration::from_millis(250))
+        );
+
+        let long_exp = default_exp.with_timeout(Duration::from_secs(30));
+        assert_eq!(long_exp.timeout, Duration::from_secs(30));
+        assert_eq!(
+            long_exp.tonic_endpoint.get_connect_timeout(),
+            Some(Duration::from_secs(30))
+        );
+
+        let spec = SignalExporterSpec {
+            endpoint: "http://127.0.0.1:4317".to_owned(),
+            protocol: ExportProtocol::Otlp,
+            timeout: Duration::from_secs(25),
+            ..SignalExporterSpec::default()
+        };
+        let TelemetryExporter::Otlp(from_spec) = TelemetryExporter::from_spec(&spec, 2).unwrap()
+        else {
+            panic!("expected OTLP exporter");
+        };
+        assert_eq!(from_spec.timeout, Duration::from_secs(25));
+        assert_eq!(
+            from_spec.tonic_endpoint.get_connect_timeout(),
+            Some(Duration::from_secs(25))
         );
     }
 }

@@ -87,7 +87,7 @@ pub(crate) fn build_tonic_endpoint(
     raw_endpoint: impl Into<String>,
     tls: &GrpcTlsConfig,
     protocol_label: &str,
-    connect_timeout: Duration,
+    connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
 ) -> Result<(String, Endpoint)> {
     if tls.cert_file.is_some() != tls.key_file.is_some() {
@@ -120,9 +120,12 @@ pub(crate) fn build_tonic_endpoint(
         );
     }
 
-    let mut ep = Endpoint::from_shared(endpoint.clone())
-        .with_context(|| format!("invalid downstream {protocol_label} endpoint URL {endpoint:?}"))?
-        .connect_timeout(connect_timeout);
+    let mut ep = Endpoint::from_shared(endpoint.clone()).with_context(|| {
+        format!("invalid downstream {protocol_label} endpoint URL {endpoint:?}")
+    })?;
+    if let Some(timeout) = connect_timeout {
+        ep = ep.connect_timeout(timeout);
+    }
     if let Some(timeout) = request_timeout {
         ep = ep.timeout(timeout);
     }
@@ -182,7 +185,7 @@ pub fn validate_exporter_transport(
     headers: &RedactedHeaders,
     protocol_label: &str,
 ) -> Result<()> {
-    let _ = build_tonic_endpoint(endpoint, tls, protocol_label, Duration::from_secs(5), None)?;
+    let _ = build_tonic_endpoint(endpoint, tls, protocol_label, None, None)?;
     validate_redacted_headers(
         headers
             .entries()
@@ -659,21 +662,15 @@ mod tests {
                 "https://otel.example.com:4317",
                 &insecure_cfg,
                 "OTLP",
-                Duration::from_secs(5),
+                None,
                 None,
             )
             .is_err()
         );
 
         assert!(
-            build_tonic_endpoint(
-                "http://otel.example.com:4317",
-                &with_ca,
-                "OTLP",
-                Duration::from_secs(5),
-                None,
-            )
-            .is_err()
+            build_tonic_endpoint("http://otel.example.com:4317", &with_ca, "OTLP", None, None,)
+                .is_err()
         );
 
         let half_mtls = GrpcTlsConfig {
@@ -685,7 +682,7 @@ mod tests {
                 "https://otel.example.com:4317",
                 &half_mtls,
                 "OTLP",
-                Duration::from_secs(5),
+                None,
                 None,
             )
             .is_err()

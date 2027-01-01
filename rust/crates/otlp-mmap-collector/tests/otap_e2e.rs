@@ -1373,8 +1373,8 @@ async fn otap_exporter_enforces_single_batch_deadline_across_retries() {
         "OTAP must abort immediately without sleeping when RetryInfo (5s) >= remaining (250ms), took {elapsed:?}"
     );
 
-    // 3. Hanging stream open MUST be bounded by ack_timeout (200ms), NOT DEFAULT_CONNECT_TIMEOUT (5s),
-    //    and MUST NOT retry after the batch deadline expires.
+    // 3. Hanging stream open MUST be bounded by configured batch timeout (200ms) and MUST NOT
+    //    retry after the batch deadline expires.
     svc.streams_opened.store(0, Ordering::SeqCst);
     *svc.mode.lock() = OtapMode::HangOnOpen(Duration::from_secs(2));
     let exporter_hang = OtapGrpcExporter::new(format!("http://{addr}"), 3, IpcCompression::None)
@@ -1396,7 +1396,7 @@ async fn otap_exporter_enforces_single_batch_deadline_across_retries() {
     assert_eq!(svc.streams_opened.load(Ordering::SeqCst), 1);
     assert!(
         elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(450),
-        "OTAP stream open must time out once at ~200ms batch deadline (not 5s connect_timeout), took {elapsed:?}"
+        "OTAP stream open must time out once at ~200ms batch deadline, took {elapsed:?}"
     );
 
     // 4. Existing open stream `send_and_ack` + reconnect retry MUST share a single batch deadline.
