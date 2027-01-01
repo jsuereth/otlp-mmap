@@ -356,6 +356,111 @@ jobs:
           name: release-nodejs
           path: dist-nodejs/*.tgz
 
+  build-helm:
+    name: Build Helm Chart
+    needs: [resolve-version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint, package & verify Helm chart
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          helm version
+          helm lint deploy/helm/otlp-mmap-collector
+          mkdir -p dist-helm
+          helm package deploy/helm/otlp-mmap-collector \
+            --version "${RELEASE_VERSION}" \
+            --app-version "${RELEASE_VERSION}" \
+            --destination dist-helm
+          test -f "dist-helm/otlp-mmap-collector-${RELEASE_VERSION}.tgz"
+          helm template otlp-mmap "dist-helm/otlp-mmap-collector-${RELEASE_VERSION}.tgz" >/dev/null
+
+      - name: Upload Helm chart artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-helm
+          path: dist-helm/*.tgz
+
+  publish-helm:
+    name: Publish Helm Chart (GHCR OCI)
+    needs: [resolve-version, tag-release, build-helm]
+    if: needs.resolve-version.outputs.dry_run != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Download Helm chart artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-helm
+          path: dist-helm
+
+      - name: Log in to GitHub Container Registry (OCI config for attestations)
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to GHCR Helm registry
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${GITHUB_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Push Helm chart to GHCR OCI and capture digest
+        id: push_helm
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python3 .github/scripts/push_helm_oci.py \
+            --chart "dist-helm/otlp-mmap-collector-${RELEASE_VERSION}.tgz" \
+            --registry-prefix "oci://ghcr.io/${REPO_OWNER}/charts" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Attest pushed OCI Helm chart (SLSA build provenance)
+        id: attest_helm
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push_helm.outputs.subject_name }}
+          subject-digest: ${{ steps.push_helm.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify OCI Helm chart attestation was recorded
+        env:
+          ATTESTATION_ID: ${{ steps.attest_helm.outputs.attestation-id }}
+          ATTESTATION_URL: ${{ steps.attest_helm.outputs.attestation-url }}
+          BUNDLE_PATH: ${{ steps.attest_helm.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -n "${ATTESTATION_ID}"
+          test -f "${BUNDLE_PATH}"
+          echo "Recorded OCI Helm chart attestation ${ATTESTATION_ID}: ${ATTESTATION_URL}"
+
   build-telemetry-docs:
     name: Build Release Telemetry Reference (Weaver)
     needs: [resolve-version]
@@ -393,15 +498,23 @@ jobs:
     with:
       skip_publish: true
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [resolve-version, tag-release, build-java, build-python-native, build-python-sdk, verify-python-wheels, build-nodejs]
-    if: needs.resolve-version.outputs.dry_run != 'true'
+  verify-release-checksums:
+    name: Verify Release Assets & Checksums (Dry Run)
+    needs: [resolve-version, build-java, build-python-native, build-python-sdk, verify-python-wheels, build-nodejs, build-helm]
+    if: needs.resolve-version.outputs.dry_run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
       - name: Download all release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -409,12 +522,67 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
+      - name: Generate and verify SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          shopt -s nullglob
-          sha256sum *.jar *.pom *.whl *.tgz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          python3 .github/scripts/generate_release_checksums.py \
+            --assets-dir release-assets \
+            --version "${RELEASE_VERSION}"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve-version, tag-release, build-java, build-python-native, build-python-sdk, verify-python-wheels, build-nodejs, build-helm]
+    if: needs.resolve-version.outputs.dry_run != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python3 .github/scripts/generate_release_checksums.py \
+            --assets-dir release-assets \
+            --version "${RELEASE_VERSION}"
+
+      - name: Attest SLSA build provenance for all release artifacts
+        id: attest_release
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release-assets/SHA256SUMS.txt
+
+      - name: Verify release attestation and checksums
+        env:
+          ATTESTATION_ID: ${{ steps.attest_release.outputs.attestation-id }}
+          ATTESTATION_URL: ${{ steps.attest_release.outputs.attestation-url }}
+          BUNDLE_PATH: ${{ steps.attest_release.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -f release-assets/SHA256SUMS.txt
+          test -n "${ATTESTATION_ID}"
+          test -f "${BUNDLE_PATH}"
+          echo "Recorded GitHub Release attestation ${ATTESTATION_ID}: ${ATTESTATION_URL}"
 
       - name: Create or update GitHub Release
         env:

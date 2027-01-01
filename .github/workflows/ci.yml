@@ -54,10 +54,15 @@ jobs:
           python3 -m py_compile demos/node-daemon/generate_charts.py
           python3 -m py_compile deploy/e2e/verify_otlp_output.py
           python3 -m py_compile .github/scripts/build_gh_pages_index.py
+          python3 -m py_compile .github/scripts/generate_release_checksums.py
           python3 -m py_compile .github/scripts/merge_docker_manifests.py
+          python3 -m py_compile .github/scripts/push_helm_oci.py
+          python3 -m py_compile .github/scripts/set_package_version.py
           python3 -m py_compile .github/scripts/smoke_test_python_wheels.py
           python3 -m py_compile .github/scripts/test_build_gh_pages_index.py
+          python3 -m py_compile .github/scripts/test_generate_release_checksums.py
           python3 -m py_compile .github/scripts/test_merge_docker_manifests.py
+          python3 -m py_compile .github/scripts/test_push_helm_oci.py
           python3 -m py_compile .github/scripts/test_validate_k8s_collector_configs.py
           python3 -m py_compile .github/scripts/test_validate_repo_configs.py
           python3 -m py_compile .github/scripts/validate_k8s_collector_configs.py

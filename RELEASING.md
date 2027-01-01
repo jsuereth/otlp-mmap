@@ -66,10 +66,12 @@ When run with `dry_run: false`, the workflow executes these stages automatically
    - **Python native wheels (`build-python-native`)**: Builds `otlp-mmap-pybindings` wheels via `maturin` for Linux `x86_64` and `aarch64` (`manylinux_2_28` and `musllinux_1_2`, Python 3.13 & 3.14).
    - **Python SDK (`build-python-sdk`)**: Builds the pure-Python `otlp-mmap-sdk` wheel.
    - **Node.js (`build-nodejs`)**: Builds, tests, and packs `jsuereth-otlp-mmap-X.Y.Z.tgz` for Linux `x86_64` (Node.js 24).
+   - **Helm chart (`build-helm`)**: Lints `deploy/helm/otlp-mmap-collector`, packages `otlp-mmap-collector-X.Y.Z.tgz` with `--version` and `--app-version` set to `X.Y.Z`, verifies template rendering (`helm template`), and uploads `release-helm` so the packaged `.tgz` is also attached to the GitHub Release.
    - **Telemetry reference (`build-telemetry-docs`)**: Validates the Weaver v2 registry and renders the static HTML telemetry reference for `/telemetry/vX.Y.Z/`.
    - **SDK conformance (`build-conformance`)**: Runs the 5-language differential equivalence suite at the release commit to produce `/conformance/vX.Y.Z/`.
-5. **Publish GitHub Release (`publish-release`)**: Generates `SHA256SUMS.txt` over all `.jar`, `.pom`, `.whl`, and `.tgz` assets and creates (or updates) GitHub Release `OTLP-MMAP vX.Y.Z` with auto-generated release notes.
-6. **Deploy GitHub Pages (`publish-pages`)**: Serialized via the shared `github-pages-deploy` concurrency group across `release.yml`, `conformance.yml`, and `telemetry-docs.yml`. Merges the newly staged Maven repository with historical GitHub Releases, regenerates `maven-metadata.xml` and the PEP 503 Simple Index (`pypi/simple/`), publishes `/conformance/vX.Y.Z/` and `/telemetry/vX.Y.Z/` while preserving `latest/` and all prior released versions, updates `/conformance/`, `/telemetry/`, `/versions.json`, and the root index, and deploys to GitHub Pages.
+5. **Publish OCI Helm chart (`publish-helm`)**: Logs into GHCR, pushes `otlp-mmap-collector-X.Y.Z.tgz` to `oci://ghcr.io/jsuereth/charts` via `.github/scripts/push_helm_oci.py` to capture the immutable `sha256:...` digest, and attaches a signed SLSA build provenance attestation directly to the OCI registry (`actions/attest` with `push-to-registry: true`).
+6. **Publish GitHub Release & Attestations (`publish-release`)**: Runs `.github/scripts/generate_release_checksums.py` to verify every required artifact category is present (Java `.jar`/`.pom`, all 4 Python native PyO3 wheel targets, pure-Python `.whl`, Node.js `.tgz`, and Helm chart `.tgz`), writes sorted `SHA256SUMS.txt` verified via `sha256sum -c`, generates a signed GitHub/Sigstore SLSA build provenance attestation covering every artifact in `SHA256SUMS.txt` (`actions/attest`), and creates (or updates) GitHub Release `OTLP-MMAP vX.Y.Z` with all assets and `SHA256SUMS.txt`. (When `dry_run: true`, `verify-release-checksums` still runs `generate_release_checksums.py` to verify complete artifact coverage and `sha256sum -c` without publishing.)
+7. **Deploy GitHub Pages (`publish-pages`)**: Serialized via the shared `github-pages-deploy` concurrency group across `release.yml`, `conformance.yml`, and `telemetry-docs.yml`. Merges the newly staged Maven repository with historical GitHub Releases, verifies/generates `.md5`, `.sha1`, `.sha256`, and `.sha512` checksums for every Maven `.jar`, `.pom`, and `maven-metadata.xml` file, regenerates the PEP 503 Simple Index (`pypi/simple/`) with `#sha256=` fragments on 100% of wheel links, publishes `/conformance/vX.Y.Z/` and `/telemetry/vX.Y.Z/` while preserving `latest/` and all prior released versions, updates `/conformance/`, `/telemetry/`, `/versions.json`, and the root index, and deploys to GitHub Pages.
 
 *(Fallback: pushing a `v*` tag directly also triggers `release.yml` and `docker-build.yml`, but `workflow_dispatch` is preferred because it handles both `vX.Y.Z` and `sdk/go/vX.Y.Z` plus container publishing in a single run.)*
 
@@ -82,9 +84,23 @@ After the workflow succeeds, verify each distribution channel using the released
 ```bash
 docker pull ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0
 docker run --rm ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0 --help
+gh attestation verify oci://ghcr.io/jsuereth/otlp-mmap-collector:v0.2.0 --repo jsuereth/otlp-mmap
 
 docker pull ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0
 docker run --rm ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0 --help
+gh attestation verify oci://ghcr.io/jsuereth/otlp-mmap-csi-driver:v0.2.0 --repo jsuereth/otlp-mmap
+```
+
+### Kubernetes Helm Chart (GHCR OCI & GitHub Release `.tgz`)
+
+```bash
+TMPDIR=$(mktemp -d) && (
+  cd "$TMPDIR"
+  helm pull oci://ghcr.io/jsuereth/charts/otlp-mmap-collector --version 0.2.0
+  helm template otlp-mmap otlp-mmap-collector-0.2.0.tgz >/dev/null
+  gh attestation verify oci://ghcr.io/jsuereth/charts/otlp-mmap-collector:0.2.0 --repo jsuereth/otlp-mmap
+  gh attestation verify otlp-mmap-collector-0.2.0.tgz --repo jsuereth/otlp-mmap
+) && rm -rf "$TMPDIR"
 ```
 
 ### Go SDK
@@ -110,7 +126,11 @@ otlp-mmap-sdk = { git = "https://github.com/jsuereth/otlp-mmap.git", tag = "v0.2
 
 ```bash
 curl -fsSI https://jsuereth.github.io/otlp-mmap/maven/com/github/jsuereth/otlp-mmap-sdk/maven-metadata.xml
+curl -fsSI https://jsuereth.github.io/otlp-mmap/maven/com/github/jsuereth/otlp-mmap-sdk/maven-metadata.xml.sha256
+curl -fsSI https://jsuereth.github.io/otlp-mmap/maven/com/github/jsuereth/otlp-mmap-sdk/maven-metadata.xml.sha512
 curl -fsSI https://jsuereth.github.io/otlp-mmap/maven/com/github/jsuereth/otlp-mmap-sdk/0.2.0/otlp-mmap-sdk-0.2.0.jar
+curl -fsSI https://jsuereth.github.io/otlp-mmap/maven/com/github/jsuereth/otlp-mmap-sdk/0.2.0/otlp-mmap-sdk-0.2.0.jar.sha256
+curl -fsSI https://jsuereth.github.io/otlp-mmap/maven/com/github/jsuereth/otlp-mmap-sdk/0.2.0/otlp-mmap-sdk-0.2.0.jar.sha512
 ```
 
 ### Python SDK (GitHub Pages PEP 503 Index)
@@ -157,17 +177,29 @@ curl -fsSI https://jsuereth.github.io/otlp-mmap/conformance/latest/
 curl -fsSI https://jsuereth.github.io/otlp-mmap/telemetry/latest/
 ```
 
-### Release Checksums
+### Release Checksums & SLSA Build Provenance Attestations
 
-Check that `SHA256SUMS.txt` is attached to `https://github.com/jsuereth/otlp-mmap/releases/tag/v0.2.0` and covers all uploaded `.jar`, `.pom`, `.whl`, and `.tgz` assets.
+Check that `SHA256SUMS.txt` is attached to `https://github.com/jsuereth/otlp-mmap/releases/tag/v0.2.0` and covers every uploaded `.jar`, `.pom`, `.whl`, and `.tgz` asset (Java SDK, all 4 Python native PyO3 targets + pure-Python SDK, Node.js tarball, and Helm chart `.tgz`), then verify both checksums and SLSA build provenance attestations:
+
+```bash
+TMPDIR=$(mktemp -d) && (
+  cd "$TMPDIR"
+  gh release download v0.2.0 --repo jsuereth/otlp-mmap
+  sha256sum -c SHA256SUMS.txt
+  for artifact in *.jar *.pom *.whl *.tgz; do
+    gh attestation verify "$artifact" --repo jsuereth/otlp-mmap
+  done
+) && rm -rf "$TMPDIR"
+```
 
 ## Recovering a Failed Release
 
 The release workflow is designed to be safely re-runnable via **Run workflow** (`workflow_dispatch`) against the **same commit** with the **same `tag`**:
 
 - **Git tags (`tag-release`)**: Idempotent when `vX.Y.Z` and `sdk/go/vX.Y.Z` already point to the same commit SHA (existing matching tags are skipped). If a tag already exists on a *different* commit SHA, the job fails rather than force-overwriting.
-- **GitHub Release (`publish-release`)**: If the release already exists, assets are re-uploaded with `--clobber` instead of failing on duplicate creation.
-- **GitHub Pages (`publish-pages`)**: Rebuilds the static Maven and PEP 503 indexes from the staged artifacts plus all existing GitHub Releases, then redeploys cleanly.
+- **Helm OCI chart (`publish-helm`)**: Re-pushes `oci://ghcr.io/jsuereth/charts/otlp-mmap-collector:X.Y.Z` and records a fresh SLSA build provenance attestation for the pushed digest.
+- **GitHub Release (`publish-release`)**: Re-generates `SHA256SUMS.txt`, records SLSA build provenance attestations for every release asset, and if the release already exists, re-uploads assets with `--clobber` instead of failing on duplicate creation.
+- **GitHub Pages (`publish-pages`)**: Rebuilds the static Maven (with `.md5`, `.sha1`, `.sha256`, and `.sha512` checksums) and PEP 503 (`#sha256=`) indexes from the staged artifacts plus all existing GitHub Releases, then redeploys cleanly.
 - **GHCR images (`publish-docker`)**: Rebuilds and pushes the `:vX.Y.Z` tag cleanly.
 
 If a fix requires a **new commit** after tags have already been pushed publicly, bump to the next patch version (for example `v0.2.1`) and cut a fresh release rather than moving published tags—Go's module proxy and downstream lockfiles cache published tags immutably.
