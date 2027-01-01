@@ -393,8 +393,14 @@ impl WriterInner {
         if !self.is_usable() {
             return Ok(0);
         }
-        let mut sorted: Vec<(&str, &RawValue)> =
-            attrs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mut sorted: Vec<(&str, &RawValue)> = attrs
+            .iter()
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        if sorted.is_empty() {
+            return Ok(0);
+        }
         sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
         let cache_key: Vec<(String, CanonicalVal)> = sorted
@@ -1756,6 +1762,9 @@ impl MmapWriter {
             }
             Err(ExtractError::Py(e)) => return Err(e),
         };
+        if raw_attrs.is_empty() && dropped_attributes_count.is_none() {
+            return Ok(true);
+        }
         let inner = Arc::clone(&self.inner);
 
         Ok(py.detach(move || {

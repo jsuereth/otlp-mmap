@@ -102,7 +102,11 @@ impl OtelLogRecord for OtlpMmapLogRecord {
         K: Into<Key>,
         V: Into<OtelLogAnyValue>,
     {
-        self.attributes.push((key.into(), value.into()));
+        let key = key.into();
+        if key.as_str().is_empty() {
+            return;
+        }
+        self.attributes.push((key, value.into()));
     }
 
     fn set_trace_context(
@@ -185,6 +189,9 @@ impl OtelLogger for OtlpMmapLogger {
         let mut owned_attrs = Vec::with_capacity(record.attributes.len());
         let mut dropped = 0u32;
         for (k, v) in &record.attributes {
+            if k.as_str().is_empty() {
+                continue;
+            }
             match (
                 d.intern_string(k.as_str()),
                 otel_log_any_to_owned_any(d, v, 0),

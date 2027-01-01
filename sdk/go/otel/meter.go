@@ -214,9 +214,11 @@ func (p *Provider) recordInt64(ctx context.Context, metricRef uint32, val int64,
 		IntValue:     val,
 	}
 	if set.Len() > 0 {
-		if attrRef, err := p.attrSets.InternSet(set); err == nil && attrRef != 0 {
-			meas.HasAttrSetRef = true
-			meas.AttrSetRef = attrRef
+		if attrRef, err := p.attrSets.InternSet(set); err == nil {
+			if attrRef != 0 {
+				meas.HasAttrSetRef = true
+				meas.AttrSetRef = attrRef
+			}
 		} else if !p.closed.Load() {
 			if inlineAttrs, _ := convertAttrSetWithDrops(p.writer.Dict(), set); len(inlineAttrs) > 0 {
 				meas.Attributes = inlineAttrs
@@ -243,9 +245,11 @@ func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val floa
 		DoubleValue:  val,
 	}
 	if set.Len() > 0 {
-		if attrRef, err := p.attrSets.InternSet(set); err == nil && attrRef != 0 {
-			meas.HasAttrSetRef = true
-			meas.AttrSetRef = attrRef
+		if attrRef, err := p.attrSets.InternSet(set); err == nil {
+			if attrRef != 0 {
+				meas.HasAttrSetRef = true
+				meas.AttrSetRef = attrRef
+			}
 		} else if !p.closed.Load() {
 			if inlineAttrs, _ := convertAttrSetWithDrops(p.writer.Dict(), set); len(inlineAttrs) > 0 {
 				meas.Attributes = inlineAttrs

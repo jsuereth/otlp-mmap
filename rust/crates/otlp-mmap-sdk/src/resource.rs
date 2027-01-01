@@ -113,6 +113,9 @@ pub(crate) fn parse_otel_resource_attributes(raw: &str) -> Vec<(String, String)>
 }
 
 fn upsert_kv(attrs: &mut Vec<KeyValue>, kv: KeyValue) {
+    if kv.key.as_str().is_empty() {
+        return;
+    }
     if let Some(existing) = attrs.iter_mut().find(|e| e.key == kv.key) {
         *existing = kv;
     } else {
@@ -121,6 +124,9 @@ fn upsert_kv(attrs: &mut Vec<KeyValue>, kv: KeyValue) {
 }
 
 fn upsert_native(attrs: &mut Vec<(String, AttrValue)>, key: String, val: AttrValue) {
+    if key.is_empty() {
+        return;
+    }
     if let Some(existing) = attrs.iter_mut().find(|(k, _)| k == &key) {
         existing.1 = val;
     } else {

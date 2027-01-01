@@ -60,6 +60,7 @@ function canonicalAttrKey(attrs: Attributes): string | null {
   if (len === 0) return '';
   if (len === 1) {
     const k = keys[0]!;
+    if (k.length === 0) return '';
     const v = attrs[k];
     if (v === undefined) return '';
     const vk = safeValueKey(v);
@@ -70,6 +71,7 @@ function canonicalAttrKey(attrs: Attributes): string | null {
   let out = '';
   for (let i = 0; i < len; i++) {
     const k = keys[i]!;
+    if (k.length === 0) continue;
     const v = attrs[k];
     if (v === undefined) continue;
     const vk = safeValueKey(v);
@@ -94,6 +96,7 @@ function matchesMetricAttrSnapshot(
   let count = 0;
   for (const k in attrs) {
     if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    if (k.length === 0) continue;
     const v = attrs[k];
     if (v === undefined) continue;
     if (count >= keys.length || keys[count] !== k || !Object.is(v, vals[count])) {
@@ -111,6 +114,7 @@ function capturePrimitiveAttrSnapshot(
   const vals: unknown[] = [];
   for (const k in attrs) {
     if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+    if (k.length === 0) continue;
     const v = attrs[k];
     if (v === undefined) continue;
     const t = typeof v;

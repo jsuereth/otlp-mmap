@@ -456,7 +456,7 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
                         sorted(
                             (str(k), type(v).__name__, repr(v))
                             for k, v in attributes.items()
-                            if v is not None
+                            if v is not None and str(k) != ""
                         )
                     )
                 except Exception:

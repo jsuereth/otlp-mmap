@@ -177,6 +177,8 @@ def _canonical_attr_key(
                 continue
             if not isinstance(k, str):
                 return None
+            if not k:
+                continue
             scalar = _canonical_scalar_key(v)
             if scalar is not None:
                 items.append((k, scalar))
@@ -425,7 +427,9 @@ class OtlpMmapClient:
 
             merged_res = dict(self._resource_attributes)
             if resource_attributes is not None:
-                merged_res.update(resource_attributes)
+                for k, v in resource_attributes.items():
+                    if k and v is not None:
+                        merged_res[k] = v
             if resource_attributes is None or "process.pid" not in resource_attributes:
                 merged_res["process.pid"] = pid
 

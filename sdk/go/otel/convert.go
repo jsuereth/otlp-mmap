@@ -63,6 +63,14 @@ func (c *attrSetCache) InternSet(set attribute.Set) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
+	if len(attrs) == 0 {
+		c.mu.Lock()
+		if len(c.refs) < c.maxEntries {
+			c.refs[eq] = 0
+		}
+		c.mu.Unlock()
+		return 0, nil
+	}
 	ref, err := c.dict.InternAttributeSet(attrs)
 	if err != nil {
 		return 0, err
@@ -89,6 +97,9 @@ func convertAttrSet(dict *mmap.Dictionary, set attribute.Set) ([]mmap.Attr, erro
 	iter := set.Iter()
 	for iter.Next() {
 		kv := iter.Attribute()
+		if kv.Key == "" {
+			continue
+		}
 		a, err := convertKeyValue(dict, kv)
 		if err != nil {
 			return nil, err
@@ -108,6 +119,9 @@ func convertAttrSetWithDrops(dict *mmap.Dictionary, set attribute.Set) ([]mmap.A
 	iter := set.Iter()
 	for iter.Next() {
 		kv := iter.Attribute()
+		if kv.Key == "" {
+			continue
+		}
 		a, err := convertKeyValue(dict, kv)
 		if err != nil {
 			dropped++
@@ -127,6 +141,9 @@ func convertKeyValues(dict *mmap.Dictionary, kvs []attribute.KeyValue) ([]mmap.A
 	}
 	out := make([]mmap.Attr, 0, len(kvs))
 	for i := range kvs {
+		if kvs[i].Key == "" {
+			continue
+		}
 		a, err := convertKeyValue(dict, kvs[i])
 		if err != nil {
 			return nil, err
@@ -143,6 +160,9 @@ func convertKeyValuesWithDrops(dict *mmap.Dictionary, kvs []attribute.KeyValue) 
 	var out []mmap.Attr
 	var dropped uint32
 	for i := range kvs {
+		if kvs[i].Key == "" {
+			continue
+		}
 		a, err := convertKeyValue(dict, kvs[i])
 		if err != nil {
 			dropped++

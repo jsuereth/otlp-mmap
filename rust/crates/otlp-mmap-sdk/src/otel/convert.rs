@@ -127,6 +127,9 @@ pub(crate) fn convert_kvs_with_drops<'a>(
     let mut out = Vec::with_capacity(lo);
     let mut dropped = 0u32;
     for kv in iter {
+        if kv.key.as_str().is_empty() {
+            continue;
+        }
         match dict.intern_string(kv.key.as_str()) {
             Ok(key_ref) => out.push(OwnedTlvAttr {
                 key_ref: key_ref as u64,
@@ -140,7 +143,8 @@ pub(crate) fn convert_kvs_with_drops<'a>(
     (out, dropped)
 }
 
-/// Deduplicates attributes by key (last-write-wins) and sorts canonically by key bytes.
+/// Deduplicates attributes by key (last-write-wins) and sorts canonically by key bytes,
+/// dropping invalid empty attribute keys (`""`) per OpenTelemetry common spec.
 ///
 /// Used for metric attribute sets and async series identity so duplicate keys
 /// (e.g., `[("k", "1"), ("k", "2")]`) collapse identically to OTel `attribute.Set`.
@@ -148,7 +152,14 @@ pub(crate) fn canonicalize_metric_attrs(kvs: &[KeyValue]) -> Vec<KeyValue> {
     if kvs.is_empty() {
         return Vec::new();
     }
-    let mut indexed: Vec<(usize, &KeyValue)> = kvs.iter().enumerate().collect();
+    let mut indexed: Vec<(usize, &KeyValue)> = kvs
+        .iter()
+        .enumerate()
+        .filter(|(_, kv)| !kv.key.as_str().is_empty())
+        .collect();
+    if indexed.is_empty() {
+        return Vec::new();
+    }
     // Sort by key ascending, then original index ascending so last occurrence comes last.
     indexed.sort_by(|(ia, a), (ib, b)| {
         a.key
