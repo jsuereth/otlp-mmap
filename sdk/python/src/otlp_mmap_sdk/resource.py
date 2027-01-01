@@ -12,6 +12,7 @@ Implements normative OpenTelemetry Resource SDK precedence:
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from typing import Any, Mapping
@@ -20,6 +21,8 @@ from otlp_mmap_sdk._version import __version__
 
 TELEMETRY_SDK_NAME = "otlp-mmap"
 TELEMETRY_SDK_LANGUAGE = "python"
+
+logger = logging.getLogger(__name__)
 
 
 def sdk_version() -> str:
@@ -90,18 +93,35 @@ def parse_otel_resource_attributes(raw: str) -> dict[str, str]:
         return out
     for entry in raw.split(","):
         trimmed = entry.strip()
-        if not trimmed or "=" not in trimmed:
+        if not trimmed:
+            continue
+        if "=" not in trimmed:
+            logger.warning(
+                "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry: %r", trimmed
+            )
             continue
         raw_key, raw_val = trimmed.split("=", 1)
         raw_key = raw_key.strip()
         if not raw_key:
+            logger.warning(
+                "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (empty key): %r",
+                trimmed,
+            )
             continue
         raw_val = raw_val.strip()
         key = percent_decode(raw_key)
         if not key:
+            logger.warning(
+                "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (invalid key encoding): %r",
+                trimmed,
+            )
             continue
         val = percent_decode(raw_val)
         if val is None:
+            logger.warning(
+                "Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (invalid value encoding): %r",
+                trimmed,
+            )
             continue
         out[key] = val
     return out

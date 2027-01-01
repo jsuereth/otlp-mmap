@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import traceback
 from contextlib import contextmanager
@@ -24,9 +25,11 @@ from opentelemetry.trace import (
 )
 from opentelemetry.util import types as otel_types
 
+from otlp_mmap_sdk._ratelimit import RateLimitedLogger
 from otlp_mmap_sdk.client import OtlpMmapClient, _canonical_attr_key
 
 _MAX_CACHED_TRACERS = 4096
+logger = logging.getLogger(__name__)
 _MAX_STACKTRACE_CHARS = 1024
 _MAX_EXCEPTION_MESSAGE_CHARS = 512
 _TRUNCATION_MARKER = "\n... (truncated) ...\n"
@@ -96,6 +99,7 @@ class MmapSpan(Span):
         "_recording",
         "_status_code",
         "_status_message",
+        "_err_log",
     )
 
     def __init__(
@@ -106,6 +110,7 @@ class MmapSpan(Span):
         *,
         recording: bool = True,
         writer_epoch: int | None = None,
+        err_log: RateLimitedLogger | None = None,
     ) -> None:
         self._client = client
         self._scope_ref = scope_ref
@@ -117,6 +122,7 @@ class MmapSpan(Span):
         self._recording = recording
         self._status_code = 0
         self._status_message: str | None = None
+        self._err_log = err_log if err_log is not None else RateLimitedLogger(logger)
 
     def _same_writer_epoch(self) -> bool:
         return (
@@ -149,6 +155,7 @@ class MmapSpan(Span):
                     {key: value},
                 )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
     def set_attributes(
@@ -167,6 +174,7 @@ class MmapSpan(Span):
                     attributes,
                 )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
     def add_event(
@@ -190,6 +198,7 @@ class MmapSpan(Span):
                     attrs=attributes,
                 )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
     def add_link(
@@ -223,6 +232,7 @@ class MmapSpan(Span):
                     ],
                 )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
     def update_name(self, name: str) -> None:
@@ -239,6 +249,7 @@ class MmapSpan(Span):
                     name,
                 )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
     def set_status(
@@ -272,6 +283,7 @@ class MmapSpan(Span):
                     status_message=self._status_message,
                 )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
     def record_exception(
@@ -312,6 +324,7 @@ class MmapSpan(Span):
                         merged[k] = v
             self.add_event("exception", attributes=merged, timestamp=timestamp)
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
     def end(self, end_time: int | None = None) -> None:
@@ -334,6 +347,7 @@ class MmapSpan(Span):
                     timestamp_ns=end_time,
                 )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
 
 
@@ -360,10 +374,12 @@ class MmapTracer(Tracer):
         )
         self._writer_epoch = client.writer_epoch
         self._lock = threading.Lock()
+        self._err_log = RateLimitedLogger(logger)
         client._register_fork_listener(self)
 
     def _on_after_fork_in_child(self) -> None:
         self._lock = threading.Lock()
+        self._err_log.reset_lock_after_fork()
 
     def _resolve_scope_ref(self) -> tuple[int, int]:
         """Returns ``(scope_ref, writer_epoch)``, lazily re-registering scope after fork."""
@@ -450,6 +466,7 @@ class MmapTracer(Tracer):
                 attrs=attributes,
             )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
             tid = trace_id if trace_id is not None else _native.next_trace_id()
             sid = _native.next_span_id()
@@ -462,7 +479,11 @@ class MmapTracer(Tracer):
             trace_state=trace_state,
         )
         span = MmapSpan(
-            self._client, scope_ref, span_ctx, writer_epoch=writer_epoch
+            self._client,
+            scope_ref,
+            span_ctx,
+            writer_epoch=writer_epoch,
+            err_log=self._err_log,
         )
         if links:
             try:
@@ -473,6 +494,7 @@ class MmapTracer(Tracer):
                     links,
                 )
             except Exception:
+                self._err_log.exception("Failed to add span links")
                 self._client.record_sdk_drop(2)
         return span
 
@@ -524,10 +546,12 @@ class MmapTracerProvider(TracerProvider):
         self._max_cached_tracers = max(0, max_cached_tracers)
         self._tracers: dict[tuple[str, str, str, Any], MmapTracer] = {}
         self._lock = threading.Lock()
+        self._err_log = RateLimitedLogger(logger)
         client._register_fork_listener(self)
 
     def _on_after_fork_in_child(self) -> None:
         self._lock = threading.Lock()
+        self._err_log.reset_lock_after_fork()
 
     def get_tracer(
         self,
@@ -580,6 +604,7 @@ class MmapTracerProvider(TracerProvider):
                 scope_attributes=attributes,
             )
         except Exception:
+            self._err_log.exception("Failed to record span operation")
             self._client.record_sdk_drop(2)
             return MmapTracer(self._client, 0)
 
@@ -588,6 +613,7 @@ class MmapTracerProvider(TracerProvider):
             self._client.flush()
             return True
         except Exception:
+            logger.exception("Failed to force-flush MmapTracerProvider")
             return False
 
     def shutdown(self) -> None:
@@ -597,4 +623,4 @@ class MmapTracerProvider(TracerProvider):
             else:
                 self._client.flush()
         except Exception:
-            pass
+            logger.exception("Failed to shut down MmapTracerProvider")

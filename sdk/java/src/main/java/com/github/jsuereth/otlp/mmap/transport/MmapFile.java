@@ -26,6 +26,8 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.StampedLock;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
 
@@ -35,6 +37,8 @@ import static com.github.jsuereth.otlp.mmap.wire.ProtocolConstants.*;
  * Dictionary v2 store, daemon heartbeat, wakeup doorbell, and optional Codec {@code 0x02} Metrics batcher.
  */
 public final class MmapFile implements AutoCloseable {
+
+    private static final Logger LOG = Logger.getLogger(MmapFile.class.getName());
 
     private static final Set<PosixFilePermission> FILE_POSIX_PERMS =
             PosixFilePermissions.fromString("rw-rw----"); // 0660
@@ -492,19 +496,27 @@ public final class MmapFile implements AutoCloseable {
                 logsLane.clearPooledBuffers();
                 try {
                     wakeup.close();
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    LOG.log(Level.WARNING, "Failed to close wakeup notifier during MmapFile shutdown", e);
+                }
                 try {
                     dictionary.close();
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    LOG.log(Level.WARNING, "Failed to close dictionary store during MmapFile shutdown", e);
+                }
                 try {
                     arena.close();
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    LOG.log(Level.WARNING, "Failed to close shared memory arena during MmapFile shutdown", e);
+                }
             } finally {
                 lifecycleLock.unlockWrite(writeStamp);
             }
             try {
                 channel.close();
-            } catch (IOException ignored) {}
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, "Failed to close file channel during MmapFile shutdown", e);
+            }
         }
     }
 }

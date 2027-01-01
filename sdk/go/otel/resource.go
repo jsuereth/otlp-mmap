@@ -1,12 +1,14 @@
 package otel
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"unicode/utf8"
 
+	otelapi "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -145,19 +147,23 @@ func parseOtelResourceAttributes(raw string) []attribute.KeyValue {
 		}
 		rawKey, rawVal, found := strings.Cut(trimmed, "=")
 		if !found {
+			otelapi.Handle(fmt.Errorf("otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry %q (missing '=')", trimmed))
 			continue
 		}
 		rawKey = strings.TrimSpace(rawKey)
 		if rawKey == "" {
+			otelapi.Handle(fmt.Errorf("otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry %q (empty key)", trimmed))
 			continue
 		}
 		rawVal = strings.TrimSpace(rawVal)
 		key, ok := percentDecode(rawKey)
 		if !ok || key == "" {
+			otelapi.Handle(fmt.Errorf("otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry %q (invalid key encoding)", trimmed))
 			continue
 		}
 		val, ok := percentDecode(rawVal)
 		if !ok {
+			otelapi.Handle(fmt.Errorf("otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry %q (invalid value encoding)", trimmed))
 			continue
 		}
 		kv := attribute.String(key, val)

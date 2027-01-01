@@ -1,13 +1,13 @@
-use super::ProviderInner;
 use super::convert::{
     otel_log_any_to_owned_any, otel_sc_to_wire_8bit, system_time_to_nanos, with_tlv_refs,
 };
+use super::{ProviderInner, log_ring_write_error};
 use opentelemetry::logs::{
     AnyValue as OtelLogAnyValue, LogRecord as OtelLogRecord, Logger as OtelLogger,
     LoggerProvider as OtelLoggerProvider, Severity,
 };
 use opentelemetry::trace::TraceContextExt;
-use opentelemetry::{Context, InstrumentationScope, Key, SpanId, TraceFlags, TraceId};
+use opentelemetry::{Context, InstrumentationScope, Key, SpanId, TraceFlags, TraceId, otel_warn};
 use otlp_mmap_core::codec01::{LogEventWrite, encode_log_event};
 use otlp_mmap_core::layout::SignalKind;
 use otlp_mmap_core::shm::now_unix_nanos;
@@ -155,7 +155,20 @@ impl OtelLogger for OtlpMmapLogger {
             };
 
         let event_name_ref = match record.event_name {
-            Some(s) if !s.is_empty() => d.intern_string(s).ok().filter(|&r| r != 0),
+            Some(s) if !s.is_empty() => match d.intern_string(s) {
+                Ok(r) if r != 0 => Some(r),
+                Ok(_) => None,
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Logs.InternEventNameFailed",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                    None
+                }
+            },
             _ => None,
         };
 
@@ -181,10 +194,22 @@ impl OtelLogger for OtlpMmapLogger {
             }),
         };
 
-        let owned_body = record
-            .body
-            .as_ref()
-            .and_then(|b| otel_log_any_to_owned_any(d, b, 0).ok());
+        let owned_body = match record.body.as_ref() {
+            Some(b) => match otel_log_any_to_owned_any(d, b, 0) {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Logs.ConvertBodyFailed",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
 
         let mut owned_attrs = Vec::with_capacity(record.attributes.len());
         let mut dropped = 0u32;
@@ -208,8 +233,10 @@ impl OtelLogger for OtlpMmapLogger {
 
         let max_len = self.inner.writer.max_frame_size(SignalKind::Logs) as usize;
         let mut buf = vec![0u8; max_len];
-        with_tlv_refs(&owned_attrs, owned_body.as_ref(), |tlv_refs, body_ref| {
-            if let Ok(len) = encode_log_event(
+        with_tlv_refs(
+            &owned_attrs,
+            owned_body.as_ref(),
+            |tlv_refs, body_ref| match encode_log_event(
                 &mut buf,
                 &LogEventWrite {
                     scope_ref: self.scope_ref,
@@ -224,9 +251,22 @@ impl OtelLogger for OtlpMmapLogger {
                     attrs: tlv_refs,
                 },
             ) {
-                let _ = self.inner.write_log_frame(&buf[..len]);
-            }
-        });
+                Ok(len) => {
+                    if let Err(err) = self.inner.write_log_frame(&buf[..len]) {
+                        log_ring_write_error("logs", err, &self.inner.write_err_limiter);
+                    }
+                }
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Logs.EncodeFailed",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                }
+            },
+        );
     }
 
     fn event_enabled(&self, _level: Severity, _target: &str, _name: Option<&str>) -> bool {

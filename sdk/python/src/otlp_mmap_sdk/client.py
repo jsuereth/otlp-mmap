@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -11,6 +12,7 @@ import weakref
 from typing import Any, Mapping
 
 import otlp_mmap_pybindings as _native
+from otlp_mmap_sdk._ratelimit import RateLimitedLogger
 from otlp_mmap_sdk.overflow import OverflowConfig
 from otlp_mmap_sdk.resource import resolve_resource_attributes
 
@@ -18,6 +20,7 @@ _SCALAR_TYPES = (str, bool, int, float, bytes)
 _MAX_CANONICAL_SEQ_LEN = 64
 _CANONICAL_NAN_BYTES = struct.pack(">d", float("nan"))
 _PID_SUFFIX_RE = re.compile(r"\.pid-\d+$")
+logger = logging.getLogger(__name__)
 
 VALID_FORK_STRATEGIES: tuple[str, ...] = ("noop", "reopen_per_pid")
 
@@ -298,6 +301,7 @@ class OtlpMmapClient:
         self._fork_listeners: weakref.WeakSet[Any] = weakref.WeakSet()
         self._shutdown = False
         self._sdk_dropped_count = 0
+        self._write_err_log = RateLimitedLogger(logger)
 
         with _CLIENT_REGISTRY_LOCK:
             _CLIENT_REGISTRY.add(self)
@@ -312,6 +316,7 @@ class OtlpMmapClient:
     def _on_after_fork_in_child(self) -> None:
         """Resets inherited locks in the newly forked (single-threaded) child process."""
         self._lock = threading.Lock()
+        self._write_err_log.reset_lock_after_fork()
         for obj in list(self._fork_listeners):
             cb = getattr(obj, "_on_after_fork_in_child", None)
             if cb is not None:
@@ -383,6 +388,9 @@ class OtlpMmapClient:
             self.reopen_after_fork()
             return not self._shutdown
         except Exception:
+            logger.exception(
+                "Failed to reopen OTLP-MMAP client after fork; disabling telemetry in child"
+            )
             self._sdk_dropped_count += 1
             self._shutdown = True
             return False
@@ -468,7 +476,7 @@ class OtlpMmapClient:
                 try:
                     cb(new_epoch)
                 except Exception:
-                    pass
+                    logger.exception("Error in OTLP-MMAP client fork reopen listener")
 
         return new_path
 
@@ -503,6 +511,9 @@ class OtlpMmapClient:
                 attributes=attributes,
             )
         except Exception:
+            self._write_err_log.exception(
+                "Failed to register instrumentation scope %r", name
+            )
             self.record_sdk_drop()
             return 0
 
@@ -539,6 +550,7 @@ class OtlpMmapClient:
                 return BoundAttributeSet(ref, writer_epoch=epoch, attributes=attributes)
             return ref
         except Exception:
+            self._write_err_log.exception("Failed to intern metric attribute set")
             self.record_sdk_drop(1)
             return 0
 
@@ -601,6 +613,10 @@ class OtlpMmapClient:
                 return ref, None
         except Exception:
             # DictionaryFull or conversion failure: fall back to inline attrs cleanly (P-01).
+            self._write_err_log.debug(
+                "Falling back to inline metric attributes after AttributeSet interning error",
+                exc_info=True,
+            )
             return None, attributes
 
     def stats(self) -> dict[str, Any]:
@@ -624,7 +640,7 @@ class OtlpMmapClient:
         try:
             self._writer.flush()
         except Exception:
-            pass
+            self._write_err_log.exception("Failed to flush OTLP-MMAP writer")
 
     def shutdown(self) -> None:
         # Fork safety (P-04): an unreopened forked child must NEVER acquire inherited
@@ -643,7 +659,7 @@ class OtlpMmapClient:
         try:
             self._writer.shutdown()
         except Exception:
-            pass
+            logger.exception("Failed to shut down OTLP-MMAP writer")
 
     def __enter__(self) -> OtlpMmapClient:
         return self

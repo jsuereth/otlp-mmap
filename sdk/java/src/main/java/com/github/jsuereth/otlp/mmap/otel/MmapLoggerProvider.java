@@ -13,6 +13,7 @@ import io.opentelemetry.context.Context;
 import com.github.jsuereth.otlp.mmap.transport.DictionaryStore;
 import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 import com.github.jsuereth.otlp.mmap.transport.MmapFile;
+import com.github.jsuereth.otlp.mmap.transport.RateLimitedLogger;
 import com.github.jsuereth.otlp.mmap.wire.AnyValue;
 import com.github.jsuereth.otlp.mmap.wire.Codec01;
 import com.github.jsuereth.otlp.mmap.wire.DictionaryCodec;
@@ -32,6 +33,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * OpenTelemetry {@link LoggerProvider} backed by OTLP-MMAP v2 crash-immediate Codec {@code 0x01} LogEvents.
  */
 public final class MmapLoggerProvider implements LoggerProvider {
+
+    private static final java.util.logging.Logger LOG =
+            java.util.logging.Logger.getLogger(MmapLoggerProvider.class.getName());
+    private final RateLimitedLogger writeErrLog = new RateLimitedLogger(LOG);
 
     public static final int MAX_SCOPES = 4_096;
 
@@ -122,6 +127,9 @@ public final class MmapLoggerProvider implements LoggerProvider {
                 }
                 return created;
             } catch (WireException | IllegalStateException e) {
+                if (!mmapFile.isClosed()) {
+                    writeErrLog.logWarning("Failed to register logger scope " + name, e);
+                }
                 mmapFile.logsLane().recordDrop(0);
                 return droppingLogger;
             }
@@ -398,6 +406,9 @@ public final class MmapLoggerProvider implements LoggerProvider {
                 }
                 emitGeneral(p);
             } catch (WireException | IllegalStateException e) {
+                if (!p.mmapFile.isClosed()) {
+                    p.writeErrLog.logWarning("Failed to emit log record", e);
+                }
                 p.mmapFile.logsLane().recordDrop(0);
             } finally {
                 releaseIfPooled();

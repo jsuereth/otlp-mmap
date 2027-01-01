@@ -1,4 +1,5 @@
 import { basename } from 'node:path';
+import { diag } from '@opentelemetry/api';
 import type { ResourceConfig } from './types.js';
 import { TELEMETRY_SDK_VERSION } from './version.js';
 
@@ -56,19 +57,29 @@ export function parseOtelResourceAttributes(raw: string): Record<string, string>
     }
     const eq = trimmed.indexOf('=');
     if (eq <= 0) {
+      diag.warn('otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry', trimmed);
       continue;
     }
     const rawKey = trimmed.slice(0, eq).trim();
     if (rawKey.length === 0) {
+      diag.warn('otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (empty key)', trimmed);
       continue;
     }
     const rawVal = trimmed.slice(eq + 1).trim();
     const key = percentDecode(rawKey);
     if (key === null || key.length === 0) {
+      diag.warn(
+        'otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (invalid key encoding)',
+        trimmed,
+      );
       continue;
     }
     const val = percentDecode(rawVal);
     if (val === null) {
+      diag.warn(
+        'otlp-mmap: ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry (invalid value encoding)',
+        trimmed,
+      );
       continue;
     }
     out[key] = val;

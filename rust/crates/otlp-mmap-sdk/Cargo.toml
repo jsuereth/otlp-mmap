@@ -9,6 +9,10 @@ homepage.workspace = true
 documentation.workspace = true
 description = "Ergonomic Rust OpenTelemetry producer SDK over OTLP-MMAP v2"
 
+[features]
+default = ["internal-logs"]
+internal-logs = ["opentelemetry/internal-logs"]
+
 [dependencies]
 ahash.workspace = true
 anyhow.workspace = true
@@ -23,3 +27,5 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 opentelemetry-proto.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

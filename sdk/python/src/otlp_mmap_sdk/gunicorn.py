@@ -23,6 +23,7 @@ Or with custom path / preset / cleanup tuning::
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import stat
@@ -38,6 +39,8 @@ _OTLP_MAGIC = b"OTLPMMP2"
 _OTLP_VERSION = 2
 _PRODUCER_STATE_CLOSED = 3
 _HEADER_PROBE_BYTES = 128
+
+logger = logging.getLogger(__name__)
 
 _SDK_REGISTRY_LOCK = threading.Lock()
 _SDK_REGISTRY: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -245,7 +248,9 @@ def cleanup_stale_worker_files(
                 except OSError:
                     pass
     except Exception:
-        pass
+        logger.warning(
+            "Failed to clean up stale worker files for %r", base_path, exc_info=True
+        )
     return removed
 
 
@@ -291,11 +296,11 @@ def shutdown_registered_sdks() -> None:
         try:
             sdk.force_flush()
         except Exception:
-            pass
+            logger.exception("Failed to force-flush registered SDK during worker exit")
         try:
             sdk.shutdown()
         except Exception:
-            pass
+            logger.exception("Failed to shut down registered SDK during worker exit")
 
 
 def _collect_cleanup_base_paths(explicit_base_path: str | None) -> list[str]:

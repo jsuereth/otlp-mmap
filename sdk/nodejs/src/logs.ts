@@ -1,4 +1,8 @@
-import { context as otelContext, ROOT_CONTEXT, trace as otelTrace } from '@opentelemetry/api';
+import {
+  context as otelContext,
+  ROOT_CONTEXT,
+  trace as otelTrace,
+} from '@opentelemetry/api';
 import type {
   Logger,
   LoggerOptions,
@@ -141,8 +145,9 @@ export class MmapLogger implements Logger {
           observedTimeUnixNano,
         );
       }
-    } catch {
+    } catch (err) {
       // OTel no-throw guarantee: drop cleanly and increment drop counter (N-07)
+      this.client.writeErrDiag.error('otlp-mmap: failed to emit log record', err);
       this.client.recordDrop(2);
     }
   }

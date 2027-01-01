@@ -7,7 +7,7 @@ use opentelemetry::metrics::{
     ObservableCounter, ObservableGauge, ObservableUpDownCounter, SyncInstrument, UpDownCounter,
 };
 use opentelemetry::trace::TraceContextExt;
-use opentelemetry::{Context, InstrumentationScope, KeyValue};
+use opentelemetry::{Context, InstrumentationScope, KeyValue, otel_error, otel_warn};
 use otlp_mmap_core::codec01::MetricValue;
 use otlp_mmap_core::dict_codec::{AggregationConfig, MetricRefEntry, Temporality};
 use otlp_mmap_core::layout::SignalKind;
@@ -64,16 +64,55 @@ impl OtlpMmapInstrumentProvider {
             return None;
         }
         let d = self.inner.writer.dict();
-        let name_ref = d.intern_string(name).ok()?;
+        let name_ref = match d.intern_string(name) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                    otel_error!(
+                        name: "OtlpMmap.Metrics.RegisterFailed",
+                        metric_name = name,
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+                return None;
+            }
+        };
         let description_ref = match description {
-            Some(s) if !s.is_empty() => d.intern_string(s).ok()?,
+            Some(s) if !s.is_empty() => match d.intern_string(s) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_error!(
+                            name: "OtlpMmap.Metrics.RegisterFailed",
+                            metric_name = name,
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                    return None;
+                }
+            },
             _ => 0,
         };
         let unit_ref = match unit {
-            Some(s) if !s.is_empty() => d.intern_string(s).ok()?,
+            Some(s) if !s.is_empty() => match d.intern_string(s) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_error!(
+                            name: "OtlpMmap.Metrics.RegisterFailed",
+                            metric_name = name,
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                    return None;
+                }
+            },
             _ => 0,
         };
-        d.write_metric_ref(&MetricRefEntry {
+        match d.write_metric_ref(&MetricRefEntry {
             scope_ref: self.scope_ref,
             name_ref,
             description_ref,
@@ -84,8 +123,20 @@ impl OtlpMmapInstrumentProvider {
             is_async,
             allowed_attr_key_refs: vec![],
             metadata_attrs: vec![],
-        })
-        .ok()
+        }) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                    otel_error!(
+                        name: "OtlpMmap.Metrics.RegisterFailed",
+                        metric_name = name,
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+                None
+            }
+        }
     }
 }
 
@@ -749,6 +800,10 @@ impl InstrumentProvider for OtlpMmapInstrumentProvider {
         let boundaries = match builder.boundaries {
             Some(b) => {
                 if !validate_boundaries(&b) {
+                    otel_warn!(
+                        name: "OtlpMmap.Metrics.InvalidHistogramBoundaries",
+                        metric_name = builder.name.as_ref()
+                    );
                     return Histogram::new(Arc::new(NoopSyncInstrument));
                 }
                 b
@@ -778,6 +833,10 @@ impl InstrumentProvider for OtlpMmapInstrumentProvider {
         let boundaries = match builder.boundaries {
             Some(b) => {
                 if !validate_boundaries(&b) {
+                    otel_warn!(
+                        name: "OtlpMmap.Metrics.InvalidHistogramBoundaries",
+                        metric_name = builder.name.as_ref()
+                    );
                     return Histogram::new(Arc::new(NoopSyncInstrument));
                 }
                 b

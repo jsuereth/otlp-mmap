@@ -1,14 +1,14 @@
-use super::ProviderInner;
 use super::convert::{
     convert_kvs_with_drops, span_flags_32bit, system_time_to_nanos, with_tlv_refs,
 };
+use super::{ProviderInner, log_ring_write_error};
 use crate::with_tl_leases;
 use opentelemetry::trace::{
     Link as OtelLink, Span as OtelSpan, SpanBuilder, SpanContext as OtelSpanContext, SpanId,
     SpanKind as OtelSpanKind, Status as OtelStatus, TraceContextExt, TraceFlags, TraceId,
     TraceState, Tracer as OtelTracer, TracerProvider as OtelTracerProvider,
 };
-use opentelemetry::{Context, InstrumentationScope, KeyValue};
+use opentelemetry::{Context, InstrumentationScope, KeyValue, otel_warn};
 use otlp_mmap_core::codec01::{
     LinkRecordWrite, SpanEventBodyWrite, SpanEventWrite, encode_span_event,
 };
@@ -159,7 +159,7 @@ impl OtelTracer for OtlpMmapTracer {
         let max_len = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
         let mut buf = vec![0u8; max_len];
         with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
-            if let Ok(len) = encode_span_event(
+            match encode_span_event(
                 &mut buf,
                 &SpanEventWrite {
                     scope_ref: self.scope_ref,
@@ -177,7 +177,21 @@ impl OtelTracer for OtlpMmapTracer {
                     },
                 },
             ) {
-                let _ = self.inner.write_trace_frame(&buf[..len]);
+                Ok(len) => {
+                    if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                        log_ring_write_error("traces", err, &self.inner.write_err_limiter);
+                    }
+                }
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Traces.EncodeFailed",
+                            event = "start_span",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                }
             }
         });
 
@@ -231,7 +245,7 @@ impl OtlpMmapSpan {
         let sid = self.span_context.span_id().to_bytes();
 
         with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
-            if let Ok(len) = encode_span_event(
+            match encode_span_event(
                 &mut buf,
                 &SpanEventWrite {
                     scope_ref: self.scope_ref,
@@ -245,7 +259,21 @@ impl OtlpMmapSpan {
                     },
                 },
             ) {
-                let _ = self.inner.write_trace_frame(&buf[..len]);
+                Ok(len) => {
+                    if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                        log_ring_write_error("traces", err, &self.inner.write_err_limiter);
+                    }
+                }
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Traces.EncodeFailed",
+                            event = "add_event",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                }
             }
         });
     }
@@ -275,7 +303,7 @@ impl OtlpMmapSpan {
                 trace_state: ts_str.as_str(),
                 attrs: tlv_refs,
             }];
-            if let Ok(len) = encode_span_event(
+            match encode_span_event(
                 &mut buf,
                 &SpanEventWrite {
                     scope_ref: self.scope_ref,
@@ -285,7 +313,21 @@ impl OtlpMmapSpan {
                     body: SpanEventBodyWrite::AddLink { links: &links },
                 },
             ) {
-                let _ = self.inner.write_trace_frame(&buf[..len]);
+                Ok(len) => {
+                    if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                        log_ring_write_error("traces", err, &self.inner.write_err_limiter);
+                    }
+                }
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Traces.EncodeFailed",
+                            event = "add_link",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                }
             }
         });
     }
@@ -349,7 +391,7 @@ impl OtelSpan for OtlpMmapSpan {
         let sid = self.span_context.span_id().to_bytes();
 
         with_tlv_refs(&owned_attrs, None, |tlv_refs, _| {
-            if let Ok(len) = encode_span_event(
+            match encode_span_event(
                 &mut buf,
                 &SpanEventWrite {
                     scope_ref: self.scope_ref,
@@ -362,7 +404,21 @@ impl OtelSpan for OtlpMmapSpan {
                     },
                 },
             ) {
-                let _ = self.inner.write_trace_frame(&buf[..len]);
+                Ok(len) => {
+                    if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                        log_ring_write_error("traces", err, &self.inner.write_err_limiter);
+                    }
+                }
+                Err(err) => {
+                    if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Traces.EncodeFailed",
+                            event = "update_attributes",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                }
             }
         });
     }
@@ -401,7 +457,7 @@ impl OtelSpan for OtlpMmapSpan {
         } else {
             Some(wire_desc.as_str())
         };
-        if let Ok(len) = encode_span_event(
+        match encode_span_event(
             &mut buf,
             &SpanEventWrite {
                 scope_ref: self.scope_ref,
@@ -414,7 +470,21 @@ impl OtelSpan for OtlpMmapSpan {
                 },
             },
         ) {
-            let _ = self.inner.write_trace_frame(&buf[..len]);
+            Ok(len) => {
+                if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                    log_ring_write_error("traces", err, &self.inner.write_err_limiter);
+                }
+            }
+            Err(err) => {
+                if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                    otel_warn!(
+                        name: "OtlpMmap.Traces.EncodeFailed",
+                        event = "set_status",
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+            }
         }
     }
 
@@ -428,7 +498,7 @@ impl OtelSpan for OtlpMmapSpan {
         let new_name: Cow<'static, str> = new_name.into();
         let max_len = self.inner.writer.max_frame_size(SignalKind::Traces) as usize;
         let mut buf = vec![0u8; max_len];
-        if let Ok(len) = encode_span_event(
+        match encode_span_event(
             &mut buf,
             &SpanEventWrite {
                 scope_ref: self.scope_ref,
@@ -440,7 +510,21 @@ impl OtelSpan for OtlpMmapSpan {
                 },
             },
         ) {
-            let _ = self.inner.write_trace_frame(&buf[..len]);
+            Ok(len) => {
+                if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                    log_ring_write_error("traces", err, &self.inner.write_err_limiter);
+                }
+            }
+            Err(err) => {
+                if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                    otel_warn!(
+                        name: "OtlpMmap.Traces.EncodeFailed",
+                        event = "change_span_name",
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+            }
         }
     }
 
@@ -472,7 +556,7 @@ impl OtelSpan for OtlpMmapSpan {
         } else {
             Some(wire_desc.as_str())
         };
-        if let Ok(len) = encode_span_event(
+        match encode_span_event(
             &mut buf,
             &SpanEventWrite {
                 scope_ref: self.scope_ref,
@@ -486,7 +570,21 @@ impl OtelSpan for OtlpMmapSpan {
                 },
             },
         ) {
-            let _ = self.inner.write_trace_frame(&buf[..len]);
+            Ok(len) => {
+                if let Err(err) = self.inner.write_trace_frame(&buf[..len]) {
+                    log_ring_write_error("traces", err, &self.inner.write_err_limiter);
+                }
+            }
+            Err(err) => {
+                if let Some(suppressed) = self.inner.write_err_limiter.try_acquire() {
+                    otel_warn!(
+                        name: "OtlpMmap.Traces.EncodeFailed",
+                        event = "end_span",
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+            }
         }
     }
 }

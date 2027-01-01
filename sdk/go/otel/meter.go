@@ -2,10 +2,12 @@ package otel
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	otelapi "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/embedded"
@@ -31,6 +33,8 @@ type MeterProvider struct {
 	embedded.MeterProvider
 	provider *Provider
 
+	cbErrLimiter *errorRateLimiter
+
 	cbMu     sync.Mutex
 	nextCBID uint64
 	cbs      map[uint64]*callbackEntry
@@ -41,8 +45,9 @@ type MeterProvider struct {
 
 func newMeterProvider(p *Provider, observableInterval time.Duration) *MeterProvider {
 	mp := &MeterProvider{
-		provider: p,
-		cbs:      make(map[uint64]*callbackEntry),
+		provider:     p,
+		cbErrLimiter: newDefaultErrorRateLimiter(),
+		cbs:          make(map[uint64]*callbackEntry),
 	}
 	if observableInterval > 0 {
 		mp.stopCh = make(chan struct{})
@@ -101,11 +106,27 @@ func (mp *MeterProvider) registerCallback(fn metric.Callback, instruments ...met
 	return &callbackRegistration{mp: mp, id: id}, nil
 }
 
-func invokeCallbackSafely(ctx context.Context, fn metric.Callback, obs metric.Observer) {
+func (mp *MeterProvider) invokeCallbackSafely(ctx context.Context, fn metric.Callback, obs metric.Observer) {
 	defer func() {
-		_ = recover()
+		if r := recover(); r != nil {
+			if ok, sup := mp.cbErrLimiter.allow(); ok {
+				if sup > 0 {
+					otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback panic: %v (suppressed %d similar errors)", r, sup))
+				} else {
+					otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback panic: %v", r))
+				}
+			}
+		}
 	}()
-	_ = fn(ctx, obs)
+	if err := fn(ctx, obs); err != nil {
+		if ok, sup := mp.cbErrLimiter.allow(); ok {
+			if sup > 0 {
+				otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback error: %w (suppressed %d similar errors)", err, sup))
+			} else {
+				otelapi.Handle(fmt.Errorf("otlp-mmap: async metric callback error: %w", err))
+			}
+		}
+	}
 }
 
 func (mp *MeterProvider) collectCallbacks(ctx context.Context) {
@@ -131,7 +152,7 @@ func (mp *MeterProvider) collectCallbacks(ctx context.Context) {
 			provider: mp.provider,
 			allowed:  e.instruments,
 		}
-		invokeCallbackSafely(ctx, e.fn, obs)
+		mp.invokeCallbackSafely(ctx, e.fn, obs)
 	}
 }
 
@@ -231,7 +252,9 @@ func (p *Provider) recordInt64(ctx context.Context, metricRef uint32, val int64,
 			meas.SpanContext = spanContextToWire(sc)
 		}
 	}
-	_ = p.writer.WriteMeasurement(meas)
+	if err := p.writer.WriteMeasurement(meas); err != nil {
+		p.handleWriteError(err)
+	}
 }
 
 func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val float64, set attribute.Set) {
@@ -262,7 +285,9 @@ func (p *Provider) recordFloat64(ctx context.Context, metricRef uint32, val floa
 			meas.SpanContext = spanContextToWire(sc)
 		}
 	}
-	_ = p.writer.WriteMeasurement(meas)
+	if err := p.writer.WriteMeasurement(meas); err != nil {
+		p.handleWriteError(err)
+	}
 }
 
 // --- Synchronous Instruments ---

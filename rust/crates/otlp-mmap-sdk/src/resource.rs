@@ -10,7 +10,7 @@
 //! 5. Explicit programmatic `resource_attributes` (highest precedence)
 
 use crate::AttrValue;
-use opentelemetry::KeyValue;
+use opentelemetry::{KeyValue, otel_warn};
 
 /// Canonical `telemetry.sdk.name` value emitted by `otlp-mmap` SDKs.
 pub const TELEMETRY_SDK_NAME: &str = "otlp-mmap";
@@ -87,20 +87,45 @@ pub(crate) fn parse_otel_resource_attributes(raw: &str) -> Vec<(String, String)>
             continue;
         }
         let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            otel_warn!(
+                name: "OtlpMmap.Resource.MalformedAttribute",
+                reason = "missing '='",
+                entry = trimmed
+            );
             continue;
         };
         let raw_key = raw_key.trim();
         if raw_key.is_empty() {
+            otel_warn!(
+                name: "OtlpMmap.Resource.MalformedAttribute",
+                reason = "empty key",
+                entry = trimmed
+            );
             continue;
         }
         let raw_val = raw_val.trim();
         let Some(key) = percent_decode(raw_key) else {
+            otel_warn!(
+                name: "OtlpMmap.Resource.MalformedAttribute",
+                reason = "invalid key percent-encoding",
+                entry = trimmed
+            );
             continue;
         };
         if key.is_empty() {
+            otel_warn!(
+                name: "OtlpMmap.Resource.MalformedAttribute",
+                reason = "empty decoded key",
+                entry = trimmed
+            );
             continue;
         }
         let Some(val) = percent_decode(raw_val) else {
+            otel_warn!(
+                name: "OtlpMmap.Resource.MalformedAttribute",
+                reason = "invalid value percent-encoding",
+                entry = trimmed
+            );
             continue;
         };
         if let Some(existing) = out.iter_mut().find(|(k, _)| k == &key) {

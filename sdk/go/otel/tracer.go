@@ -182,7 +182,9 @@ func (t *tracer) Start(ctx context.Context, spanName string, opts ...trace.SpanS
 		}
 		copy(ev.TraceID[:], traceID[:])
 		copy(ev.SpanID[:], spanID[:])
-		_ = t.tp.provider.writer.WriteSpanEvent(&ev)
+		if err := t.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
+			t.tp.provider.handleWriteError(err)
+		}
 
 		if links := cfg.Links(); len(links) > 0 {
 			s.emitLinks(links)
@@ -265,7 +267,9 @@ func (s *span) SetName(name string) {
 	sid := s.sc.SpanID()
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
-	_ = s.tracer.tp.provider.writer.WriteSpanEvent(&ev)
+	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
+		s.tracer.tp.provider.handleWriteError(err)
+	}
 }
 
 func (s *span) SetAttributes(kv ...attribute.KeyValue) {
@@ -297,7 +301,9 @@ func (s *span) SetAttributes(kv ...attribute.KeyValue) {
 	sid := s.sc.SpanID()
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
-	_ = s.tracer.tp.provider.writer.WriteSpanEvent(&ev)
+	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
+		s.tracer.tp.provider.handleWriteError(err)
+	}
 }
 
 func (s *span) SetStatus(code codes.Code, description string) {
@@ -339,7 +345,9 @@ func (s *span) SetStatus(code codes.Code, description string) {
 	sid := s.sc.SpanID()
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
-	_ = s.tracer.tp.provider.writer.WriteSpanEvent(&ev)
+	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
+		s.tracer.tp.provider.handleWriteError(err)
+	}
 }
 
 func (s *span) AddEvent(name string, options ...trace.EventOption) {
@@ -375,7 +383,9 @@ func (s *span) AddEvent(name string, options ...trace.EventOption) {
 	sid := s.sc.SpanID()
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
-	_ = s.tracer.tp.provider.writer.WriteSpanEvent(&ev)
+	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
+		s.tracer.tp.provider.handleWriteError(err)
+	}
 }
 
 func (s *span) RecordError(err error, options ...trace.EventOption) {
@@ -453,7 +463,9 @@ func (s *span) emitLinks(links []trace.Link) {
 	sid := s.sc.SpanID()
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
-	_ = s.tracer.tp.provider.writer.WriteSpanEvent(&ev)
+	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
+		s.tracer.tp.provider.handleWriteError(err)
+	}
 }
 
 func (s *span) End(options ...trace.SpanEndOption) {
@@ -489,5 +501,7 @@ func (s *span) End(options ...trace.SpanEndOption) {
 	sid := s.sc.SpanID()
 	copy(ev.TraceID[:], tid[:])
 	copy(ev.SpanID[:], sid[:])
-	_ = s.tracer.tp.provider.writer.WriteSpanEvent(&ev)
+	if err := s.tracer.tp.provider.writer.WriteSpanEvent(&ev); err != nil {
+		s.tracer.tp.provider.handleWriteError(err)
+	}
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Mapping
 
 from otlp_mmap_sdk import gunicorn
@@ -43,6 +44,8 @@ from otlp_mmap_sdk.resource import (
     sdk_version,
 )
 from otlp_mmap_sdk.trace import MmapSpan, MmapTracer, MmapTracerProvider
+
+logger = logging.getLogger(__name__)
 
 
 class OtlpMmapSdk:
@@ -122,18 +125,19 @@ class OtlpMmapSdk:
             self.client.flush()
             return True
         except Exception:
+            logger.exception("Failed to force-flush OtlpMmapSdk")
             return False
 
     def shutdown(self) -> None:
         try:
             self.meter_provider.shutdown()
         except Exception:
-            pass
+            logger.exception("Failed to shut down MmapMeterProvider during SDK shutdown")
         finally:
             try:
                 self.client.shutdown()
             except Exception:
-                pass
+                logger.exception("Failed to shut down OtlpMmapClient during SDK shutdown")
 
     def __enter__(self) -> OtlpMmapSdk:
         return self

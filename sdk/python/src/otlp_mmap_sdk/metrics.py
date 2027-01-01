@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
@@ -25,6 +26,7 @@ from opentelemetry.metrics import (
 )
 from opentelemetry.util import types as otel_types
 
+from otlp_mmap_sdk._ratelimit import RateLimitedLogger
 from otlp_mmap_sdk.client import OtlpMmapClient, _canonical_attr_key
 
 _MAX_CACHED_METERS = 4096
@@ -32,6 +34,8 @@ _MAX_CACHED_INSTRUMENTS = 4096
 _MAX_ASYNC_INSTRUMENTS = 4096
 _MAX_CALLBACKS_PER_INSTRUMENT = 64
 _MAX_TRACKED_ASYNC_SERIES = 4096
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HISTOGRAM_BOUNDARIES: tuple[float, ...] = (
     0.0,
@@ -84,6 +88,7 @@ def _normalize_callbacks(
     try:
         return list(callbacks)
     except Exception:
+        logger.warning("Ignoring invalid observable callbacks argument", exc_info=True)
         return []
 
 
@@ -107,6 +112,7 @@ class _BoundMetricBase:
         "_register_kwargs",
         "_writer_epoch",
         "_ref_lock",
+        "_err_log",
     )
 
     def __init__(
@@ -125,10 +131,15 @@ class _BoundMetricBase:
         )
         self._writer_epoch = client.writer_epoch
         self._ref_lock = threading.Lock()
+        self._err_log = (
+            meter._write_err_log if meter is not None else RateLimitedLogger(logger)
+        )
         client._register_fork_listener(self)
 
     def _on_after_fork_in_child(self) -> None:
         self._ref_lock = threading.Lock()
+        if self._meter is None:
+            self._err_log.reset_lock_after_fork()
 
     def _resolve_metric_ref(self) -> int:
         client = self._client
@@ -209,6 +220,7 @@ class _BoundMetricBase:
                 span_context=span_ctx,
             )
         except Exception:
+            self._err_log.exception("Failed to record metric measurement")
             self._client.record_sdk_drop(1)
 
     def bind(self, attributes: Mapping[str, Any]) -> int:
@@ -216,6 +228,7 @@ class _BoundMetricBase:
         try:
             return self._client.intern_attribute_set(attributes)
         except Exception:
+            self._err_log.exception("Failed to bind metric attribute set")
             self._client.record_sdk_drop(1)
             return 0
 
@@ -263,6 +276,7 @@ class MmapCounter(_BoundMetricBase, Counter):
             else:
                 self._client.writer.record_int(metric_ref, int(amount), ref)
         except Exception:
+            self._err_log.exception("Failed to record bound metric measurement")
             self._client.record_sdk_drop(1)
 
 
@@ -308,6 +322,7 @@ class MmapUpDownCounter(_BoundMetricBase, UpDownCounter):
             else:
                 self._client.writer.record_int(metric_ref, int(amount), ref)
         except Exception:
+            self._err_log.exception("Failed to record bound metric measurement")
             self._client.record_sdk_drop(1)
 
 
@@ -350,6 +365,7 @@ class MmapHistogram(_BoundMetricBase, Histogram):
             ref = self._client.resolve_bound_attr_set_ref(attr_set_ref)
             self._client.writer.record_float(metric_ref, float(amount), ref)
         except Exception:
+            self._err_log.exception("Failed to record bound histogram measurement")
             self._client.record_sdk_drop(1)
 
 
@@ -395,11 +411,19 @@ class MmapGauge(_BoundMetricBase, _Gauge):
             else:
                 self._client.writer.record_int(metric_ref, int(amount), ref)
         except Exception:
+            self._err_log.exception("Failed to record bound metric measurement")
             self._client.record_sdk_drop(1)
 
 
 class _AsyncInstrumentMixin(_BoundMetricBase):
-    __slots__ = ("_callbacks", "_cb_lock", "_is_sum", "_monotonic", "_last_values")
+    __slots__ = (
+        "_callbacks",
+        "_cb_lock",
+        "_cb_err_log",
+        "_is_sum",
+        "_monotonic",
+        "_last_values",
+    )
 
     def __init__(
         self,
@@ -417,6 +441,11 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
         )
         self._callbacks = _normalize_callbacks(callbacks)[:_MAX_CALLBACKS_PER_INSTRUMENT]
         self._cb_lock = threading.Lock()
+        self._cb_err_log = (
+            meter._provider._callback_err_log
+            if meter is not None
+            else RateLimitedLogger(logger)
+        )
         self._is_sum = is_sum
         self._monotonic = monotonic
         self._last_values: dict[Any, int | float] = {}
@@ -424,6 +453,8 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
     def _on_after_fork_in_child(self) -> None:
         super()._on_after_fork_in_child()
         self._cb_lock = threading.Lock()
+        if self._meter is None:
+            self._cb_err_log.reset_lock_after_fork()
         self._last_values.clear()
 
     def add_callbacks(self, callbacks: Sequence[CallbackT] | CallbackT | None) -> None:
@@ -512,8 +543,15 @@ class _AsyncInstrumentMixin(_BoundMetricBase):
                             capture_ambient_context=False,
                         )
                     except Exception:
+                        self._cb_err_log.exception(
+                            "Failed to process observation from async metric callback %r",
+                            cb,
+                        )
                         self._client.record_sdk_drop(1)
             except Exception:
+                self._cb_err_log.exception(
+                    "Exception in asynchronous metric callback %r", cb
+                )
                 self._client.record_sdk_drop(1)
 
 
@@ -639,6 +677,7 @@ class MmapMeter(Meter):
         self._max_cached_instruments = max(0, max_cached_instruments)
         self._instruments: dict[tuple[str, str, str, str], Any] = {}
         self._instruments_lock = threading.Lock()
+        self._write_err_log = provider._write_err_log
         client._register_fork_listener(self)
 
     def _on_after_fork_in_child(self) -> None:
@@ -675,6 +714,9 @@ class MmapMeter(Meter):
         try:
             return self._client.writer.register_metric(scope_ref, **kwargs)
         except Exception:
+            self._write_err_log.exception(
+                "Failed to register metric %r", kwargs.get("name")
+            )
             self._client.record_sdk_drop(1)
             return 0
 
@@ -1007,6 +1049,8 @@ class MmapMeterProvider(MeterProvider):
         self._meters: dict[tuple[str, str, str, Any], MmapMeter] = {}
         self._async_instruments: list[_AsyncInstrumentMixin] = []
         self._lock = threading.Lock()
+        self._write_err_log = RateLimitedLogger(logger)
+        self._callback_err_log = RateLimitedLogger(logger)
         self._stop_event = threading.Event()
         self._collect_thread: threading.Thread | None = None
         client._register_fork_listener(self)
@@ -1031,6 +1075,8 @@ class MmapMeterProvider(MeterProvider):
 
     def _on_after_fork_in_child(self) -> None:
         self._lock = threading.Lock()
+        self._write_err_log.reset_lock_after_fork()
+        self._callback_err_log.reset_lock_after_fork()
         self._stop_event = threading.Event()
         self._collect_thread = None
 
@@ -1051,6 +1097,9 @@ class MmapMeterProvider(MeterProvider):
                 self.collect()
                 self._client.flush()
             except Exception:
+                self._callback_err_log.exception(
+                    "Periodic async metric collection failed"
+                )
                 self._client.record_sdk_drop(1)
 
     def _register_async(self, instrument: _AsyncInstrumentMixin) -> None:
@@ -1147,8 +1196,14 @@ class MmapMeterProvider(MeterProvider):
                 try:
                     inst.collect(options)
                 except Exception:
+                    self._callback_err_log.exception(
+                        "Failed to collect asynchronous metric instrument"
+                    )
                     self._client.record_sdk_drop(1)
         except Exception:
+            self._callback_err_log.exception(
+                "Failed to run asynchronous metric collection pass"
+            )
             self._client.record_sdk_drop(1)
 
     def force_flush(self, timeout_millis: float = 30000) -> bool:
@@ -1159,6 +1214,7 @@ class MmapMeterProvider(MeterProvider):
             self._client.flush()
             return True
         except Exception:
+            self._write_err_log.exception("Failed to force-flush MmapMeterProvider")
             return False
 
     def shutdown(self, timeout_millis: float = 30000) -> None:
@@ -1177,11 +1233,12 @@ class MmapMeterProvider(MeterProvider):
                 )
                 self._collect_thread = None
         except Exception:
-            pass
+            logger.exception("Failed to join async metric collector thread during shutdown")
         try:
             if not self._client.is_shutdown:
                 self.collect(timeout_millis=timeout_millis)
         except Exception:
+            logger.exception("Final async metric collection failed during shutdown")
             self._client.record_sdk_drop(1)
         finally:
             try:
@@ -1190,4 +1247,4 @@ class MmapMeterProvider(MeterProvider):
                 else:
                     self._client.flush()
             except Exception:
-                pass
+                logger.exception("Failed to flush/close client during MeterProvider shutdown")

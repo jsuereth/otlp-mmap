@@ -17,13 +17,14 @@ pub use logger::{OtlpMmapLogRecord, OtlpMmapLogger, OtlpMmapLoggerProvider};
 pub use meter::OtlpMmapMeterProvider;
 pub use tracer::{OtlpMmapSpan, OtlpMmapTracer, OtlpMmapTracerProvider};
 
+use crate::ratelimit::ErrorRateLimiter;
 use crate::{MetricsBatchState, with_tl_leases};
 use ahash::AHashMap;
 use convert::{convert_kvs_with_drops, with_tlv_refs};
 use opentelemetry::logs::LoggerProvider as OtelLoggerProvider;
 use opentelemetry::metrics::MeterProvider as OtelMeterProvider;
 use opentelemetry::trace::TracerProvider as OtelTracerProvider;
-use opentelemetry::{InstrumentationScope, KeyValue};
+use opentelemetry::{InstrumentationScope, KeyValue, otel_debug, otel_error, otel_warn};
 use otlp_mmap_core::codec01::{MeasurementWrite, MetricValue, encode_measurement};
 use otlp_mmap_core::dict_codec::{AttributeSetEntry, EntityRefEntry, ResourceEntry, ScopeEntry};
 use otlp_mmap_core::error::{CoreError, RingWriteError};
@@ -224,6 +225,8 @@ impl OtlpMmapProviderBuilder {
             self.metrics_batch_rows,
         )));
         let callbacks: Arc<Mutex<Vec<AsyncCallback>>> = Arc::new(Mutex::new(Vec::new()));
+        let write_err_limiter = Arc::new(ErrorRateLimiter::with_defaults());
+        let callback_err_limiter = Arc::new(ErrorRateLimiter::with_defaults());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let spawn_bg = self.use_columnar_metrics || !self.observable_interval.is_zero();
@@ -231,6 +234,8 @@ impl OtlpMmapProviderBuilder {
             let w = Arc::clone(&writer);
             let mb = Arc::clone(&metrics_batch);
             let cbs = Arc::clone(&callbacks);
+            let wl = Arc::clone(&write_err_limiter);
+            let cl = Arc::clone(&callback_err_limiter);
             let sd = Arc::clone(&shutdown);
             let use_col = self.use_columnar_metrics;
             let obs_interval = self.observable_interval;
@@ -248,11 +253,11 @@ impl OtlpMmapProviderBuilder {
                         break;
                     }
                     if !obs_interval.is_zero() && last_obs.elapsed() >= obs_interval {
-                        run_callbacks_snapshot(&cbs);
+                        run_callbacks_snapshot(&cbs, &cl);
                         last_obs = Instant::now();
                     }
-                    if use_col {
-                        let _ = mb.lock().flush(&w);
+                    if use_col && let Err(err) = mb.lock().flush(&w, &wl) {
+                        log_ring_write_error("metrics", err, &wl);
                     }
                     heartbeat_ticks += 1;
                     if heartbeat_ticks >= 500 {
@@ -273,6 +278,8 @@ impl OtlpMmapProviderBuilder {
             attr_set_cache: Mutex::new(AHashMap::with_capacity(64)),
             scope_cache: Mutex::new(AHashMap::with_capacity(16)),
             callbacks,
+            write_err_limiter,
+            callback_err_limiter,
             shutdown,
             bg_thread: Mutex::new(bg_thread),
         });
@@ -283,7 +290,35 @@ impl OtlpMmapProviderBuilder {
 
 pub(crate) type AsyncCallback = Arc<dyn Fn() + Send + Sync>;
 
-fn run_callbacks_snapshot(callbacks: &Mutex<Vec<AsyncCallback>>) {
+/// Routes non-saturation ring write errors to OpenTelemetry's internal diagnostic hook
+/// with lock-free rate limiting, avoiding spam on normal ring saturation (`RingWriteError::Full`)
+/// or sustained hot-path error bursts.
+#[inline]
+pub(crate) fn log_ring_write_error(
+    signal: &'static str,
+    err: RingWriteError,
+    limiter: &ErrorRateLimiter,
+) {
+    match err {
+        RingWriteError::Full => {}
+        RingWriteError::MessageTooLarge {
+            frame_len,
+            max_frame_size,
+        } => {
+            if let Some(suppressed) = limiter.try_acquire() {
+                otel_warn!(
+                    name: "OtlpMmap.RingWrite.MessageTooLarge",
+                    signal = signal,
+                    frame_len = frame_len,
+                    max_frame_size = max_frame_size,
+                    suppressed_similar = suppressed
+                );
+            }
+        }
+    }
+}
+
+fn run_callbacks_snapshot(callbacks: &Mutex<Vec<AsyncCallback>>, limiter: &ErrorRateLimiter) {
     let snapshot: Vec<AsyncCallback> = {
         let guard = callbacks.lock();
         if guard.is_empty() {
@@ -292,9 +327,24 @@ fn run_callbacks_snapshot(callbacks: &Mutex<Vec<AsyncCallback>>) {
         guard.clone()
     };
     for cb in snapshot {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cb();
-        }));
+        })) && let Some(suppressed) = limiter.try_acquire()
+        {
+            let reason = if let Some(s) = payload.downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "non-string panic payload"
+            };
+            otel_error!(
+                name: "OtlpMmap.Meter.CallbackPanic",
+                message = "Async metric callback panicked during collection",
+                reason = reason,
+                suppressed_similar = suppressed
+            );
+        }
     }
 }
 
@@ -306,6 +356,8 @@ pub(crate) struct ProviderInner {
     attr_set_cache: Mutex<AHashMap<Vec<KeyValue>, u32>>,
     scope_cache: Mutex<AHashMap<InstrumentationScope, u32>>,
     callbacks: Arc<Mutex<Vec<AsyncCallback>>>,
+    pub(crate) write_err_limiter: Arc<ErrorRateLimiter>,
+    callback_err_limiter: Arc<ErrorRateLimiter>,
     shutdown: Arc<AtomicBool>,
     bg_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -333,7 +385,7 @@ impl ProviderInner {
         if self.is_closed() {
             return;
         }
-        run_callbacks_snapshot(&self.callbacks);
+        run_callbacks_snapshot(&self.callbacks, &self.callback_err_limiter);
     }
 
     pub(crate) fn flush_internal(&self) {
@@ -341,7 +393,13 @@ impl ProviderInner {
             return;
         }
         self.collect_callbacks();
-        let _ = self.metrics_batch.lock().flush(&self.writer);
+        if let Err(err) = self
+            .metrics_batch
+            .lock()
+            .flush(&self.writer, &self.write_err_limiter)
+        {
+            log_ring_write_error("metrics", err, &self.write_err_limiter);
+        }
         self.writer.notify_collector();
     }
 
@@ -349,13 +407,24 @@ impl ProviderInner {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(handle) = self.bg_thread.lock().take() {
-            let _ = handle.join();
+        if let Some(handle) = self.bg_thread.lock().take()
+            && handle.join().is_err()
+        {
+            otel_error!(
+                name: "OtlpMmap.Shutdown.BackgroundThreadPanicked",
+                message = "OTLP-MMAP background flush/observable thread panicked"
+            );
         }
         // Final async callback collection before draining (matches OTel SDK & Go SDK behavior).
-        run_callbacks_snapshot(&self.callbacks);
+        run_callbacks_snapshot(&self.callbacks, &self.callback_err_limiter);
         self.writer.mark_draining();
-        let _ = self.metrics_batch.lock().flush(&self.writer);
+        if let Err(err) = self
+            .metrics_batch
+            .lock()
+            .flush(&self.writer, &self.write_err_limiter)
+        {
+            log_ring_write_error("metrics", err, &self.write_err_limiter);
+        }
         self.writer.close();
     }
 
@@ -370,25 +439,75 @@ impl ProviderInner {
             }
         }
         let d = self.writer.dict();
-        let name_ref = d.intern_string(scope.name()).unwrap_or(0);
+        let name_ref = match d.intern_string(scope.name()) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(suppressed) = self.write_err_limiter.try_acquire() {
+                    otel_error!(
+                        name: "OtlpMmap.Scope.InternFailed",
+                        scope = scope.name(),
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+                0
+            }
+        };
         let version_ref = match scope.version() {
-            Some(v) if !v.is_empty() => d.intern_string(v).unwrap_or(0),
+            Some(v) if !v.is_empty() => match d.intern_string(v) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(suppressed) = self.write_err_limiter.try_acquire() {
+                        otel_error!(
+                            name: "OtlpMmap.Scope.InternFailed",
+                            scope = scope.name(),
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                    0
+                }
+            },
             _ => 0,
         };
         let schema_url_ref = match scope.schema_url() {
-            Some(u) if !u.is_empty() => d.intern_string(u).unwrap_or(0),
+            Some(u) if !u.is_empty() => match d.intern_string(u) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(suppressed) = self.write_err_limiter.try_acquire() {
+                        otel_error!(
+                            name: "OtlpMmap.Scope.InternFailed",
+                            scope = scope.name(),
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                    0
+                }
+            },
             _ => 0,
         };
         let (attributes, dropped_attributes_count) = convert_kvs_with_drops(d, scope.attributes());
-        let Ok(scope_ref) = d.write_scope(&ScopeEntry {
+        let scope_ref = match d.write_scope(&ScopeEntry {
             resource_ref: self.resource_ref,
             name_ref,
             version_ref,
             schema_url_ref,
             dropped_attributes_count,
             attributes,
-        }) else {
-            return 0;
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(suppressed) = self.write_err_limiter.try_acquire() {
+                    otel_error!(
+                        name: "OtlpMmap.Scope.WriteFailed",
+                        scope = scope.name(),
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+                return 0;
+            }
         };
         let mut cache = self.scope_cache.lock();
         if let Some(&existing) = cache.get(scope) {
@@ -415,11 +534,21 @@ impl ProviderInner {
         if dropped > 0 || owned_attrs.is_empty() {
             return None;
         }
-        let r = d
-            .write_attribute_set(&AttributeSetEntry {
-                attributes: owned_attrs,
-            })
-            .ok()?;
+        let r = match d.write_attribute_set(&AttributeSetEntry {
+            attributes: owned_attrs,
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(suppressed) = self.write_err_limiter.try_acquire() {
+                    otel_debug!(
+                        name: "OtlpMmap.Metrics.AttrSetInternFailed",
+                        error = err.to_string().as_str(),
+                        suppressed_similar = suppressed
+                    );
+                }
+                return None;
+            }
+        };
         let mut cache = self.attr_set_cache.lock();
         if let Some(&existing) = cache.get(canonical) {
             return Some(existing);
@@ -474,13 +603,17 @@ impl ProviderInner {
                     tlv_refs,
                 ) {
                     Ok(true) => {
-                        if batch.builder.len() >= batch.batch_rows {
-                            let _ = batch.flush(&self.writer);
+                        if batch.builder.len() >= batch.batch_rows
+                            && let Err(err) = batch.flush(&self.writer, &self.write_err_limiter)
+                        {
+                            log_ring_write_error("metrics", err, &self.write_err_limiter);
                         }
                         return;
                     }
                     Ok(false) => {
-                        let _ = batch.flush(&self.writer);
+                        if let Err(err) = batch.flush(&self.writer, &self.write_err_limiter) {
+                            log_ring_write_error("metrics", err, &self.write_err_limiter);
+                        }
                         if batch
                             .builder
                             .try_push(
@@ -505,7 +638,7 @@ impl ProviderInner {
 
             let max_len = self.writer.max_frame_size(SignalKind::Metrics) as usize;
             let mut buf = vec![0u8; max_len];
-            if let Ok(len) = encode_measurement(
+            match encode_measurement(
                 &mut buf,
                 &MeasurementWrite {
                     metric_ref,
@@ -517,14 +650,27 @@ impl ProviderInner {
                     attrs: tlv_refs,
                 },
             ) {
-                let _ = with_tl_leases(&self.writer, |tl| {
-                    self.writer.write_hybrid(
-                        tl.metrics.as_mut(),
-                        SignalKind::Metrics,
-                        CodecId::CompactBinary,
-                        &buf[..len],
-                    )
-                });
+                Ok(len) => {
+                    if let Err(err) = with_tl_leases(&self.writer, |tl| {
+                        self.writer.write_hybrid(
+                            tl.metrics.as_mut(),
+                            SignalKind::Metrics,
+                            CodecId::CompactBinary,
+                            &buf[..len],
+                        )
+                    }) {
+                        log_ring_write_error("metrics", err, &self.write_err_limiter);
+                    }
+                }
+                Err(err) => {
+                    if let Some(suppressed) = self.write_err_limiter.try_acquire() {
+                        otel_warn!(
+                            name: "OtlpMmap.Metrics.EncodeFailed",
+                            error = err.to_string().as_str(),
+                            suppressed_similar = suppressed
+                        );
+                    }
+                }
             }
         });
     }

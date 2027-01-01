@@ -90,6 +90,8 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 		if ref, err := dict.InternString(eventName); err == nil && ref != 0 {
 			ev.HasEventName = true
 			ev.EventNameRef = ref
+		} else if err != nil {
+			l.provider.handleWriteError(err)
 		}
 	}
 
@@ -112,6 +114,8 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 		if wireBody, err := convertValue(dict, body, 0); err == nil {
 			ev.HasBody = true
 			ev.Body = wireBody
+		} else {
+			l.provider.handleWriteError(err)
 		}
 	}
 
@@ -139,5 +143,7 @@ func (l *logger) Emit(ctx context.Context, record log.Record) {
 	if l.provider.closed.Load() {
 		return
 	}
-	_ = l.provider.writer.WriteLogEvent(&ev)
+	if err := l.provider.writer.WriteLogEvent(&ev); err != nil {
+		l.provider.handleWriteError(err)
+	}
 }

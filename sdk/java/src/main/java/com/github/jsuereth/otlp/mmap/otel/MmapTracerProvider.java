@@ -16,6 +16,7 @@ import io.opentelemetry.context.Context;
 import com.github.jsuereth.otlp.mmap.transport.DictionaryStore;
 import com.github.jsuereth.otlp.mmap.transport.MmapConfig;
 import com.github.jsuereth.otlp.mmap.transport.MmapFile;
+import com.github.jsuereth.otlp.mmap.transport.RateLimitedLogger;
 import com.github.jsuereth.otlp.mmap.wire.AnyValue;
 import com.github.jsuereth.otlp.mmap.wire.Codec01;
 import com.github.jsuereth.otlp.mmap.wire.DictionaryCodec;
@@ -36,11 +37,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Logger;
 
 /**
  * OpenTelemetry {@link TracerProvider} backed by OTLP-MMAP v2 crash-immediate Codec {@code 0x01} SpanEvents.
  */
 public final class MmapTracerProvider implements TracerProvider {
+
+    private static final Logger LOG = Logger.getLogger(MmapTracerProvider.class.getName());
+    private final RateLimitedLogger writeErrLog = new RateLimitedLogger(LOG);
 
     public static final int MAX_SCOPES = 4_096;
 
@@ -138,6 +143,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 }
                 return created;
             } catch (WireException | IllegalStateException e) {
+                if (!mmapFile.isClosed()) {
+                    writeErrLog.logWarning("Failed to register tracer scope " + name, e);
+                }
                 mmapFile.tracesLane().recordDrop(0);
                 return TracerProvider.noop().get(name);
             }
@@ -419,6 +427,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 }
                 return startSpanGeneral(p);
             } catch (WireException | IllegalStateException e) {
+                if (!p.mmapFile.isClosed()) {
+                    p.writeErrLog.logWarning("Failed to start span", e);
+                }
                 p.mmapFile.tracesLane().recordDrop(0);
                 return Span.getInvalid();
             } finally {
@@ -733,6 +744,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 provider.mmapFile.tracesLane().writeUpdateSingleAttrFast(
                         scopeRef, traceIdHi, traceIdLo, spanId, keyRef, type, strVal, longVal);
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
         }
@@ -793,6 +807,9 @@ public final class MmapTracerProvider implements TracerProvider {
                         provider.emitSplitPendingAttributes(
                                 scopeRef, traceIdBytes(), spanIdBytes(), List.of(new PendingAttr(k, av)));
                     } catch (WireException | IllegalStateException e) {
+                        if (!provider.mmapFile.isClosed()) {
+                            provider.writeErrLog.logWarning("Failed to set span attribute", e);
+                        }
                         provider.mmapFile.tracesLane().recordDrop(0);
                     }
                 }
@@ -817,6 +834,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 });
                 provider.emitSplitPendingAttributes(scopeRef, traceIdBytes(), spanIdBytes(), pending);
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
             return this;
@@ -840,6 +860,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 }
                 provider.mmapFile.tracesLane().writeAddEventEmptyFast(scopeRef, traceIdHi, traceIdLo, spanId, tsNs, name);
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
             return this;
@@ -907,6 +930,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 provider.mmapFile.writeSpanEvent(
                         new Codec01.AddEvent(scopeRef, traceIdBytes(), spanIdBytes(), tsNs, dropped, name, fitted));
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
             return this;
@@ -955,6 +981,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 // Emit SetStatus immediately for crash durability
                 provider.mmapFile.tracesLane().writeSetStatusFast(scopeRef, traceIdHi, traceIdLo, spanId, 2, description);
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
             return this;
@@ -983,6 +1012,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 ab.put("exception.stacktrace", stack);
                 return addEvent("exception", ab.build());
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to record span exception", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
                 return this;
             }
@@ -1005,6 +1037,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 }
                 provider.mmapFile.tracesLane().writeChangeSpanNameFast(scopeRef, traceIdHi, traceIdLo, spanId, name);
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
             return this;
@@ -1030,6 +1065,9 @@ public final class MmapTracerProvider implements TracerProvider {
                         attributes);
                 provider.emitSplitPendingLinks(scopeRef, traceIdBytes(), spanIdBytes(), List.of(pl));
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
             return this;
@@ -1080,6 +1118,9 @@ public final class MmapTracerProvider implements TracerProvider {
                 provider.mmapFile.tracesLane().writeEndSpanFast(
                         scopeRef, traceIdHi, traceIdLo, spanId, endNs, st.code(), msg);
             } catch (WireException | IllegalStateException e) {
+                if (!provider.mmapFile.isClosed()) {
+                    provider.writeErrLog.logWarning("Failed to emit span event", e);
+                }
                 provider.mmapFile.tracesLane().recordDrop(0);
             }
         }
