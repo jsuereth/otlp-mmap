@@ -100,7 +100,7 @@ impl EnvLookup for HashMap<String, String> {
 
 /// Intermediate bounded YAML AST parsed by `serde-saphyr` BEFORE env substitution.
 ///
-/// Performing `${VAR:-default}` substitution strictly on `YamlNode::Str` leaves guarantees
+/// Performing `${VAR:-default}` substitution strictly on string leaves guarantees
 /// that untrusted environment variable values containing newlines or YAML syntax can NEVER
 /// inject new YAML keys or structure.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +113,101 @@ pub enum YamlNode {
     Str(String),
     Seq(Vec<YamlNode>),
     Map(Vec<(String, YamlNode)>),
+}
+
+/// Span-preserving AST deserialized directly from `serde-saphyr` so env substitution can
+/// distinguish plain (unquoted) YAML scalars from quoted/block/`!!str` scalars per
+/// OpenTelemetry Declarative Configuration `1.0`.
+enum RawYamlNode {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Str(String),
+    Seq(Vec<serde_saphyr::Spanned<RawYamlNode>>),
+    Map(Vec<(String, serde_saphyr::Spanned<RawYamlNode>)>),
+}
+
+impl<'de> Deserialize<'de> for RawYamlNode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawNodeVisitor;
+
+        impl<'de> Visitor<'de> for RawNodeVisitor {
+            type Value = RawYamlNode;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any valid YAML value")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<RawYamlNode, E> {
+                Ok(RawYamlNode::Null)
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<RawYamlNode, E> {
+                Ok(RawYamlNode::Null)
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<RawYamlNode, E> {
+                Ok(RawYamlNode::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<RawYamlNode, E> {
+                Ok(RawYamlNode::Int(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<RawYamlNode, E> {
+                Ok(RawYamlNode::UInt(v))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<RawYamlNode, E>
+            where
+                E: de::Error,
+            {
+                if !v.is_finite() {
+                    return Err(E::custom("non-finite floating-point value is not allowed"));
+                }
+                Ok(RawYamlNode::Float(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<RawYamlNode, E> {
+                Ok(RawYamlNode::Str(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<RawYamlNode, E> {
+                Ok(RawYamlNode::Str(v))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<RawYamlNode, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(elem) = seq.next_element::<serde_saphyr::Spanned<RawYamlNode>>()? {
+                    items.push(elem);
+                }
+                Ok(RawYamlNode::Seq(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<RawYamlNode, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some((k, v)) =
+                    map.next_entry::<String, serde_saphyr::Spanned<RawYamlNode>>()?
+                {
+                    entries.push((k, v));
+                }
+                Ok(RawYamlNode::Map(entries))
+            }
+        }
+
+        deserializer.deserialize_any(RawNodeVisitor)
+    }
 }
 
 impl<'de> Deserialize<'de> for YamlNode {
@@ -222,50 +317,93 @@ where
         non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::RejectAlways,
     };
 
-    let mut ast: YamlNode = serde_saphyr::from_str_with_options(yaml, options)
-        .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
+    let raw_ast: serde_saphyr::Spanned<RawYamlNode> =
+        serde_saphyr::from_str_with_options(yaml, options)
+            .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
 
     let mut total_bytes = 0usize;
-    substitute_node(&mut ast, env, &mut total_bytes, 0)?;
+    let ast = substitute_raw_node(raw_ast, yaml, env, &mut total_bytes, 0)?;
 
     T::deserialize(YamlNodeDeserializer(ast))
         .map_err(|e| anyhow::anyhow!("configuration schema error: {e}"))
 }
 
-fn substitute_node<E: EnvLookup>(
-    node: &mut YamlNode,
+/// Returns `true` if the YAML scalar defined at `loc` was written in plain (unquoted) style
+/// without an explicit `!!str` tag, so post-substitution YAML 1.2 scalar typing applies.
+fn is_plain_unquoted_scalar(yaml: &str, loc: &serde_saphyr::Location) -> bool {
+    let Some(offset) = loc
+        .span()
+        .byte_offset()
+        .and_then(|o| usize::try_from(o).ok())
+    else {
+        return true;
+    };
+    let bytes = yaml.as_bytes();
+    if offset >= bytes.len() {
+        return true;
+    }
+    if matches!(bytes[offset], b'"' | b'\'' | b'|' | b'>') {
+        return false;
+    }
+    if yaml.is_char_boundary(offset) {
+        let rest = &yaml[offset..];
+        if rest.starts_with("!!str") || rest.starts_with("!<tag:yaml.org,2002:str>") {
+            return false;
+        }
+        let line_start = yaml[..offset].rfind('\n').map_or(0, |p| p + 1);
+        let prefix = yaml[line_start..offset].trim_end();
+        if prefix.ends_with("!!str") || prefix.ends_with("!<tag:yaml.org,2002:str>") {
+            return false;
+        }
+    }
+    true
+}
+
+fn substitute_raw_node<E: EnvLookup>(
+    node: serde_saphyr::Spanned<RawYamlNode>,
+    yaml: &str,
     env: &E,
     total_bytes: &mut usize,
     depth: usize,
-) -> Result<()> {
+) -> Result<YamlNode> {
     if depth > MAX_YAML_DEPTH {
         bail!("YAML nesting depth exceeds maximum allowed {MAX_YAML_DEPTH}");
     }
-    match node {
-        YamlNode::Str(s) => {
-            if let Some(replaced) = substitute_scalar(s, env, total_bytes)? {
-                *node = replaced;
-            }
+    let defined = node.defined;
+    match node.value {
+        RawYamlNode::Null => Ok(YamlNode::Null),
+        RawYamlNode::Bool(b) => Ok(YamlNode::Bool(b)),
+        RawYamlNode::Int(i) => Ok(YamlNode::Int(i)),
+        RawYamlNode::UInt(u) => Ok(YamlNode::UInt(u)),
+        RawYamlNode::Float(f) => Ok(YamlNode::Float(f)),
+        RawYamlNode::Str(s) => {
+            let is_plain = is_plain_unquoted_scalar(yaml, &defined);
+            substitute_scalar(s, is_plain, env, total_bytes)
         }
-        YamlNode::Seq(items) => {
+        RawYamlNode::Seq(items) => {
+            let mut out = Vec::with_capacity(items.len());
             for item in items {
-                substitute_node(item, env, total_bytes, depth + 1)?;
+                out.push(substitute_raw_node(
+                    item,
+                    yaml,
+                    env,
+                    total_bytes,
+                    depth + 1,
+                )?);
             }
+            Ok(YamlNode::Seq(out))
         }
-        YamlNode::Map(entries) => {
+        RawYamlNode::Map(entries) => {
             // Per OpenTelemetry Declarative Configuration spec, env substitution applies
             // strictly to scalar values, never mapping keys.
-            for (_, v) in entries {
-                substitute_node(v, env, total_bytes, depth + 1)?;
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let sv = substitute_raw_node(v, yaml, env, total_bytes, depth + 1)?;
+                out.push((k, sv));
             }
+            Ok(YamlNode::Map(out))
         }
-        YamlNode::Null
-        | YamlNode::Bool(_)
-        | YamlNode::Int(_)
-        | YamlNode::UInt(_)
-        | YamlNode::Float(_) => {}
     }
-    Ok(())
 }
 
 /// Validates `[A-Za-z_][A-Za-z0-9_]*` per OTel Declarative Configuration ABNF.
@@ -281,40 +419,63 @@ fn is_valid_env_name(name: &str) -> bool {
 }
 
 /// Single-pass, non-recursive `${VAR}`, `${env:VAR}`, `${VAR:-default}`, `${env:VAR:-default}`
-/// substitution supporting `$$` literal dollar escaping.
+/// substitution per OpenTelemetry Declarative Configuration `1.0`.
 ///
-/// Returns `Ok(None)` if the string contains no `$` syntax (zero allocation fast path).
+/// Scans left-to-right identifying `$$` escape sequences BEFORE matching `${...}` references
+/// so nested escapes (e.g. `${UNSET:-$${UNSET}}`, `$${VAR}`, `$$${VAR}`) resolve cleanly,
+/// and applies YAML 1.2 Core Schema scalar typing to plain (unquoted) substituted values.
 fn substitute_scalar<E: EnvLookup>(
-    input: &str,
+    input: String,
+    is_plain_unquoted: bool,
     env: &E,
     total_bytes: &mut usize,
-) -> Result<Option<YamlNode>> {
+) -> Result<YamlNode> {
     if !input.contains('$') {
-        return Ok(None);
+        return Ok(YamlNode::Str(input));
     }
 
     let bytes = input.as_bytes();
-    let mut i = 0usize;
     let mut out = String::with_capacity(input.len());
-    let mut expr_count = 0usize;
-    let mut literal_len = 0usize;
-    let mut whole_expr_was_unset_without_default = false;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
 
     while i < bytes.len() {
-        if bytes[i] == b'$' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
-                out.push('$');
-                literal_len += 1;
-                i += 2;
-                continue;
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+            substitute_segment(&input[seg_start..i], env, total_bytes, &mut out)?;
+            if out.len().saturating_add(1) > MAX_SUBSTITUTED_SCALAR_BYTES {
+                bail!(
+                    "substituted scalar exceeds maximum allowed {MAX_SUBSTITUTED_SCALAR_BYTES} bytes"
+                );
             }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                let start = i + 2;
-                let Some(rel_end) = input[start..].find('}') else {
-                    bail!("unterminated environment substitution in scalar: '{input}'");
-                };
-                let expr = &input[start..start + rel_end];
-                expr_count += 1;
+            out.push('$');
+            i += 2;
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    substitute_segment(&input[seg_start..], env, total_bytes, &mut out)?;
+
+    if is_plain_unquoted {
+        parse_yaml12_scalar(out)
+    } else {
+        Ok(YamlNode::Str(out))
+    }
+}
+
+fn substitute_segment<E: EnvLookup>(
+    seg: &str,
+    env: &E,
+    total_bytes: &mut usize,
+    out: &mut String,
+) -> Result<()> {
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            if let Some(rel_end) = seg[start..].find('}') {
+                let expr = &seg[start..start + rel_end];
 
                 // Split optional `:-default`
                 let (lhs, default_val) = match expr.find(":-") {
@@ -356,46 +517,139 @@ fn substitute_scalar<E: EnvLookup>(
                     _ => default_val.map(str::to_owned),
                 };
 
-                match resolved {
-                    Some(val) => {
-                        if out.len().saturating_add(val.len()) > MAX_SUBSTITUTED_SCALAR_BYTES {
-                            bail!(
-                                "substituted scalar exceeds maximum allowed {} bytes",
-                                MAX_SUBSTITUTED_SCALAR_BYTES
-                            );
-                        }
-                        *total_bytes = total_bytes.saturating_add(val.len());
-                        if *total_bytes > MAX_TOTAL_SUBSTITUTED_BYTES {
-                            bail!(
-                                "cumulative environment substitution exceeds maximum allowed {} bytes",
-                                MAX_TOTAL_SUBSTITUTED_BYTES
-                            );
-                        }
-                        out.push_str(&val);
+                if let Some(val) = resolved {
+                    if out.len().saturating_add(val.len()) > MAX_SUBSTITUTED_SCALAR_BYTES {
+                        bail!(
+                            "substituted scalar exceeds maximum allowed {MAX_SUBSTITUTED_SCALAR_BYTES} bytes"
+                        );
                     }
-                    None => {
-                        if expr_count == 1 && literal_len == 0 && start + rel_end + 1 == bytes.len()
-                        {
-                            whole_expr_was_unset_without_default = true;
-                        }
+                    *total_bytes = total_bytes.saturating_add(val.len());
+                    if *total_bytes > MAX_TOTAL_SUBSTITUTED_BYTES {
+                        bail!(
+                            "cumulative environment substitution exceeds maximum allowed {MAX_TOTAL_SUBSTITUTED_BYTES} bytes"
+                        );
                     }
+                    out.push_str(&val);
                 }
 
                 i = start + rel_end + 1;
                 continue;
             }
         }
-        let ch = input[i..].chars().next().expect("valid UTF-8");
+        let ch = seg[i..].chars().next().expect("valid UTF-8");
+        if out.len().saturating_add(ch.len_utf8()) > MAX_SUBSTITUTED_SCALAR_BYTES {
+            bail!(
+                "substituted scalar exceeds maximum allowed {MAX_SUBSTITUTED_SCALAR_BYTES} bytes"
+            );
+        }
         out.push(ch);
-        literal_len += ch.len_utf8();
         i += ch.len_utf8();
     }
+    Ok(())
+}
 
-    if whole_expr_was_unset_without_default {
-        Ok(Some(YamlNode::Null))
-    } else {
-        Ok(Some(YamlNode::Str(out)))
+/// Parses a YAML 1.2 Core Schema integer (`[-+]?[0-9]+`, `0x[0-9a-fA-F]+`, or `0o[0-7]+`)
+/// into a signed `i64`.
+pub(crate) fn parse_yaml12_i64(s: &str) -> Option<i64> {
+    if let Some(hex) = s.strip_prefix("0x") {
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return i64::from_str_radix(hex, 16).ok();
+        }
+        return None;
     }
+    if let Some(oct) = s.strip_prefix("0o") {
+        if !oct.is_empty() && oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return i64::from_str_radix(oct, 8).ok();
+        }
+        return None;
+    }
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse::<i64>().ok();
+    }
+    None
+}
+
+/// Parses a YAML 1.2 Core Schema non-negative integer (`+?[0-9]+`, `0x[0-9a-fA-F]+`,
+/// or `0o[0-7]+`) into an unsigned `u64`.
+pub(crate) fn parse_yaml12_u64(s: &str) -> Option<u64> {
+    if let Some(hex) = s.strip_prefix("0x") {
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u64::from_str_radix(hex, 16).ok();
+        }
+        return None;
+    }
+    if let Some(oct) = s.strip_prefix("0o") {
+        if !oct.is_empty() && oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return u64::from_str_radix(oct, 8).ok();
+        }
+        return None;
+    }
+    let digits = s.strip_prefix('+').unwrap_or(s);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return digits.parse::<u64>().ok();
+    }
+    None
+}
+
+/// Returns `true` if `s` matches YAML 1.2 Core Schema floating-point syntax
+/// `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?` (with either a decimal point
+/// or an exponent, since pure integers are handled separately).
+fn is_yaml12_float_syntax(s: &str) -> bool {
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    let (mantissa, has_exp) = match body.find(['e', 'E']) {
+        Some(pos) => {
+            let exp = &body[pos + 1..];
+            let exp_digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            (&body[..pos], true)
+        }
+        None => (body, false),
+    };
+    if let Some((int_part, frac_part)) = mantissa.split_once('.') {
+        (!int_part.is_empty() || !frac_part.is_empty())
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && frac_part.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        has_exp && !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+/// Applies YAML 1.2 Core Schema scalar tag resolution to a plain (unquoted) post-substitution
+/// value per OpenTelemetry Declarative Configuration `1.0`.
+fn parse_yaml12_scalar(out: String) -> Result<YamlNode> {
+    match out.as_str() {
+        "" | "~" | "null" | "Null" | "NULL" => return Ok(YamlNode::Null),
+        "true" | "True" | "TRUE" => return Ok(YamlNode::Bool(true)),
+        "false" | "False" | "FALSE" => return Ok(YamlNode::Bool(false)),
+        ".inf" | "+.inf" | "-.inf" | ".Inf" | "+.Inf" | "-.Inf" | ".INF" | "+.INF" | "-.INF"
+        | ".nan" | ".NaN" | ".NAN" => {
+            bail!("non-finite floating-point value '{out}' is not allowed");
+        }
+        _ => {}
+    }
+
+    if let Some(i) = parse_yaml12_i64(&out) {
+        return Ok(YamlNode::Int(i));
+    }
+    if let Some(u) = parse_yaml12_u64(&out) {
+        return Ok(YamlNode::UInt(u));
+    }
+    if is_yaml12_float_syntax(&out)
+        && let Ok(f) = out.parse::<f64>()
+    {
+        if !f.is_finite() {
+            bail!("non-finite floating-point value '{out}' is not allowed");
+        }
+        return Ok(YamlNode::Float(f));
+    }
+
+    Ok(YamlNode::Str(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -433,15 +687,13 @@ impl YamlNodeDeserializer {
     }
 
     fn parse_i64_str(s: &str) -> std::result::Result<i64, NodeDeError> {
-        s.trim()
-            .parse::<i64>()
-            .map_err(|_| NodeDeError(format!("expected signed integer, got '{s}'")))
+        parse_yaml12_i64(s.trim())
+            .ok_or_else(|| NodeDeError(format!("expected signed integer, got '{s}'")))
     }
 
     fn parse_u64_str(s: &str) -> std::result::Result<u64, NodeDeError> {
-        s.trim()
-            .parse::<u64>()
-            .map_err(|_| NodeDeError(format!("expected unsigned integer, got '{s}'")))
+        parse_yaml12_u64(s.trim())
+            .ok_or_else(|| NodeDeError(format!("expected unsigned integer, got '{s}'")))
     }
 
     fn parse_f64_str(s: &str) -> std::result::Result<f64, NodeDeError> {

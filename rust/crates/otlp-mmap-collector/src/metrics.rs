@@ -1349,6 +1349,20 @@ impl MetricTable {
             }
         }
         attrs.sort_by_key(|a| a.key_ref);
+        // Deduplicate duplicate keys in-place (last-write-wins, stable sort preserves write order)
+        // at cold AttributeSet load time so warm `attr_set_ref` hits stay 0-alloc.
+        let mut unique = 0usize;
+        for i in 0..attrs.len() {
+            if unique > 0 && attrs[unique - 1].key_ref == attrs[i].key_ref {
+                attrs.swap(unique - 1, i);
+            } else {
+                if unique != i {
+                    attrs.swap(unique, i);
+                }
+                unique += 1;
+            }
+        }
+        attrs.truncate(unique);
         let filtered_arc: Option<Arc<[OwnedTlvAttr]>> =
             (!filtered.is_empty()).then(|| Arc::from(filtered));
 
@@ -6438,6 +6452,154 @@ meter_provider:
                 .as_ref()
                 .and_then(|v| v.value.as_ref()),
             Some(&ProtoValue::StringValue(String::new()))
+        );
+    }
+
+    #[test]
+    fn attribute_set_duplicate_keys_dedup_last_write_wins_and_merge_with_inline() {
+        use otlp_mmap_core::codec01::{MeasurementWrite, decode_measurement, encode_measurement};
+        use otlp_mmap_core::dict_codec::{AttributeSetEntry, ResourceEntry, ScopeEntry};
+        use otlp_mmap_core::file::{MmapReader, MmapWriter};
+        use otlp_mmap_core::layout::FileConfig;
+        use otlp_mmap_core::tlv::{AnyValueRef, TlvAttrRef};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("aset_dedup.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let scope_name = d.intern_string("dedup.meter").unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: scope_name,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+        let m_name = d.intern_string("dedup.counter").unwrap();
+        let m_ref = d
+            .write_metric_ref(&MetricRefEntry {
+                scope_ref,
+                name_ref: m_name,
+                description_ref: 0,
+                unit_ref: 0,
+                start_time_unix_nano: 0,
+                temporality: Temporality::Cumulative,
+                aggregation: AggregationConfig::Sum { is_monotonic: true },
+                is_async: false,
+                allowed_attr_key_refs: vec![],
+                metadata_attrs: vec![],
+            })
+            .unwrap();
+        let k1 = d.intern_string("env").unwrap();
+        let k2 = d.intern_string("region").unwrap();
+
+        // AttributeSet with duplicate `env` key: last-write-wins => env="prod", region="us-east"
+        let aset_dup = d
+            .write_attribute_set(&AttributeSetEntry {
+                attributes: vec![
+                    OwnedTlvAttr {
+                        key_ref: k1 as u64,
+                        value: OwnedAnyValue::String("staging".into()),
+                    },
+                    OwnedTlvAttr {
+                        key_ref: k2 as u64,
+                        value: OwnedAnyValue::String("us-east".into()),
+                    },
+                    OwnedTlvAttr {
+                        key_ref: k1 as u64,
+                        value: OwnedAnyValue::String("prod".into()),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let mut storage = MetricStorage::new(1_000);
+
+        // 1. Record via duplicate-key AttributeSet (+10)
+        let mut buf = [0u8; 256];
+        let n1 = encode_measurement(
+            &mut buf,
+            &MeasurementWrite {
+                metric_ref: m_ref,
+                time_unix_nano: 2_000,
+                value: MetricValue::Int(10),
+                no_recorded_value: false,
+                attr_set_ref: Some(aset_dup),
+                span_context: None,
+                attrs: &[],
+            },
+        )
+        .unwrap();
+        storage.record_measurement_view(&decode_measurement(&buf[..n1]).unwrap(), dict);
+
+        // 2. Record via deduplicated inline attrs (+5) -> MUST merge into the exact same series!
+        let inline = [
+            TlvAttrRef::new(k2 as u64, AnyValueRef::String("us-east")),
+            TlvAttrRef::new(k1 as u64, AnyValueRef::String("ignored")),
+            TlvAttrRef::new(k1 as u64, AnyValueRef::String("prod")),
+        ];
+        let n2 = encode_measurement(
+            &mut buf,
+            &MeasurementWrite {
+                metric_ref: m_ref,
+                time_unix_nano: 3_000,
+                value: MetricValue::Int(5),
+                no_recorded_value: false,
+                attr_set_ref: None,
+                span_context: None,
+                attrs: &inline,
+            },
+        )
+        .unwrap();
+        storage.record_measurement_view(&decode_measurement(&buf[..n2]).unwrap(), dict);
+
+        assert_eq!(storage.series_count(), 1);
+        let exported = storage.export_otlp(dict, 4_000).unwrap();
+        let Data::Sum(sum) = extract_metric(&exported, "dedup.counter")
+            .data
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected Sum");
+        };
+        assert_eq!(sum.data_points.len(), 1);
+        assert_eq!(
+            sum.data_points[0].value,
+            Some(number_data_point::Value::AsInt(15))
+        );
+        assert_eq!(sum.data_points[0].attributes.len(), 2);
+        let attr_map: std::collections::HashMap<&str, Option<&ProtoValue>> = sum.data_points[0]
+            .attributes
+            .iter()
+            .map(|kv| {
+                (
+                    kv.key.as_str(),
+                    kv.value.as_ref().and_then(|v| v.value.as_ref()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attr_map.get("env"),
+            Some(&Some(&ProtoValue::StringValue("prod".into())))
+        );
+        assert_eq!(
+            attr_map.get("region"),
+            Some(&Some(&ProtoValue::StringValue("us-east".into())))
         );
     }
 }

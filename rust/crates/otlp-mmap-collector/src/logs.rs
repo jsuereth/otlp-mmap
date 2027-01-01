@@ -1,8 +1,9 @@
 #![deny(unsafe_code)]
 
 use crate::compact::{
-    CompactAnyValue, CompactAttr, CompactAttrVec, CompactLogRecord, CompactLogsBatch,
-    CompactResource, CompactResourceLogs, CompactScope, CompactScopeLogs, CompactStr,
+    AttributeValueLimits, CompactAnyValue, CompactLogRecord, CompactLogsBatch, CompactResource,
+    CompactResourceLogs, CompactScope, CompactScopeLogs, CompactStr,
+    collect_compact_attrs_dedup_capped,
 };
 use crate::config::{
     CompiledLanePolicy, CompiledLoggerConfigurator, EntityResourceMerger, LaneBackpressureMode,
@@ -272,23 +273,17 @@ impl EventCollector {
             .body
             .as_ref()
             .map(|b| CompactAnyValue::from_tlv_view(b, dict));
-        let mut attributes = CompactAttrVec::new();
-        let mut extra_dropped = 0u32;
-        for a in view.attrs().flatten() {
-            if a.key_ref == 0 {
-                continue;
-            }
-            let attr =
-                CompactAttr::from_tlv_view_with_limit(&a, dict, lim.attribute_value_length_limit);
-            if attr.key.is_empty() {
-                continue;
-            }
-            if attributes.len() < lim.attribute_count_limit {
-                attributes.push(attr);
-            } else {
-                extra_dropped = extra_dropped.saturating_add(1);
-            }
-        }
+        let val_limits = AttributeValueLimits {
+            max_len: lim.attribute_value_length_limit,
+            max_depth: lim.attribute_value_depth_limit,
+            oversized_bytes_policy: lim.oversized_bytes_policy,
+        };
+        let (attributes, extra_dropped) = collect_compact_attrs_dedup_capped(
+            view.attrs(),
+            dict,
+            lim.attribute_count_limit,
+            val_limits,
+        );
         let (flags, trace_id, span_id) = match view.span_context {
             // Per OTLP Logs proto spec, LogRecord.flags uses only bits 0..=7 (W3C trace flags).
             Some(ctx) => (ctx.flags & 0xFF, Some(ctx.trace_id), Some(ctx.span_id)),
@@ -365,26 +360,17 @@ impl EventCollector {
                 .body(row)
                 .ok()
                 .map(|b| CompactAnyValue::from_tlv_view(&b, dict));
-            let mut attributes = CompactAttrVec::new();
-            let mut extra_dropped = 0u32;
-            for a in batch.csr.row_attrs(row).flatten() {
-                if a.key_ref == 0 {
-                    continue;
-                }
-                let attr = CompactAttr::from_tlv_view_with_limit(
-                    &a,
-                    dict,
-                    lim.attribute_value_length_limit,
-                );
-                if attr.key.is_empty() {
-                    continue;
-                }
-                if attributes.len() < lim.attribute_count_limit {
-                    attributes.push(attr);
-                } else {
-                    extra_dropped = extra_dropped.saturating_add(1);
-                }
-            }
+            let val_limits = AttributeValueLimits {
+                max_len: lim.attribute_value_length_limit,
+                max_depth: lim.attribute_value_depth_limit,
+                oversized_bytes_policy: lim.oversized_bytes_policy,
+            };
+            let (attributes, extra_dropped) = collect_compact_attrs_dedup_capped(
+                batch.csr.row_attrs(row),
+                dict,
+                lim.attribute_count_limit,
+                val_limits,
+            );
 
             let (
                 observed_time_unix_nano,
@@ -719,6 +705,128 @@ mod tests {
             };
             assert_eq!(kv.values.len(), 1);
             assert_eq!(kv.values[0].key, "");
+        }
+    }
+
+    #[test]
+    fn duplicate_log_attribute_keys_dedup_last_write_wins_before_count_limit_codec01_and_codec02() {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoVal;
+        use otlp_mmap_core::tlv::TlvAttrRef;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("log_dedup.otlp");
+        let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+        let d = writer.dict();
+        let res_ref = d
+            .write_resource(&ResourceEntry {
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+                entity_refs: vec![],
+            })
+            .unwrap();
+        let sname = d.intern_string("dedup.logger").unwrap();
+        let k1 = d.intern_string("dup.key").unwrap();
+        let k2 = d.intern_string("second.key").unwrap();
+        let k3 = d.intern_string("dropped.key").unwrap();
+        let scope_ref = d
+            .write_scope(&ScopeEntry {
+                resource_ref: res_ref,
+                name_ref: sname,
+                version_ref: 0,
+                schema_url_ref: 0,
+                dropped_attributes_count: 0,
+                attributes: vec![],
+            })
+            .unwrap();
+
+        let reader = MmapReader::open(&path).unwrap();
+        let dict = reader.dict();
+        let limits = LogLimits {
+            attribute_count_limit: 2,
+            ..LogLimits::default()
+        };
+        let mut collector = EventCollector::with_policies(
+            64,
+            16,
+            limits,
+            Arc::new(CompiledLoggerConfigurator::default()),
+            CompiledLanePolicy::default(),
+            Arc::new(EntityResourceMerger::default()),
+        );
+
+        // 5 raw entries -> 3 unique keys (`dup.key` x2, `second.key` x1, `dropped.key` x2)
+        // With count limit = 2: keep `dup.key="second"` and `second.key="ok"`, drop 1 unique key!
+        let attrs = [
+            TlvAttrRef::new(k1 as u64, AnyValueRef::String("first")),
+            TlvAttrRef::new(k2 as u64, AnyValueRef::String("ok")),
+            TlvAttrRef::new(k1 as u64, AnyValueRef::String("second")),
+            TlvAttrRef::new(k3 as u64, AnyValueRef::String("drop-1")),
+            TlvAttrRef::new(k3 as u64, AnyValueRef::String("drop-2")),
+        ];
+
+        // Codec 0x01
+        let mut buf = [0u8; 512];
+        let n = encode_log_event(
+            &mut buf,
+            &LogEventWrite {
+                scope_ref,
+                time_unix_nano: 1_000,
+                observed_time_unix_nano: Some(1_000),
+                severity_number: 9,
+                severity_text: Some("INFO"),
+                event_name_ref: None,
+                dropped_attributes_count: None,
+                span_context: None,
+                body: Some(AnyValueRef::String("c01")),
+                attrs: &attrs,
+            },
+        )
+        .unwrap();
+        collector.record_log_view(&decode_log_event(&buf[..n]).unwrap(), dict);
+
+        // Codec 0x02
+        let mut lb = LogsBatchBuilder::new(4096);
+        lb.push_row(
+            2_000,
+            scope_ref,
+            0,
+            9,
+            AnyValueRef::String("c02"),
+            Some(2_000),
+            Some("INFO"),
+            None,
+            None,
+            &attrs,
+        )
+        .unwrap();
+        let mut soa_buf = [0u8; 4096];
+        let soa_len = lb.finish(&mut soa_buf).unwrap();
+        collector.record_logs_batch(&decode_logs_batch(&soa_buf[..soa_len]).unwrap(), dict);
+
+        let batch = collector.take_batch_otlp(dict).unwrap();
+        let recs = &batch.resource_logs[0].scope_logs[0].log_records;
+        assert_eq!(recs.len(), 2);
+        for (idx, rec) in recs.iter().enumerate() {
+            assert_eq!(
+                rec.attributes.len(),
+                2,
+                "record {idx} should keep 2 unique attrs"
+            );
+            assert_eq!(
+                rec.dropped_attributes_count, 1,
+                "record {idx} should count 1 unique dropped key"
+            );
+            assert_eq!(rec.attributes[0].key, "dup.key");
+            assert_eq!(
+                rec.attributes[0].value.as_ref().unwrap().value,
+                Some(ProtoVal::StringValue("second".into()))
+            );
+            assert_eq!(rec.attributes[1].key, "second.key");
+            assert_eq!(
+                rec.attributes[1].value.as_ref().unwrap().value,
+                Some(ProtoVal::StringValue("ok".into()))
+            );
         }
     }
 }

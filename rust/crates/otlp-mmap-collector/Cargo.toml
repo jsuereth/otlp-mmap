@@ -51,3 +51,7 @@ tempfile.workspace = true
 [[bench]]
 name = "collector_bench"
 harness = false
+
+[[bench]]
+name = "attr_dedup_bench"
+harness = false

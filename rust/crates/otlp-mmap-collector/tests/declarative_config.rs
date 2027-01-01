@@ -925,9 +925,9 @@ distribution:
     logs.record_log_view(&decode_log_event(&buf[..n]).unwrap(), dict);
     assert_eq!(logs.len(), 0);
 
-    // 3. Noisy scope WARN with sampled trace + 3 attrs + multibyte UTF-8 -> kept, truncated cleanly!
+    // 3. Noisy scope WARN with sampled trace + 3 attrs + multibyte UTF-8 -> kept, truncated by char count!
     let attrs = [
-        TlvAttrRef::new(k1 as u64, AnyValueRef::String("héllo_world")), // "héllo" is 6 bytes -> truncates to "héll" (5 bytes? 'h'=1,'é'=2,'l'=1,'l'=1 = 5 bytes!)
+        TlvAttrRef::new(k1 as u64, AnyValueRef::String("héllo_world")), // 5 Unicode chars -> "héllo" (6 UTF-8 bytes)
         TlvAttrRef::new(k2 as u64, AnyValueRef::String("ok")),
         TlvAttrRef::new(k3 as u64, AnyValueRef::String("dropped")),
     ];
@@ -972,7 +972,7 @@ distribution:
     else {
         panic!("expected string");
     };
-    assert_eq!(s, "héll");
+    assert_eq!(s, "héllo");
 
     // 5. Trace lane shedding preserves ERROR spans while shedding OK/UNSET spans!
     let mut traces = ActiveSpans::with_policies(
@@ -2129,4 +2129,878 @@ file_format: "1.0"
   timeout: 5000
 "#;
     assert!(parse_config_str(anchor_root).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #172: Collector Declarative Config & OTel Spec Polish Tests
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn capture_tracing_warnings<F, R>(f: F) -> (R, String)
+where
+    F: FnOnce() -> R,
+{
+    let buf = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (result, output)
+}
+
+#[test]
+fn issue_172_item1_resource_typed_arrays_strict_bool_and_unknown_type_validation() {
+    use otlp_mmap_collector::compact::CompactAnyValue;
+
+    let valid_yaml = r#"
+file_format: "1.0"
+resource:
+  attributes:
+    - name: attr.str
+      type: string
+      value: "hello"
+    - name: attr.bool_yaml
+      type: bool
+      value: true
+    - name: attr.bool_str_true
+      type: bool
+      value: "true"
+    - name: attr.bool_str_false
+      type: bool
+      value: "false"
+    - name: attr.int_hex
+      type: int
+      value: "0x2a"
+    - name: attr.int_oct
+      type: int
+      value: "0o52"
+    - name: attr.double
+      type: double
+      value: 3
+    - name: attr.str_arr
+      type: string_array
+      value: ["a", "b", "c"]
+    - name: attr.bool_arr
+      type: bool_array
+      value: [true, false, "true", "false"]
+    - name: attr.int_arr
+      type: int_array
+      value: [1, -2, 0x10, 0o10, "0x20"]
+    - name: attr.double_arr
+      type: double_array
+      value: [1, 2.5, -3.25]
+"#;
+    let cfg = parse_config_str(valid_yaml).unwrap();
+    let map: HashMap<&str, &CompactAnyValue> = cfg
+        .resource_merger
+        .attributes
+        .iter()
+        .map(|a| (a.key.as_str(), &a.value))
+        .collect();
+
+    assert_eq!(
+        map.get("attr.str"),
+        Some(&&CompactAnyValue::String("hello".into()))
+    );
+    assert_eq!(
+        map.get("attr.bool_yaml"),
+        Some(&&CompactAnyValue::Bool(true))
+    );
+    assert_eq!(
+        map.get("attr.bool_str_true"),
+        Some(&&CompactAnyValue::Bool(true))
+    );
+    assert_eq!(
+        map.get("attr.bool_str_false"),
+        Some(&&CompactAnyValue::Bool(false))
+    );
+    assert_eq!(map.get("attr.int_hex"), Some(&&CompactAnyValue::Int(42)));
+    assert_eq!(map.get("attr.int_oct"), Some(&&CompactAnyValue::Int(42)));
+    assert_eq!(map.get("attr.double"), Some(&&CompactAnyValue::Double(3.0)));
+    assert_eq!(
+        map.get("attr.str_arr"),
+        Some(&&CompactAnyValue::Array(vec![
+            CompactAnyValue::String("a".into()),
+            CompactAnyValue::String("b".into()),
+            CompactAnyValue::String("c".into()),
+        ]))
+    );
+    assert_eq!(
+        map.get("attr.bool_arr"),
+        Some(&&CompactAnyValue::Array(vec![
+            CompactAnyValue::Bool(true),
+            CompactAnyValue::Bool(false),
+            CompactAnyValue::Bool(true),
+            CompactAnyValue::Bool(false),
+        ]))
+    );
+    assert_eq!(
+        map.get("attr.int_arr"),
+        Some(&&CompactAnyValue::Array(vec![
+            CompactAnyValue::Int(1),
+            CompactAnyValue::Int(-2),
+            CompactAnyValue::Int(16),
+            CompactAnyValue::Int(8),
+            CompactAnyValue::Int(32),
+        ]))
+    );
+    assert_eq!(
+        map.get("attr.double_arr"),
+        Some(&&CompactAnyValue::Array(vec![
+            CompactAnyValue::Double(1.0),
+            CompactAnyValue::Double(2.5),
+            CompactAnyValue::Double(-3.25),
+        ]))
+    );
+
+    // Negative validation tests: unknown `type:`, invalid strict bools, wrong array element types, non-seq arrays.
+    let invalid_cases = [
+        // Unknown type
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bogus_type\n      value: \"abc\"\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bytes\n      value: \"abc\"\n",
+        // Non-boolean strings for `type: bool` must NOT silently coerce to false
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bool\n      value: \"yes\"\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bool\n      value: \"invalid\"\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bool\n      value: \"1\"\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bool\n      value: \"TRUE\"\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bool\n      value: 1\n",
+        // Non-sequence for typed array
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: int_array\n      value: 42\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: string_array\n      value: \"not-a-seq\"\n",
+        // Invalid element inside typed array
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: bool_array\n      value: [true, \"yes\"]\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: int_array\n      value: [1, \"nope\"]\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: double_array\n      value: [1.5, \"not-a-float\"]\n",
+        "file_format: \"1.0\"\nresource:\n  attributes:\n    - name: x\n      type: string_array\n      value: [\"ok\", [\"nested\"]]\n",
+    ];
+    for (idx, bad_yaml) in invalid_cases.iter().enumerate() {
+        assert!(
+            parse_config_str(bad_yaml).is_err(),
+            "invalid case #{idx} should fail validation:\n{bad_yaml}"
+        );
+    }
+}
+
+#[test]
+fn issue_172_item2_env_substitution_dollar_escaping_hex_octal_and_scalar_typing() {
+    use otlp_mmap_collector::compact::CompactAnyValue;
+
+    let yaml = r#"
+file_format: "1.0"
+attribute_limits:
+  attribute_count_limit: ${HEX_LIMIT}
+meter_provider:
+  readers:
+    - periodic:
+        interval: ${OCT_INTERVAL}
+resource:
+  attributes:
+    - name: unquoted.int
+      value: ${REPLICAS:-3}
+    - name: double_quoted.int
+      value: "${REPLICAS:-3}"
+    - name: single_quoted.int
+      value: '${REPLICAS:-3}'
+    - name: explicit_str_tag.int
+      value: !!str ${REPLICAS:-3}
+    - name: unquoted.bool
+      value: ${FLAG:-true}
+    - name: quoted.bool
+      value: "${FLAG:-true}"
+    - name: unquoted.float
+      value: ${RATE:-2.5}
+    - name: quoted.float
+      value: "${RATE:-2.5}"
+    - name: unquoted.hex
+      value: ${HEX_ATTR:-0x1f}
+    - name: quoted.hex
+      value: "${HEX_ATTR:-0x1f}"
+    - name: unquoted.oct
+      value: ${OCT_ATTR:-0o755}
+    - name: quoted.oct
+      value: "${OCT_ATTR:-0o755}"
+    - name: unquoted.unset_null
+      value: ${UNSET_VAR}
+    - name: quoted.unset_empty
+      value: "${UNSET_VAR}"
+    - name: unquoted.yaml12_yes_is_str
+      value: ${YAML12_YES:-yes}
+    - name: escape.literal_ref
+      value: $${FOO}
+    - name: escape.dollar_then_sub
+      value: $$${FOO}
+    - name: escape.double_dollar_ref
+      value: $$$${FOO}
+    - name: escape.nested_unset
+      value: ${UNSET_VAR:-$${UNSET_VAR}}
+    - name: escape.mixed
+      value: a$$b${FOO}c$$d
+    - name: escape.quad_dollar
+      value: $$$$
+"#;
+    let env = env_map(&[
+        ("FOO", "bar"),
+        ("HEX_LIMIT", "0x40"),     // 64
+        ("OCT_INTERVAL", "0o400"), // 256 ms
+    ]);
+    let cfg = parse_config_str_with_env(yaml, &env).unwrap();
+
+    assert_eq!(cfg.trace_limits.attribute_count_limit, 64);
+    assert_eq!(cfg.log_limits.attribute_count_limit, 64);
+    assert_eq!(cfg.metric_interval, Duration::from_millis(256));
+
+    let map: HashMap<&str, &CompactAnyValue> = cfg
+        .resource_merger
+        .attributes
+        .iter()
+        .map(|a| (a.key.as_str(), &a.value))
+        .collect();
+
+    assert_eq!(map.get("unquoted.int"), Some(&&CompactAnyValue::Int(3)));
+    assert_eq!(
+        map.get("double_quoted.int"),
+        Some(&&CompactAnyValue::String("3".into()))
+    );
+    assert_eq!(
+        map.get("single_quoted.int"),
+        Some(&&CompactAnyValue::String("3".into()))
+    );
+    assert_eq!(
+        map.get("explicit_str_tag.int"),
+        Some(&&CompactAnyValue::String("3".into()))
+    );
+    assert_eq!(
+        map.get("unquoted.bool"),
+        Some(&&CompactAnyValue::Bool(true))
+    );
+    assert_eq!(
+        map.get("quoted.bool"),
+        Some(&&CompactAnyValue::String("true".into()))
+    );
+    assert_eq!(
+        map.get("unquoted.float"),
+        Some(&&CompactAnyValue::Double(2.5))
+    );
+    assert_eq!(
+        map.get("quoted.float"),
+        Some(&&CompactAnyValue::String("2.5".into()))
+    );
+    assert_eq!(map.get("unquoted.hex"), Some(&&CompactAnyValue::Int(0x1f)));
+    assert_eq!(
+        map.get("quoted.hex"),
+        Some(&&CompactAnyValue::String("0x1f".into()))
+    );
+    assert_eq!(map.get("unquoted.oct"), Some(&&CompactAnyValue::Int(0o755)));
+    assert_eq!(
+        map.get("quoted.oct"),
+        Some(&&CompactAnyValue::String("0o755".into()))
+    );
+    assert_eq!(
+        map.get("unquoted.unset_null"),
+        Some(&&CompactAnyValue::Empty)
+    );
+    assert_eq!(
+        map.get("quoted.unset_empty"),
+        Some(&&CompactAnyValue::String(String::new()))
+    );
+    assert_eq!(
+        map.get("unquoted.yaml12_yes_is_str"),
+        Some(&&CompactAnyValue::String("yes".into()))
+    );
+    assert_eq!(
+        map.get("escape.literal_ref"),
+        Some(&&CompactAnyValue::String("${FOO}".into()))
+    );
+    assert_eq!(
+        map.get("escape.dollar_then_sub"),
+        Some(&&CompactAnyValue::String("$bar".into()))
+    );
+    assert_eq!(
+        map.get("escape.double_dollar_ref"),
+        Some(&&CompactAnyValue::String("$${FOO}".into()))
+    );
+    assert_eq!(
+        map.get("escape.nested_unset"),
+        Some(&&CompactAnyValue::String(
+            "${UNSET_VAR:-${UNSET_VAR}}".into()
+        ))
+    );
+    assert_eq!(
+        map.get("escape.mixed"),
+        Some(&&CompactAnyValue::String("a$bbarc$d".into()))
+    );
+    assert_eq!(
+        map.get("escape.quad_dollar"),
+        Some(&&CompactAnyValue::String("$$".into()))
+    );
+
+    // Non-finite float via unquoted env substitution is rejected; quoted stays string.
+    let bad_inf = r#"
+file_format: "1.0"
+resource:
+  attributes:
+    - name: bad
+      value: ${BAD_INF:-.inf}
+"#;
+    assert!(parse_config_str(bad_inf).is_err());
+
+    let ok_quoted_inf = r#"
+file_format: "1.0"
+resource:
+  attributes:
+    - name: ok
+      value: "${BAD_INF:-.inf}"
+"#;
+    let ok_cfg = parse_config_str(ok_quoted_inf).unwrap();
+    assert_eq!(
+        ok_cfg.resource_merger.attributes[0].value,
+        CompactAnyValue::String(".inf".into())
+    );
+}
+
+#[test]
+fn issue_172_item3_warns_on_resource_detection_when_shared_sdk_config_false() {
+    let yaml_unshared = r#"
+file_format: "1.0"
+resource:
+  detection/development:
+    detectors:
+      - host: {}
+"#;
+    let (res, warn_out) = capture_tracing_warnings(|| parse_config_str(yaml_unshared));
+    assert!(res.is_ok());
+    assert!(
+        warn_out.contains("resource.detection/development") && warn_out.contains("process-local"),
+        "expected warning about resource.detection/development, got: {warn_out}"
+    );
+
+    let yaml_shared = r#"
+file_format: "1.0"
+resource:
+  detection/development:
+    detectors:
+      - host: {}
+distribution:
+  otlp_mmap:
+    shared_sdk_config: true
+"#;
+    let (res_shared, warn_shared) = capture_tracing_warnings(|| parse_config_str(yaml_shared));
+    assert!(res_shared.is_ok());
+    assert!(
+        !warn_shared.contains("resource.detection/development"),
+        "shared_sdk_config: true must silence resource.detection/development warning, got: {warn_shared}"
+    );
+}
+
+#[test]
+fn issue_172_item5_trace_id_ratio_56bit_big_endian_boundaries_and_nesting() {
+    use otlp_mmap_collector::config::deterministic_trace_keep;
+
+    let make_tid = |hi9: [u8; 9], low56: u64| -> [u8; 16] {
+        let mut tid = [0u8; 16];
+        tid[..9].copy_from_slice(&hi9);
+        let be = low56.to_be_bytes();
+        tid[9..16].copy_from_slice(&be[1..8]);
+        tid
+    };
+
+    // Exact 0.0 / 1.0 / NaN / out-of-range boundaries
+    assert!(!deterministic_trace_keep(&[0xFF; 16], 0.0));
+    assert!(!deterministic_trace_keep(&[0xFF; 16], -0.5));
+    assert!(!deterministic_trace_keep(&[0xFF; 16], f64::NAN));
+    assert!(deterministic_trace_keep(&[0x00; 16], 1.0));
+    assert!(deterministic_trace_keep(&[0x00; 16], 2.0));
+
+    // Exact 56-bit big-endian threshold at rate = 0.5: T = 0x0080_0000_0000_0000
+    let just_below_half = make_tid([0xAA; 9], 0x007F_FFFF_FFFF_FFFF);
+    let exact_half = make_tid([0x00; 9], 0x0080_0000_0000_0000);
+    let exact_half_diff_hi = make_tid([0xFF; 9], 0x0080_0000_0000_0000);
+    assert!(!deterministic_trace_keep(&just_below_half, 0.5));
+    assert!(deterministic_trace_keep(&exact_half, 0.5));
+    // High 9 bytes (including byte 8!) must NOT affect the decision
+    assert_eq!(
+        deterministic_trace_keep(&exact_half, 0.5),
+        deterministic_trace_keep(&exact_half_diff_hi, 0.5)
+    );
+    assert_eq!(
+        deterministic_trace_keep(&make_tid([0x00; 9], 0x007F_FFFF_FFFF_FFFF), 0.5),
+        deterministic_trace_keep(&make_tid([0xFF; 9], 0x007F_FFFF_FFFF_FFFF), 0.5)
+    );
+
+    // Exact 56-bit big-endian threshold at rate = 0.25: T = 0x00C0_0000_0000_0000
+    assert!(!deterministic_trace_keep(
+        &make_tid([0; 9], 0x00BF_FFFF_FFFF_FFFF),
+        0.25
+    ));
+    assert!(deterministic_trace_keep(
+        &make_tid([0; 9], 0x00C0_0000_0000_0000),
+        0.25
+    ));
+
+    // Fine-grained ratio below 1e-4 works (old `% 10_000` floored this to 0!)
+    assert!(deterministic_trace_keep(&[0xFF; 16], 0.00005));
+    assert!(!deterministic_trace_keep(&[0x00; 16], 0.00005));
+
+    // Monotonic nested sampling guarantee: p1 <= p2 => keep(p1) implies keep(p2)
+    let ratios = [0.0, 0.0001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.99, 1.0];
+    for step in 0..256u64 {
+        let low56 = step << 48;
+        let tid = make_tid([step as u8; 9], low56);
+        let mut prev_kept = false;
+        for &r in &ratios {
+            let kept = deterministic_trace_keep(&tid, r);
+            if prev_kept {
+                assert!(
+                    kept,
+                    "nested sampling violated at low56={low56:#x}, ratio={r}"
+                );
+            }
+            prev_kept = kept;
+        }
+    }
+}
+
+#[test]
+fn issue_172_item6_rejects_dual_logger_configurator_keys() {
+    // Only `logger_configurator` works
+    let only_stable = r#"
+file_format: "1.0"
+logger_provider:
+  logger_configurator:
+    default_config:
+      minimum_severity: warn
+"#;
+    let cfg_s = parse_config_str(only_stable).unwrap();
+    assert_eq!(cfg_s.logger_configurator.default_config.min_severity, 13);
+
+    // Only `logger_configurator/development` works
+    let only_dev = r#"
+file_format: "1.0"
+logger_provider:
+  logger_configurator/development:
+    default_config:
+      minimum_severity: error
+"#;
+    let cfg_d = parse_config_str(only_dev).unwrap();
+    assert_eq!(cfg_d.logger_configurator.default_config.min_severity, 17);
+
+    // BOTH specified -> clear validation error!
+    let both = r#"
+file_format: "1.0"
+logger_provider:
+  logger_configurator:
+    default_config:
+      minimum_severity: warn
+  logger_configurator/development:
+    default_config:
+      minimum_severity: error
+"#;
+    let err = parse_config_str(both).unwrap_err().to_string();
+    assert!(
+        err.contains("logger_configurator") && err.contains("logger_configurator/development"),
+        "expected clear dual logger_configurator error, got: {err}"
+    );
+}
+
+#[test]
+fn issue_172_item7_oversized_bytes_policy_config_chars_and_depth_limits() {
+    use otlp_mmap_collector::compact::{AttributeValueLimits, CompactAnyValue};
+    use otlp_mmap_collector::config::{
+        DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT, OversizedBytesPolicy, truncate_chars,
+    };
+    use otlp_mmap_core::tlv::{
+        SliceReader, SliceWriter, decode_any_value, encode_any_value_ref, encode_owned_any_value,
+    };
+
+    // 1. Config parsing for `distribution.otlp_mmap.oversized_bytes_policy`
+    let default_cfg = parse_config_str("file_format: \"1.0\"\n").unwrap();
+    assert_eq!(
+        default_cfg.trace_limits.oversized_bytes_policy,
+        OversizedBytesPolicy::Redact
+    );
+    assert_eq!(
+        default_cfg.log_limits.oversized_bytes_policy,
+        OversizedBytesPolicy::Redact
+    );
+    assert_eq!(
+        default_cfg.trace_limits.attribute_value_depth_limit,
+        DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT
+    );
+    assert_eq!(
+        default_cfg.log_limits.attribute_value_depth_limit,
+        DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT
+    );
+
+    let trunc_cfg = parse_config_str(
+        r#"
+file_format: "1.0"
+attribute_limits:
+  attribute_value_length_limit: 4
+distribution:
+  otlp_mmap:
+    oversized_bytes_policy: truncate
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        trunc_cfg.trace_limits.oversized_bytes_policy,
+        OversizedBytesPolicy::Truncate
+    );
+    assert_eq!(
+        trunc_cfg.log_limits.oversized_bytes_policy,
+        OversizedBytesPolicy::Truncate
+    );
+
+    let bad_policy = r#"
+file_format: "1.0"
+distribution:
+  otlp_mmap:
+    oversized_bytes_policy: drop
+"#;
+    let err = parse_config_str(bad_policy).unwrap_err().to_string();
+    assert!(
+        err.contains("oversized_bytes_policy"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Unicode scalar (`char`) truncation
+    assert_eq!(truncate_chars("héllo_world", 5), "héllo");
+    assert_eq!(truncate_chars("🚀🎉🔥abc", 3), "🚀🎉🔥");
+    assert_eq!(truncate_chars("日本語テスト", 3), "日本語");
+    assert_eq!(truncate_chars("日本語", 3), "日本語");
+    assert_eq!(truncate_chars("日本語", 0), "");
+
+    // 3. Nested Array & KvList depth limit (starting at 1 for top-level attribute value)
+    //    AND multi-byte UTF-8 truncation inside nested containers + DictStr fast path
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("depth_and_bytes.otlp");
+    let writer = MmapWriter::create(&path, FileConfig::minimal_conformance()).unwrap();
+    let d = writer.dict();
+    let k_nested = d.intern_string("nested").unwrap();
+    let k_bytes = d.intern_string("payload").unwrap();
+    let v_cjk_short = d.intern_string("日本語").unwrap();
+    let v_cjk_long = d.intern_string("日本語テスト").unwrap();
+    let res_ref = d
+        .write_resource(&ResourceEntry {
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![OwnedTlvAttr {
+                key_ref: k_nested as u64,
+                value: OwnedAnyValue::String("very_long_resource_attribute_untouched".into()),
+            }],
+            entity_refs: vec![],
+        })
+        .unwrap();
+    let scope_name = d.intern_string("depth.scope").unwrap();
+    let scope_ref = d
+        .write_scope(&ScopeEntry {
+            resource_ref: res_ref,
+            name_ref: scope_name,
+            version_ref: 0,
+            schema_url_ref: 0,
+            dropped_attributes_count: 0,
+            attributes: vec![],
+        })
+        .unwrap();
+
+    let reader = MmapReader::open(&path).unwrap();
+    let dict = reader.dict();
+
+    // DictStr within char limit stays DictStr (zero-copy); over char limit truncates cleanly
+    let mut tlv_buf = [0u8; 4096];
+    let n1 = {
+        let mut w = SliceWriter::new(&mut tlv_buf);
+        encode_any_value_ref(&mut w, &AnyValueRef::ValueRef(v_cjk_short as u64)).unwrap();
+        w.pos()
+    };
+    let v1 = CompactAnyValue::from_tlv_view_with_limit(
+        &decode_any_value(&mut SliceReader::new(&tlv_buf[..n1])).unwrap(),
+        dict,
+        Some(3),
+    );
+    assert!(matches!(v1, CompactAnyValue::DictStr(ref a) if a.as_str() == "日本語"));
+
+    let n2 = {
+        let mut w = SliceWriter::new(&mut tlv_buf);
+        encode_any_value_ref(&mut w, &AnyValueRef::ValueRef(v_cjk_long as u64)).unwrap();
+        w.pos()
+    };
+    let v2 = CompactAnyValue::from_tlv_view_with_limit(
+        &decode_any_value(&mut SliceReader::new(&tlv_buf[..n2])).unwrap(),
+        dict,
+        Some(3),
+    );
+    assert_eq!(v2, CompactAnyValue::String("日本語".into()));
+
+    // Depth 3 nested Array with max_depth = 2 -> depth 3 replaced with Empty!
+    let lvl3 = [AnyValueRef::String("deep")];
+    let lvl2 = [
+        AnyValueRef::String("🚀🎉🔥extra"),
+        AnyValueRef::Array(&lvl3),
+    ];
+    let lvl1 = [AnyValueRef::Array(&lvl2)];
+    let n_arr = {
+        let mut w = SliceWriter::new(&mut tlv_buf);
+        encode_any_value_ref(&mut w, &AnyValueRef::Array(&lvl1)).unwrap();
+        w.pos()
+    };
+    let arr_val = CompactAnyValue::from_tlv_view_with_limits(
+        &decode_any_value(&mut SliceReader::new(&tlv_buf[..n_arr])).unwrap(),
+        dict,
+        AttributeValueLimits {
+            max_len: Some(3),
+            max_depth: 2,
+            oversized_bytes_policy: OversizedBytesPolicy::Redact,
+        },
+    );
+    assert_eq!(
+        arr_val,
+        CompactAnyValue::Array(vec![CompactAnyValue::Array(vec![
+            CompactAnyValue::String("🚀🎉🔥".into()),
+            CompactAnyValue::Empty,
+        ])])
+    );
+
+    // Depth 3 nested KvList with max_depth = 2 -> depth 3 KvList replaced with Empty!
+    let kv_lvl3 = [TlvAttrRef::new(
+        k_nested as u64,
+        AnyValueRef::String("deep"),
+    )];
+    let kv_lvl2 = [
+        TlvAttrRef::new(k_bytes as u64, AnyValueRef::String("🚀🎉🔥extra")),
+        TlvAttrRef::new(k_nested as u64, AnyValueRef::KvList(&kv_lvl3)),
+    ];
+    let kv_lvl1 = [TlvAttrRef::new(
+        k_nested as u64,
+        AnyValueRef::KvList(&kv_lvl2),
+    )];
+    let n_kv = {
+        let mut w = SliceWriter::new(&mut tlv_buf);
+        encode_any_value_ref(&mut w, &AnyValueRef::KvList(&kv_lvl1)).unwrap();
+        w.pos()
+    };
+    let kv_val = CompactAnyValue::from_tlv_view_with_limits(
+        &decode_any_value(&mut SliceReader::new(&tlv_buf[..n_kv])).unwrap(),
+        dict,
+        AttributeValueLimits {
+            max_len: Some(3),
+            max_depth: 2,
+            oversized_bytes_policy: OversizedBytesPolicy::Redact,
+        },
+    );
+    match kv_val {
+        CompactAnyValue::KvList(l1) => {
+            assert_eq!(l1.len(), 1);
+            match &l1[0].value {
+                CompactAnyValue::KvList(l2) => {
+                    assert_eq!(l2.len(), 2);
+                    assert_eq!(l2[0].value, CompactAnyValue::String("🚀🎉🔥".into()));
+                    assert_eq!(l2[1].value, CompactAnyValue::Empty);
+                }
+                other => panic!("expected level-2 KvList, got {other:?}"),
+            }
+        }
+        other => panic!("expected level-1 KvList, got {other:?}"),
+    }
+
+    // Default depth 64:
+    // - 64 nested arrays (depths 1..=64) are fully preserved
+    // - 65th nested array (depth 65 > 64) is replaced with Empty
+    let mut deep64_owned = OwnedAnyValue::Array(vec![]);
+    for _ in 0..63 {
+        deep64_owned = OwnedAnyValue::Array(vec![deep64_owned]);
+    }
+    let mut deep64_bytes = Vec::new();
+    encode_owned_any_value(&mut deep64_bytes, &deep64_owned).unwrap();
+    let deep64_view = decode_any_value(&mut SliceReader::new(&deep64_bytes)).unwrap();
+    let mut preserved = CompactAnyValue::from_tlv_view_with_limits(
+        &deep64_view,
+        dict,
+        AttributeValueLimits::default(),
+    );
+    let mut preserved_depth = 0usize;
+    while let CompactAnyValue::Array(mut items) = preserved {
+        preserved_depth += 1;
+        if items.is_empty() {
+            break;
+        }
+        preserved = items.pop().unwrap();
+    }
+    assert_eq!(
+        preserved_depth, DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT,
+        "all 64 nested levels must be preserved under default limit 64"
+    );
+
+    // Depth limit 0 replaces top-level Array (depth 1 > 0) with Empty
+    let zero_depth_val = CompactAnyValue::from_tlv_view_with_limits(
+        &deep64_view,
+        dict,
+        AttributeValueLimits {
+            max_depth: 0,
+            ..AttributeValueLimits::default()
+        },
+    );
+    assert_eq!(zero_depth_val, CompactAnyValue::Empty);
+
+    // Depth limit 63 on 64-level nested Array preserves 63 levels and replaces 64th (> 63) with Empty
+    let mut deep_compact = CompactAnyValue::from_tlv_view_with_limits(
+        &deep64_view,
+        dict,
+        AttributeValueLimits {
+            max_depth: DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT - 1,
+            ..AttributeValueLimits::default()
+        },
+    );
+    let mut observed_depth = 0usize;
+    while let CompactAnyValue::Array(mut items) = deep_compact {
+        observed_depth += 1;
+        assert_eq!(items.len(), 1);
+        deep_compact = items.pop().unwrap();
+    }
+    assert_eq!(
+        observed_depth,
+        DEFAULT_ATTRIBUTE_VALUE_DEPTH_LIMIT - 1,
+        "must preserve exactly max_depth levels of nesting"
+    );
+    assert_eq!(
+        deep_compact,
+        CompactAnyValue::Empty,
+        "container at depth > max_depth must be replaced with Empty"
+    );
+
+    // 4. Oversized AnyValue::Bytes: `redact` (default) vs `truncate` + LogRecord.body & Resource untouched!
+    let blob = [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+    let log_attrs = [
+        TlvAttrRef::new(k_bytes as u64, AnyValueRef::Bytes(&blob)),
+        TlvAttrRef::new(k_nested as u64, AnyValueRef::Bytes(&blob[..4])),
+    ];
+    let mut log_buf = [0u8; 512];
+    let log_len = encode_log_event(
+        &mut log_buf,
+        &LogEventWrite {
+            scope_ref,
+            time_unix_nano: 100,
+            observed_time_unix_nano: Some(100),
+            severity_number: 9,
+            severity_text: Some("INFO"),
+            event_name_ref: None,
+            dropped_attributes_count: None,
+            span_context: None,
+            // Body exceeds attribute_value_length_limit (4) — MUST NOT be truncated or redacted!
+            body: Some(AnyValueRef::Bytes(&blob)),
+            attrs: &log_attrs,
+        },
+    )
+    .unwrap();
+
+    // Redact mode (default): oversized bytes -> Empty + warning emitted once per record
+    let redact_cfg = parse_config_str(
+        r#"
+file_format: "1.0"
+attribute_limits:
+  attribute_value_length_limit: 4
+"#,
+    )
+    .unwrap();
+    let mut logs_redact = EventCollector::with_policies(
+        64,
+        16,
+        redact_cfg.log_limits,
+        Arc::clone(&redact_cfg.logger_configurator),
+        Default::default(),
+        Arc::clone(&redact_cfg.resource_merger),
+    );
+    let (_, warn_msg) = capture_tracing_warnings(|| {
+        logs_redact.record_log_view(&decode_log_event(&log_buf[..log_len]).unwrap(), dict);
+    });
+    assert!(
+        warn_msg.contains("oversized_bytes_policy=redact"),
+        "expected redaction warning, got: {warn_msg}"
+    );
+    let batch_r = logs_redact.take_batch_otlp(dict).unwrap();
+    // Resource attribute untouched!
+    assert_eq!(
+        batch_r.resource_logs[0]
+            .resource
+            .as_ref()
+            .unwrap()
+            .attributes[0]
+            .value
+            .as_ref()
+            .unwrap()
+            .value,
+        Some(
+            opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                "very_long_resource_attribute_untouched".into()
+            )
+        )
+    );
+    let rec_r = &batch_r.resource_logs[0].scope_logs[0].log_records[0];
+    // LogRecord.body untouched!
+    assert_eq!(
+        rec_r.body.as_ref().unwrap().value,
+        Some(opentelemetry_proto::tonic::common::v1::any_value::Value::BytesValue(blob.to_vec()))
+    );
+    // Oversized bytes attribute -> Empty (value: None)
+    assert_eq!(rec_r.attributes[0].value.as_ref().unwrap().value, None);
+    // Exact-limit (4 bytes) bytes attribute -> preserved!
+    assert_eq!(
+        rec_r.attributes[1].value.as_ref().unwrap().value,
+        Some(
+            opentelemetry_proto::tonic::common::v1::any_value::Value::BytesValue(
+                blob[..4].to_vec()
+            )
+        )
+    );
+
+    // Truncate mode: oversized bytes -> truncated to 4 bytes, NO redaction warning!
+    let mut logs_trunc = EventCollector::with_policies(
+        64,
+        16,
+        trunc_cfg.log_limits,
+        Arc::clone(&trunc_cfg.logger_configurator),
+        Default::default(),
+        Arc::clone(&trunc_cfg.resource_merger),
+    );
+    let (_, trunc_warn) = capture_tracing_warnings(|| {
+        logs_trunc.record_log_view(&decode_log_event(&log_buf[..log_len]).unwrap(), dict);
+    });
+    assert!(
+        !trunc_warn.contains("oversized_bytes_policy=redact"),
+        "truncate mode must not emit redaction warning, got: {trunc_warn}"
+    );
+    let batch_t = logs_trunc.take_batch_otlp(dict).unwrap();
+    let rec_t = &batch_t.resource_logs[0].scope_logs[0].log_records[0];
+    assert_eq!(
+        rec_t.attributes[0].value.as_ref().unwrap().value,
+        Some(
+            opentelemetry_proto::tonic::common::v1::any_value::Value::BytesValue(
+                blob[..4].to_vec()
+            )
+        )
+    );
 }
